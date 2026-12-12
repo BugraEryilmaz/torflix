@@ -42,6 +42,7 @@ pub enum Update {
     Close,
     Input(String),
     Finished,
+    VideoReconfig,
     Other,
 }
 
@@ -117,6 +118,7 @@ impl Mpv {
                 }
                 Update::Other
             }
+            17 => Update::VideoReconfig,
             _ => Update::Other,
         })
     }

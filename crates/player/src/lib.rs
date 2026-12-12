@@ -228,10 +228,22 @@ pub fn play(
     let mut framing = Framing::default();
     let mut notice = String::new();
     let mut deadline = Instant::now();
+    #[cfg(target_os = "macos")]
+    let mut placed = false;
     loop {
         let action = match mpv.poll()? {
             Update::Close | Update::Finished => break,
             Update::Input(key) => shortcut(&key),
+            // mpv 0.41 on macOS reapplies a positioned geometry on every
+            // reconfigure, resizing the window whenever crop changes aspect.
+            // Clear it once the window exists so later reconfigures follow
+            // auto-window-resize=no.
+            #[cfg(target_os = "macos")]
+            Update::VideoReconfig if !placed => {
+                placed = true;
+                mpv.command(&["set", "geometry", ""])?;
+                None
+            }
             _ => match actions.try_recv() {
                 Ok(action) => Some(action),
                 Err(TryRecvError::Disconnected) => break,
