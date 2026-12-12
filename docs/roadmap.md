@@ -51,7 +51,7 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 **Pass when** GPUI supports the catalog and player flow across all three systems without losing input focus, accessibility or HDR output.
 
-**Status:** In progress. The [GPUI probe](gpui-probe.md) has a Home view on GPUI 0.3.0 with virtualized shelves of 2000 cards, delayed artwork, AccessKit labels and live progress, and plays titles in the same window with GPUI controls beside the video. Headless GPUI tests cover keyboard navigation, resizing, the accessibility tree, fullscreen and focus return. On Windows, scrolling holds 120 Hz and idle Home uses about 1.4% of one core. HDR through the embedded surface, tray restoration and both macOS and Linux remain to be checked. Linux has no embedded video surface yet.
+**Status:** In progress. The [GPUI probe](gpui-probe.md) has a Home view on GPUI 0.3.0 with virtualized shelves of 2000 cards, delayed artwork, AccessKit labels and live progress, and plays titles in the same window with GPUI controls beside the video. Headless GPUI tests cover keyboard navigation, resizing, the accessibility tree, fullscreen and focus return. On Windows, scrolling holds 120 Hz, idle Home uses about 1.4% of one core, and HDR from the embedded surface reaches the compositor at up to 975 cd/m², as it did from a separate window. Hand checks of mouse input over the video, fullscreen, focus and tray restoration passed. On macOS the app builds and plays HDR, but mpv 0.41 ignores the embedded view and opens its own window, so macOS needs another presentation path. Linux has no embedded video surface yet.
 
 ## 1. Desktop foundation and local playback
 

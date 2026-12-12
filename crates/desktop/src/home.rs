@@ -330,7 +330,16 @@ impl Shell {
                         .as_ref()
                         .ok()
                         .and_then(|host| host.display())
-                        .unwrap_or_else(|| "Metal output unknown".into()),
+                        .unwrap_or_else(|| {
+                            if state.time.is_some() {
+                                // Playing, but not into the host view.
+                                "Video is not embedded: this libmpv ignores wid. \
+                                 Build it with tools/mpv-macos/build.sh."
+                                    .into()
+                            } else {
+                                "Metal output unknown".into()
+                            }
+                        }),
                     ..state
                 };
                 println!(

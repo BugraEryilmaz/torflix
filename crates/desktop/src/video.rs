@@ -10,7 +10,9 @@
 //!   disabled, Windows sends its mouse input to the GPUI window, which also
 //!   keeps keyboard focus.
 //! - macOS: an `NSView` attached with GPUI's `NativeView`, which composites
-//!   it beneath GPUI content.
+//!   it beneath GPUI content. Upstream libmpv ignores `wid` on macOS and opens
+//!   its own window, so this needs libmpv built with
+//!   `tools/mpv-macos/wid-embedding.patch`.
 //! - Linux: not implemented yet.
 
 #[cfg(windows)]
@@ -181,9 +183,12 @@ mod mac_host {
     use std::ptr::NonNull;
     use std::rc::Rc;
 
-    use gpui::{AnyElement, App, IntoElement, NativeView, Window, rgb};
-    use objc2::MainThreadMarker;
+    use gpui::{
+        AnyElement, App, InteractiveElement, IntoElement, NativeView, ParentElement, Styled,
+        Window, div, rgb,
+    };
     use objc2::rc::Retained;
+    use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::NSView;
     use objc2_core_foundation::CGRect;
     use objc2_core_graphics::CGColorSpace;
@@ -214,8 +219,16 @@ mod mac_host {
         /// GPUI hides a native view whenever its element is not painted.
         pub fn hide(&self) {}
 
+        /// GPUI hands a native view the mouse wherever no GPUI hitbox covers
+        /// it. A transparent occluding layer keeps clicks and movement in
+        /// GPUI, so mpv's view never takes input or keyboard focus.
         pub fn element(self: &Rc<Self>) -> AnyElement {
-            self.native.clone().into_any_element()
+            div()
+                .relative()
+                .size_full()
+                .child(self.native.clone())
+                .child(div().absolute().inset_0().occlude())
+                .into_any_element()
         }
 
         /// The Metal layer mpv's macvk context added inside the host view.

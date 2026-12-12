@@ -231,6 +231,10 @@ pub fn play(
             ("target-colorspace-hint-mode", "source"),
             #[cfg(target_os = "macos")]
             ("gpu-context", "macvk"),
+            // An unpatched libmpv opens its own window, which must not take
+            // focus from the app.
+            #[cfg(target_os = "macos")]
+            ("focus-on", "never"),
             #[cfg(target_os = "macos")]
             ("hwdec", "videotoolbox"),
         ],

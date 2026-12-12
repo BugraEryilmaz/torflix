@@ -1,0 +1,202 @@
+--- a/video/out/mac/common.swift
++++ b/video/out/mac/common.swift
+@@ -49,6 +49,18 @@
+         didSet { if let window = window { window.title = title } }
+     }
+ 
++    /// The drawable size in pixels: the window's frame, or the view's bounds
++    /// when the view is embedded in a host NSView with --wid.
++    @objc var framePixel: NSRect {
++        if let window = window {
++            return window.framePixel
++        }
++        guard let view = view else {
++            return .zero
++        }
++        return view.convertToBacking(view.bounds)
++    }
++
+     init(_ option: OptionHelper, _ log: LogHelper) {
+         self.option = option
+         self.log = log
+@@ -135,6 +147,25 @@
+         layer.delegate = view
+     }
+ 
++    /// Adds the view to the NSView whose pointer --wid holds. Returns false
++    /// without --wid, so that the caller creates a window instead.
++    func embedView(_ vo: UnsafeMutablePointer<vo>) -> Bool {
++        let wid = option.vo.WinID
++        guard wid > 0, let view = view,
++              let pointer = UnsafeMutableRawPointer(bitPattern: Int(wid)) else {
++            return false
++        }
++
++        let host = Unmanaged<NSView>.fromOpaque(pointer).takeUnretainedValue()
++        view.frame = host.bounds
++        view.autoresizingMask = [.width, .height]
++        host.addSubview(view)
++        view.layer?.contentsScale = host.window?.backingScaleFactor ??
++                                    NSScreen.main?.backingScaleFactor ?? 1
++        log.verbose("Embedded into host view \(wid)")
++        return true
++    }
++
+     func initWindowState() {
+         if option.vo.fullscreen {
+             DispatchQueue.main.async {
+@@ -188,7 +219,7 @@
+     }
+ 
+     func updateDisplaylink() {
+-        guard let screen = window?.screen, let link = self.link else {
++        guard let screen = window?.screen ?? view?.window?.screen, let link = self.link else {
+             log.warning("Couldn't update DisplayLink, no Screen or DisplayLink available")
+             return
+         }
+@@ -404,6 +435,9 @@
+     }
+ 
+     func getCurrentScreen() -> NSScreen? {
++         if window == nil, let screen = view?.window?.screen {
++             return screen
++         }
+          return window != nil ? window?.screen :
+                                     getTargetScreen(forFullscreen: false) ??
+                                     NSScreen.main
+@@ -565,6 +599,7 @@
+             let scaleFactor = data!.assumingMemoryBound(to: CDouble.self)
+             let screen = getCurrentScreen()
+             let factor = window?.backingScaleFactor ??
++                         view?.window?.backingScaleFactor ??
+                          screen?.backingScaleFactor ?? 1.0
+             scaleFactor.pointee = Double(factor)
+             return VO_TRUE
+--- a/video/out/mac/view.swift
++++ b/video/out/mac/view.swift
+@@ -22,11 +22,15 @@
+     var input: InputHelper? { return common.input }
+ 
+     var tracker: NSTrackingArea?
++    /// Observers on the host's window while embedded with --wid.
++    var hostObservers: [NSObjectProtocol] = []
++    var isEmbedded: Bool { return common.window == nil }
+     var hasMouseDown: Bool = false
+     var lastMouseDownEvent: NSEvent?
+ 
+     override var isFlipped: Bool { return true }
+-    override var acceptsFirstResponder: Bool { return true }
++    // An embedded view leaves keyboard input to the host.
++    override var acceptsFirstResponder: Bool { return !isEmbedded }
+ 
+     init(frame: NSRect, common com: Common) {
+         common = com
+@@ -41,6 +45,52 @@
+         fatalError("init(coder:) has not been implemented")
+     }
+ 
++    // Without a window of its own, the view reports what the window's
++    // delegate would: size, scale, screen and occlusion changes.
++    override func setFrameSize(_ newSize: NSSize) {
++        super.setFrameSize(newSize)
++        if isEmbedded {
++            common.windowDidResize()
++        }
++    }
++
++    override func viewDidChangeBackingProperties() {
++        super.viewDidChangeBackingProperties()
++        if isEmbedded {
++            common.windowDidChangeBackingProperties()
++            common.flagEvents(VO_EVENT_DPI)
++        }
++    }
++
++    override func viewDidMoveToWindow() {
++        super.viewDidMoveToWindow()
++        hostObservers.forEach { NotificationCenter.default.removeObserver($0) }
++        hostObservers = []
++        guard isEmbedded, let host = window else {
++            return
++        }
++
++        let center = NotificationCenter.default
++        hostObservers.append(center.addObserver(forName: NSWindow.didChangeScreenNotification,
++                                                object: host, queue: .main) { [unowned self] _ in
++            self.common.updateDisplaylink()
++            self.common.windowDidChangeScreen()
++        })
++        hostObservers.append(center.addObserver(forName: NSWindow.didChangeScreenProfileNotification,
++                                                object: host, queue: .main) { [unowned self] _ in
++            self.common.windowDidChangeScreenProfile()
++        })
++        hostObservers.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
++                                                object: host, queue: .main) { [unowned self] _ in
++            if host.occlusionState.contains(.visible) {
++                self.common.windowDidChangeOcclusionState()
++            }
++        })
++        common.updateDisplaylink()
++        common.windowDidChangeBackingProperties()
++        common.windowDidResize()
++    }
++
+     override func updateTrackingAreas() {
+         if let tracker = self.tracker {
+             removeTrackingArea(tracker)
+--- a/video/out/mac_common.swift
++++ b/video/out/mac_common.swift
+@@ -53,10 +53,14 @@
+                 exit(1)
+             }
+ 
+-            if window == nil {
++            if window == nil && view == nil {
+                 initView(vo, layer)
+-                initWindow(vo, previousActiveApp)
+-                initWindowState()
++                // With --wid the view goes into the host's NSView instead
++                // of a window of its own.
++                if !embedView(vo) {
++                    initWindow(vo, previousActiveApp)
++                    initWindowState()
++                }
+             }
+ 
+             if forcePosition {
+@@ -110,7 +114,8 @@
+     }
+ 
+     @objc func isVisible() -> Bool {
+-        return window?.occlusionState.contains(.visible) ?? false ||
++        let occlusionState = window?.occlusionState ?? view?.window?.occlusionState
++        return occlusionState?.contains(.visible) ?? false ||
+                option.vo.force_render ||
+                needsInitialDraw
+     }
+@@ -167,7 +172,7 @@
+     }
+ 
+     override func windowDidChangeBackingProperties() {
+-        layer?.contentsScale = window?.backingScaleFactor ?? 1
++        layer?.contentsScale = window?.backingScaleFactor ?? view?.window?.backingScaleFactor ?? 1
+         windowDidResize()
+     }
+ 
+--- a/video/out/vulkan/context_mac.m
++++ b/video/out/vulkan/context_mac.m
+@@ -114,10 +114,10 @@
+ {
+     struct priv *p = ctx->priv;
+ 
+-    if (!p->vo_mac.window) {
+-        return false;
+-    }
+-    CGSize size = p->vo_mac.window.framePixel.size;
++    // The window's frame, or the host view's bounds when embedded with --wid.
++    CGSize size = p->vo_mac.framePixel.size;
++    if (size.width < 1 || size.height < 1)
++        return true;
+ 
+     return ra_vk_ctx_resize(ctx, (int)size.width, (int)size.height);
+ }
