@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Torflix fixture feed</title>
+    <link>https://feed.example/</link>
+    <item>
+      <title><![CDATA[Torflix Fixture Film (1950)]]></title>
+      <link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Fixture</link>
+      <guid isPermaLink="false">fixture-1</guid>
+      <enclosure url="https://feed.example/fixture-film.mp4" length="1048576" type="video/mp4"/>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="12"/>
+      <torznab:attr name="imdbid" value="0000001"/>
+      <torznab:attr name="infohash" value="0123456789ABCDEF0123456789ABCDEF01234567"/>
+    </item>
+    <item>
+      <title>Fixture Show S01E02 &#8211; Pilot &amp; Co</title>
+      <link>https://video.example/w/abc</link>
+      <media:title>Fixture Show S01E02 &#8211; Pilot &amp; Co</media:title>
+      <media:group>
+        <media:peerLink type="application/x-bittorrent" href="https://video.example/download/torrents/abc-480.torrent"/>
+        <media:peerLink type="application/x-bittorrent" href="https://video.example/download/torrents/abc-720.torrent"/>
+        <media:peerLink type="application/x-bittorrent" href="https://video.example/download/torrents/abc-360.torrent"/>
+        <media:content url="https://video.example/static/abc-720.mp4" fileSize="1048576" type="video/mp4"/>
+      </media:group>
+    </item>
+  </channel>
+</rss>

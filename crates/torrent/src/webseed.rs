@@ -1,0 +1,749 @@
+//! BEP 19 web seeds. The Internet Archive and PeerTube serve their torrents
+//! mainly over HTTP, which librqbit 9.1 does not fetch. This byte source reads
+//! whole pieces from a web seed with range requests, checks each against the
+//! torrent's SHA-1 hash and only then hands bytes to the player, as a peer's
+//! pieces would be. Verified pieces are written into the cache entry at the
+//! same path librqbit uses, so a later session can reuse them.
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures::future::{BoxFuture, FutureExt, Shared};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+/// Read ahead as far as librqbit's stream window.
+const WINDOW: u64 = 32 << 20;
+/// Concurrent range requests per torrent.
+const REQUESTS: usize = 4;
+/// Attempts per piece across all seeds before a read fails.
+const ATTEMPTS: usize = 3;
+
+/// Characters kept as they are in URL path segments.
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// One file in the torrent's flat byte space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Span {
+    /// Path components below the torrent name.
+    pub path: Vec<String>,
+    pub offset: u64,
+    pub len: u64,
+    /// BEP 47 padding: zeros that no web seed serves.
+    pub padding: bool,
+}
+
+/// What a web seed needs from the metainfo.
+#[derive(Debug, Clone)]
+pub(crate) struct Layout {
+    pub name: String,
+    /// Multi-file torrents put the name between the seed URL and the path.
+    pub multi: bool,
+    pub files: Vec<Span>,
+    pub piece_length: u64,
+    pub hashes: Vec<[u8; 20]>,
+}
+
+impl Layout {
+    fn total(&self) -> u64 {
+        self.files.last().map_or(0, |f| f.offset + f.len)
+    }
+
+    fn piece_range(&self, piece: u32) -> (u64, u64) {
+        let start = piece as u64 * self.piece_length;
+        (start, (start + self.piece_length).min(self.total()))
+    }
+
+    /// The URL of one file on one seed, as BEP 19 builds it.
+    pub fn url(&self, seed: &str, file: &Span) -> String {
+        let encode = |s: &str| utf8_percent_encode(s, SEGMENT).to_string();
+        if !self.multi {
+            return if seed.ends_with('/') {
+                format!("{seed}{}", encode(&self.name))
+            } else {
+                seed.to_owned()
+            };
+        }
+        let mut url = seed.to_owned();
+        if !url.ends_with('/') {
+            url.push('/');
+        }
+        url.push_str(&encode(&self.name));
+        for part in &file.path {
+            url.push('/');
+            url.push_str(&encode(part));
+        }
+        url
+    }
+}
+
+/// Web seed URLs from a torrent's top-level `url-list`, which may be one
+/// string or a list. Only HTTP and HTTPS are kept.
+pub(crate) fn web_seeds(torrent: &[u8]) -> Vec<String> {
+    let Some(urls) = top_level(torrent, b"url-list") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    if urls.first() == Some(&b'l') {
+        let mut at = 1;
+        while urls.get(at).is_some_and(|&b| b != b'e') {
+            let Some((value, next)) = string(urls, at) else {
+                break;
+            };
+            found.push(value);
+            at = next;
+        }
+    } else if let Some((value, _)) = string(urls, 0) {
+        found.push(value);
+    }
+    found
+        .into_iter()
+        .filter_map(|v| String::from_utf8(v.to_vec()).ok())
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .collect()
+}
+
+/// A bencoded string at `at` and the offset after it.
+fn string(data: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let colon = at + data.get(at..)?.iter().position(|&b| b == b':')?;
+    let len: usize = std::str::from_utf8(&data[at..colon]).ok()?.parse().ok()?;
+    let end = colon.checked_add(1 + len).filter(|&e| e <= data.len())?;
+    Some((&data[colon + 1..end], end))
+}
+
+/// The offset after the bencoded value at `at`.
+fn skip(data: &[u8], at: usize, depth: u32) -> Option<usize> {
+    if depth > 64 {
+        return None;
+    }
+    match *data.get(at)? {
+        b'i' => Some(at + 1 + data.get(at + 1..)?.iter().position(|&b| b == b'e')? + 1),
+        b'l' | b'd' => {
+            let mut at = at + 1;
+            while *data.get(at)? != b'e' {
+                at = skip(data, at, depth + 1)?;
+            }
+            Some(at + 1)
+        }
+        b'0'..=b'9' => string(data, at).map(|(_, end)| end),
+        _ => None,
+    }
+}
+
+/// The raw bencoded value of a key in the root dictionary.
+fn top_level<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    if data.first() != Some(&b'd') {
+        return None;
+    }
+    let mut at = 1;
+    while *data.get(at)? != b'e' {
+        let (name, value) = string(data, at)?;
+        let end = skip(data, value, 1)?;
+        if name == key {
+            return Some(&data[value..end]);
+        }
+        at = end;
+    }
+    None
+}
+
+/// Mark a new cache file sparse, so writing a piece far into a large file
+/// does not allocate everything before it. Other systems do this already.
+#[cfg(windows)]
+fn sparse(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    // SAFETY: the handle is open for writing and the control takes no buffers.
+    let _ = unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_SET_SPARSE,
+            None,
+            0,
+            None,
+            0,
+            None,
+            None,
+        )
+    };
+}
+
+#[cfg(not(windows))]
+fn sparse(_: &File) {}
+
+type Fetch = Shared<BoxFuture<'static, Result<bool, String>>>;
+
+#[derive(Default)]
+struct Queue {
+    waiting: BTreeSet<u32>,
+    /// Slots in use.
+    busy: usize,
+}
+
+/// A piece's place in the queue. Leaving it, by taking a slot, giving up or
+/// being cancelled, lets the next piece check its turn.
+struct Queued<'a>(&'a WebSeed, u32);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.queue.lock().unwrap().waiting.remove(&self.1);
+        self.0.turn.notify_waiters();
+    }
+}
+
+/// A request slot, freed on drop.
+struct Slot<'a>(&'a WebSeed);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.queue.lock().unwrap().busy -= 1;
+        self.0.turn.notify_waiters();
+    }
+}
+
+/// Shared state of one web seeded file.
+pub(crate) struct WebSeed {
+    layout: Layout,
+    seeds: Vec<String>,
+    /// The seed that answered last. Tried first.
+    preferred: AtomicUsize,
+    client: reqwest::Client,
+    runtime: Handle,
+    /// Index of the streamed file in `layout.files`.
+    file: usize,
+    store: Mutex<File>,
+    have: Mutex<Vec<bool>>,
+    inflight: Mutex<HashMap<u32, Fetch>>,
+    /// The piece the reader is at. Queued pieces outside its window are
+    /// skipped, so a seek does not wait behind them.
+    position: AtomicU32,
+    /// Pieces waiting for one of the `REQUESTS` slots. A free slot goes to
+    /// the first queued piece at or after the reader's position.
+    queue: Mutex<Queue>,
+    /// Woken when a slot frees, a piece leaves the queue or the reader moves.
+    turn: Notify,
+    /// Verified bytes of the streamed file and bytes received in total.
+    verified: AtomicU64,
+    received: AtomicU64,
+    stop: CancellationToken,
+}
+
+impl WebSeed {
+    pub fn new(
+        layout: Layout,
+        seeds: Vec<String>,
+        file: usize,
+        folder: &Path,
+        runtime: Handle,
+        user_agent: &str,
+    ) -> io::Result<Arc<Self>> {
+        let invalid = |what| io::Error::new(io::ErrorKind::InvalidData, what);
+        // librqbit checks neither of these, and reads below index by piece.
+        let pieces = layout.total().div_ceil(layout.piece_length.max(1));
+        if layout.piece_length == 0 || layout.hashes.len() as u64 != pieces {
+            return Err(invalid("torrent's piece hashes do not cover its files"));
+        }
+        // A component such as `C:` would replace the cache folder on join.
+        let mut path = PathBuf::from(folder);
+        for part in &layout.files[file].path {
+            let mut components = Path::new(part).components();
+            match (components.next(), components.next()) {
+                (Some(Component::Normal(_)), None) => path.push(part),
+                _ => return Err(invalid("torrent file path is not a plain name")),
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let existed = path.exists();
+        let store = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        if !existed {
+            sparse(&store);
+        }
+        let client = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(io::Error::other)?;
+        let pieces = layout.hashes.len();
+        Ok(Arc::new(Self {
+            layout,
+            seeds,
+            preferred: AtomicUsize::new(0),
+            client,
+            runtime,
+            file,
+            store: Mutex::new(store),
+            have: Mutex::new(vec![false; pieces]),
+            inflight: Mutex::default(),
+            position: AtomicU32::new(0),
+            queue: Mutex::default(),
+            turn: Notify::new(),
+            verified: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            stop: CancellationToken::new(),
+        }))
+    }
+
+    /// Cancelled when the stream is interrupted or its reader dropped.
+    pub fn stop(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
+    pub fn size(&self) -> u64 {
+        self.layout.files[self.file].len
+    }
+
+    pub fn verified(&self) -> u64 {
+        self.verified.load(Ordering::Relaxed)
+    }
+
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+
+    pub fn host(&self) -> String {
+        let seed = &self.seeds[self.preferred.load(Ordering::Relaxed)];
+        seed.split('/').nth(2).unwrap_or(seed).to_owned()
+    }
+
+    /// The streamed file's piece range.
+    fn pieces(&self) -> (u32, u32) {
+        let f = &self.layout.files[self.file];
+        let pl = self.layout.piece_length;
+        let first = (f.offset / pl) as u32;
+        let end = if f.len == 0 {
+            first
+        } else {
+            ((f.offset + f.len - 1) / pl) as u32 + 1
+        };
+        (first, end)
+    }
+
+    fn ahead(&self) -> u32 {
+        (WINDOW / self.layout.piece_length).max(1) as u32
+    }
+
+    fn has(&self, piece: u32) -> bool {
+        self.have.lock().unwrap()[piece as usize]
+    }
+
+    /// Start fetching `piece` unless it is verified or on its way.
+    fn request(self: &Arc<Self>, piece: u32) -> Option<Fetch> {
+        if self.has(piece) {
+            return None;
+        }
+        let mut inflight = self.inflight.lock().unwrap();
+        if let Some(fetch) = inflight.get(&piece) {
+            return Some(fetch.clone());
+        }
+        // Queue it now, in the caller's order, rather than when the spawned
+        // task first runs: tasks start in any order.
+        self.queue.lock().unwrap().waiting.insert(piece);
+        let this = self.clone();
+        let fetch = async move {
+            let result = tokio::select! {
+                biased;
+                _ = this.stop.cancelled() => Err("stopped".to_owned()),
+                result = this.clone().obtain(piece) => result,
+            };
+            this.inflight.lock().unwrap().remove(&piece);
+            result
+        }
+        .boxed()
+        .shared();
+        inflight.insert(piece, fetch.clone());
+        // Run it whether or not a reader polls it.
+        self.runtime.spawn(fetch.clone().map(|_| ()));
+        Some(fetch)
+    }
+
+    /// The reader is at `piece`. Request it and the window after it.
+    fn advance(self: &Arc<Self>, piece: u32) -> Option<Fetch> {
+        self.position.store(piece, Ordering::Relaxed);
+        let (_, end) = self.pieces();
+        let wanted = self.request(piece);
+        for next in piece + 1..(piece + 1 + self.ahead()).min(end) {
+            self.request(next);
+        }
+        // Queued pieces left behind give up their place.
+        self.turn.notify_waiters();
+        wanted
+    }
+
+    /// Wait until `piece` is the first queued piece from the reader's
+    /// position and a slot is free. None if the reader moved away first.
+    async fn slot(&self, piece: u32) -> Option<Slot<'_>> {
+        let _queued = Queued(self, piece);
+        loop {
+            let notified = self.turn.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let at = self.position.load(Ordering::Relaxed);
+                if piece < at || piece > at + self.ahead() {
+                    return None;
+                }
+                let mut queue = self.queue.lock().unwrap();
+                if queue.busy < REQUESTS && queue.waiting.range(at..).next() == Some(&piece) {
+                    queue.busy += 1;
+                    return Some(Slot(self));
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Fetch, verify and store one piece. Ok(false) means it was skipped
+    /// because the reader moved away while it waited for a request slot.
+    async fn obtain(self: Arc<Self>, piece: u32) -> Result<bool, String> {
+        let Some(_slot) = self.slot(piece).await else {
+            return Ok(false);
+        };
+        let hash = self.layout.hashes[piece as usize];
+        let reused = {
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || this.reuse(piece, &hash))
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if !reused {
+            let mut error = String::new();
+            let mut data = None;
+            // Where to start among the seeds. After a hash failure the next
+            // attempt starts one seed further, in case a mirror is corrupt.
+            let mut from_seed = None;
+            for attempt in 0..ATTEMPTS {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                let start = from_seed.unwrap_or_else(|| self.preferred.load(Ordering::Relaxed));
+                match self.download(piece, start).await {
+                    Ok(bytes) if sha1_smol::Sha1::from(&bytes).digest().bytes() == hash => {
+                        data = Some(bytes);
+                        break;
+                    }
+                    Ok(_) => {
+                        from_seed = Some(start + 1);
+                        error = format!("piece {piece} failed its hash check")
+                    }
+                    Err(e) => error = e,
+                }
+            }
+            let data = data.ok_or(error)?;
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || this.write(piece, &data))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+        }
+        let (start, end) = self.layout.piece_range(piece);
+        let f = &self.layout.files[self.file];
+        let mine = end.min(f.offset + f.len) - start.max(f.offset);
+        self.have.lock().unwrap()[piece as usize] = true;
+        self.verified.fetch_add(mine, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// A piece wholly inside the streamed file that a previous session
+    /// already stored. Pieces that cross into other files are fetched again.
+    fn reuse(&self, piece: u32, hash: &[u8; 20]) -> bool {
+        let (start, end) = self.layout.piece_range(piece);
+        let f = &self.layout.files[self.file];
+        if start < f.offset || end > f.offset + f.len {
+            return false;
+        }
+        let mut data = vec![0; (end - start) as usize];
+        let mut store = self.store.lock().unwrap();
+        let read = store
+            .seek(SeekFrom::Start(start - f.offset))
+            .and_then(|_| store.read_exact(&mut data));
+        read.is_ok() && sha1_smol::Sha1::from(&data).digest().bytes() == *hash
+    }
+
+    /// Write the streamed file's part of a verified piece.
+    fn write(&self, piece: u32, data: &[u8]) -> io::Result<()> {
+        let (start, end) = self.layout.piece_range(piece);
+        let f = &self.layout.files[self.file];
+        let from = start.max(f.offset);
+        let to = end.min(f.offset + f.len);
+        let mut store = self.store.lock().unwrap();
+        store.seek(SeekFrom::Start(from - f.offset))?;
+        store.write_all(&data[(from - start) as usize..(to - start) as usize])
+    }
+
+    /// All bytes of one piece, from every file it spans, trying seeds from
+    /// `first` on.
+    async fn download(&self, piece: u32, first: usize) -> Result<Vec<u8>, String> {
+        let (start, end) = self.layout.piece_range(piece);
+        let mut data = Vec::with_capacity((end - start) as usize);
+        for f in &self.layout.files {
+            let (a, b) = (start.max(f.offset), end.min(f.offset + f.len));
+            if a >= b {
+                continue;
+            }
+            if f.padding {
+                data.resize(data.len() + (b - a) as usize, 0);
+                continue;
+            }
+            data.extend_from_slice(&self.range(f, a - f.offset, b - f.offset, first).await?);
+        }
+        Ok(data)
+    }
+
+    /// Bytes `from..to` of a file, from the first seed from `first` on that
+    /// serves them.
+    async fn range(
+        &self,
+        file: &Span,
+        from: u64,
+        to: u64,
+        first: usize,
+    ) -> Result<Vec<u8>, String> {
+        let mut error = String::from("no web seeds");
+        for i in 0..self.seeds.len() {
+            let seed = (first + i) % self.seeds.len();
+            let url = self.layout.url(&self.seeds[seed], file);
+            let response = self
+                .client
+                .get(&url)
+                .header(reqwest::header::RANGE, format!("bytes={from}-{}", to - 1))
+                .send()
+                .await;
+            let response = match response {
+                Ok(r) => r,
+                Err(e) => {
+                    error = e.without_url().to_string();
+                    continue;
+                }
+            };
+            let status = response.status().as_u16();
+            // A server that ignores Range sends the whole file. Accept it
+            // only when the whole file was asked for.
+            let whole = from == 0 && to == file.len;
+            if status != 206 && !(status == 200 && whole) {
+                error = format!("{} answered HTTP {status}", host(&url));
+                continue;
+            }
+            match response.bytes().await {
+                Ok(bytes) if bytes.len() as u64 == to - from => {
+                    self.received
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    self.preferred.store(seed, Ordering::Relaxed);
+                    return Ok(bytes.to_vec());
+                }
+                Ok(bytes) => {
+                    error = format!("{} sent {} of {} bytes", host(&url), bytes.len(), to - from)
+                }
+                Err(e) => error = e.without_url().to_string(),
+            }
+        }
+        Err(error)
+    }
+
+    fn read_at(&self, position: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut store = self.store.lock().unwrap();
+        store.seek(SeekFrom::Start(position))?;
+        store.read_exact(buf)
+    }
+}
+
+fn host(url: &str) -> &str {
+    url.split('/').nth(2).unwrap_or(url)
+}
+
+/// A cursor over the web seeded file. Reads wait for verified pieces.
+pub(crate) struct WebSeedFile {
+    seed: Arc<WebSeed>,
+    position: u64,
+    waiting: Option<(u32, Fetch)>,
+}
+
+impl WebSeedFile {
+    pub fn new(seed: Arc<WebSeed>) -> Self {
+        Self {
+            seed,
+            position: 0,
+            waiting: None,
+        }
+    }
+}
+
+impl Drop for WebSeedFile {
+    fn drop(&mut self) {
+        self.seed.stop.cancel();
+    }
+}
+
+impl AsyncRead for WebSeedFile {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let seed = self.seed.clone();
+        let size = seed.size();
+        if self.position >= size || buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let f = &seed.layout.files[seed.file];
+        let absolute = f.offset + self.position;
+        let piece = (absolute / seed.layout.piece_length) as u32;
+        loop {
+            if self.waiting.as_ref().is_none_or(|(p, _)| *p != piece) {
+                self.waiting = seed.advance(piece).map(|fetch| (piece, fetch));
+            }
+            let Some((_, fetch)) = self.waiting.as_mut() else {
+                break;
+            };
+            match fetch.poll_unpin(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(true)) => {
+                    self.waiting = None;
+                    break;
+                }
+                // Skipped while it queued. Ask again.
+                Poll::Ready(Ok(false)) => self.waiting = None,
+                Poll::Ready(Err(e)) => {
+                    self.waiting = None;
+                    return Poll::Ready(Err(io::Error::other(format!("web seed: {e}"))));
+                }
+            }
+        }
+        let (_, piece_end) = seed.layout.piece_range(piece);
+        let len = (buf.remaining() as u64)
+            .min(piece_end - absolute)
+            .min(size - self.position) as usize;
+        let mut data = vec![0; len];
+        seed.read_at(self.position, &mut data)?;
+        buf.put_slice(&data);
+        self.position += len as u64;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncSeek for WebSeedFile {
+    fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
+        let size = self.seed.size() as i128;
+        let target = match position {
+            SeekFrom::Start(p) => p as i128,
+            SeekFrom::Current(d) => self.position as i128 + d as i128,
+            SeekFrom::End(d) => size + d as i128,
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek before start",
+            ));
+        }
+        self.position = target as u64;
+        Ok(())
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Poll::Ready(Ok(self.position))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_url_lists() {
+        let list = b"d8:announce3:x/a8:url-listl12:http://a.b/c11:udp://nope/e4:infod4:name1:xee";
+        assert_eq!(web_seeds(list), vec!["http://a.b/c"]);
+        let single = b"d4:infod6:lengthi1e4:name1:xe8:url-list9:https://ze";
+        assert_eq!(web_seeds(single), vec!["https://z"]);
+        assert!(web_seeds(b"d4:infod4:name1:xee").is_empty());
+        assert!(web_seeds(b"garbage").is_empty());
+    }
+
+    #[test]
+    fn refuses_layouts_it_cannot_read_safely() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let layout = |path: &str, hashes: usize| Layout {
+            name: "pack".into(),
+            multi: true,
+            files: vec![Span {
+                path: vec![path.into()],
+                offset: 0,
+                len: 10,
+                padding: false,
+            }],
+            piece_length: 4,
+            hashes: vec![[0; 20]; hashes],
+        };
+        let open = |layout| {
+            WebSeed::new(layout, vec![], 0, dir.path(), runtime.handle().clone(), "t").map(|_| ())
+        };
+        assert!(open(layout("clip.mkv", 3)).is_ok());
+        // Ten bytes in 4-byte pieces need three hashes.
+        assert!(open(layout("clip.mkv", 2)).is_err());
+        // More than one path component in a name, such as a drive prefix
+        // on Windows, would leave the cache folder.
+        let outside = if cfg!(windows) {
+            "C:clip.mkv"
+        } else {
+            "a/clip.mkv"
+        };
+        assert!(open(layout(outside, 3)).is_err());
+    }
+
+    #[test]
+    fn builds_bep19_urls() {
+        let file = Span {
+            path: vec!["Season 1".into(), "Ep #1.mp4".into()],
+            offset: 0,
+            len: 1,
+            padding: false,
+        };
+        let multi = Layout {
+            name: "show".into(),
+            multi: true,
+            files: vec![file.clone()],
+            piece_length: 1,
+            hashes: vec![],
+        };
+        assert_eq!(
+            multi.url("http://archive.org/download/", &file),
+            "http://archive.org/download/show/Season%201/Ep%20%231.mp4"
+        );
+        assert_eq!(
+            multi.url("http://ia6.org/items", &file),
+            "http://ia6.org/items/show/Season%201/Ep%20%231.mp4"
+        );
+        let single = Layout {
+            multi: false,
+            name: "a b.mp4".into(),
+            ..multi
+        };
+        assert_eq!(single.url("http://h/x/", &file), "http://h/x/a%20b.mp4");
+        assert_eq!(
+            single.url("http://h/x/file.mp4", &file),
+            "http://h/x/file.mp4"
+        );
+    }
+}

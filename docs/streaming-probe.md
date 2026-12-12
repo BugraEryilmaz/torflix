@@ -28,7 +28,7 @@ Build as in the [playback probe](playback-probe.md#build-and-run) and generate t
 
 Pieces go to `torflix-0b` in the system temporary folder unless `--cache DIR` is given. `--cache-limit` sets the target in MiB, 1024 by default. A later run reuses the verified pieces still there. Delete the folder to start cold, and once after upgrading from a build without the cache limit, whose torrent folders have no marker and are never cleaned up.
 
-`torflix-read` opens a torrent through the same engine and cache without a window. It seeks to each `--at` fraction of the file and reads `--read` MiB there, then waits `--hold` seconds and trims the cache as the player does on exit. Cache and seek tests use it so they do not take over the desktop.
+`torflix-read` opens a torrent through the same engine and cache without a window. It seeks to each `--at` fraction of the file and reads `--read` MiB there, then waits `--hold` seconds and trims the cache as the player does on exit. Cache and seek tests use it so they do not take over the desktop. Without `--peer` it reads from the torrent's HTTP web seeds, and `--trackers` tests the public swarm instead. The [provider probe](provider-probe.md#web-seed-support) has those runs.
 
 ```powershell
 ./target/debug/torflix-read.exe target/big.mkv.torrent --peer 127.0.0.1:6881 --cache-limit 256 --at 0 --at 0.5 --at 0.9 --read 8

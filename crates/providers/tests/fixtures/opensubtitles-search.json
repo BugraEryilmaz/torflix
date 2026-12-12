@@ -1,0 +1,12 @@
+{
+ "total_pages": 1,
+ "total_count": 3,
+ "per_page": 60,
+ "page": 1,
+ "data": [
+  {"id": "1", "type": "subtitle", "attributes": {"subtitle_id": "1", "language": "en", "download_count": 1200, "hearing_impaired": false, "foreign_parts_only": false, "release": "Fixture.Film.2023.1080p.WEB", "fps": 23.976, "feature_details": {"feature_type": "Movie", "year": 2023, "title": "Torflix Fixture Film", "imdb_id": 1}, "files": [{"file_id": 101, "cd_number": 1, "file_name": "fixture.en.srt"}]}},
+  {"id": "2", "type": "subtitle", "attributes": {"subtitle_id": "2", "language": "pt-BR", "download_count": 40, "hearing_impaired": true, "foreign_parts_only": false, "release": "Fixture.Film.2023.SDH", "files": [{"file_id": 102, "cd_number": 1, "file_name": "fixture.pt.srt"}]}},
+  {"id": "3", "type": "subtitle", "attributes": {"subtitle_id": "3", "language": "fr", "download_count": 5, "hearing_impaired": false, "foreign_parts_only": true, "release": "Fixture.Film.2023.FORCED", "files": [{"file_id": 103, "cd_number": 1, "file_name": "fixture.fr.forced.srt"}]}},
+  {"id": "4", "type": "subtitle", "attributes": {"subtitle_id": "4", "language": null, "release": "No language", "files": []}}
+ ]
+}

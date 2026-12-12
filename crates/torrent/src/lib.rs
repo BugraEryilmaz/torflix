@@ -2,7 +2,10 @@
 //! synchronous reader for libmpv's stream callbacks. Reads wait for verified
 //! pieces and a cancellation token releases them from any thread. Only the
 //! pieces around active reads are fetched; nothing downloads in the background.
+//! Torrents served by HTTP web seeds are read from those instead when no
+//! peer is named.
 mod cache;
+mod webseed;
 
 pub use cache::{Cache, Entry};
 
@@ -16,15 +19,18 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions,
-    ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
-    create_torrent, spawn_utils::BlockingSpawner,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, ConnectionOptions,
+    CreateTorrentOptions, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session,
+    SessionOptions, ValidatedTorrentMetaV1Info, create_torrent, spawn_utils::BlockingSpawner,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::runtime::{Handle, Runtime};
 use tokio_util::sync::CancellationToken;
 
 const VIDEO: &[&str] = &["mkv", "mp4"];
+
+/// Sent to web seeds. The Internet Archive requires a descriptive agent.
+const USER_AGENT: &str = concat!("Torflix v", env!("CARGO_PKG_VERSION"));
 
 /// librqbit sends keep-alives every 120 s, whatever its options say, but
 /// drops a peer after 10 s without a message by default. A stream with a full
@@ -36,6 +42,9 @@ const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
 pub struct Engine {
     session: Arc<Session>,
     runtime: Runtime,
+    /// Announces to trackers, so a torrent's swarm is reachable without
+    /// named peers.
+    trackers: bool,
     /// Cache folders in use. Declared last so they are released only after
     /// the runtime has dropped every task and file the session held.
     entries: Mutex<Vec<Entry>>,
@@ -49,6 +58,22 @@ impl Engine {
         listen: Option<SocketAddr>,
         upload_bps: Option<NonZeroU32>,
     ) -> anyhow::Result<Self> {
+        Self::build(folder, listen, upload_bps, false)
+    }
+
+    /// A session that also announces to the torrent's trackers, to measure
+    /// whether a public swarm can serve a provider's torrent. DHT and the
+    /// rest stay off.
+    pub fn with_trackers(folder: &Path) -> anyhow::Result<Self> {
+        Self::build(folder, None, None, true)
+    }
+
+    fn build(
+        folder: &Path,
+        listen: Option<SocketAddr>,
+        upload_bps: Option<NonZeroU32>,
+        trackers: bool,
+    ) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("torflix-torrent")
@@ -57,7 +82,7 @@ impl Engine {
             folder.to_owned(),
             SessionOptions {
                 dht: None,
-                disable_trackers: true,
+                disable_trackers: !trackers,
                 disable_local_service_discovery: true,
                 persistence: None,
                 fastresume: false,
@@ -83,6 +108,7 @@ impl Engine {
             session,
             entries: Mutex::default(),
             runtime,
+            trackers,
         })
     }
 
@@ -129,6 +155,11 @@ impl Engine {
     /// file from a cache folder named after the info hash. No file is
     /// selected for download, so librqbit fetches only the pieces in each
     /// stream's read-ahead window. Verified pieces already cached are reused.
+    ///
+    /// A torrent with BEP 19 web seeds is read from them when the session has
+    /// no way to reach a swarm: no named peers and no tracker announces.
+    /// librqbit cannot fetch from web seeds, and the Internet Archive and
+    /// PeerTube rarely have peers.
     pub fn open(
         &self,
         torrent: &str,
@@ -170,6 +201,35 @@ impl Engine {
             .context("torrent has no MKV or MP4 file")?;
             let entry = cache.entry(&listing.info_hash.as_string())?;
             let folder = entry.path().to_string_lossy().into_owned();
+            // A magnet resolves only through peers, so only a torrent file
+            // gets here with a `url-list`.
+            let seeds = if !peers.is_empty() || self.trackers {
+                Vec::new()
+            } else {
+                webseed::web_seeds(&listing.torrent_bytes)
+            };
+            if !seeds.is_empty() {
+                let seed = webseed::WebSeed::new(
+                    layout(&listing.info),
+                    seeds,
+                    index,
+                    entry.path(),
+                    self.runtime.handle().clone(),
+                    USER_AGENT,
+                )?;
+                self.entries.lock().unwrap().push(entry);
+                return Ok(Stream {
+                    name,
+                    size,
+                    cache: cache.clone(),
+                    source: Source::Web(seed.clone()),
+                    reader: Reader {
+                        cancel: seed.stop(),
+                        stream: Box::new(webseed::WebSeedFile::new(seed)),
+                        runtime: self.runtime.handle().clone(),
+                    },
+                });
+            }
             self.entries.lock().unwrap().push(entry);
             let handle = self
                 .session
@@ -185,9 +245,8 @@ impl Engine {
             Ok(Stream {
                 name,
                 size,
-                index,
                 cache: cache.clone(),
-                handle,
+                source: Source::Swarm { handle, index },
                 reader: Reader {
                     stream: Box::new(stream),
                     runtime: self.runtime.handle().clone(),
@@ -202,6 +261,26 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // Close peer connections and storage before the runtime stops.
         self.runtime.block_on(self.session.stop());
+    }
+}
+
+/// File offsets, piece hashes and padding, for reading from web seeds.
+fn layout(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> webseed::Layout {
+    let raw = info.info();
+    webseed::Layout {
+        name: info.name().map(|n| n.into_owned()).unwrap_or_default(),
+        multi: raw.files.is_some(),
+        files: info
+            .iter_file_details_ext()
+            .map(|f| webseed::Span {
+                path: f.details.filename.to_vec(),
+                offset: f.offset,
+                len: f.details.len,
+                padding: f.details.attrs().padding,
+            })
+            .collect(),
+        piece_length: raw.piece_length as u64,
+        hashes: raw.pieces.as_ref().as_chunks::<20>().0.to_vec(),
     }
 }
 
@@ -223,10 +302,18 @@ pub struct Stream {
     /// Path of the selected file inside the torrent.
     pub name: String,
     pub size: u64,
-    index: usize,
     cache: Cache,
-    handle: Arc<ManagedTorrent>,
+    source: Source,
     reader: Reader,
+}
+
+/// Where the stream's verified bytes come from.
+enum Source {
+    Swarm {
+        handle: Arc<ManagedTorrent>,
+        index: usize,
+    },
+    Web(Arc<webseed::WebSeed>),
 }
 
 /// Verified bytes of one file, including pieces reused from the cache.
@@ -242,10 +329,34 @@ fn verified(handle: &ManagedTorrent, index: usize) -> u64 {
 impl Stream {
     /// One line for the controls panel. Counts only the streamed file.
     pub fn status(&self) -> impl Fn() -> String + Send + 'static {
-        let (handle, index, size) = (self.handle.clone(), self.index, self.size);
+        let size = self.size;
         let cache = self.cache.clone();
+        let source = match &self.source {
+            Source::Swarm { handle, index } => Ok((handle.clone(), *index)),
+            Source::Web(seed) => Err(seed.clone()),
+        };
+        // Received bytes at the previous call, for the web seed rate.
+        let last = Mutex::new((std::time::Instant::now(), 0u64));
         move || {
-            let verified = verified(&handle, index);
+            let (handle, index) = match &source {
+                Ok(swarm) => swarm,
+                Err(seed) => {
+                    let verified = seed.verified();
+                    let received = seed.received();
+                    let mut last = last.lock().unwrap();
+                    let seconds = last.0.elapsed().as_secs_f64().max(0.001);
+                    let rate = (received - last.1) as f64 * 8. / 1e6 / seconds;
+                    *last = (std::time::Instant::now(), received);
+                    return format!(
+                        "Web seed   {:.1} of {:.1} MB verified   {rate:.1} Mbit/s   {}   ·   {}",
+                        verified as f64 / 1e6,
+                        size as f64 / 1e6,
+                        seed.host(),
+                        cache.status(verified),
+                    );
+                }
+            };
+            let verified = verified(handle, *index);
             let stats = handle.stats();
             let (rate, peers) = stats.live.as_ref().map_or((0., 0), |live| {
                 (
@@ -403,7 +514,10 @@ mod tests {
         let stream = leecher
             .open(torrent.to_str().unwrap(), vec![peer], &cache)
             .unwrap();
-        let (handle, index) = (stream.handle.clone(), stream.index);
+        let Source::Swarm { handle, index } = &stream.source else {
+            panic!("a named peer must use the swarm");
+        };
+        let (handle, index) = (handle.clone(), *index);
         let mut reader = stream.into_reader();
         let mut head = [0; 16];
         reader.read_exact(&mut head).unwrap();
@@ -479,5 +593,290 @@ mod tests {
             Err(io::ErrorKind::Other)
         );
         assert!(reader.seek(SeekFrom::Start(0)).is_err());
+    }
+
+    /// Requests a test web server received: the path and the range start.
+    type Requests = Arc<Mutex<Vec<(String, usize)>>>;
+
+    /// A web server for a fixed set of files that honours Range requests. It
+    /// answers one connection at a time, in the order they arrive. `stall`
+    /// makes it accept connections and never answer.
+    fn web_server(files: Vec<(String, Vec<u8>)>, stall: bool) -> (String, Requests) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let base = format!("http://{}/seed/", listener.local_addr().unwrap());
+        let requests = Requests::default();
+        let log = requests.clone();
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let Ok(mut connection) = connection else {
+                    continue;
+                };
+                if stall {
+                    log.lock().unwrap().push((String::new(), 0));
+                    std::mem::forget(connection);
+                    continue;
+                }
+                let mut reader = BufReader::new(connection.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                let mut range = None;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(r) = header.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let (a, b) = r.trim().split_once('-').unwrap();
+                        range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                    }
+                }
+                log.lock()
+                    .unwrap()
+                    .push((path.clone(), range.map_or(0, |r| r.0)));
+                let file = files
+                    .iter()
+                    .find(|(name, _)| path == format!("/seed/{name}"));
+                let response = match (file, range) {
+                    (Some((_, data)), Some((a, b))) => {
+                        let body = &data[a..=b];
+                        let mut r = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            data.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(body);
+                        r
+                    }
+                    _ => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    }
+                };
+                let _ = connection.write_all(&response);
+            }
+        });
+        (base, requests)
+    }
+
+    fn bencode_string(out: &mut Vec<u8>, s: &[u8]) {
+        out.extend_from_slice(format!("{}:", s.len()).as_bytes());
+        out.extend_from_slice(s);
+    }
+
+    /// A multi-file torrent named `pack` with a web seed. Files are given in
+    /// order. A `None` payload is a BEP 47 padding file of that many zeros.
+    fn web_torrent(
+        dir: &Path,
+        seed: &str,
+        files: &[(&str, usize, Option<&[u8]>)],
+        piece: usize,
+    ) -> PathBuf {
+        let mut flat = Vec::new();
+        let mut list = b"l".to_vec();
+        for (name, len, data) in files {
+            list.extend_from_slice(b"d");
+            if data.is_none() {
+                bencode_string(&mut list, b"attr");
+                bencode_string(&mut list, b"p");
+            }
+            list.extend_from_slice(format!("6:lengthi{len}e4:pathl").as_bytes());
+            for part in name.split('/') {
+                bencode_string(&mut list, part.as_bytes());
+            }
+            list.extend_from_slice(b"ee");
+            match data {
+                Some(d) => flat.extend_from_slice(d),
+                None => flat.resize(flat.len() + len, 0),
+            }
+        }
+        list.extend_from_slice(b"e");
+        let mut info = b"d5:files".to_vec();
+        info.extend_from_slice(&list);
+        info.extend_from_slice(format!("4:name4:pack12:piece lengthi{piece}e6:pieces").as_bytes());
+        let hashes: Vec<u8> = flat
+            .chunks(piece)
+            .flat_map(|c| sha1_smol::Sha1::from(c).digest().bytes())
+            .collect();
+        bencode_string(&mut info, &hashes);
+        info.extend_from_slice(b"e");
+        let mut torrent = b"d4:info".to_vec();
+        torrent.extend_from_slice(&info);
+        torrent.extend_from_slice(b"8:url-listl");
+        bencode_string(&mut torrent, seed.as_bytes());
+        torrent.extend_from_slice(b"ee");
+        let path = dir.join("pack.torrent");
+        std::fs::write(&path, torrent).unwrap();
+        path
+    }
+
+    #[test]
+    fn streams_verified_pieces_from_a_web_seed_and_reuses_them() {
+        let piece = 256 << 10;
+        let subtitle: Vec<u8> = (0..100_000).map(|i| (i % 97) as u8).collect();
+        let video: Vec<u8> = (0..(3 << 20) + 123).map(|i| (i * 13 % 251) as u8).collect();
+        // The first video piece also holds the subtitle's tail and padding,
+        // which no web seed serves.
+        let (seed, requests) = web_server(
+            vec![
+                ("pack/a.srt".into(), subtitle.clone()),
+                ("pack/Season%201/clip.mkv".into(), video.clone()),
+            ],
+            false,
+        );
+        let source = tempfile::tempdir().unwrap();
+        let torrent = web_torrent(
+            source.path(),
+            &seed,
+            &[
+                ("a.srt", subtitle.len(), Some(&subtitle)),
+                (".pad/1000", 1000, None),
+                ("Season 1/clip.mkv", video.len(), Some(&video)),
+            ],
+            piece,
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        let stream = engine
+            .open(torrent.to_str().unwrap(), vec![], &cache)
+            .unwrap();
+        assert_eq!(
+            (stream.name.as_str(), stream.size),
+            ("Season 1/clip.mkv", video.len() as u64)
+        );
+        let status = stream.status();
+        let mut reader = stream.into_reader();
+        let mut tail = vec![0; 4096];
+        reader.seek(SeekFrom::End(-4096)).unwrap();
+        reader.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, video[video.len() - 4096..]);
+        assert_eq!(reader.read(&mut tail).unwrap(), 0);
+        let mut all = Vec::new();
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_to_end(&mut all).unwrap();
+        assert!(all == video);
+        assert!(
+            status().starts_with("Web seed   3.1 of 3.1 MB verified"),
+            "{}",
+            status()
+        );
+        drop((reader, status));
+        drop(engine);
+
+        // Pieces wholly inside the file come from the cache without the
+        // seed. The first piece crosses into the subtitle and is fetched.
+        let before = requests.lock().unwrap().len();
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        let mut reader = engine
+            .open(torrent.to_str().unwrap(), vec![], &cache)
+            .unwrap()
+            .into_reader();
+        let mut middle = vec![0; 1 << 20];
+        reader.seek(SeekFrom::Start(1 << 20)).unwrap();
+        reader.read_exact(&mut middle).unwrap();
+        assert!(middle == video[1 << 20..2 << 20]);
+        assert_eq!(requests.lock().unwrap().len(), before);
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut middle[..16]).unwrap();
+        assert_eq!(middle[..16], video[..16]);
+        assert!(requests.lock().unwrap().len() > before);
+    }
+
+    #[test]
+    fn requests_the_pieces_being_read_before_the_window() {
+        let piece = 16 << 10;
+        let video: Vec<u8> = (0..64 * piece).map(|i| (i % 251) as u8).collect();
+        let (seed, requests) = web_server(vec![("pack/clip.mkv".into(), video.clone())], false);
+        let source = tempfile::tempdir().unwrap();
+        let torrent = web_torrent(
+            source.path(),
+            &seed,
+            &[("clip.mkv", video.len(), Some(&video))],
+            piece,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        let mut reader = engine
+            .open(torrent.to_str().unwrap(), vec![], &cache)
+            .unwrap()
+            .into_reader();
+        let mut head = vec![0; 8 * piece];
+        reader.read_exact(&mut head).unwrap();
+        assert!(head == video[..8 * piece]);
+        // The whole file fits in the read-ahead window, so all 64 pieces
+        // are queued at once. The eight being read must be sent first.
+        let mut first: Vec<usize> = requests.lock().unwrap()[..8]
+            .iter()
+            .map(|(_, start)| start / piece)
+            .collect();
+        first.sort();
+        assert_eq!(first, (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn rejects_web_seed_data_that_fails_the_hash() {
+        let video: Vec<u8> = (0..300_000).map(|i| (i % 7) as u8).collect();
+        let mut wrong = video.clone();
+        wrong[5] ^= 1;
+        let (seed, _) = web_server(vec![("pack/clip.mkv".into(), wrong)], false);
+        let source = tempfile::tempdir().unwrap();
+        let torrent = web_torrent(
+            source.path(),
+            &seed,
+            &[("clip.mkv", video.len(), Some(&video))],
+            1 << 18,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        let mut reader = engine
+            .open(torrent.to_str().unwrap(), vec![], &cache)
+            .unwrap()
+            .into_reader();
+        let error = reader.read(&mut [0; 16]).unwrap_err();
+        assert!(error.to_string().contains("hash"), "{error}");
+        // The second piece is intact and still readable.
+        let mut tail = [0; 16];
+        reader.seek(SeekFrom::End(-16)).unwrap();
+        reader.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, video[video.len() - 16..]);
+    }
+
+    #[test]
+    fn interrupt_releases_a_read_waiting_for_a_web_seed() {
+        let (seed, _) = web_server(Vec::new(), true);
+        let video = vec![1u8; 100_000];
+        let source = tempfile::tempdir().unwrap();
+        let torrent = web_torrent(
+            source.path(),
+            &seed,
+            &[("clip.mkv", video.len(), Some(&video))],
+            1 << 16,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        let stream = engine
+            .open(torrent.to_str().unwrap(), vec![], &cache)
+            .unwrap();
+        let interrupt = stream.interrupt();
+        let mut reader = stream.into_reader();
+        let blocked =
+            std::thread::spawn(move || reader.read(&mut [0; 16]).map_err(|e| e.to_string()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!blocked.is_finished(), "read returned without data");
+        let started = Instant::now();
+        interrupt();
+        assert_eq!(
+            blocked.join().unwrap(),
+            Err("torrent read cancelled".into())
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

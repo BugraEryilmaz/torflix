@@ -1,0 +1,62 @@
+{
+ "metadata": {
+  "identifier": "Night.Of.The.Living.Dead_1080p",
+  "title": "Night of the Living Dead",
+  "mediatype": "movies",
+  "language": "English",
+  "publicdate": "2009-04-15 05:49:36",
+  "addeddate": "2009-04-15 05:48:29",
+  "licenseurl": "http://creativecommons.org/licenses/publicdomain/",
+  "year": "1968"
+ },
+ "files": [
+  {
+   "name": "NightOfTheLivingDead.mp4",
+   "source": "derivative",
+   "format": "h.264",
+   "size": "596808390",
+   "length": "5753.46",
+   "height": "360",
+   "width": "640"
+  },
+  {
+   "name": "NightOfTheLivingDead.ogv",
+   "source": "derivative",
+   "format": "Ogg Video",
+   "size": "425336522",
+   "length": "5753.33",
+   "height": "300",
+   "width": "533"
+  },
+  {
+   "name": "NightOfTheLivingDead_1080p.mkv",
+   "source": "original",
+   "format": "h.264 MPEG4",
+   "size": "11523767255",
+   "length": "5752.8",
+   "height": "1080",
+   "width": "1440"
+  },
+  {
+   "name": "NightOfTheLivingDead_1080p.mp4",
+   "source": "derivative",
+   "format": "h.264",
+   "size": "597585042",
+   "length": "5752.8",
+   "height": "480",
+   "width": "640"
+  },
+  {
+   "name": "Night.Of.The.Living.Dead_1080p.thumbs/x_000001.jpg",
+   "source": "derivative",
+   "format": "Thumbnail",
+   "size": "1000"
+  },
+  {
+   "name": "Night.Of.The.Living.Dead_1080p_archive.torrent",
+   "source": "metadata",
+   "format": "Archive BitTorrent",
+   "size": "312776"
+  }
+ ]
+}

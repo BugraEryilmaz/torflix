@@ -1,0 +1,222 @@
+# Representative titles for the Phase 0C coverage run. A series without an
+# episode uses its latest aired regular episode from TVmaze.
+
+# Public domain and openly licensed films the initial sources should carry.
+[[title]]
+name = "Night of the Living Dead"
+year = 1968
+kind = "movie"
+imdb = "tt0063350"
+why = "public domain film with many uploads"
+languages = ["fr", "es"]
+
+[[title]]
+name = "Charade"
+year = 1963
+kind = "movie"
+imdb = "tt0056923"
+why = "public domain film shared with a 2002 remake title"
+languages = ["fr"]
+
+[[title]]
+name = "His Girl Friday"
+year = 1940
+kind = "movie"
+imdb = "tt0032599"
+why = "public domain film"
+
+[[title]]
+name = "Metropolis"
+year = 1927
+kind = "movie"
+imdb = "tt0017136"
+why = "German silent film, intertitle subtitles"
+languages = ["de"]
+
+[[title]]
+name = "Nosferatu"
+year = 1922
+kind = "movie"
+imdb = "tt0013442"
+why = "German silent film with a 2024 remake"
+languages = ["de"]
+
+[[title]]
+name = "Battleship Potemkin"
+year = 1925
+kind = "movie"
+imdb = "tt0015648"
+why = "Soviet film, Russian title differs"
+languages = ["ru"]
+
+[[title]]
+name = "Big Buck Bunny"
+year = 2008
+kind = "movie"
+imdb = "tt1254207"
+why = "open movie with 4K masters"
+
+[[title]]
+name = "Sintel"
+year = 2010
+kind = "movie"
+imdb = "tt1727587"
+why = "open movie with 4K masters"
+languages = ["de", "es"]
+
+[[title]]
+name = "Tears of Steel"
+year = 2012
+kind = "movie"
+imdb = "tt2285752"
+why = "open movie shot in 4K"
+languages = ["nl"]
+
+# Recent films the viewer may want. Expected outside the initial sources.
+[[title]]
+name = "Dune: Part Two"
+year = 2024
+kind = "movie"
+imdb = "tt15239678"
+why = "recent 4K HDR release"
+languages = ["de", "tr"]
+
+[[title]]
+name = "Oppenheimer"
+year = 2023
+kind = "movie"
+imdb = "tt15398776"
+why = "recent release, IMAX framing"
+
+[[title]]
+name = "Anatomy of a Fall"
+year = 2023
+kind = "movie"
+imdb = "tt17009710"
+why = "French film with festival, regional theatrical and digital dates"
+languages = ["fr"]
+search = "Anatomie d'une chute"
+
+[[title]]
+name = "Parasite"
+year = 2019
+kind = "movie"
+imdb = "tt6751668"
+why = "Korean film, common English title"
+languages = ["ko"]
+
+# Currently airing series.
+[[title]]
+name = "The Simpsons"
+year = 1989
+kind = "series"
+imdb = "tt0096697"
+why = "weekly network broadcast"
+
+[[title]]
+name = "Saturday Night Live"
+year = 1975
+kind = "series"
+imdb = "tt0072562"
+why = "live weekly broadcast with irregular breaks"
+
+[[title]]
+name = "Severance"
+year = 2022
+kind = "series"
+imdb = "tt11280740"
+why = "streaming series with a long delay between seasons"
+
+[[title]]
+name = "One Piece"
+year = 1999
+kind = "series"
+imdb = "tt0388629"
+why = "Japanese animation, weekly, long absolute numbering"
+languages = ["ja"]
+
+# Ended series with specials, split release dates or other languages.
+[[title]]
+name = "Doctor Who"
+year = 2005
+kind = "series"
+imdb = "tt0436992"
+why = "specials between seasons, revival split across listings"
+episode = [4, 1]
+
+[[title]]
+name = "Sherlock"
+year = 2010
+kind = "series"
+imdb = "tt1475582"
+why = "one-off special outside the seasons"
+episode = [4, 1]
+
+[[title]]
+name = "Stranger Things"
+year = 2016
+kind = "series"
+imdb = "tt4574334"
+why = "seasons released in dated volumes"
+episode = [5, 8]
+
+[[title]]
+name = "Dark"
+year = 2017
+kind = "series"
+imdb = "tt5753856"
+why = "German series"
+episode = [1, 1]
+languages = ["de"]
+
+[[title]]
+name = "Squid Game"
+year = 2021
+kind = "series"
+imdb = "tt10919420"
+why = "Korean series"
+episode = [1, 1]
+languages = ["ko"]
+
+[[title]]
+name = "Money Heist"
+year = 2017
+kind = "series"
+imdb = "tt6468322"
+why = "Spanish series with a different broadcast and streaming split"
+episode = [1, 1]
+languages = ["es"]
+search = "La Casa de Papel"
+
+# Older series with public domain episodes and season packs.
+[[title]]
+name = "The Beverly Hillbillies"
+year = 1962
+kind = "series"
+imdb = "tt0055662"
+why = "public domain episodes, often uploaded as season packs"
+episode = [1, 1]
+
+[[title]]
+name = "Bonanza"
+year = 1959
+kind = "series"
+imdb = "tt0052451"
+why = "public domain episodes"
+episode = [1, 1]
+
+[[title]]
+name = "Dragnet"
+year = 1951
+kind = "series"
+imdb = "tt0043194"
+why = "1950s series, title shared with later remakes"
+episode = [1, 1]
+
+[[title]]
+name = "Alfred Hitchcock Presents"
+year = 1955
+kind = "series"
+imdb = "tt0047708"
+why = "anthology episodes named by story"
+episode = [1, 1]

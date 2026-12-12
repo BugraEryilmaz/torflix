@@ -1,0 +1,68 @@
+[
+ {
+  "id": 32178,
+  "name": "A Study in Pink",
+  "season": 1,
+  "number": 1,
+  "type": "regular",
+  "airdate": "2010-07-25",
+  "airtime": "21:00",
+  "airstamp": "2010-07-25T20:00:00+00:00",
+  "runtime": 90
+ },
+ {
+  "id": 32179,
+  "name": "The Blind Banker",
+  "season": 1,
+  "number": 2,
+  "type": "regular",
+  "airdate": "2010-08-01",
+  "airtime": "21:00",
+  "airstamp": "2010-08-01T20:00:00+00:00",
+  "runtime": 90
+ },
+ {
+  "id": 32180,
+  "name": "The Great Game",
+  "season": 1,
+  "number": 3,
+  "type": "regular",
+  "airdate": "2010-08-08",
+  "airtime": "21:00",
+  "airstamp": "2010-08-08T20:00:00+00:00",
+  "runtime": 90
+ },
+ {
+  "id": 401163,
+  "name": "The Abominable Bride",
+  "season": 4,
+  "number": null,
+  "type": "significant_special",
+  "airdate": "2016-01-01",
+  "airtime": "21:00",
+  "airstamp": "2016-01-01T21:00:00+00:00",
+  "runtime": 93
+ },
+ {
+  "id": 839178,
+  "name": "Unaired Pilot",
+  "season": 1,
+  "number": null,
+  "type": "insignificant_special",
+  "airdate": "2010-08-30",
+  "airtime": "21:00",
+  "airstamp": "2010-08-30T20:00:00+00:00",
+  "runtime": 55
+ },
+ {
+  "id": 1785540,
+  "name": "Unlocking Sherlock",
+  "season": 1,
+  "number": null,
+  "type": "insignificant_special",
+  "airdate": "2010-08-30",
+  "airtime": "21:00",
+  "airstamp": "2010-08-30T20:00:00+00:00",
+  "runtime": 32
+ }
+]
