@@ -2,7 +2,7 @@
 
 [Product plan](plan.md) · [Architecture and folder layout](architecture.md)
 
-Work has started on the [Phase 0A local playback probe](playback-probe.md) for Windows and macOS. The first milestone is a playable local file on all three operating systems. The first end-to-end torrent milestone is one manually imported movie that resumes after restart. The full first release includes all stages.
+The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteria on the Windows and macOS reference systems. Linux and the display-change checks remain open. The first milestone is a playable local file on all three operating systems. The first end-to-end torrent milestone is one manually imported movie that resumes after restart. The full first release includes all stages.
 
 ## 0. Prove the risky integrations
 
@@ -11,10 +11,12 @@ Work has started on the [Phase 0A local playback probe](playback-probe.md) for W
 - [ ] Build a minimal GPUI window and linked libmpv host for Windows, macOS and Linux. Record native build flags, runtime dependencies and packaging paths.
 - [ ] Play a licensed 3840×2160 HEVC Main 10 HDR10 test clip from local storage. Check hardware decode, output color signaling, dropped frames, black levels, highlights, audio sync and readable subtitles. Repeat with an SDR reference.
 - [ ] Compare native presentation options on each OS. Test fullscreen, controls, moving between SDR and HDR displays, monitor disconnect and sleep. Document exactly which OS, GPU, driver, compositor and display configurations pass.
-- [ ] Implement manual crop, Fit, Fill, zoom, pan and Reset in the experiment. Verify the [double-letterboxing example](architecture.md#removing-double-letterboxing) and a genuine 16:9 scene. Ensure subtitles can be moved into view.
+- [x] Implement manual crop, Fit, Fill, zoom, pan and Reset in the experiment. Verify the [double-letterboxing example](architecture.md#removing-double-letterboxing) and a genuine 16:9 scene. Ensure subtitles can be moved into view.
 - [ ] Exercise the RTX 4070 Ti ultrawide and M2 Air reference cases. Test a Linux HDR system and one SDR fallback. Never infer output from a filename, decoder flag or screenshot alone.
 
 **Pass when** a ten-minute local 4K test plays at source cadence without sustained drops or growing audio drift on each reference system. Verify actual HDR output on at least one supported configuration per OS using display or OS diagnostics and a known HDR pattern. If a platform fails, investigate its native output adapter before accepting the stack. SDR fallback alone cannot pass this milestone.
+
+**Status:** Passed on the RTX 4070 Ti ultrawide with Windows 11 and on the M2 Air with macOS 27.3. Both ran ten-minute 4K HDR and SDR patterns at source cadence with stable A/V offset. HDR output was confirmed by DXGI PQ output with FP16 compositor captures on Windows, and by a PQ `CAMetalLayer` with EDR at 2.00× headroom on macOS. The [probe guide](playback-probe.md#evidence-and-limits) has the evidence. Still open: Linux, moving between displays, disconnect, sleep and wake, an SDR-only display and measured panel luminance.
 
 ### 0B. Seekable streaming and cache control
 
