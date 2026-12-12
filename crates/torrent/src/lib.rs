@@ -1,18 +1,24 @@
-//! Phase 0B torrent byte source. A librqbit session streams one selected file
-//! to a synchronous reader for libmpv's stream callbacks. Reads wait for
-//! verified pieces and a cancellation token releases them from any thread.
+//! Phase 0B torrent byte source. A librqbit session streams one file to a
+//! synchronous reader for libmpv's stream callbacks. Reads wait for verified
+//! pieces and a cancellation token releases them from any thread. Only the
+//! pieces around active reads are fetched; nothing downloads in the background.
+mod cache;
+
+pub use cache::{Cache, Entry};
+
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions, create_torrent, spawn_utils::BlockingSpawner,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions,
+    ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+    create_torrent, spawn_utils::BlockingSpawner,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::runtime::{Handle, Runtime};
@@ -20,10 +26,17 @@ use tokio_util::sync::CancellationToken;
 
 const VIDEO: &[&str] = &["mkv", "mp4"];
 
+/// librqbit sends keep-alives every 120 s, whatever its options say, but
+/// drops a peer after 10 s without a message by default. A stream with a full
+/// read-ahead window is idle, so wait longer than one keep-alive interval.
+const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
+
 /// A session that only talks to peers it is given. DHT, trackers, local
 /// service discovery, UPnP, persistence and the HTTP API stay off.
 pub struct Engine {
     session: Arc<Session>,
+    /// Cache folders in use, released after the session stops.
+    entries: Mutex<Vec<Entry>>,
     runtime: Runtime,
 }
 
@@ -55,10 +68,21 @@ impl Engine {
                     upload_bps,
                     download_bps: None,
                 },
+                connect: Some(ConnectionOptions {
+                    peer_opts: Some(PeerConnectionOptions {
+                        read_write_timeout: Some(PEER_IDLE_TIMEOUT),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         ))?;
-        Ok(Self { session, runtime })
+        Ok(Self {
+            session,
+            entries: Mutex::default(),
+            runtime,
+        })
     }
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {
@@ -100,9 +124,16 @@ impl Engine {
         })
     }
 
-    /// Add a `.torrent` file or magnet link and download only its largest
-    /// MKV or MP4 file. Verified pieces already in the folder are reused.
-    pub fn open(&self, torrent: &str, peers: Vec<SocketAddr>) -> anyhow::Result<Stream> {
+    /// Add a `.torrent` file or magnet link and stream its largest MKV or MP4
+    /// file from a locked cache folder named after the info hash. No file is
+    /// selected for download, so librqbit fetches only the pieces in each
+    /// stream's read-ahead window. Verified pieces already cached are reused.
+    pub fn open(
+        &self,
+        torrent: &str,
+        peers: Vec<SocketAddr>,
+        cache: &Cache,
+    ) -> anyhow::Result<Stream> {
         let add = || -> anyhow::Result<AddTorrent<'_>> {
             if torrent.starts_with("magnet:") {
                 Ok(AddTorrent::from_url(torrent))
@@ -110,15 +141,18 @@ impl Engine {
                 AddTorrent::from_local_filename(torrent)
             }
         };
-        let options = |only_files, list_only| AddTorrentOptions {
+        let options = |only_files, list_only, output_folder| AddTorrentOptions {
             list_only,
             only_files,
+            output_folder,
             overwrite: true,
             initial_peers: Some(peers.clone()),
             ..Default::default()
         };
         self.runtime.block_on(async {
-            let resolve = self.session.add_torrent(add()?, Some(options(None, true)));
+            let resolve = self
+                .session
+                .add_torrent(add()?, Some(options(None, true, None)));
             let AddTorrentResponse::ListOnly(listing) =
                 tokio::time::timeout(Duration::from_secs(60), resolve)
                     .await
@@ -133,12 +167,15 @@ impl Engine {
                     .map(|f| (f.filename.to_vec().join("/"), f.len)),
             )
             .context("torrent has no MKV or MP4 file")?;
+            let entry = cache.entry(&listing.info_hash.as_string())?;
+            let folder = entry.path().to_string_lossy().into_owned();
+            self.entries.lock().unwrap().push(entry);
             let handle = self
                 .session
                 // Reuse the fetched metainfo so a magnet is not resolved twice.
                 .add_torrent(
                     AddTorrent::from_bytes(listing.torrent_bytes),
-                    Some(options(Some(vec![index]), false)),
+                    Some(options(Some(Vec::new()), false, Some(folder))),
                 )
                 .await?
                 .into_handle()
@@ -147,6 +184,8 @@ impl Engine {
             Ok(Stream {
                 name,
                 size,
+                index,
+                cache: cache.clone(),
                 handle,
                 reader: Reader {
                     stream: Box::new(stream),
@@ -162,6 +201,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // Close peer connections and storage before the runtime stops.
         self.runtime.block_on(self.session.stop());
+        self.entries.lock().unwrap().clear();
     }
 }
 
@@ -183,15 +223,29 @@ pub struct Stream {
     /// Path of the selected file inside the torrent.
     pub name: String,
     pub size: u64,
+    index: usize,
+    cache: Cache,
     handle: Arc<ManagedTorrent>,
     reader: Reader,
 }
 
+/// Verified bytes of one file, including pieces reused from the cache.
+fn verified(handle: &ManagedTorrent, index: usize) -> u64 {
+    handle
+        .stats()
+        .file_progress
+        .get(index)
+        .copied()
+        .unwrap_or_default()
+}
+
 impl Stream {
-    /// One line for the controls panel. Counts only the selected file.
+    /// One line for the controls panel. Counts only the streamed file.
     pub fn status(&self) -> impl Fn() -> String + Send + 'static {
-        let handle = self.handle.clone();
+        let (handle, index, size) = (self.handle.clone(), self.index, self.size);
+        let cache = self.cache.clone();
         move || {
+            let verified = verified(&handle, index);
             let stats = handle.stats();
             let (rate, peers) = stats.live.as_ref().map_or((0., 0), |live| {
                 (
@@ -200,10 +254,11 @@ impl Stream {
                 )
             });
             format!(
-                "Torrent   {:.1} / {:.1} MB verified   {rate:.1} Mbit/s   {peers} {}",
-                stats.progress_bytes as f64 / 1e6,
-                stats.total_bytes as f64 / 1e6,
+                "Torrent   {:.1} of {:.1} MB verified   {rate:.1} Mbit/s   {peers} {}   ·   {}",
+                verified as f64 / 1e6,
+                size as f64 / 1e6,
                 if peers == 1 { "peer" } else { "peers" },
+                cache.status(verified),
             )
         }
     }
@@ -306,9 +361,12 @@ mod tests {
         std::fs::write(&torrent, seeder.seed(&path).unwrap()).unwrap();
         let peer = seeder.listen_addr().unwrap();
 
-        let cache = tempfile::tempdir().unwrap();
-        let leecher = Engine::new(cache.path(), None, None).unwrap();
-        let stream = leecher.open(torrent.to_str().unwrap(), vec![peer]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), vec![peer], &cache)
+            .unwrap();
         assert_eq!(
             (stream.name.as_str(), stream.size),
             ("clip.mkv", bytes.len() as u64)
@@ -329,6 +387,57 @@ mod tests {
     }
 
     #[test]
+    fn fetches_only_the_read_ahead_window_into_a_locked_entry() {
+        // Larger than librqbit's 32 MiB read-ahead, in 2 MiB pieces.
+        let source = tempfile::tempdir().unwrap();
+        let (path, bytes) = fixture(source.path(), 48 << 20);
+        let seeder =
+            Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        let torrent = source.path().join("clip.torrent");
+        std::fs::write(&torrent, seeder.seed(&path).unwrap()).unwrap();
+        let peer = seeder.listen_addr().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 0).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), vec![peer], &cache)
+            .unwrap();
+        let (handle, index) = (stream.handle.clone(), stream.index);
+        let mut reader = stream.into_reader();
+        let mut head = [0; 16];
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(head, bytes[..16]);
+        // Wait until transfers settle. A whole-file download over loopback
+        // would finish well within this time.
+        let mut fetched = 0;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(500));
+            let now = verified(&handle, index);
+            if now == fetched {
+                break;
+            }
+            fetched = now;
+        }
+        assert!((2 << 20..=34 << 20).contains(&fetched), "{fetched}");
+        // The window is full, so the connection is idle. It must outlast
+        // librqbit's default 10 s read timeout.
+        std::thread::sleep(Duration::from_secs(12));
+        let peers = handle.stats().live.map(|l| l.snapshot.peer_stats.live);
+        assert_eq!(peers, Some(1));
+        // Playing data may exceed the target, but trimming must leave it.
+        cache.trim().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut head).unwrap();
+        drop((reader, handle));
+        drop(leecher);
+        // Closed files report their real allocation, which trimming removes.
+        assert!(cache.idle_usage().unwrap() >= fetched);
+        assert_eq!(cache.trim().unwrap(), 0);
+    }
+
+    #[test]
     fn interrupt_releases_a_read_waiting_for_a_missing_piece() {
         let source = tempfile::tempdir().unwrap();
         let (path, _) = fixture(source.path(), 1 << 20);
@@ -338,9 +447,12 @@ mod tests {
         drop(seeder);
 
         // No peers, so the first read waits for a piece that never arrives.
-        let cache = tempfile::tempdir().unwrap();
-        let leecher = Engine::new(cache.path(), None, None).unwrap();
-        let stream = leecher.open(torrent.to_str().unwrap(), vec![]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), vec![], &cache)
+            .unwrap();
         let interrupt = stream.interrupt();
         let mut reader = stream.into_reader();
         let started = Instant::now();

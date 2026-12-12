@@ -4,7 +4,7 @@ use gpui::{
 };
 use std::{net::SocketAddr, path::PathBuf, sync::mpsc, thread, time::Instant};
 use torflix_player::{Action, Edge, Snapshot, Source, play, shortcut};
-use torflix_torrent::Engine;
+use torflix_torrent::{Cache, Engine};
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -162,12 +162,13 @@ impl Render for Panel {
 }
 
 const USAGE: &str = "Usage: torflix-desktop <local.mkv|local.mp4|file.torrent|magnet:...> \
-                     [--peer ADDR]... [--cache DIR]";
+                     [--peer ADDR]... [--cache DIR] [--cache-limit MIB]";
 
 struct Args {
     input: String,
     peers: Vec<SocketAddr>,
     cache: PathBuf,
+    limit: u64,
 }
 
 fn args() -> Result<Args, String> {
@@ -175,6 +176,7 @@ fn args() -> Result<Args, String> {
     let mut input = None;
     let mut peers = Vec::new();
     let mut cache = torflix_torrent::default_folder();
+    let mut limit = 1024;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--peer" => peers.push(
@@ -183,6 +185,12 @@ fn args() -> Result<Args, String> {
                     .ok_or("--peer takes an IP address and port")?,
             ),
             "--cache" => cache = args.next().ok_or("--cache takes a folder")?.into(),
+            "--cache-limit" => {
+                limit = args
+                    .next()
+                    .and_then(|a| a.parse().ok())
+                    .ok_or("--cache-limit takes a size in MiB")?
+            }
             _ if input.is_none() => input = Some(arg),
             _ => return Err(format!("Unexpected argument {arg}")),
         }
@@ -191,6 +199,7 @@ fn args() -> Result<Args, String> {
         input: input.ok_or("Choose a file, torrent or magnet link")?,
         peers,
         cache,
+        limit,
     })
 }
 
@@ -199,7 +208,7 @@ fn is_torrent(input: &str) -> bool {
 }
 
 /// The engine must outlive the player, which owns the stream until it closes.
-fn open(args: &Args) -> Result<(Source, Option<Engine>), String> {
+fn open(args: &Args) -> Result<(Source, Option<(Engine, Cache)>), String> {
     if !is_torrent(&args.input) {
         let path = std::path::Path::new(&args.input);
         if !path.is_file() {
@@ -208,10 +217,11 @@ fn open(args: &Args) -> Result<(Source, Option<Engine>), String> {
         return Ok((Source::file(path).map_err(|e| e.to_string())?, None));
     }
     let error = |e: anyhow::Error| format!("{e:#}");
-    std::fs::create_dir_all(&args.cache).map_err(|e| e.to_string())?;
+    // Trims what earlier sessions left, including after a crash.
+    let cache = Cache::open(&args.cache, args.limit << 20).map_err(|e| e.to_string())?;
     let engine = Engine::new(&args.cache, None, None).map_err(error)?;
     let stream = engine
-        .open(&args.input, args.peers.clone())
+        .open(&args.input, args.peers.clone(), &cache)
         .map_err(error)?;
     let source = Source {
         name: stream.name.clone(),
@@ -220,7 +230,7 @@ fn open(args: &Args) -> Result<(Source, Option<Engine>), String> {
         interrupt: Box::new(stream.interrupt()),
         reader: Box::new(stream.into_reader()),
     };
-    Ok((source, Some(engine)))
+    Ok((source, Some((engine, cache))))
 }
 
 fn main() {
@@ -299,7 +309,14 @@ fn main() {
                 let result = play(source, receive, |state| {
                     let _ = send.try_send(state);
                 });
-                drop(engine);
+                if let Some((engine, cache)) = engine {
+                    // Release the entry, then return idle usage to the target.
+                    drop(engine);
+                    match cache.trim() {
+                        Ok(kept) => println!("Cache trimmed to {} MiB", kept >> 20),
+                        Err(e) => eprintln!("Cache trim failed: {e}"),
+                    }
+                }
                 result
             });
             if let Err(error) = result {

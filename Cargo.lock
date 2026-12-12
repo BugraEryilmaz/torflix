@@ -6478,6 +6478,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "windows 0.61.3",
 ]
 
 [[package]]

@@ -1,0 +1,263 @@
+//! Disposable piece cache with one folder per torrent, keyed by info hash.
+//!
+//! An active entry is locked and borrows disk beyond the target while it
+//! plays. Inactive entries are trimmed to the target when the cache opens and
+//! after playback stops. Trimming keeps the most recently used entries that
+//! fit and deletes the rest whole. It never touches or counts a locked entry,
+//! so pieces are not removed behind a live engine, including one in another
+//! process.
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Holds the entry lock and records when the entry was last used.
+const MARKER: &str = ".torflix-entry";
+
+#[derive(Clone)]
+pub struct Cache {
+    root: PathBuf,
+    target: u64,
+}
+
+/// A locked cache folder. Dropping it releases the lock.
+pub struct Entry {
+    path: PathBuf,
+    marker: File,
+}
+
+impl Entry {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        let _ = self.marker.set_modified(SystemTime::now());
+    }
+}
+
+impl Cache {
+    /// Opens the cache and trims data left by earlier sessions, including
+    /// ones that crashed. librqbit re-verifies retained pieces when a
+    /// torrent opens, so partially written pieces are never served.
+    pub fn open(root: &Path, target: u64) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let cache = Self {
+            root: root.to_owned(),
+            target,
+        };
+        cache.trim()?;
+        Ok(cache)
+    }
+
+    pub fn target(&self) -> u64 {
+        self.target
+    }
+
+    /// Locks the folder for `key`, creating it if needed.
+    pub fn entry(&self, key: &str) -> io::Result<Entry> {
+        let path = self.root.join(key);
+        fs::create_dir_all(&path)?;
+        let marker = lock(&path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "another Torflix process is using this torrent's cache",
+            )
+        })?;
+        marker.set_modified(SystemTime::now())?;
+        Ok(Entry { path, marker })
+    }
+
+    /// Disk space allocated by entries no process is using. NTFS reports
+    /// written data only once it reaches the disk, so this can lag by seconds
+    /// after a file closes and much longer while it is open. Callers count
+    /// active entries themselves.
+    pub fn idle_usage(&self) -> io::Result<u64> {
+        let mut total = 0;
+        for item in fs::read_dir(&self.root)? {
+            let path = item?.path();
+            if !path.is_dir() || lock(&path)?.is_some() {
+                total += allocated(&path, false)?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Deletes inactive entries until they fit the target, keeping the most
+    /// recently used ones. Returns their usage afterwards.
+    pub fn trim(&self) -> io::Result<u64> {
+        let mut kept = 0;
+        let mut idle = Vec::new();
+        for item in fs::read_dir(&self.root)? {
+            let path = item?.path();
+            let marker = if path.is_dir() { lock(&path)? } else { None };
+            if path.is_dir() && marker.is_none() {
+                continue; // Active, possibly in another process.
+            }
+            let size = allocated(&path, true)?;
+            let used = fs::metadata(path.join(MARKER))
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            idle.push((used, size, path, marker));
+        }
+        idle.sort_by_key(|e| std::cmp::Reverse(e.0));
+        for (_, size, path, marker) in idle {
+            if kept + size <= self.target {
+                kept += size;
+                continue;
+            }
+            // Release the lock so its file can be deleted on Windows.
+            drop(marker);
+            if path.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+        Ok(kept)
+    }
+
+    /// One line for the controls panel. `active` is what the playing torrent
+    /// holds, which may exceed the target until playback stops.
+    pub fn status(&self, active: u64) -> String {
+        const MIB: u64 = 1 << 20;
+        let Ok(idle) = self.idle_usage() else {
+            return "Cache usage unknown".into();
+        };
+        let used = idle + active;
+        let overage = used.saturating_sub(self.target);
+        format!(
+            "Cache   {} of {} MiB{}",
+            used / MIB,
+            self.target / MIB,
+            if overage > 0 {
+                format!("   ·   {} MiB active overage", overage / MIB)
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+/// The locked marker, or None when another handle holds it.
+fn lock(folder: &Path) -> io::Result<Option<File>> {
+    let marker = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folder.join(MARKER))?;
+    match marker.try_lock() {
+        Ok(()) => Ok(Some(marker)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Bytes actually allocated on disk. Cache files are sparse, so their
+/// length overstates what they use. `flush` first writes cached data of
+/// idle files to disk, so the count includes it.
+fn allocated(path: &Path, flush: bool) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        let mut total = 0;
+        for item in fs::read_dir(path)? {
+            total += allocated(&item?.path(), flush)?;
+        }
+        return Ok(total);
+    }
+    if flush && meta.is_file() {
+        // Best effort. A file that cannot be opened for writing is measured as is.
+        if let Ok(file) = OpenOptions::new().write(true).open(path) {
+            let _ = file.sync_all();
+        }
+    }
+    file_allocation(path, &meta)
+}
+
+#[cfg(unix)]
+fn file_allocation(_: &Path, meta: &fs::Metadata) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(meta.blocks() * 512)
+}
+
+#[cfg(windows)]
+fn file_allocation(path: &Path, _: &fs::Metadata) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0u32;
+    // Allocated clusters of sparse and compressed files.
+    let low = unsafe { GetCompressedFileSizeW(PCWSTR(wide.as_ptr()), Some(&mut high)) };
+    if low == u32::MAX {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(0) {
+            return Err(error);
+        }
+    }
+    Ok((u64::from(high) << 32) | u64::from(low))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn entry(cache: &Cache, key: &str, bytes: usize, age_s: u64) {
+        let e = cache.entry(key).unwrap();
+        fs::write(e.path().join("data"), vec![1u8; bytes]).unwrap();
+        drop(e);
+        File::options()
+            .write(true)
+            .open(cache.root.join(key).join(MARKER))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(age_s))
+            .unwrap();
+    }
+
+    fn names(cache: &Cache) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(&cache.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn trim_keeps_the_newest_entries_that_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 300 << 10).unwrap();
+        entry(&cache, "old-small", 40 << 10, 300);
+        entry(&cache, "middle", 120 << 10, 200);
+        entry(&cache, "new-large", 200 << 10, 100);
+        fs::write(dir.path().join("stray"), vec![1u8; 100 << 10]).unwrap();
+        assert!(cache.idle_usage().unwrap() >= 460 << 10);
+        let kept = cache.trim().unwrap();
+        assert_eq!(names(&cache), ["new-large", "old-small"]);
+        assert!(kept <= cache.target(), "{kept}");
+        assert_eq!(kept, cache.idle_usage().unwrap());
+    }
+
+    #[test]
+    fn trim_never_removes_a_locked_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 100 << 10).unwrap();
+        entry(&cache, "idle", 50 << 10, 10);
+        let active = cache.entry("active").unwrap();
+        fs::write(active.path().join("data"), vec![1u8; 200 << 10]).unwrap();
+        // The active entry borrows beyond the target without evicting others.
+        assert!(cache.trim().unwrap() >= 50 << 10);
+        assert_eq!(names(&cache), ["active", "idle"]);
+        assert_eq!(
+            cache.entry("active").err().map(|e| e.kind()),
+            Some(io::ErrorKind::ResourceBusy)
+        );
+        // Once released it is the newest entry but too large to keep.
+        drop(active);
+        assert!(cache.trim().unwrap() < 100 << 10);
+        assert_eq!(names(&cache), ["idle"]);
+    }
+}

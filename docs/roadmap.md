@@ -23,13 +23,13 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 - [ ] Use a controlled local swarm, licensed fixtures and a throttled peer. Include a single-file movie, MP4 with an end index, MKV, a season pack with shared boundary pieces and a corrupt piece.
 - [x] Connect a Rust byte reader to libmpv callbacks. Test startup, end-index reads, forward and backward seeks, interrupted reads, loss of peers, reconnect and quit. Confirm no HTTP playback endpoint or external player.
 - [ ] Prove that one selected episode can play without downloading its entire season. Measure startup, time to first frame after seeking, peak RAM, peak allocated disk and bytes fetched beyond the desired range.
-- [ ] Use a 256 MiB test cache and a multi-gigabyte video. Allow active overage, then stop and verify idle usage returns to target. Crash mid-write and repeat after restart.
+- [x] Use a 256 MiB test cache and a multi-gigabyte video. Allow active overage, then stop and verify idle usage returns to target. Crash mid-write and repeat after restart.
 - [ ] Prefetch a short start, halt the job, wait with fast peers connected and verify no continued acquisition. Restart, reuse verified pieces and measure how much intro time actually plays with peers disconnected.
 - [ ] Compare stock librqbit with a restricted scheduling implementation only if needed. Record the engine decision, maintenance cost and any remaining limitations.
 
 **Pass when** the player receives only verified bytes, seeks do not wait for the intervening file, cancellation releases blocked readers and inactive cache use recovers. No speculative job may expand into a full unattended download.
 
-**Status:** The [streaming probe](streaming-probe.md) plays a torrent through librqbit and the libmpv stream callbacks on the Windows reference system. It reads only verified pieces, seeks without waiting for the intervening file, survives losing its only peer and quits promptly while a read is blocked. Still open: the cache limit and eviction, halting background acquisition, season packs, corrupt pieces, crash recovery, multiple peers, macOS and Linux.
+**Status:** The [streaming probe](streaming-probe.md) plays a torrent through librqbit and the libmpv stream callbacks on the Windows reference system. It reads only verified pieces, seeks without waiting for the intervening file, survives losing its only peer and quits promptly while a read is blocked. librqbit fetches only the read-ahead window of the open stream. The cache keeps one folder per torrent, lets the playing one exceed its target and trims inactive ones back to it, including after a crash mid-write. Still open: halting a prefetch job, season packs, corrupt pieces, multiple peers, macOS and Linux.
 
 ### 0C. Provider coverage and free access
 
