@@ -1,32 +1,36 @@
 //! Disposable piece cache with one folder per torrent, keyed by info hash.
 //!
-//! An active entry is locked and borrows disk beyond the target while it
-//! plays. Inactive entries are trimmed to the target when the cache opens and
-//! after playback stops. Trimming keeps the most recently used entries that
-//! fit and deletes the rest whole. It never touches or counts a locked entry,
-//! so pieces are not removed behind a live engine, including one in another
-//! process. Only folders that Torflix created are entries. Anything else in
-//! the cache folder is left alone and not counted.
+//! The playing entry borrows disk beyond the target. Inactive entries are
+//! trimmed to the target when the cache opens and after playback stops.
+//! Trimming keeps the most recently used entries that fit and deletes the
+//! rest whole. It never touches or counts the playing entry, so pieces are
+//! not removed behind a live engine. Only folders that Torflix created are
+//! entries. Anything else in the cache folder is left alone and not counted.
+//! Only one Torflix process uses a cache at a time.
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-/// Marks a folder as an entry, holds its lock and records when it was last used.
+/// Marks a folder as an entry and records when it was last used.
 const MARKER: &str = ".torflix-entry";
-/// Serializes trimming with creating and locking entries across processes.
-const CACHE_LOCK: &str = ".torflix-cache";
+
+type Active = Arc<Mutex<HashSet<PathBuf>>>;
 
 #[derive(Clone)]
 pub struct Cache {
     root: PathBuf,
     target: u64,
+    active: Active,
 }
 
-/// A locked cache folder. Dropping it releases the lock.
+/// A cache folder in use. Trimming skips it until it is dropped.
 pub struct Entry {
     path: PathBuf,
     marker: File,
+    active: Active,
 }
 
 impl Entry {
@@ -38,15 +42,8 @@ impl Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         let _ = self.marker.set_modified(SystemTime::now());
+        self.active.lock().unwrap().remove(&self.path);
     }
-}
-
-/// An inactive entry while a trim holds its lock.
-struct Idle {
-    used: SystemTime,
-    size: u64,
-    path: PathBuf,
-    marker: File,
 }
 
 impl Cache {
@@ -58,6 +55,7 @@ impl Cache {
         let cache = Self {
             root: root.to_owned(),
             target,
+            active: Active::default(),
         };
         cache.trim()?;
         Ok(cache)
@@ -67,78 +65,71 @@ impl Cache {
         self.target
     }
 
-    /// Locks the folder for `key`, creating it if needed.
+    /// Marks the folder for `key` in use, creating it if needed.
     pub fn entry(&self, key: &str) -> io::Result<Entry> {
-        let _guard = self.guard(true)?;
         let path = self.root.join(key);
         fs::create_dir_all(&path)?;
-        let marker = lock(&path, true)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "another Torflix process is using this torrent's cache",
-            )
-        })?;
+        let marker = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.join(MARKER))?;
         marker.set_modified(SystemTime::now())?;
-        Ok(Entry { path, marker })
+        self.active.lock().unwrap().insert(path.clone());
+        Ok(Entry {
+            path,
+            marker,
+            active: self.active.clone(),
+        })
     }
 
-    /// Disk space allocated by entries no process is using. NTFS reports
-    /// written data only once it reaches the disk, so this can lag by seconds
-    /// after a file closes and much longer while it is open. Callers count
-    /// active entries themselves. Fails with `WouldBlock` while any process
-    /// is trimming, creating an entry or measuring, so a status line polled
-    /// by two players may briefly show usage as unknown. Entries that cannot
-    /// be measured are left out.
-    pub fn idle_usage(&self) -> io::Result<u64> {
-        let _guard = self
-            .guard(false)?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
-        let mut total = 0;
+    /// Entry folders not in use.
+    fn idle(&self) -> io::Result<Vec<PathBuf>> {
+        let active = self.active.lock().unwrap().clone();
+        let mut idle = Vec::new();
         for item in fs::read_dir(&self.root)? {
             let path = item?.path();
-            if let Ok(Some(_marker)) = lock(&path, false) {
-                total += allocated(&path, false).unwrap_or_default();
+            if path.join(MARKER).is_file() && !active.contains(&path) {
+                idle.push(path);
             }
         }
-        Ok(total)
+        Ok(idle)
+    }
+
+    /// Disk space allocated by entries not in use. NTFS reports written data
+    /// only once it reaches the disk, so this can lag by seconds after a file
+    /// closes and much longer while it is open. Callers count the playing
+    /// entry themselves. Entries that cannot be measured are left out.
+    pub fn idle_usage(&self) -> io::Result<u64> {
+        Ok(self
+            .idle()?
+            .iter()
+            .map(|path| allocated(path, false).unwrap_or_default())
+            .sum())
     }
 
     /// Deletes inactive entries until they fit the target, keeping the most
     /// recently used ones. Returns their usage afterwards. An entry that
     /// cannot be measured or deleted is reported and skipped.
     pub fn trim(&self) -> io::Result<u64> {
-        let _guard = self.guard(true)?;
         let mut idle = Vec::new();
-        for item in fs::read_dir(&self.root)? {
-            let path = item?.path();
-            let measured = lock(&path, false).and_then(|marker| {
-                // Not an entry, or active, possibly in another process.
-                let Some(marker) = marker else {
-                    return Ok(None);
-                };
-                Ok(Some(Idle {
-                    used: marker.metadata()?.modified()?,
-                    size: allocated(&path, true)?,
-                    path: path.clone(),
-                    marker,
-                }))
-            });
+        for path in self.idle()? {
+            let measured = fs::metadata(path.join(MARKER))
+                .and_then(|m| m.modified())
+                .and_then(|used| Ok((used, allocated(&path, true)?)));
             match measured {
-                Ok(entry) => idle.extend(entry),
+                Ok((used, size)) => idle.push((used, size, path)),
                 Err(e) => eprintln!("Cache: skipped {}: {e}", path.display()),
             }
         }
-        idle.sort_by_key(|e| std::cmp::Reverse(e.used));
+        idle.sort_by_key(|e| std::cmp::Reverse(e.0));
         let mut kept = 0;
-        for Idle {
-            size, path, marker, ..
-        } in idle
-        {
+        for (_, size, path) in idle {
             if kept + size <= self.target {
                 kept += size;
                 continue;
             }
-            if let Err(e) = remove(&path, marker) {
+            if let Err(e) = remove(&path) {
                 eprintln!("Cache: could not delete {}: {e}", path.display());
                 kept += size;
             }
@@ -166,29 +157,12 @@ impl Cache {
             }
         )
     }
-
-    /// The cache-wide lock. Without `wait`, None when another handle holds it.
-    fn guard(&self, wait: bool) -> io::Result<Option<File>> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.root.join(CACHE_LOCK))?;
-        if wait {
-            file.lock()?;
-            return Ok(Some(file));
-        }
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(e)) => Err(e),
-        }
-    }
 }
 
 /// Deletes an entry's data, then its marker and folder. If any data remains,
-/// the marker stays so a later trim counts the entry and tries again.
-fn remove(folder: &Path, marker: File) -> io::Result<()> {
+/// for example a file another program holds open, the marker stays so a
+/// later trim counts the entry and tries again.
+fn remove(folder: &Path) -> io::Result<()> {
     let mut failed = None;
     for item in fs::read_dir(folder)? {
         let item = item?;
@@ -208,29 +182,8 @@ fn remove(folder: &Path, marker: File) -> io::Result<()> {
     if let Some(e) = failed {
         return Err(e);
     }
-    // Release the lock so the marker can be deleted on Windows. The cache
-    // lock keeps other processes from taking the entry meanwhile.
-    drop(marker);
     fs::remove_file(folder.join(MARKER))?;
     fs::remove_dir(folder)
-}
-
-/// The entry's locked marker. None when another handle holds it, or when
-/// `folder` is not an entry and `create` is false.
-fn lock(folder: &Path, create: bool) -> io::Result<Option<File>> {
-    if !create && !folder.join(MARKER).is_file() {
-        return Ok(None);
-    }
-    let marker = OpenOptions::new()
-        .create(create)
-        .truncate(false)
-        .write(true)
-        .open(folder.join(MARKER))?;
-    match marker.try_lock() {
-        Ok(()) => Ok(Some(marker)),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(e)) => Err(e),
-    }
 }
 
 /// Bytes actually allocated on disk. Cache files are sparse, so their
@@ -320,13 +273,7 @@ mod tests {
         let kept = cache.trim().unwrap();
         assert_eq!(
             names(&cache),
-            [
-                ".torflix-cache",
-                "foreign",
-                "new-large",
-                "old-small",
-                "stray"
-            ]
+            ["foreign", "new-large", "old-small", "stray"]
         );
         assert!(!dir.path().join("foreign").join(MARKER).exists());
         assert!(kept <= cache.target(), "{kept}");
@@ -334,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn trim_never_removes_a_locked_entry() {
+    fn trim_never_removes_the_playing_entry() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path(), 100 << 10).unwrap();
         entry(&cache, "idle", 50 << 10, 10);
@@ -342,15 +289,11 @@ mod tests {
         fs::write(active.path().join("data"), vec![1u8; 200 << 10]).unwrap();
         // The active entry borrows beyond the target without evicting others.
         assert!(cache.trim().unwrap() >= 50 << 10);
-        assert_eq!(names(&cache), [".torflix-cache", "active", "idle"]);
-        assert_eq!(
-            cache.entry("active").err().map(|e| e.kind()),
-            Some(io::ErrorKind::ResourceBusy)
-        );
+        assert_eq!(names(&cache), ["active", "idle"]);
         // Once released it is the newest entry but too large to keep.
         drop(active);
         assert!(cache.trim().unwrap() < 100 << 10);
-        assert_eq!(names(&cache), [".torflix-cache", "idle"]);
+        assert_eq!(names(&cache), ["idle"]);
     }
 
     #[cfg(windows)]
@@ -375,6 +318,6 @@ mod tests {
         // Once released, the next trim finishes the job.
         drop(held);
         assert_eq!(cache.trim().unwrap(), 0);
-        assert_eq!(names(&cache), [".torflix-cache"]);
+        assert!(names(&cache).is_empty());
     }
 }

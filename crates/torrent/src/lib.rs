@@ -126,7 +126,7 @@ impl Engine {
     }
 
     /// Add a `.torrent` file or magnet link and stream its largest MKV or MP4
-    /// file from a locked cache folder named after the info hash. No file is
+    /// file from a cache folder named after the info hash. No file is
     /// selected for download, so librqbit fetches only the pieces in each
     /// stream's read-ahead window. Verified pieces already cached are reused.
     pub fn open(
@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn fetches_only_the_read_ahead_window_into_a_locked_entry() {
+    fn fetches_only_the_read_ahead_window_into_an_active_entry() {
         // Larger than librqbit's 32 MiB read-ahead, in 2 MiB pieces.
         let source = tempfile::tempdir().unwrap();
         let (path, bytes) = fixture(source.path(), 48 << 20);
