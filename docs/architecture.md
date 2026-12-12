@@ -56,7 +56,7 @@ GPUI owns the interface and libmpv owns native HDR presentation. Validate focus,
 
 ## Proposed repository layout
 
-Only the planning documents and existing project assets belong in the repository at this stage. Create the following code layout as features land.
+The [local playback probe](playback-probe.md) starts with the desktop and player crates. Create the rest of the layout as features land.
 
 ```text
 torflix/

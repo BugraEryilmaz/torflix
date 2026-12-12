@@ -16,4 +16,6 @@ Torflix is a planned native Rust and GPUI desktop app for watching movies and se
 
 [Logo assets](assets/README.md) · [SVG](assets/torflix.svg) · [PNG](assets/torflix.png)
 
-This repository is at the planning stage. There is no executable yet.
+## Try the playback experiment
+
+The [Phase 0A probe](docs/playback-probe.md) plays a local MKV or MP4 with GPUI controls and linked libmpv. The guide covers the Windows and macOS development builds, generated HDR and SDR patterns, and the checks still needed before accepting the playback stack.
