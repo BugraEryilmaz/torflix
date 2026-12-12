@@ -135,7 +135,11 @@ impl Engine {
             .context("torrent has no MKV or MP4 file")?;
             let handle = self
                 .session
-                .add_torrent(add()?, Some(options(Some(vec![index]), false)))
+                // Reuse the fetched metainfo so a magnet is not resolved twice.
+                .add_torrent(
+                    AddTorrent::from_bytes(listing.torrent_bytes),
+                    Some(options(Some(vec![index]), false)),
+                )
                 .await?
                 .into_handle()
                 .context("torrent was not added")?;
@@ -227,8 +231,9 @@ pub struct Reader {
 trait File: AsyncRead + AsyncSeek + Send + Unpin {}
 impl<T: AsyncRead + AsyncSeek + Send + Unpin> File for T {}
 
+// Not ErrorKind::Interrupted, which std read loops retry forever.
 fn interrupted() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "torrent read cancelled")
+    io::Error::other("torrent read cancelled")
 }
 
 impl Read for Reader {
@@ -347,12 +352,12 @@ mod tests {
         assert!(!blocked.is_finished(), "read returned without data");
         interrupt();
         let (result, mut reader) = blocked.join().unwrap();
-        assert_eq!(result, Err(io::ErrorKind::Interrupted));
+        assert_eq!(result, Err(io::ErrorKind::Other));
         assert!(started.elapsed() < Duration::from_secs(5));
         // Later reads and seeks fail at once.
         assert_eq!(
             reader.read(&mut [0; 16]).map_err(|e| e.kind()),
-            Err(io::ErrorKind::Interrupted)
+            Err(io::ErrorKind::Other)
         );
         assert!(reader.seek(SeekFrom::Start(0)).is_err());
     }

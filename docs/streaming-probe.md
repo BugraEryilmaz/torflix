@@ -47,4 +47,6 @@ Findings for the engine decision:
 - Reconnecting a returning peer took about 33 s, which comes from librqbit's retry backoff.
 - In one 1 Mbit/s run the only peer dropped after 23 s and playback never started. A repeat at the same rate kept the connection. librqbit gives each peer message a 10 s read timeout.
 
+Closing the window while the torrent is still opening does nothing until metadata resolves, which can take up to 60 s, and until the cached pieces are checked. Quit is only cancellable once playback has started.
+
 Still open for 0B: a season pack with shared boundary pieces, a corrupt piece, measurements beyond one peer, peak allocated disk, the cache limit and recovery after a crash mid-write, prefetch that halts, a read timeout that reports a recoverable error, and macOS and Linux runs. The player changes type-check for macOS, but nothing in this slice was built or run on a Mac.

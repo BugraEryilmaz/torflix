@@ -3,8 +3,8 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 #[repr(C)]
 struct Stream {
@@ -76,7 +76,7 @@ struct Cookie {
     size: u64,
     reader: Mutex<Box<dyn ReadSeek>>,
     cancelled: AtomicBool,
-    interrupt: Arc<dyn Fn() + Send + Sync>,
+    interrupt: Box<dyn Fn() + Send + Sync>,
 }
 
 // The player holds this allocation through mpv_terminate_destroy. The single
@@ -104,7 +104,7 @@ unsafe extern "C" fn open(data: *mut c_void, uri: *const c_char, out: *mut Strea
         size: input.size,
         reader: Mutex::new(input.reader),
         cancelled: AtomicBool::new(false),
-        interrupt: input.interrupt.into(),
+        interrupt: input.interrupt,
     };
     unsafe {
         out.write(Stream {
@@ -175,7 +175,7 @@ unsafe extern "C" fn close(cookie: *mut c_void) {
 mod tests {
     use super::*;
     use std::mem::MaybeUninit;
-    use std::sync::Condvar;
+    use std::sync::{Arc, Condvar};
     use std::time::{Duration, Instant};
 
     fn input(source: Source) -> Mutex<Option<Input>> {
