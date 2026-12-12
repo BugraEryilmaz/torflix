@@ -1,0 +1,169 @@
+//! The reusable poster card used by every shelf.
+
+use gpui::{
+    App, ClickEvent, ElementId, FontWeight, ObjectFit, Role, SharedString, Window, div, img,
+    prelude::*, px, rgb,
+};
+
+use crate::library::Work;
+use crate::poster::Poster;
+
+pub const CARD_WIDTH: f32 = 168.;
+pub const POSTER_HEIGHT: f32 = 252.;
+pub const CARD_HEIGHT: f32 = POSTER_HEIGHT + 70.;
+pub const GAP: f32 = 16.;
+pub const STRIDE: f32 = CARD_WIDTH + GAP;
+
+pub const ACCENT: u32 = 0xff602d;
+pub const MUTED: u32 = 0xb2b1c6;
+pub const SURFACE: u32 = 0x1d1c2b;
+
+type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+#[derive(IntoElement)]
+pub struct PosterCard {
+    id: ElementId,
+    work: Work,
+    poster: Poster,
+    selected: bool,
+    /// The selected card of the focused shelf gets the strong ring.
+    focused: bool,
+    position: usize,
+    count: usize,
+    on_click: Option<Handler>,
+}
+
+impl PosterCard {
+    pub fn new(id: impl Into<ElementId>, work: Work, poster: Poster) -> Self {
+        Self {
+            id: id.into(),
+            work,
+            poster,
+            selected: false,
+            focused: false,
+            position: 0,
+            count: 0,
+            on_click: None,
+        }
+    }
+
+    pub fn selected(mut self, selected: bool, focused: bool) -> Self {
+        self.selected = selected;
+        self.focused = focused;
+        self
+    }
+
+    /// Zero-based position among `count` cards in the shelf.
+    pub fn position(mut self, position: usize, count: usize) -> Self {
+        self.position = position;
+        self.count = count;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
+    let initial: String = title.chars().next().into_iter().collect();
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(
+            div()
+                .text_3xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0x4a4860))
+                .child(initial),
+        )
+        .child(div().text_xs().text_color(rgb(0x6d6b85)).child(note))
+}
+
+impl RenderOnce for PosterCard {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let ring = match (self.selected, self.focused) {
+            (true, true) => rgb(ACCENT),
+            (true, false) => rgb(0x6d6b85),
+            _ => rgb(SURFACE),
+        };
+        let progress = self.work.progress();
+        let art = match self.poster {
+            Poster::Ready(image) => img(image)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            Poster::Pending => placeholder(&self.work.title, "").into_any_element(),
+            Poster::Missing => placeholder(&self.work.title, "No artwork").into_any_element(),
+        };
+        let mut card = div()
+            .id(self.id)
+            .role(Role::ListBoxOption)
+            .aria_label(self.work.label())
+            .aria_selected(self.selected)
+            .aria_position_in_set(self.position + 1)
+            .aria_size_of_set(self.count)
+            .when(self.selected, |card| card.aria_active_descendant())
+            .w(px(CARD_WIDTH))
+            .h(px(CARD_HEIGHT))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .cursor_pointer()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(POSTER_HEIGHT))
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(rgb(SURFACE))
+                    .border_2()
+                    .border_color(ring)
+                    .child(art)
+                    .when_some(progress, |poster, progress| {
+                        poster.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .w_full()
+                                .h(px(5.))
+                                .bg(rgb(0x2c2b3d))
+                                .child(div().h_full().w(gpui::relative(progress)).bg(rgb(ACCENT))),
+                        )
+                    }),
+            )
+            .child(
+                // Two lines, then an ellipsis. The full title is the accessible name.
+                div()
+                    .h(px(36.))
+                    .text_sm()
+                    .line_height(px(18.))
+                    .w_full()
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .text_color(rgb(if self.selected { 0xffffff } else { 0xe6e5f5 }))
+                    .child(self.work.title.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .truncate()
+                    .child(self.work.detail.clone()),
+            );
+        if let Some(handler) = self.on_click {
+            card = card.on_click(handler);
+        }
+        card
+    }
+}

@@ -5,20 +5,39 @@ edition = "2024"
 publish = false
 
 [dependencies]
-gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "windows-manifest", "runtime_shaders"] }
+# Pinned: GPUI's pre-1.0 API changes between releases. 0.3.0 is the first
+# release with AccessKit, which the Home view needs for screen readers.
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 torflix-player = { path = "../player" }
 torflix-torrent = { path = "../torrent" }
 async-channel = "2"
 anyhow = "1"
+# Decodes the tray icon, and frames generated poster art for GPUI.
+image = { version = "0.25", default-features = false, features = ["png"] }
+raw-window-handle = "0.6"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Linux needs a GTK main loop for tray-icon, which GPUI does not run.
+tray-icon = "0.28"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "NSApplication", "NSResponder", "NSWindow", "NSScreen", "NSView",
+    "std", "NSResponder", "NSWindow", "NSScreen", "NSView",
     "objc2-core-foundation", "objc2-quartz-core",
 ] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "std", "CALayer", "CAMetalLayer", "CAEDRMetadata", "objc2-core-graphics", "objc2-metal",
 ] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFCGTypes"] }
+
+[dev-dependencies]
+# Headless windows, simulated input and the AccessKit tree for tests.
+gpui = { version = "=0.3.0", features = ["test-support"] }

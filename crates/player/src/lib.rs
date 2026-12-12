@@ -13,14 +13,14 @@ pub use framing::{Action, Edge, Framing};
 use stream::Input;
 pub use stream::{ReadSeek, Source};
 
-pub const VIDEO_TITLE: &str = "Torflix • Playback";
-
+/// Playback keys, in GPUI's key names. The video surface takes no input,
+/// so these reach the player only through the host window.
 const KEYS: &[(&str, Action)] = &[
-    ("SPACE", Action::Pause),
-    ("LEFT", Action::Seek(-10)),
-    ("RIGHT", Action::Seek(10)),
+    ("space", Action::Pause),
+    ("left", Action::Seek(-10)),
+    ("right", Action::Seek(10)),
     ("f", Action::Fullscreen),
-    ("ESC", Action::Windowed),
+    ("escape", Action::Windowed),
     ("1", Action::Fit),
     ("2", Action::Fill),
     ("b", Action::Bars),
@@ -31,15 +31,12 @@ const KEYS: &[(&str, Action)] = &[
     ("d", Action::Pan(1, 0)),
     ("w", Action::Pan(0, -1)),
     ("s", Action::Pan(0, 1)),
-    ("UP", Action::Subtitle(5)),
-    ("DOWN", Action::Subtitle(-5)),
+    ("up", Action::Subtitle(5)),
+    ("down", Action::Subtitle(-5)),
     ("q", Action::Quit),
-    ("CLOSE_WIN", Action::Quit),
 ];
 
 pub fn shortcut(key: &str) -> Option<Action> {
-    // GPUI spells out the key that mpv calls ESC.
-    let key = if key == "escape" { "ESC" } else { key };
     KEYS.iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(key))
         .map(|(_, a)| *a)
@@ -53,6 +50,9 @@ pub struct Snapshot {
     pub display: String,
     pub timing: String,
     pub position: String,
+    /// Seconds played and total, once the demuxer knows them.
+    pub time: Option<f64>,
+    pub duration: Option<f64>,
     pub transfer: String,
     pub paused: bool,
     pub framing: Framing,
@@ -113,6 +113,8 @@ fn sample(mpv: &Mpv, framing: Framing, notice: &str, transfer: String) -> Snapsh
             get("current-ao")
         ),
         position: format!("{} / {} s", number("time-pos", 1), number("duration", 1)),
+        time: get("time-pos").parse().ok(),
+        duration: get("duration").parse().ok(),
         transfer: if get("paused-for-cache") == "yes" {
             format!("{transfer}   ·   Buffering")
         } else {
@@ -128,8 +130,8 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
     match action {
         Action::Pause => mpv.command(&["cycle", "pause"]),
         Action::Seek(s) => mpv.command(&["seek", &s.to_string(), "relative+exact"]),
-        Action::Fullscreen => mpv.command(&["cycle", "fullscreen"]),
-        Action::Windowed => mpv.command(&["set", "fullscreen", "no"]),
+        // The host window owns fullscreen. The video follows its element.
+        Action::Fullscreen | Action::Windowed => Ok(()),
         Action::Quit => unreachable!(),
         _ => {
             let dimension = |key| mpv.get(key).parse::<u32>().map_err(|_| "Waiting for video");
@@ -166,8 +168,12 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
 }
 
 /// Run on a worker while GPUI services the native event loop on the main thread.
+/// libmpv presents into `host`, a native view inside the app window: an HWND
+/// on Windows, an `NSView` on macOS. Playback begins `start` seconds in.
 pub fn play(
     source: Source,
+    start: f64,
+    host: i64,
     actions: Receiver<Action>,
     mut emit: impl FnMut(Snapshot),
 ) -> Result<(), String> {
@@ -182,6 +188,9 @@ pub fn play(
         _ => return Err("Choose an .mkv or .mp4 file".into()),
     };
     let status = source.status;
+    let host = host.to_string();
+    // Diagnostics only: the swapchain mode and colorspace mpv chose.
+    let log = std::env::var("TORFLIX_MPV_LOG").unwrap_or_default();
     let mpv = Mpv::new(
         Input {
             size: source.size,
@@ -197,15 +206,16 @@ pub fn play(
             ("sub-auto", "no"),
             ("audio-file-auto", "no"),
             ("input-default-bindings", "no"),
-            ("input-vo-keyboard", "yes"),
+            // The app window keeps keyboard focus and handles the mouse.
+            ("input-vo-keyboard", "no"),
+            ("input-cursor", "no"),
+            ("cursor-autohide", "no"),
             ("drag-and-drop", "no"),
             ("demuxer", "lavf"),
             ("demuxer-lavf-format", format),
             ("cache-on-disk", "no"),
-            ("title", VIDEO_TITLE),
-            ("autofit", "55%x55%"),
-            ("geometry", "+90%+50%"),
-            ("auto-window-resize", "no"),
+            ("wid", &host),
+            ("log-file", &log),
             ("vo", "gpu-next"),
             #[cfg(windows)]
             ("target-colorspace-hint", "auto"),
@@ -225,36 +235,15 @@ pub fn play(
             ("hwdec", "videotoolbox"),
         ],
     )?;
-    let bindings: String = KEYS
-        .iter()
-        .map(|(key, _)| format!("{key} script-message {key}\n"))
-        .collect();
-    mpv.command(&["define-section", "torflix", &bindings, "force"])?;
-    mpv.command(&["enable-section", "torflix", "exclusive"])?;
+    mpv.command(&["set", "start", &format!("{start:.3}")])?;
     mpv.command(&["loadfile", stream::URI])?;
 
     let mut framing = Framing::default();
     let mut notice = String::new();
     let mut deadline = Instant::now();
-    #[cfg(target_os = "macos")]
-    let mut placed = false;
     loop {
         let action = match mpv.poll()? {
             Update::Close | Update::Finished => break,
-            Update::Input(key) => shortcut(&key),
-            // mpv 0.41 on macOS reapplies a positioned geometry on every
-            // reconfigure, resizing the window whenever crop changes aspect.
-            // Clear it once the VO has created the window so later
-            // reconfigures follow auto-window-resize=no.
-            #[cfg(target_os = "macos")]
-            Update::VideoReconfig if !placed && mpv.get("vo-configured") == "yes" => {
-                placed = true;
-                notice = mpv
-                    .command(&["set", "geometry", ""])
-                    .err()
-                    .unwrap_or_default();
-                None
-            }
             _ => match actions.try_recv() {
                 Ok(action) => Some(action),
                 Err(TryRecvError::Disconnected) => break,
