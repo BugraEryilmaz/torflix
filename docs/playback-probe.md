@@ -1,10 +1,12 @@
 # Phase 0A local playback probe
 
-This is the first experiment in the [roadmap](roadmap.md). Run one trusted local MKV or MP4 per launch. GPUI 0.2.2 owns the controls and the main event loop. A worker creates a linked libmpv client, opens a native gpu-next window and sends snapshots to GPUI. Closing either window, pressing Q or reaching EOF ends the session. There is no player subprocess or HTTP server.
+This is the first experiment in the [roadmap](roadmap.md). Run one trusted local MKV or MP4 per launch. GPUI owns the controls and the main event loop. A worker creates a linked libmpv client with gpu-next and sends snapshots to GPUI. Pressing Q or reaching EOF ends the session. There is no player subprocess or HTTP server.
+
+Since [Phase 0D](gpui-probe.md) the video plays inside the app window and the app opens on Home. Pass `--play` to start the first input at once and quit when it ends, as the measurements below did. They were taken when libmpv still opened its own window.
 
 ## Build and run
 
-Use Rust 1.98.1 with Cargo and a native toolchain. From the repository root, generate two original test patterns with Python 3 and FFmpeg with libx265, or supply your own file. The generator overwrites the two named files under the ignored build directory.
+Use the Rust version pinned in `rust-toolchain.toml` with Cargo and a native toolchain. From the repository root, generate two original test patterns with Python 3 and FFmpeg with libx265, or supply your own file. The generator overwrites the two named files under the ignored build directory.
 
 ```sh
 python3 tools/patterns.py
@@ -13,30 +15,30 @@ python3 tools/patterns.py
 On Windows use `python` or `py`. For x64 MSVC install the Visual Studio C++ build tools and Windows SDK. The Rust raw DLL import requires no import library. Extract the [x86-64 development archive](https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z) into `target/libmpv`. The tested archive has SHA-256 `9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5`.
 
 ```powershell
-cargo +1.98.1 build --locked
+cargo build --locked
 Copy-Item target/libmpv/libmpv-2.dll target/debug/
-./target/debug/torflix-desktop.exe target/hdr-bars.mkv
+./target/debug/torflix-desktop.exe target/hdr-bars.mkv --play
 ```
 
 On Apple silicon use Command Line Tools and Homebrew mpv with libmpv and macvk support. GPUI compiles Metal shaders at runtime. Point the linker directly at the native library.
 
 ```sh
 export LIBRARY_PATH="$(brew --prefix mpv)/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
-cargo +1.98.1 build --locked
+cargo build --locked
 otool -L target/debug/torflix-desktop
-./target/debug/torflix-desktop target/hdr-bars.mkv
+./target/debug/torflix-desktop target/hdr-bars.mkv --play
 ```
 
 These are development paths. A Windows distribution would place the matching DLL beside the executable. A Mac bundle would need the dylib and its dependencies under `Contents/Frameworks` with matching install names and signatures. Neither packaging nor redistribution is part of this probe.
 
-Run `cargo +1.98.1 fmt --check`, `cargo +1.98.1 clippy --workspace --all-targets --locked -- -D warnings` and `cargo +1.98.1 test --workspace --locked`. Keep native playback checks separate from unit tests.
+Run `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`. Keep native playback checks separate from unit tests.
 
 ## Controls
 
 | Control | Action |
 | --- | --- |
 | Space, Left or Right | Pause or resume, seek ten seconds backward or forward |
-| F, Escape, Q | Toggle fullscreen, return to windowed playback, quit |
+| F, Escape, Q | Toggle fullscreen, return to windowed playback, stop |
 | 1, 2 | Fit or Fill, preserving crop and clearing zoom and pan. Fill may clip the picture. |
 | B | Set the 3840×2160 example crop of 276 rows at each end. This is a manual preset. |
 | Edge buttons | Trim or restore four source pixels at a time on each edge |

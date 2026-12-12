@@ -1,216 +1,106 @@
-use gpui::{
-    App, Application, Bounds, Context, FocusHandle, KeyDownEvent, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
-};
-use std::{net::SocketAddr, path::PathBuf, sync::mpsc, thread, time::Instant};
-use torflix_player::{Action, Edge, Snapshot, Source, play, shortcut};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
+use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use torflix_player::Source;
 use torflix_torrent::{Cache, Engine};
 
-#[cfg(target_os = "macos")]
-mod mac;
+mod card;
+mod controls;
+mod home;
+mod library;
+mod poster;
+mod tray;
+mod video;
 
-struct Panel {
-    focus: FocusHandle,
-    actions: mpsc::Sender<Action>,
-    state: Snapshot,
-}
+use home::Shell;
 
-impl Panel {
-    fn send(&self, action: Action) {
-        let _ = self.actions.send(action);
-    }
+const USAGE: &str = "Usage: torflix-desktop [<local.mkv|local.mp4|file.torrent|magnet:...>]... \
+                     [--play] [--peer ADDR]... [--cache DIR] [--cache-limit MIB] \
+                     [--samples N] [--artwork-delay MS] [--no-tray] [--background] \
+                     [--bench-scroll SECONDS]";
 
-    fn button(
-        &self,
-        label: &str,
-        action: Action,
-        active: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        div()
-            .id(gpui::SharedString::from(format!("{action:?}")))
-            .rounded_md()
-            .px_3()
-            .py_2()
-            .cursor_pointer()
-            .bg(rgb(if active { 0xff602d } else { 0x282837 }))
-            .text_color(rgb(if active { 0x100e17 } else { 0xf4f3ff }))
-            .hover(|s| s.bg(rgb(0xd7471a)).text_color(rgb(0xffffff)))
-            .on_click(cx.listener(move |this, _, _, _| this.send(action)))
-            .child(label.to_owned())
-    }
-}
-
-fn row() -> gpui::Div {
-    div().flex().items_center().gap_2()
-}
-
-fn label(text: &str) -> gpui::Div {
-    div().text_color(rgb(0xb2b1c6)).child(text.to_owned())
-}
-
-impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = &self.state;
-        let f = s.framing;
-        let button = |name, action| self.button(name, action, false, cx);
-        let mut edges = row();
-        for (edge, value) in [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom]
-            .into_iter()
-            .zip(f.edges)
-        {
-            edges = edges.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(label(&format!("{edge:?}   {value} px")))
-                    .child(
-                        row()
-                            .child(button("−", Action::Crop(edge, -4)))
-                            .child(button("+", Action::Crop(edge, 4))),
-                    ),
-            );
-        }
-        div()
-            .size_full()
-            .bg(rgb(0x100f1c))
-            .text_color(rgb(0xf6f5ff))
-            .text_sm()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
-                if let Some(action) = shortcut(&event.keystroke.key) {
-                    this.send(action);
-                }
-            }))
-            .child(
-                div()
-                    .id("controls")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(0xff6738))
-                                    .child("Torflix"),
-                            )
-                            .child(label(&s.position)),
-                    )
-                    .child(
-                        row()
-                            .child(self.button(
-                                if s.paused { "Play" } else { "Pause" },
-                                Action::Pause,
-                                true,
-                                cx,
-                            ))
-                            .child(button("−10 s", Action::Seek(-10)))
-                            .child(button("+10 s", Action::Seek(10)))
-                            .child(button("Fullscreen", Action::Fullscreen))
-                            .child(button("Stop", Action::Quit)),
-                    )
-                    .child(div().h_px().bg(rgb(0x333142)))
-                    .child(
-                        row()
-                            .justify_between()
-                            .child("Framing")
-                            .child(label("Crop in source pixels")),
-                    )
-                    .child(
-                        row()
-                            .child(self.button("Fit", Action::Fit, !f.fill, cx))
-                            .child(self.button("Fill", Action::Fill, f.fill, cx))
-                            .child(button("Crop 276 px bars", Action::Bars))
-                            .child(button("Reset", Action::Reset)),
-                    )
-                    .child(edges.justify_between())
-                    .child(
-                        row()
-                            .child(label(&format!("Zoom  {:.2}×", f.scale())))
-                            .child(button("−", Action::Zoom(-1)))
-                            .child(button("+", Action::Zoom(1)))
-                            .child(label("Pan"))
-                            .child(button("←", Action::Pan(-1, 0)))
-                            .child(button("↑", Action::Pan(0, -1)))
-                            .child(button("↓", Action::Pan(0, 1)))
-                            .child(button("→", Action::Pan(1, 0))),
-                    )
-                    .child(
-                        row()
-                            .child(label(&format!("Subtitle lift   {}%", f.subtitle_lift)))
-                            .child(button("Up", Action::Subtitle(5)))
-                            .child(button("Down", Action::Subtitle(-5))),
-                    )
-                    .child(div().h_px().bg(rgb(0x333142)))
-                    .child(s.transfer.clone())
-                    .child(row().child(label("Source")).child(s.source.clone()))
-                    .child(row().child(label("Renderer")).child(s.renderer.clone()))
-                    .child(s.timing.clone())
-                    .child(s.mapping)
-                    .child(label(&s.display))
-                    .child(div().text_color(rgb(0xff956b)).child(s.notice.clone())),
-            )
-    }
-}
-
-const USAGE: &str = "Usage: torflix-desktop <local.mkv|local.mp4|file.torrent|magnet:...> \
-                     [--peer ADDR]... [--cache DIR] [--cache-limit MIB]";
-
-struct Args {
-    input: String,
+/// Where torrents are cached and which peers they use.
+pub struct Config {
     peers: Vec<SocketAddr>,
     cache: PathBuf,
     limit: u64,
 }
 
-fn args() -> Result<Args, String> {
-    let mut args = std::env::args().skip(1);
-    let mut input = None;
-    let mut peers = Vec::new();
-    let mut cache = torflix_torrent::default_folder();
-    let mut limit = 1024;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--peer" => peers.push(
-                args.next()
-                    .and_then(|a| a.parse().ok())
-                    .ok_or("--peer takes an IP address and port")?,
-            ),
-            "--cache" => cache = args.next().ok_or("--cache takes a folder")?.into(),
-            "--cache-limit" => {
-                limit = args
-                    .next()
-                    .and_then(|a| a.parse().ok())
-                    .ok_or("--cache-limit takes a size in MiB")?
-            }
-            _ if input.is_none() => input = Some(arg),
-            _ => return Err(format!("Unexpected argument {arg}")),
-        }
-    }
-    Ok(Args {
-        input: input.ok_or("Choose a file, torrent or magnet link")?,
-        peers,
-        cache,
-        limit,
-    })
+struct Args {
+    inputs: Vec<String>,
+    config: Config,
+    play: bool,
+    samples: usize,
+    artwork_delay: Duration,
+    tray: bool,
+    /// Open without activating the app or taking keyboard focus.
+    background: bool,
+    bench: Option<f64>,
 }
 
-fn is_torrent(input: &str) -> bool {
+fn args() -> Result<Args, String> {
+    let mut args = std::env::args().skip(1);
+    let mut parsed = Args {
+        inputs: Vec::new(),
+        config: Config {
+            peers: Vec::new(),
+            cache: torflix_torrent::default_folder(),
+            limit: 1024,
+        },
+        play: false,
+        samples: 2000,
+        artwork_delay: Duration::from_millis(1500),
+        tray: true,
+        background: false,
+        bench: None,
+    };
+    fn value<T: std::str::FromStr>(arg: Option<String>, error: &str) -> Result<T, String> {
+        arg.and_then(|a| a.parse().ok())
+            .ok_or_else(|| error.to_owned())
+    }
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--peer" => parsed
+                .config
+                .peers
+                .push(value(args.next(), "--peer takes an IP address and port")?),
+            "--cache" => parsed.config.cache = args.next().ok_or("--cache takes a folder")?.into(),
+            "--cache-limit" => {
+                parsed.config.limit = value(args.next(), "--cache-limit takes a size in MiB")?
+            }
+            "--play" => parsed.play = true,
+            "--samples" => parsed.samples = value(args.next(), "--samples takes a card count")?,
+            "--artwork-delay" => {
+                parsed.artwork_delay =
+                    Duration::from_millis(value(args.next(), "--artwork-delay takes milliseconds")?)
+            }
+            "--no-tray" => parsed.tray = false,
+            "--background" => parsed.background = true,
+            "--bench-scroll" => {
+                let seconds: f64 = value(args.next(), "--bench-scroll takes seconds")?;
+                if !(seconds.is_finite() && seconds > 0.) {
+                    return Err("--bench-scroll takes a positive number of seconds".into());
+                }
+                parsed.bench = Some(seconds)
+            }
+            _ if arg.starts_with("--") => return Err(format!("Unexpected option {arg}")),
+            _ => parsed.inputs.push(arg),
+        }
+    }
+    if parsed.play && parsed.inputs.is_empty() {
+        return Err("--play needs a file, torrent or magnet link".into());
+    }
+    Ok(parsed)
+}
+
+pub fn is_torrent(input: &str) -> bool {
     input.starts_with("magnet:") || input.to_ascii_lowercase().ends_with(".torrent")
 }
 
 /// The engine must outlive the player, which owns the stream until it closes.
-fn open(args: &Args) -> Result<(Source, Option<(Engine, Cache)>), String> {
-    if !is_torrent(&args.input) {
-        let path = std::path::Path::new(&args.input);
+pub fn open(input: &str, config: &Config) -> Result<(Source, Option<(Engine, Cache)>), String> {
+    if !is_torrent(input) {
+        let path = std::path::Path::new(input);
         if !path.is_file() {
             return Err("Cannot find a regular media file".into());
         }
@@ -218,14 +108,14 @@ fn open(args: &Args) -> Result<(Source, Option<(Engine, Cache)>), String> {
     }
     let error = |e: anyhow::Error| format!("{e:#}");
     // Trims what earlier sessions left, including after a crash.
-    let target = args
+    let target = config
         .limit
         .checked_mul(1 << 20)
         .ok_or("--cache-limit is too large")?;
-    let cache = Cache::open(&args.cache, target).map_err(|e| e.to_string())?;
-    let engine = Engine::new(&args.cache, None, None).map_err(error)?;
+    let cache = Cache::open(&config.cache, target).map_err(|e| e.to_string())?;
+    let engine = Engine::new(&config.cache, None, None).map_err(error)?;
     let stream = engine
-        .open(&args.input, args.peers.clone(), &cache)
+        .open(input, config.peers.clone(), &cache)
         .map_err(error)?;
     let source = Source {
         name: stream.name.clone(),
@@ -242,93 +132,74 @@ fn main() {
         eprintln!("{error}\n{USAGE}");
         std::process::exit(2);
     });
-    let started = Instant::now();
-    Application::new().run(move |cx: &mut App| {
-        let mut bounds = Bounds::centered(None, size(px(480.), px(620.)), cx);
-        bounds.origin.x *= 0.1;
-        let (actions, receive) = mpsc::channel();
-        let (send, updates) = async_channel::bounded::<Snapshot>(2);
-        let stop = actions.clone();
-        cx.open_window(
+    gpui_platform::application().run(move |cx: &mut App| {
+        home::bind_keys(cx);
+        let (send, commands) = async_channel::unbounded();
+        // A timed --play run has nothing to return to, so it skips the tray.
+        let tray = if args.tray && !args.play {
+            tray::install(send)
+                .inspect_err(|e| eprintln!("Tray unavailable, closing quits: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        let hide_on_close = tray.is_some();
+        let shelves = library::shelves(&args.inputs, args.samples);
+        let config = Arc::new(args.config);
+        let (play, bench, delay) = (args.play, args.bench, args.artwork_delay);
+        let background = args.background;
+        let bounds = Bounds::centered(None, size(px(1280.), px(860.)), cx);
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(460.), px(380.))),
+                window_min_size: Some(size(px(420.), px(480.))),
+                focus: !background,
                 ..Default::default()
             },
             move |window, cx| {
-                window.set_window_title("Torflix • Controls");
-                // Keep the event loop alive through native surface teardown.
-                // The update channel closes after the worker drops libmpv.
-                window.on_window_should_close(cx, move |_, _| stop.send(Action::Quit).is_err());
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    focus.focus(window);
-                    cx.spawn(async move |this, cx| {
-                        while let Ok(state) = updates.recv().await {
-                            #[cfg(target_os = "macos")]
-                            let state = Snapshot {
-                                display: mac::display()
-                                    .unwrap_or_else(|| "Metal output unknown".into()),
-                                ..state
-                            };
-                            println!(
-                                "{:.1} | {} | {} | {} | {} | {} | {:?} {} | {} | {}",
-                                started.elapsed().as_secs_f64(),
-                                state.position,
-                                state.transfer,
-                                state.source,
-                                state.renderer,
-                                state.timing,
-                                state.framing,
-                                state.notice,
-                                state.mapping,
-                                state.display.replace('\n', "  ")
-                            );
-                            let _ = this.update(cx, |panel: &mut Panel, cx| {
-                                panel.state = state;
-                                cx.notify();
-                            });
-                        }
-                        let _ = cx.update(|cx| cx.quit());
-                    })
-                    .detach();
-                    Panel {
-                        actions,
-                        focus,
-                        state: Snapshot::default(),
+                window.set_window_title("Torflix");
+                let shell = cx.new(|cx| Shell::new(shelves, config, delay, window, cx));
+                let weak = shell.downgrade();
+                // Closing hides to the tray. Without one it quits, after
+                // libmpv has torn down its native window.
+                window.on_window_should_close(cx, move |window, cx| {
+                    if hide_on_close {
+                        tray::hide(window, cx);
+                    } else {
+                        let _ = weak.update(cx, |shell, cx| shell.quit(cx));
                     }
-                })
+                    false
+                });
+                shell.update(cx, |shell, cx| {
+                    if play {
+                        shell.play_first(window, cx);
+                    }
+                    if let Some(seconds) = bench {
+                        // The first render requests the next frame.
+                        shell.bench(seconds);
+                    }
+                });
+                shell
             },
-        )
-        .expect("open controls");
-        cx.activate(false);
-        thread::spawn(move || {
-            if is_torrent(&args.input) {
-                let _ = send.try_send(Snapshot {
-                    notice: "Opening the torrent and checking cached pieces".into(),
-                    ..Default::default()
-                });
-            }
-            let result = open(&args).and_then(|(source, engine)| {
-                let result = play(source, receive, |state| {
-                    let _ = send.try_send(state);
-                });
-                if let Some((engine, cache)) = engine {
-                    // Release the entry, then return idle usage to the target.
-                    drop(engine);
-                    match cache.trim() {
-                        Ok(kept) => println!("Cache trimmed to {} MiB", kept >> 20),
-                        Err(e) => eprintln!("Cache trim failed: {e}"),
+        );
+        cx.spawn(async move |cx| {
+            let window = window.await?;
+            // Keep the icon alive. Without one, the channel is already closed.
+            let _tray = tray;
+            while let Ok(command) = commands.recv().await {
+                window.update(cx, |shell, window, cx| match command {
+                    tray::Command::Show => {
+                        tray::show(window, cx);
+                        shell.restore_focus(window, cx);
                     }
-                }
-                result
-            });
-            if let Err(error) = result {
-                eprintln!("Playback failed: {error}");
-                // The playback handle has already been destroyed. Signal failure
-                // to callers even on platforms where the app event loop never returns.
-                std::process::exit(1);
+                    tray::Command::Quit => shell.quit(cx),
+                })?;
             }
-        });
+            anyhow::Ok(())
+        })
+        .detach();
+        if !background {
+            cx.activate(true);
+        }
     });
 }

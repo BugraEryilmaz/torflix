@@ -23,7 +23,7 @@ Build as in the [playback probe](playback-probe.md#build-and-run) and generate t
 
 ```powershell
 ./target/debug/torflix-seed.exe target/hdr-bars.mkv --rate 8
-./target/debug/torflix-desktop.exe target/hdr-bars.mkv.torrent --peer 127.0.0.1:6881
+./target/debug/torflix-desktop.exe target/hdr-bars.mkv.torrent --peer 127.0.0.1:6881 --play
 ```
 
 Pieces go to `torflix-0b` in the system temporary folder unless `--cache DIR` is given. `--cache-limit` sets the target in MiB, 1024 by default. A later run reuses the verified pieces still there. Delete the folder to start cold, and once after upgrading from a build without the cache limit, whose torrent folders have no marker and are never cleaned up.

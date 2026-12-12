@@ -23,3 +23,5 @@ The [Phase 0A probe](docs/playback-probe.md) plays a local MKV or MP4 with GPUI 
 The [Phase 0B streaming probe](docs/streaming-probe.md) plays a `.torrent` or magnet link from a controlled local swarm through linked librqbit, using the same player.
 
 The [Phase 0C provider probe](docs/provider-probe.md) runs a catalog of titles through the proposed metadata, torrent search and subtitle providers, and through a Torznab endpoint or RSS feed, and reports coverage, false matches, quotas and failures. The streaming engine also reads torrents from their HTTP web seeds, which the Internet Archive and PeerTube depend on.
+
+The [Phase 0D GPUI probe](docs/gpui-probe.md) opens a Home view with virtualized poster shelves and plays a card's file or torrent inside the same window, with GPUI controls beside the video. Its headless tests check keyboard focus, resizing and the accessibility tree without opening a window.

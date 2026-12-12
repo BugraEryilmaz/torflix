@@ -19,12 +19,6 @@ struct EndFile {
     error: c_int,
 }
 
-#[repr(C)]
-struct Message {
-    count: c_int,
-    args: *const *const c_char,
-}
-
 #[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
 #[cfg_attr(target_os = "macos", link(name = "mpv"))]
 unsafe extern "C" {
@@ -42,9 +36,7 @@ unsafe extern "C" {
 pub enum Update {
     Idle,
     Close,
-    Input(String),
     Finished,
-    VideoReconfig,
     Other,
 }
 
@@ -110,17 +102,13 @@ impl Mpv {
             7 => {
                 let end = unsafe { &*event.data.cast::<EndFile>() };
                 check(end.error)?;
-                Update::Finished
-            }
-            16 => {
-                let message = unsafe { &*event.data.cast::<Message>() };
-                if message.count == 1 {
-                    let key = unsafe { CStr::from_ptr(*message.args) };
-                    return Ok(Update::Input(key.to_string_lossy().into_owned()));
+                // MPV_END_FILE_REASON_EOF. Other reasons end the session too.
+                if end.reason == 0 {
+                    Update::Finished
+                } else {
+                    Update::Close
                 }
-                Update::Other
             }
-            17 => Update::VideoReconfig,
             _ => Update::Other,
         })
     }
