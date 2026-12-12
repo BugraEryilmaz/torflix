@@ -236,12 +236,15 @@ pub fn play(
             Update::Input(key) => shortcut(&key),
             // mpv 0.41 on macOS reapplies a positioned geometry on every
             // reconfigure, resizing the window whenever crop changes aspect.
-            // Clear it once the window exists so later reconfigures follow
-            // auto-window-resize=no.
+            // Clear it once the VO has created the window so later
+            // reconfigures follow auto-window-resize=no.
             #[cfg(target_os = "macos")]
-            Update::VideoReconfig if !placed => {
+            Update::VideoReconfig if !placed && mpv.get("vo-configured") == "yes" => {
                 placed = true;
-                mpv.command(&["set", "geometry", ""])?;
+                notice = mpv
+                    .command(&["set", "geometry", ""])
+                    .err()
+                    .unwrap_or_default();
                 None
             }
             _ => match actions.try_recv() {
