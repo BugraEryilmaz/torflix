@@ -1,0 +1,28 @@
+{
+ "responseHeader": {
+  "status": 0
+ },
+ "response": {
+  "numFound": 262,
+  "start": 0,
+  "docs": [
+   {
+    "downloads": 499484,
+    "identifier": "NightOfTheLivingDeadTrailer",
+    "title": "Night of the living dead Trailer"
+   },
+   {
+    "downloads": 347428,
+    "identifier": "Night.Of.The.Living.Dead_1080p",
+    "title": "Night of the Living Dead",
+    "year": 1968
+   },
+   {
+    "downloads": 313614,
+    "identifier": "night_of_the_living_dead_dvd",
+    "title": "Night of the Living Dead",
+    "year": 1968
+   }
+  ]
+ }
+}

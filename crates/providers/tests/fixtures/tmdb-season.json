@@ -1,0 +1,10 @@
+{
+ "_id": "fixture",
+ "air_date": "2010-12-24",
+ "name": "Specials",
+ "season_number": 0,
+ "episodes": [
+  {"air_date": "2010-12-24", "episode_number": 1, "id": 1, "name": "A Fixture Special", "season_number": 0, "runtime": 60},
+  {"air_date": null, "episode_number": 2, "id": 2, "name": "An Undated Extra", "season_number": 0, "runtime": null}
+ ]
+}

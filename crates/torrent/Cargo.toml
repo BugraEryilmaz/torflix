@@ -5,14 +5,20 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# No HTTP API, DHT persistence or web UI. The probe talks to named peers only.
+# No HTTP API, DHT persistence or web UI. The probe talks to named peers,
+# or to HTTP web seeds when none are named.
 librqbit = { version = "=9.1.0", default-features = false, features = ["default-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
 tokio-util = "0.7"
 anyhow = "1"
+futures = "0.3"
+percent-encoding = "2"
+# Web seeds. The same TLS backend librqbit already uses.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+sha1_smol = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
 
 [dev-dependencies]
 tempfile = "3"

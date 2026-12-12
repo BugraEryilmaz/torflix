@@ -1,0 +1,8 @@
+{
+ "status": true,
+ "results": [{"sd_id": 1, "type": "movie", "name": "Torflix Fixture Film", "imdb_id": "tt0000001", "tmdb_id": 1, "first_air_date": null, "year": 2023}],
+ "subtitles": [
+  {"release_name": "Fixture.Film.2023.1080p.WEB", "name": "SUBDL::fixture-en.zip", "lang": "english", "author": "fixture", "url": "/subtitle/1-1.zip", "subtitlePage": "/s/info/fixture", "season": null, "episode": null, "language": "EN", "hi": false, "episode_from": null, "episode_end": null, "full_season": false},
+  {"release_name": "Fixture.Film.2023.FORCED", "name": "SUBDL::fixture-fr.zip", "lang": "french", "author": "fixture", "url": "/subtitle/1-2.zip", "subtitlePage": "/s/info/fixture", "season": null, "episode": null, "language": "FR", "hi": true, "episode_from": null, "episode_end": null, "full_season": false}
+ ]
+}

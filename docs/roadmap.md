@@ -33,12 +33,15 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 ### 0C. Provider coverage and free access
 
-- [ ] Verify access with clean free accounts where needed. Record attribution requirements, credential setup, quotas and failure responses for each proposed integration.
-- [ ] Run a small representative catalog through two independent torrent searches. Include movies, currently airing series, older shows, season packs, 4K HDR releases and more than one language. Record actual coverage, false matches and time to a usable source.
-- [ ] Cross-check known episode dates, delayed episodes, regional film releases and specials across metadata providers. Repeat missing-track searches against both subtitle providers.
-- [ ] Keep successful samples as sanitized test fixtures where permitted. Identify additional provider adapters if the initial sources cannot cover the target library.
+- [x] Verify access with clean free accounts where needed. Record attribution requirements, credential setup, quotas and failure responses for each proposed integration.
+- [x] Run a small representative catalog through two independent torrent searches. Include movies, currently airing series, older shows, season packs, 4K HDR releases and more than one language. Record actual coverage, false matches and time to a usable source.
+- [x] Cross-check known episode dates, delayed episodes, regional film releases and specials across metadata providers. Repeat missing-track searches against both subtitle providers.
+- [x] Keep successful samples as sanitized test fixtures where permitted. Identify additional provider adapters if the initial sources cannot cover the target library.
+- [x] Add BEP 19 web seeds to the engine and repeat the swarm test. Run the catalog through a user-configured Torznab endpoint or feed.
 
 **Pass when** the plan has two usable torrent search sources, two subtitle search sources and a release calendar that distinguishes broadcast dates from source availability. Report coverage gaps explicitly. A catalog lookup alone never counts as playback success.
+
+**Status:** Passed, with coverage gaps. The [provider probe](provider-probe.md) ran 27 titles through TMDB, TVmaze, the Internet Archive, PeerTube, OpenSubtitles, SubDL, a Torznab endpoint and an RSS feed on fresh free accounts. Both subtitle sources work, and the metadata separates broadcast instants, regional release dates and source publication dates. The engine now streams verified pieces from BEP 19 web seeds, which the Archive and PeerTube depend on, reading the first 4 MiB in 0.7–6 s from torrents whose swarm had no peers. The Torznab adapter was tested against a local Jackett running its public Internet Archive indexer. The gap: these sources cover public domain films, open movies and some 1950s and 1960s episodes, and have no licensed source for any recent film or modern series. Current titles depend on an endpoint or feed the viewer brings. OpenSubtitles allows only one application key, with each viewer logging in for downloads.
 
 ### 0D. Validate GPUI and the player together
 

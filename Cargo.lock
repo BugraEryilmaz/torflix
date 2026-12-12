@@ -2675,7 +2675,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -5081,6 +5081,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
@@ -5099,6 +5100,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -6470,11 +6472,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "torflix-providers"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "jiff 0.2.46",
+ "quick-xml",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1_smol",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "torflix-torrent"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "futures",
  "librqbit",
+ "percent-encoding",
+ "reqwest",
+ "sha1_smol",
  "tempfile",
  "tokio",
  "tokio-util",

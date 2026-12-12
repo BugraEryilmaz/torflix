@@ -1,12 +1,15 @@
 //! Read a torrent through the streaming engine and cache without a window,
 //! for cache and seek tests that should not take over the desktop.
 //!
-//! torflix-read <file.torrent|magnet:...> --peer ADDR [--cache DIR] [--cache-limit MIB]
-//!              [--at FRACTION]... [--read MIB] [--hold SECONDS]
+//! torflix-read <file.torrent|magnet:...> [--peer ADDR] [--cache DIR] [--cache-limit MIB]
+//!              [--at FRACTION]... [--read MIB] [--hold SECONDS] [--trackers]
 //!
 //! Reads `--read` MiB at each `--at` fraction of the file, in order, like a
 //! player seeking. Then waits `--hold` seconds with the torrent open, stops the
-//! engine and trims the cache as the player does.
+//! engine and trims the cache as the player does. `--trackers` announces to
+//! the torrent's trackers, to test a provider's public swarm. Without
+//! `--peer` or `--trackers`, a torrent with web seeds is read from them. Both
+//! print the transfer status every 10 s.
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -18,6 +21,7 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut input, mut peers, mut at) = (None, Vec::new(), Vec::new());
     let (mut folder, mut limit, mut read, mut hold) = (default_folder(), 1024u64, 8u64, 0u64);
+    let mut trackers = false;
     while let Some(arg) = args.next() {
         let mut value = |name| args.next().with_context(|| format!("{arg} needs {name}"));
         match arg.as_str() {
@@ -27,6 +31,7 @@ fn main() -> anyhow::Result<()> {
             "--at" => at.push(value("FRACTION")?.parse::<f64>()?),
             "--read" => read = value("MIB")?.parse()?,
             "--hold" => hold = value("SECONDS")?.parse()?,
+            "--trackers" => trackers = true,
             _ if input.is_none() => input = Some(arg),
             _ => anyhow::bail!("unexpected argument {arg}"),
         }
@@ -42,10 +47,25 @@ fn main() -> anyhow::Result<()> {
         .checked_mul(1 << 20)
         .context("--cache-limit is too large")?;
     let cache = Cache::open(&folder, target)?;
-    let engine = Engine::new(&folder, None, None)?;
+    let engine = if trackers {
+        Engine::with_trackers(&folder)?
+    } else {
+        Engine::new(&folder, None, None)?
+    };
+    let progress = trackers || peers.is_empty();
     let stream = engine.open(&input, peers, &cache)?;
     let (size, status) = (stream.size, stream.status());
     log(format!("opened {} ({size} bytes)", stream.name));
+    if progress {
+        // A public swarm or web seed may be slow, so report while waiting.
+        let progress = stream.status();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(10));
+                println!("{:7.1} {}", start.elapsed().as_secs_f64(), progress());
+            }
+        });
+    }
     let mut reader = stream.into_reader();
     let mut buf = vec![0; 1 << 20];
     for fraction in at {
