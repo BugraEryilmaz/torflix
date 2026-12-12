@@ -2,8 +2,9 @@ use gpui::{
     App, Application, Bounds, Context, FocusHandle, KeyDownEvent, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, rgb, size,
 };
-use std::{path::PathBuf, sync::mpsc, thread};
-use torflix_player::{Action, Edge, Snapshot, play, shortcut};
+use std::{net::SocketAddr, path::PathBuf, sync::mpsc, thread, time::Instant};
+use torflix_player::{Action, Edge, Snapshot, Source, play, shortcut};
+use torflix_torrent::{Cache, Engine};
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -149,6 +150,7 @@ impl Render for Panel {
                             .child(button("Down", Action::Subtitle(-5))),
                     )
                     .child(div().h_px().bg(rgb(0x333142)))
+                    .child(s.transfer.clone())
                     .child(row().child(label("Source")).child(s.source.clone()))
                     .child(row().child(label("Renderer")).child(s.renderer.clone()))
                     .child(s.timing.clone())
@@ -159,11 +161,88 @@ impl Render for Panel {
     }
 }
 
-fn main() {
-    let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) else {
-        eprintln!("Usage: torflix-desktop <local.mkv|local.mp4>");
-        std::process::exit(2);
+const USAGE: &str = "Usage: torflix-desktop <local.mkv|local.mp4|file.torrent|magnet:...> \
+                     [--peer ADDR]... [--cache DIR] [--cache-limit MIB]";
+
+struct Args {
+    input: String,
+    peers: Vec<SocketAddr>,
+    cache: PathBuf,
+    limit: u64,
+}
+
+fn args() -> Result<Args, String> {
+    let mut args = std::env::args().skip(1);
+    let mut input = None;
+    let mut peers = Vec::new();
+    let mut cache = torflix_torrent::default_folder();
+    let mut limit = 1024;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--peer" => peers.push(
+                args.next()
+                    .and_then(|a| a.parse().ok())
+                    .ok_or("--peer takes an IP address and port")?,
+            ),
+            "--cache" => cache = args.next().ok_or("--cache takes a folder")?.into(),
+            "--cache-limit" => {
+                limit = args
+                    .next()
+                    .and_then(|a| a.parse().ok())
+                    .ok_or("--cache-limit takes a size in MiB")?
+            }
+            _ if input.is_none() => input = Some(arg),
+            _ => return Err(format!("Unexpected argument {arg}")),
+        }
+    }
+    Ok(Args {
+        input: input.ok_or("Choose a file, torrent or magnet link")?,
+        peers,
+        cache,
+        limit,
+    })
+}
+
+fn is_torrent(input: &str) -> bool {
+    input.starts_with("magnet:") || input.to_ascii_lowercase().ends_with(".torrent")
+}
+
+/// The engine must outlive the player, which owns the stream until it closes.
+fn open(args: &Args) -> Result<(Source, Option<(Engine, Cache)>), String> {
+    if !is_torrent(&args.input) {
+        let path = std::path::Path::new(&args.input);
+        if !path.is_file() {
+            return Err("Cannot find a regular media file".into());
+        }
+        return Ok((Source::file(path).map_err(|e| e.to_string())?, None));
+    }
+    let error = |e: anyhow::Error| format!("{e:#}");
+    // Trims what earlier sessions left, including after a crash.
+    let target = args
+        .limit
+        .checked_mul(1 << 20)
+        .ok_or("--cache-limit is too large")?;
+    let cache = Cache::open(&args.cache, target).map_err(|e| e.to_string())?;
+    let engine = Engine::new(&args.cache, None, None).map_err(error)?;
+    let stream = engine
+        .open(&args.input, args.peers.clone(), &cache)
+        .map_err(error)?;
+    let source = Source {
+        name: stream.name.clone(),
+        size: stream.size,
+        status: Box::new(stream.status()),
+        interrupt: Box::new(stream.interrupt()),
+        reader: Box::new(stream.into_reader()),
     };
+    Ok((source, Some((engine, cache))))
+}
+
+fn main() {
+    let args = args().unwrap_or_else(|error| {
+        eprintln!("{error}\n{USAGE}");
+        std::process::exit(2);
+    });
+    let started = Instant::now();
     Application::new().run(move |cx: &mut App| {
         let mut bounds = Bounds::centered(None, size(px(480.), px(620.)), cx);
         bounds.origin.x *= 0.1;
@@ -193,8 +272,10 @@ fn main() {
                                 ..state
                             };
                             println!(
-                                "{} | {} | {} | {} | {:?} {} | {} | {}",
+                                "{:.1} | {} | {} | {} | {} | {} | {:?} {} | {} | {}",
+                                started.elapsed().as_secs_f64(),
                                 state.position,
+                                state.transfer,
                                 state.source,
                                 state.renderer,
                                 state.timing,
@@ -222,8 +303,25 @@ fn main() {
         .expect("open controls");
         cx.activate(false);
         thread::spawn(move || {
-            let result = play(&path, receive, |state| {
-                let _ = send.try_send(state);
+            if is_torrent(&args.input) {
+                let _ = send.try_send(Snapshot {
+                    notice: "Opening the torrent and checking cached pieces".into(),
+                    ..Default::default()
+                });
+            }
+            let result = open(&args).and_then(|(source, engine)| {
+                let result = play(source, receive, |state| {
+                    let _ = send.try_send(state);
+                });
+                if let Some((engine, cache)) = engine {
+                    // Release the entry, then return idle usage to the target.
+                    drop(engine);
+                    match cache.trim() {
+                        Ok(kept) => println!("Cache trimmed to {} MiB", kept >> 20),
+                        Err(e) => eprintln!("Cache trim failed: {e}"),
+                    }
+                }
+                result
             });
             if let Err(error) = result {
                 eprintln!("Playback failed: {error}");

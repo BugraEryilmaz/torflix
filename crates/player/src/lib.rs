@@ -4,13 +4,14 @@ mod ffi;
 mod framing;
 mod stream;
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ffi::{Mpv, Update};
 pub use framing::{Action, Edge, Framing};
+use stream::Input;
+pub use stream::{ReadSeek, Source};
 
 pub const VIDEO_TITLE: &str = "Torflix • Playback";
 
@@ -52,6 +53,7 @@ pub struct Snapshot {
     pub display: String,
     pub timing: String,
     pub position: String,
+    pub transfer: String,
     pub paused: bool,
     pub framing: Framing,
     pub notice: String,
@@ -69,7 +71,7 @@ fn mapping(source: &str, target: &str) -> &'static str {
     }
 }
 
-fn sample(mpv: &Mpv, framing: Framing, notice: &str) -> Snapshot {
+fn sample(mpv: &Mpv, framing: Framing, notice: &str, transfer: String) -> Snapshot {
     let get = |key| mpv.get(key);
     let number = |key, precision| {
         let value = get(key);
@@ -111,6 +113,11 @@ fn sample(mpv: &Mpv, framing: Framing, notice: &str) -> Snapshot {
             get("current-ao")
         ),
         position: format!("{} / {} s", number("time-pos", 1), number("duration", 1)),
+        transfer: if get("paused-for-cache") == "yes" {
+            format!("{transfer}   ·   Buffering")
+        } else {
+            transfer
+        },
         paused: get("pause") == "yes",
         framing,
         notice: notice.into(),
@@ -160,11 +167,11 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
 
 /// Run on a worker while GPUI services the native event loop on the main thread.
 pub fn play(
-    path: &Path,
+    source: Source,
     actions: Receiver<Action>,
     mut emit: impl FnMut(Snapshot),
 ) -> Result<(), String> {
-    let format = match path
+    let format = match Path::new(&source.name)
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
@@ -172,14 +179,15 @@ pub fn play(
     {
         Some("mkv") => "matroska",
         Some("mp4") => "mov",
-        _ => return Err("Choose a local .mkv or .mp4 file".into()),
+        _ => return Err("Choose an .mkv or .mp4 file".into()),
     };
-    if !path.is_file() {
-        return Err("Cannot find a regular media file".into());
-    }
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let status = source.status;
     let mpv = Mpv::new(
-        file,
+        Input {
+            size: source.size,
+            reader: source.reader,
+            interrupt: source.interrupt,
+        },
         &[
             ("config", "no"),
             ("load-scripts", "no"),
@@ -263,7 +271,7 @@ pub fn play(
             deadline = Instant::now();
         }
         if Instant::now() >= deadline {
-            emit(sample(&mpv, framing, &notice));
+            emit(sample(&mpv, framing, &notice, status()));
             deadline = Instant::now() + Duration::from_millis(500);
         }
     }
