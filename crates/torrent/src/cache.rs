@@ -85,7 +85,10 @@ impl Cache {
     /// Disk space allocated by entries no process is using. NTFS reports
     /// written data only once it reaches the disk, so this can lag by seconds
     /// after a file closes and much longer while it is open. Callers count
-    /// active entries themselves. Fails with `WouldBlock` while a trim runs.
+    /// active entries themselves. Fails with `WouldBlock` while any process
+    /// is trimming, creating an entry or measuring, so a status line polled
+    /// by two players may briefly show usage as unknown. Entries that cannot
+    /// be measured are left out.
     pub fn idle_usage(&self) -> io::Result<u64> {
         let _guard = self
             .guard(false)?
@@ -93,8 +96,8 @@ impl Cache {
         let mut total = 0;
         for item in fs::read_dir(&self.root)? {
             let path = item?.path();
-            if lock(&path, false)?.is_some() {
-                total += allocated(&path, false)?;
+            if let Ok(Some(_marker)) = lock(&path, false) {
+                total += allocated(&path, false).unwrap_or_default();
             }
         }
         Ok(total)
@@ -135,10 +138,7 @@ impl Cache {
                 kept += size;
                 continue;
             }
-            // Release the lock so its file can be deleted on Windows. The
-            // cache lock keeps other processes from taking the entry meanwhile.
-            drop(marker);
-            if let Err(e) = fs::remove_dir_all(&path) {
+            if let Err(e) = remove(&path, marker) {
                 eprintln!("Cache: could not delete {}: {e}", path.display());
                 kept += size;
             }
@@ -184,6 +184,35 @@ impl Cache {
             Err(fs::TryLockError::Error(e)) => Err(e),
         }
     }
+}
+
+/// Deletes an entry's data, then its marker and folder. If any data remains,
+/// the marker stays so a later trim counts the entry and tries again.
+fn remove(folder: &Path, marker: File) -> io::Result<()> {
+    let mut failed = None;
+    for item in fs::read_dir(folder)? {
+        let item = item?;
+        if item.file_name() == MARKER {
+            continue;
+        }
+        let path = item.path();
+        let removed = if item.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(e) = removed {
+            failed.get_or_insert(e);
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    // Release the lock so the marker can be deleted on Windows. The cache
+    // lock keeps other processes from taking the entry meanwhile.
+    drop(marker);
+    fs::remove_file(folder.join(MARKER))?;
+    fs::remove_dir(folder)
 }
 
 /// The entry's locked marker. None when another handle holds it, or when
@@ -322,5 +351,30 @@ mod tests {
         drop(active);
         assert!(cache.trim().unwrap() < 100 << 10);
         assert_eq!(names(&cache), [".torflix-cache", "idle"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_delete_keeps_the_entry_managed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 0).unwrap();
+        entry(&cache, "held", 50 << 10, 10);
+        let movie = dir.path().join("held").join("Movie (2019)");
+        fs::create_dir(&movie).unwrap();
+        fs::write(movie.join("movie.mkv"), vec![1u8; 50 << 10]).unwrap();
+        // Another program holds the video without allowing deletion.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(movie.join("movie.mkv"))
+            .unwrap();
+        assert!(cache.trim().unwrap() >= 50 << 10);
+        assert!(dir.path().join("held").join(MARKER).is_file());
+        assert!(cache.idle_usage().unwrap() >= 50 << 10);
+        // Once released, the next trim finishes the job.
+        drop(held);
+        assert_eq!(cache.trim().unwrap(), 0);
+        assert_eq!(names(&cache), [".torflix-cache"]);
     }
 }

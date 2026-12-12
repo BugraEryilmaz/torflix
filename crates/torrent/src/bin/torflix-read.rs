@@ -52,7 +52,7 @@ fn main() -> anyhow::Result<()> {
         let position = ((size as f64 * fraction) as u64).min(size.saturating_sub(1));
         let begun = Instant::now();
         reader.seek(SeekFrom::Start(position))?;
-        let mut left = (read << 20).min(size - position);
+        let mut left = read.saturating_mul(1 << 20).min(size - position);
         while left > 0 {
             let want = buf.len().min(left as usize);
             reader.read_exact(&mut buf[..want])?;

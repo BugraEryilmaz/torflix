@@ -13,7 +13,7 @@ This is the first slice of the second experiment in the [roadmap](roadmap.md#0b-
 
 ## Cache limit
 
-Each torrent gets its own cache folder named after its info hash. The playing torrent's folder is locked, and it may grow past the target until playback stops. The controls show that as active overage. When the cache opens and after the engine stops, inactive folders are trimmed: the most recently used ones that fit the target stay and the rest are deleted whole. A locked folder is never deleted or counted, even if another Torflix process holds it. A second player for the same torrent stops with an error instead of sharing it. Only folders with a Torflix entry marker are managed, so other files in the cache folder are never counted or deleted. A cache-wide lock file keeps one process from trimming while another creates or locks an entry. A folder that cannot be measured or deleted is reported and skipped.
+Each torrent gets its own cache folder named after its info hash. The playing torrent's folder is locked, and it may grow past the target until playback stops. The controls show that as active overage. When the cache opens and after the engine stops, inactive folders are trimmed: the most recently used ones that fit the target stay and the rest are deleted whole. A locked folder is never deleted or counted, even if another Torflix process holds it. A second player for the same torrent stops with an error instead of sharing it. Only folders with a Torflix entry marker are managed, so other files in the cache folder are never counted or deleted. A cache-wide lock file keeps one process from trimming while another creates or locks an entry. A folder that cannot be measured or deleted is reported and skipped. Its marker is deleted last, so a later trim tries again.
 
 Usage is the disk space allocated to the sparse cache files, not their length. NTFS counts written data only once it reaches the disk. While a file is open that can be far less than it holds, and seconds after it closes it can still be short. The controls therefore count the playing torrent by its verified bytes, and a trim flushes each inactive file before measuring it. After a crash librqbit re-verifies the pieces it finds when the torrent opens again. Partly written pieces fail that check and are fetched again.
 
@@ -26,7 +26,7 @@ Build as in the [playback probe](playback-probe.md#build-and-run) and generate t
 ./target/debug/torflix-desktop.exe target/hdr-bars.mkv.torrent --peer 127.0.0.1:6881
 ```
 
-Pieces go to `torflix-0b` in the system temporary folder unless `--cache DIR` is given. `--cache-limit` sets the target in MiB, 1024 by default. A later run reuses the verified pieces still there. Delete the folder to start cold.
+Pieces go to `torflix-0b` in the system temporary folder unless `--cache DIR` is given. `--cache-limit` sets the target in MiB, 1024 by default. A later run reuses the verified pieces still there. Delete the folder to start cold, and once after upgrading from a build without the cache limit, whose torrent folders have no marker and are never cleaned up.
 
 `torflix-read` opens a torrent through the same engine and cache without a window. It seeks to each `--at` fraction of the file and reads `--read` MiB there, then waits `--hold` seconds and trims the cache as the player does on exit. Cache and seek tests use it so they do not take over the desktop.
 
