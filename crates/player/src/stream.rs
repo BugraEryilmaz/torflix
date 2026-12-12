@@ -1,8 +1,10 @@
-//! Local, seekable input via libmpv's stream_cb.h. One regular file per player.
+//! Seekable input via libmpv's stream_cb.h. One source per player.
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[repr(C)]
 struct Stream {
@@ -24,16 +26,67 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-pub const URI: &str = "torflix://local";
+pub const URI: &str = "torflix://source";
+
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// One seekable media file. Reads may block until their bytes are verified.
+pub struct Source {
+    /// File name, which selects the demuxer.
+    pub name: String,
+    pub size: u64,
+    pub reader: Box<dyn ReadSeek>,
+    /// Wakes a blocked read. It must not block, may run on any thread and must
+    /// stay in effect, so a read that starts afterwards fails too.
+    pub interrupt: Box<dyn Fn() + Send + Sync>,
+    /// One line describing the transfer, sampled with each snapshot.
+    pub status: Box<dyn Fn() -> String + Send>,
+}
+
+impl Source {
+    pub fn file(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self {
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+            size: file.metadata()?.len(),
+            reader: Box::new(file),
+            // Local reads finish without waiting on peers.
+            interrupt: Box::new(|| {}),
+            status: Box::new(|| "Local file".into()),
+        })
+    }
+}
+
+/// What libmpv opens: everything except the status sampler.
+pub struct Input {
+    pub size: u64,
+    pub reader: Box<dyn ReadSeek>,
+    pub interrupt: Box<dyn Fn() + Send + Sync>,
+}
+
+// mpv serializes read, seek, size and close for one stream. Cancel arrives
+// from another thread, so it touches only the flag and the interrupt and
+// never the reader lock that a blocked read holds.
+struct Cookie {
+    size: u64,
+    reader: Mutex<Box<dyn ReadSeek>>,
+    cancelled: AtomicBool,
+    interrupt: Arc<dyn Fn() + Send + Sync>,
+}
 
 // The player holds this allocation through mpv_terminate_destroy. The single
-// open transfers ownership of the file to the cookie until libmpv closes it.
-pub unsafe fn register(ctx: *mut c_void, source: &Mutex<Option<File>>) -> i32 {
+// open transfers ownership of the input to the cookie until libmpv closes it.
+pub unsafe fn register(ctx: *mut c_void, input: &Mutex<Option<Input>>) -> i32 {
     unsafe {
         mpv_stream_cb_add_ro(
             ctx,
             c"torflix".as_ptr(),
-            std::ptr::from_ref(source).cast_mut().cast(),
+            std::ptr::from_ref(input).cast_mut().cast(),
             open,
         )
     }
@@ -43,77 +96,113 @@ unsafe extern "C" fn open(data: *mut c_void, uri: *const c_char, out: *mut Strea
     if unsafe { CStr::from_ptr(uri) }.to_bytes() != URI.as_bytes() {
         return -13;
     }
-    let source = unsafe { &*data.cast::<Mutex<Option<File>>>() };
-    let Some(file) = source.lock().ok().and_then(|mut f| f.take()) else {
+    let input = unsafe { &*data.cast::<Mutex<Option<Input>>>() };
+    let Some(input) = input.lock().ok().and_then(|mut i| i.take()) else {
         return -13;
+    };
+    let cookie = Cookie {
+        size: input.size,
+        reader: Mutex::new(input.reader),
+        cancelled: AtomicBool::new(false),
+        interrupt: input.interrupt.into(),
     };
     unsafe {
         out.write(Stream {
-            cookie: Box::into_raw(Box::new(file)).cast(),
+            cookie: Box::into_raw(Box::new(cookie)).cast(),
             read,
             seek,
             size,
             close,
-            cancel: None,
+            cancel: Some(cancel),
         });
     }
     0
 }
 
-// mpv serializes these callbacks for each stream. Local reads have no
-// peer wait to interrupt. No callback calls back into the player.
+unsafe fn cookie<'a>(cookie: *mut c_void) -> &'a Cookie {
+    unsafe { &*cookie.cast::<Cookie>() }
+}
+
+// No callback calls back into the player.
 unsafe extern "C" fn read(cookie: *mut c_void, buffer: *mut u8, len: u64) -> i64 {
+    let cookie = unsafe { self::cookie(cookie) };
+    if cookie.cancelled.load(Ordering::Acquire) {
+        return -1;
+    }
     if len == 0 {
         return 0;
     }
-    let file = unsafe { &*cookie.cast::<File>() };
     let count = len.min(1024 * 1024) as usize;
     // Read::read requires initialized storage, unlike the C destination.
     let bytes = unsafe {
         buffer.write_bytes(0, count);
         std::slice::from_raw_parts_mut(buffer, count)
     };
-    (&*file).read(bytes).map_or(-1, |n| n as i64)
+    let Ok(mut reader) = cookie.reader.lock() else {
+        return -1;
+    };
+    reader.read(bytes).map_or(-1, |n| n as i64)
 }
 
 unsafe extern "C" fn seek(cookie: *mut c_void, offset: i64) -> i64 {
-    if offset < 0 {
+    let cookie = unsafe { self::cookie(cookie) };
+    if offset < 0 || cookie.cancelled.load(Ordering::Acquire) {
         return -1;
     }
-    let mut file = unsafe { &*cookie.cast::<File>() };
-    file.seek(SeekFrom::Start(offset as u64))
+    let Ok(mut reader) = cookie.reader.lock() else {
+        return -1;
+    };
+    reader
+        .seek(SeekFrom::Start(offset as u64))
         .map_or(-1, |n| n as i64)
 }
 
 unsafe extern "C" fn size(cookie: *mut c_void) -> i64 {
-    unsafe { &*cookie.cast::<File>() }
-        .metadata()
-        .map_or(-1, |m| m.len() as i64)
+    unsafe { self::cookie(cookie) }.size as i64
+}
+
+unsafe extern "C" fn cancel(cookie: *mut c_void) {
+    let cookie = unsafe { self::cookie(cookie) };
+    cookie.cancelled.store(true, Ordering::Release);
+    (cookie.interrupt)();
 }
 
 unsafe extern "C" fn close(cookie: *mut c_void) {
-    unsafe { drop(Box::from_raw(cookie.cast::<File>())) };
+    unsafe { drop(Box::from_raw(cookie.cast::<Cookie>())) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::mem::MaybeUninit;
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    fn input(source: Source) -> Mutex<Option<Input>> {
+        Mutex::new(Some(Input {
+            size: source.size,
+            reader: source.reader,
+            interrupt: source.interrupt,
+        }))
+    }
 
     #[test]
     fn one_open_can_read_the_tail_then_seek_back_to_the_header() {
         let bytes = include_bytes!("../Cargo.toml");
-        let source = Mutex::new(Some(File::open("Cargo.toml").unwrap()));
+        let source = input(Source::file(Path::new("Cargo.toml")).unwrap());
         let data = std::ptr::from_ref(&source).cast_mut().cast();
         let mut out = MaybeUninit::uninit();
         // Mirror mpv's callback lifetime with one stream and initialized output
-        // only after a successful open. Other URIs must not consume the file.
+        // only after a successful open. Other URIs must not consume the input.
         unsafe {
             assert_eq!(
                 open(data, c"torflix://other".as_ptr(), out.as_mut_ptr()),
                 -13
             );
-            assert_eq!(open(data, c"torflix://local".as_ptr(), out.as_mut_ptr()), 0);
+            assert_eq!(
+                open(data, c"torflix://source".as_ptr(), out.as_mut_ptr()),
+                0
+            );
             let s = out.assume_init_ref();
             let len = bytes.len() as i64;
             let mut buf = [0; 8];
@@ -128,9 +217,77 @@ mod tests {
             assert_eq!(buf, bytes[..8]);
             (s.close)(s.cookie);
             assert_eq!(
-                open(data, c"torflix://local".as_ptr(), out.as_mut_ptr()),
+                open(data, c"torflix://source".as_ptr(), out.as_mut_ptr()),
                 -13
             );
+        }
+    }
+
+    /// Blocks every read until interrupted, like a torrent with no peers.
+    struct Stalled(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Read for Stalled {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            let (lock, wake) = &*self.0;
+            let wait = Duration::from_secs(10);
+            let (_guard, timeout) = wake
+                .wait_timeout_while(lock.lock().unwrap(), wait, |stop| !*stop)
+                .unwrap();
+            // A timeout looks like EOF, which the test rejects.
+            if timeout.timed_out() {
+                Ok(0)
+            } else {
+                Err(std::io::ErrorKind::Interrupted.into())
+            }
+        }
+    }
+
+    impl Seek for Stalled {
+        fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn cancel_releases_a_blocked_read_and_fails_later_calls() {
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake = state.clone();
+        let source = input(Source {
+            name: "stalled.mkv".into(),
+            size: 100,
+            reader: Box::new(Stalled(state)),
+            interrupt: Box::new(move || {
+                *wake.0.lock().unwrap() = true;
+                wake.1.notify_all();
+            }),
+            status: Box::new(String::new),
+        });
+        let data = std::ptr::from_ref(&source).cast_mut().cast();
+        let mut out = MaybeUninit::uninit();
+        unsafe {
+            assert_eq!(
+                open(data, c"torflix://source".as_ptr(), out.as_mut_ptr()),
+                0
+            );
+        }
+        let s = unsafe { out.assume_init() };
+        let cookie = s.cookie as usize;
+        let started = Instant::now();
+        let blocked = std::thread::spawn(move || {
+            let mut buf = [0; 8];
+            unsafe { (s.read)(cookie as *mut c_void, buf.as_mut_ptr(), 8) }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!blocked.is_finished());
+        unsafe { (s.cancel.unwrap())(cookie as *mut c_void) };
+        assert_eq!(blocked.join().unwrap(), -1);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let mut buf = [0; 8];
+        unsafe {
+            let cookie = cookie as *mut c_void;
+            assert_eq!((s.read)(cookie, buf.as_mut_ptr(), 8), -1);
+            assert_eq!((s.seek)(cookie, 0), -1);
+            (s.close)(cookie);
         }
     }
 }

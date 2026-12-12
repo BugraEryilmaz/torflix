@@ -19,3 +19,5 @@ Torflix is a planned native Rust and GPUI desktop app for watching movies and se
 ## Try the playback experiment
 
 The [Phase 0A probe](docs/playback-probe.md) plays a local MKV or MP4 with GPUI controls and linked libmpv. The guide covers the Windows and macOS development builds, generated HDR and SDR patterns, and the checks still needed before accepting the playback stack.
+
+The [Phase 0B streaming probe](docs/streaming-probe.md) plays a `.torrent` or magnet link from a controlled local swarm through linked librqbit, using the same player.

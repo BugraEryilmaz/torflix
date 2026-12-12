@@ -1,7 +1,9 @@
 //! The subset of libmpv client.h used by the playback worker.
 //! All handle calls, including teardown, stay on that worker.
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::{fs::File, ptr, sync::Mutex};
+use std::{ptr, sync::Mutex};
+
+use crate::stream::Input;
 
 #[repr(C)]
 struct Event {
@@ -46,7 +48,7 @@ pub enum Update {
     Other,
 }
 
-pub struct Mpv(*mut c_void, Box<Mutex<Option<File>>>);
+pub struct Mpv(*mut c_void, Box<Mutex<Option<Input>>>);
 
 fn check(code: i32) -> Result<(), String> {
     if code < 0 {
@@ -60,12 +62,12 @@ fn check(code: i32) -> Result<(), String> {
 }
 
 impl Mpv {
-    pub fn new(file: File, options: &[(&str, &str)]) -> Result<Self, String> {
+    pub fn new(input: Input, options: &[(&str, &str)]) -> Result<Self, String> {
         let handle = unsafe { mpv_create() };
         if handle.is_null() {
             return Err("Could not create libmpv".into());
         }
-        let mpv = Self(handle, Box::new(Mutex::new(Some(file))));
+        let mpv = Self(handle, Box::new(Mutex::new(Some(input))));
         for &(key, value) in options {
             let name = CString::new(key).unwrap();
             let value = CString::new(value).unwrap();
