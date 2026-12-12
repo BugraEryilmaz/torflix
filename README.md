@@ -1,5 +1,19 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/torflix.svg" width="96" height="96" alt="Torflix app icon">
 
-# torflix
+# Torflix
 
 Created in [T3 Code](https://t3.codes).
+
+Torflix is a planned native Rust and GPUI desktop app for watching movies and series from torrents. It works independently on each device. Profiles can optionally sync watched status and resume positions through a self-hosted Rust service. Desktop updates come directly from GitHub Releases.
+
+## Project plan
+
+1. [Product plan](docs/plan.md) covers the viewing experience, settings and scope.
+2. [Architecture](docs/architecture.md) describes the proposed Rust workspace, data model, playback and background jobs.
+3. [Optional watch sync](docs/sync.md) describes device pairing, offline changes and a proposed deployment alongside Thiscord.
+4. [Releases and automatic updates](docs/updates.md) covers GitHub Actions, signed packages and recovery.
+5. [Implementation checklist](docs/roadmap.md) gives the build order, technical experiments and acceptance tests.
+
+[Logo assets](assets/README.md) · [SVG](assets/torflix.svg) · [PNG](assets/torflix.png)
+
+This repository is at the planning stage. There is no executable yet.

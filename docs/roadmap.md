@@ -1,0 +1,132 @@
+# Torflix implementation checklist
+
+[Product plan](plan.md) · [Architecture and folder layout](architecture.md)
+
+Everything below is future work. Start with the technical experiments. The first milestone is a playable local file on all three operating systems. The first end-to-end torrent milestone is one manually imported movie that resumes after restart. The full first release includes all stages.
+
+## 0. Prove the risky integrations
+
+### 0A. 4K HDR playback and framing
+
+- [ ] Build a minimal GPUI window and linked libmpv host for Windows, macOS and Linux. Record native build flags, runtime dependencies and packaging paths.
+- [ ] Play a licensed 3840×2160 HEVC Main 10 HDR10 test clip from local storage. Check hardware decode, output color signaling, dropped frames, black levels, highlights, audio sync and readable subtitles. Repeat with an SDR reference.
+- [ ] Compare native presentation options on each OS. Test fullscreen, controls, moving between SDR and HDR displays, monitor disconnect and sleep. Document exactly which OS, GPU, driver, compositor and display configurations pass.
+- [ ] Implement manual crop, Fit, Fill, zoom, pan and Reset in the experiment. Verify the [double-letterboxing example](architecture.md#removing-double-letterboxing) and a genuine 16:9 scene. Ensure subtitles can be moved into view.
+- [ ] Exercise the RTX 4070 Ti ultrawide and M2 Air reference cases. Test a Linux HDR system and one SDR fallback. Never infer output from a filename, decoder flag or screenshot alone.
+
+**Pass when** a ten-minute local 4K test plays at source cadence without sustained drops or growing audio drift on each reference system. Verify actual HDR output on at least one supported configuration per OS using display or OS diagnostics and a known HDR pattern. If a platform fails, investigate its native output adapter before accepting the stack. SDR fallback alone cannot pass this milestone.
+
+### 0B. Seekable streaming and cache control
+
+- [ ] Use a controlled local swarm, licensed fixtures and a throttled peer. Include a single-file movie, MP4 with an end index, MKV, a season pack with shared boundary pieces and a corrupt piece.
+- [ ] Connect a Rust byte reader to libmpv callbacks. Test startup, end-index reads, forward and backward seeks, interrupted reads, loss of peers, reconnect and quit. Confirm no HTTP playback endpoint or external player.
+- [ ] Prove that one selected episode can play without downloading its entire season. Measure startup, time to first frame after seeking, peak RAM, peak allocated disk and bytes fetched beyond the desired range.
+- [ ] Use a 256 MiB test cache and a multi-gigabyte video. Allow active overage, then stop and verify idle usage returns to target. Crash mid-write and repeat after restart.
+- [ ] Prefetch a short start, halt the job, wait with fast peers connected and verify no continued acquisition. Restart, reuse verified pieces and measure how much intro time actually plays with peers disconnected.
+- [ ] Compare stock librqbit with a restricted scheduling implementation only if needed. Record the engine decision, maintenance cost and any remaining limitations.
+
+**Pass when** the player receives only verified bytes, seeks do not wait for the intervening file, cancellation releases blocked readers and inactive cache use recovers. No speculative job may expand into a full unattended download.
+
+### 0C. Provider coverage and free access
+
+- [ ] Verify access with clean free accounts where needed. Record attribution requirements, credential setup, quotas and failure responses for each proposed integration.
+- [ ] Run a small representative catalog through two independent torrent searches. Include movies, currently airing series, older shows, season packs, 4K HDR releases and more than one language. Record actual coverage, false matches and time to a usable source.
+- [ ] Cross-check known episode dates, delayed episodes, regional film releases and specials across metadata providers. Repeat missing-track searches against both subtitle providers.
+- [ ] Keep successful samples as sanitized test fixtures where permitted. Identify additional provider adapters if the initial sources cannot cover the target library.
+
+**Pass when** the plan has two usable torrent search sources, two subtitle search sources and a release calendar that distinguishes broadcast dates from source availability. Report coverage gaps explicitly. A catalog lookup alone never counts as playback success.
+
+### 0D. Validate GPUI and the player together
+
+- [ ] Build a GPUI Home view with reusable cards, virtualized poster shelves, delayed artwork, long titles, keyboard actions and live progress.
+- [ ] Test resize behavior, accessibility, focus after fullscreen, tray restoration, scroll smoothness, idle CPU and memory on Windows, macOS and Linux.
+- [ ] Connect the GPUI controls to the HDR experiment. Pin the tested GPUI revision and document the native window handoff for each platform.
+
+**Pass when** GPUI supports the catalog and player flow across all three systems without losing input focus, accessibility or HDR output.
+
+## 1. Desktop foundation and local playback
+
+- [ ] Establish the [Cargo workspace](architecture.md#proposed-repository-layout), platform directories, single-instance behavior, logging redaction and CI builds on all three OSes.
+- [ ] Add SQLite migrations, transactional repositories, settings validation, a profile picker and OS credential storage with session-only fallback.
+- [ ] Wire the native UI, async coordinator, playback controls, output diagnostics, track menus, framing and tested HDR adapters.
+- [ ] Implement local file playback, progress checkpoints, explicit watched state, Continue Watching, profile switching and clean shutdown.
+
+**Pass when** two profiles play the same file independently, restart, resume within one checkpoint interval and retain different settings. A seek to the credits alone never marks the title complete.
+
+## 2. First torrent playback
+
+- [ ] Import magnets and torrent files, resolve metadata, select one file, map sidecars and support provisional titles. Add a manual correction flow.
+- [ ] Connect the validated engine, disk accounting, free-space checks, seek priorities, cancellation and startup recovery.
+- [ ] Display initial buffering, sustained transfer rate, playable buffer, peer stalls, retry and source replacement. Offer explicit transfer limits and peer-activity disclosure.
+- [ ] Test fast seeks, disk pressure, partial files, unsupported codecs, missing peers, duplicates and stale events after stopping.
+
+**Pass when** a manually imported torrent starts before full download, seeks, stops and resumes after app restart. History survives cache clearing. The app exits with no remaining transfers.
+
+## 3. Catalog, source comparison and quality switching
+
+- [ ] Implement TMDB and TVmaze normalization, stable identity, artwork caching, regional release dates, season navigation, credits and provider health.
+- [ ] Integrate the two validated torrent search providers, feed import, direct Torznab support and manual sources. Merge duplicates while preserving provenance.
+- [ ] Add release ranking, quality and HDR preferences, language hints, confidence thresholds, file selection and actual stream verification.
+- [ ] Implement the switch transaction for compatible cuts, including a warm target, confirmed position, pause state, language choices, framing revalidation and rollback.
+
+**Pass when** two compatible encodes switch within two seconds of the last confirmed presentation timestamp on controlled fixtures after buffering. Switching while paused stays paused. A failed or incompatible switch cannot mark the movie watched or silently move to another cut.
+
+## 4. Languages, subtitles and offline downloads
+
+- [ ] Implement ordered audio, understood language and subtitle preferences, forced and accessibility flags, series overrides, local subtitle loading and manual sync.
+- [ ] Compare OpenSubtitles and SubDL results, deduplicate, cache, honor quotas and try another match on failure. Test embedded, sidecar, missing and incorrectly tagged tracks.
+- [ ] Add download location selection, size estimate, pause, resume, verification, promotion from cache, removal and missing-volume recovery. Save selected subtitles and metadata with the download.
+- [ ] Verify shared downloads across profiles and safe deletion of the final retained copy. Keep explicit download usage outside the media cache target.
+
+**Pass when** a complete movie or episode with selected captions plays after a cold restart with networking disabled and the disposable cache cleared. Switching spoken language updates Auto subtitles and preserves explicit Off.
+
+## 5. Following, notifications and preparation
+
+- [ ] Implement Follow, next episode ordering, per-show settings, manual watch corrections, schedule refresh and feed cursors.
+- [ ] Add persistent jobs, backoff, deduplication, tray actions, notifications, no-tray behavior and startup or wake recovery.
+- [ ] Add time-based prefetch with header and index fetches, quota reservations, foreground priority, per-profile policies and bandwidth controls.
+- [ ] Build the activity view with readiness, stale states, active overage, separate download usage and clear-cache controls.
+
+**Pass when** a simulated episode moves from announced to matched to prepared while minimized. Two providers reporting it cause one notification per interested profile and one shared transfer for identical bytes. Changing preferences, unfollowing, eviction and quit all update readiness correctly.
+
+## 6. Home, recommendations and usability
+
+- [ ] Add profile-specific Home, Discover, show details, episode statuses, recommendations with reasons, dismissals, favorites and a new-profile starting experience.
+- [ ] Add cancellable autoplay, keyboard shortcuts, focus navigation, screen-reader labels, readable subtitles, display scaling and accessible error recovery.
+- [ ] Test long sessions, changing aspect ratios, atypical season numbering, stale artwork, slow search and fully offline navigation.
+
+**Pass when** a viewer can discover a title, compare releases, watch, adjust framing and language, stop, resume and start the next episode without entering a torrent URL manually.
+
+## 7. Optional watch sync
+
+Plan the local data boundary in stage 1 and the stable catalog IDs in stage 3. The [sync service](sync.md) can ship independently of desktop playback.
+
+- [ ] Define the versioned protocol, sync link, per-work generation and revision, transactional outbox and profile-specific pairing settings.
+- [ ] Build the separate Rust service with invitations, revocable credentials, isolated spaces, conditional snapshots and idempotent updates.
+- [ ] Add initial merge review, retries, conflict selection, unlinking and deletion. Test offline seeks, rewatch, mark unwatched, lost responses, active playback and two devices editing the same title.
+- [ ] Verify a disabled profile sends no sync requests. Test cross-profile authorization, revocation, server downtime and recovery without uploading source details or credentials.
+- [ ] Prepare a deployment and rollback checklist for `torflix.thiscord.com.tr`. Verify TLS, backup restoration and that Thiscord still works when the sync service is stopped.
+
+**Pass when** a paused episode resumes on another linked device, a stale checkpoint cannot undo a reset, another viewer cannot see the record and both devices remain usable through an outage.
+
+## 8. CI/CD and automatic desktop updates
+
+Follow the [release and update design](updates.md). This stage is independent of the optional sync service.
+
+- [ ] Decide the release repository, visibility, supported architectures and signing identities. Generate Windows, macOS and Linux icons from the [SVG master](../assets/torflix.svg).
+- [ ] Add the protected tag workflow, native build matrix, clean package smoke tests, platform signing, signed manifest and draft-to-stable GitHub Release publication.
+- [ ] Implement the Rust updater and GPUI Settings controls for scheduled checks, manual checks, release notes, download status, restart, deferral and error recovery.
+- [ ] Implement platform installers, shutdown coordination, staging cleanup, database backup and recovery from a failed first launch.
+- [ ] Exercise a real version upgrade in an isolated test repository for each supported package. Test offline startup, rate limits, wrong targets, downgrades, invalid signatures, changed bytes, interrupted downloads, insufficient space and failed migrations.
+
+**Pass when** an installed build discovers a CI-published stable version with sync disabled, stages it during playback without interruption and installs on quit. The next launch retains history and downloads. A tampered package is rejected and a broken upgrade can recover.
+
+## 9. Release checks
+
+- [ ] Run formatting, lints, unit and integration tests in CI. Keep CI deterministic with local fixtures, a fake clock and controlled peers. Keep real service and hardware checks separate.
+- [ ] Exercise malformed torrent paths, huge metadata, invalid subtitle archives, unsafe URLs, partial migrations, locked credentials and interrupted updates. Verify sensitive data stays out of logs.
+- [ ] Package a Windows application, macOS app bundle and Linux distribution with tested native libraries. Confirm launch on clean machines with no preinstalled player. Check signing and distribution requirements for the intended sharing method.
+- [ ] Record dependency versions, build flags, credits and redistribution requirements before sharing binaries. Review the [mpv build license details](https://github.com/mpv-player/mpv/blob/master/Copyright) and included codec libraries.
+- [ ] Rerun the HDR, zoom, long-playback, switching, cache, offline and profile tests on packaged builds. Document supported output configurations and recovery instructions.
+
+**Release criterion** Each supported OS passes the core viewing journey, a signed upgrade and a recovery test, with genuine HDR on a documented capable system, honest SDR fallback elsewhere, and no required Torflix server or paid provider. Record any unsupported formats, hardware combinations and provider gaps.
