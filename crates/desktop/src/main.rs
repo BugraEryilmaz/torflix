@@ -77,7 +77,11 @@ fn args() -> Result<Args, String> {
             "--no-tray" => parsed.tray = false,
             "--background" => parsed.background = true,
             "--bench-scroll" => {
-                parsed.bench = Some(value(args.next(), "--bench-scroll takes seconds")?)
+                let seconds: f64 = value(args.next(), "--bench-scroll takes seconds")?;
+                if !(seconds.is_finite() && seconds > 0.) {
+                    return Err("--bench-scroll takes a positive number of seconds".into());
+                }
+                parsed.bench = Some(seconds)
             }
             _ if arg.starts_with("--") => return Err(format!("Unexpected option {arg}")),
             _ => parsed.inputs.push(arg),

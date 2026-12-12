@@ -102,7 +102,12 @@ impl Mpv {
             7 => {
                 let end = unsafe { &*event.data.cast::<EndFile>() };
                 check(end.error)?;
-                Update::Finished
+                // MPV_END_FILE_REASON_EOF. Other reasons end the session too.
+                if end.reason == 0 {
+                    Update::Finished
+                } else {
+                    Update::Close
+                }
             }
             _ => Update::Other,
         })

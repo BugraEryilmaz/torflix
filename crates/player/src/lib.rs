@@ -250,9 +250,18 @@ pub unsafe fn play(
     let mut framing = Framing::default();
     let mut notice = String::new();
     let mut deadline = Instant::now();
+    let mut last = Snapshot::default();
     loop {
         let action = match mpv.poll()? {
-            Update::Close | Update::Finished => break,
+            Update::Close => break,
+            Update::Finished => {
+                // The last sample can be half a second short of the end.
+                if let Some(end) = last.duration {
+                    last.time = Some(end);
+                    emit(last);
+                }
+                break;
+            }
             _ => match actions.try_recv() {
                 Ok(action) => Some(action),
                 Err(TryRecvError::Disconnected) => break,
@@ -269,7 +278,8 @@ pub unsafe fn play(
             deadline = Instant::now();
         }
         if Instant::now() >= deadline {
-            emit(sample(&mpv, framing, &notice, status()));
+            last = sample(&mpv, framing, &notice, status());
+            emit(last.clone());
             deadline = Instant::now() + Duration::from_millis(500);
         }
     }
