@@ -38,7 +38,10 @@ fn main() -> anyhow::Result<()> {
 
     let start = Instant::now();
     let log = |line: String| println!("{:7.1} {line}", start.elapsed().as_secs_f64());
-    let cache = Cache::open(&folder, limit << 20)?;
+    let target = limit
+        .checked_mul(1 << 20)
+        .context("--cache-limit is too large")?;
+    let cache = Cache::open(&folder, target)?;
     let engine = Engine::new(&folder, None, None)?;
     let stream = engine.open(&input, peers, &cache)?;
     let (size, status) = (stream.size, stream.status());

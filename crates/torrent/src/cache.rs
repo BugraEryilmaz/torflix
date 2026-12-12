@@ -5,14 +5,17 @@
 //! after playback stops. Trimming keeps the most recently used entries that
 //! fit and deletes the rest whole. It never touches or counts a locked entry,
 //! so pieces are not removed behind a live engine, including one in another
-//! process.
+//! process. Only folders that Torflix created are entries. Anything else in
+//! the cache folder is left alone and not counted.
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Holds the entry lock and records when the entry was last used.
+/// Marks a folder as an entry, holds its lock and records when it was last used.
 const MARKER: &str = ".torflix-entry";
+/// Serializes trimming with creating and locking entries across processes.
+const CACHE_LOCK: &str = ".torflix-cache";
 
 #[derive(Clone)]
 pub struct Cache {
@@ -38,6 +41,14 @@ impl Drop for Entry {
     }
 }
 
+/// An inactive entry while a trim holds its lock.
+struct Idle {
+    used: SystemTime,
+    size: u64,
+    path: PathBuf,
+    marker: File,
+}
+
 impl Cache {
     /// Opens the cache and trims data left by earlier sessions, including
     /// ones that crashed. librqbit re-verifies retained pieces when a
@@ -58,9 +69,10 @@ impl Cache {
 
     /// Locks the folder for `key`, creating it if needed.
     pub fn entry(&self, key: &str) -> io::Result<Entry> {
+        let _guard = self.guard(true)?;
         let path = self.root.join(key);
         fs::create_dir_all(&path)?;
-        let marker = lock(&path)?.ok_or_else(|| {
+        let marker = lock(&path, true)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "another Torflix process is using this torrent's cache",
@@ -73,12 +85,15 @@ impl Cache {
     /// Disk space allocated by entries no process is using. NTFS reports
     /// written data only once it reaches the disk, so this can lag by seconds
     /// after a file closes and much longer while it is open. Callers count
-    /// active entries themselves.
+    /// active entries themselves. Fails with `WouldBlock` while a trim runs.
     pub fn idle_usage(&self) -> io::Result<u64> {
+        let _guard = self
+            .guard(false)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
         let mut total = 0;
         for item in fs::read_dir(&self.root)? {
             let path = item?.path();
-            if !path.is_dir() || lock(&path)?.is_some() {
+            if lock(&path, false)?.is_some() {
                 total += allocated(&path, false)?;
             }
         }
@@ -86,34 +101,46 @@ impl Cache {
     }
 
     /// Deletes inactive entries until they fit the target, keeping the most
-    /// recently used ones. Returns their usage afterwards.
+    /// recently used ones. Returns their usage afterwards. An entry that
+    /// cannot be measured or deleted is reported and skipped.
     pub fn trim(&self) -> io::Result<u64> {
-        let mut kept = 0;
+        let _guard = self.guard(true)?;
         let mut idle = Vec::new();
         for item in fs::read_dir(&self.root)? {
             let path = item?.path();
-            let marker = if path.is_dir() { lock(&path)? } else { None };
-            if path.is_dir() && marker.is_none() {
-                continue; // Active, possibly in another process.
+            let measured = lock(&path, false).and_then(|marker| {
+                // Not an entry, or active, possibly in another process.
+                let Some(marker) = marker else {
+                    return Ok(None);
+                };
+                Ok(Some(Idle {
+                    used: marker.metadata()?.modified()?,
+                    size: allocated(&path, true)?,
+                    path: path.clone(),
+                    marker,
+                }))
+            });
+            match measured {
+                Ok(entry) => idle.extend(entry),
+                Err(e) => eprintln!("Cache: skipped {}: {e}", path.display()),
             }
-            let size = allocated(&path, true)?;
-            let used = fs::metadata(path.join(MARKER))
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            idle.push((used, size, path, marker));
         }
-        idle.sort_by_key(|e| std::cmp::Reverse(e.0));
-        for (_, size, path, marker) in idle {
+        idle.sort_by_key(|e| std::cmp::Reverse(e.used));
+        let mut kept = 0;
+        for Idle {
+            size, path, marker, ..
+        } in idle
+        {
             if kept + size <= self.target {
                 kept += size;
                 continue;
             }
-            // Release the lock so its file can be deleted on Windows.
+            // Release the lock so its file can be deleted on Windows. The
+            // cache lock keeps other processes from taking the entry meanwhile.
             drop(marker);
-            if path.is_dir() {
-                fs::remove_dir_all(&path)?;
-            } else {
-                fs::remove_file(&path)?;
+            if let Err(e) = fs::remove_dir_all(&path) {
+                eprintln!("Cache: could not delete {}: {e}", path.display());
+                kept += size;
             }
         }
         Ok(kept)
@@ -139,12 +166,34 @@ impl Cache {
             }
         )
     }
+
+    /// The cache-wide lock. Without `wait`, None when another handle holds it.
+    fn guard(&self, wait: bool) -> io::Result<Option<File>> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join(CACHE_LOCK))?;
+        if wait {
+            file.lock()?;
+            return Ok(Some(file));
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
 }
 
-/// The locked marker, or None when another handle holds it.
-fn lock(folder: &Path) -> io::Result<Option<File>> {
+/// The entry's locked marker. None when another handle holds it, or when
+/// `folder` is not an entry and `create` is false.
+fn lock(folder: &Path, create: bool) -> io::Result<Option<File>> {
+    if !create && !folder.join(MARKER).is_file() {
+        return Ok(None);
+    }
     let marker = OpenOptions::new()
-        .create(true)
+        .create(create)
         .truncate(false)
         .write(true)
         .open(folder.join(MARKER))?;
@@ -233,10 +282,24 @@ mod tests {
         entry(&cache, "old-small", 40 << 10, 300);
         entry(&cache, "middle", 120 << 10, 200);
         entry(&cache, "new-large", 200 << 10, 100);
+        // Files and folders Torflix did not create are neither counted nor removed.
         fs::write(dir.path().join("stray"), vec![1u8; 100 << 10]).unwrap();
-        assert!(cache.idle_usage().unwrap() >= 460 << 10);
+        fs::create_dir(dir.path().join("foreign")).unwrap();
+        fs::write(dir.path().join("foreign/video.mkv"), vec![1u8; 400 << 10]).unwrap();
+        let idle = cache.idle_usage().unwrap();
+        assert!((360 << 10..460 << 10).contains(&idle), "{idle}");
         let kept = cache.trim().unwrap();
-        assert_eq!(names(&cache), ["new-large", "old-small"]);
+        assert_eq!(
+            names(&cache),
+            [
+                ".torflix-cache",
+                "foreign",
+                "new-large",
+                "old-small",
+                "stray"
+            ]
+        );
+        assert!(!dir.path().join("foreign").join(MARKER).exists());
         assert!(kept <= cache.target(), "{kept}");
         assert_eq!(kept, cache.idle_usage().unwrap());
     }
@@ -250,7 +313,7 @@ mod tests {
         fs::write(active.path().join("data"), vec![1u8; 200 << 10]).unwrap();
         // The active entry borrows beyond the target without evicting others.
         assert!(cache.trim().unwrap() >= 50 << 10);
-        assert_eq!(names(&cache), ["active", "idle"]);
+        assert_eq!(names(&cache), [".torflix-cache", "active", "idle"]);
         assert_eq!(
             cache.entry("active").err().map(|e| e.kind()),
             Some(io::ErrorKind::ResourceBusy)
@@ -258,6 +321,6 @@ mod tests {
         // Once released it is the newest entry but too large to keep.
         drop(active);
         assert!(cache.trim().unwrap() < 100 << 10);
-        assert_eq!(names(&cache), ["idle"]);
+        assert_eq!(names(&cache), [".torflix-cache", "idle"]);
     }
 }

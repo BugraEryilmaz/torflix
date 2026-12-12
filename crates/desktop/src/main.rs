@@ -218,7 +218,11 @@ fn open(args: &Args) -> Result<(Source, Option<(Engine, Cache)>), String> {
     }
     let error = |e: anyhow::Error| format!("{e:#}");
     // Trims what earlier sessions left, including after a crash.
-    let cache = Cache::open(&args.cache, args.limit << 20).map_err(|e| e.to_string())?;
+    let target = args
+        .limit
+        .checked_mul(1 << 20)
+        .ok_or("--cache-limit is too large")?;
+    let cache = Cache::open(&args.cache, target).map_err(|e| e.to_string())?;
     let engine = Engine::new(&args.cache, None, None).map_err(error)?;
     let stream = engine
         .open(&args.input, args.peers.clone(), &cache)

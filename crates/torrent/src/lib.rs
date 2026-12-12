@@ -35,9 +35,10 @@ const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
 /// service discovery, UPnP, persistence and the HTTP API stay off.
 pub struct Engine {
     session: Arc<Session>,
-    /// Cache folders in use, released after the session stops.
-    entries: Mutex<Vec<Entry>>,
     runtime: Runtime,
+    /// Cache folders in use. Declared last so they are released only after
+    /// the runtime has dropped every task and file the session held.
+    entries: Mutex<Vec<Entry>>,
 }
 
 impl Engine {
@@ -201,7 +202,6 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // Close peer connections and storage before the runtime stops.
         self.runtime.block_on(self.session.stop());
-        self.entries.lock().unwrap().clear();
     }
 }
 
@@ -427,13 +427,20 @@ mod tests {
         assert_eq!(peers, Some(1));
         // Playing data may exceed the target, but trimming must leave it.
         cache.trim().unwrap();
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let folders = std::fs::read_dir(dir.path()).unwrap();
+        assert_eq!(
+            folders
+                .filter(|e| e.as_ref().unwrap().path().is_dir())
+                .count(),
+            1
+        );
         reader.seek(SeekFrom::Start(0)).unwrap();
         reader.read_exact(&mut head).unwrap();
         drop((reader, handle));
         drop(leecher);
-        // Closed files report their real allocation, which trimming removes.
-        assert!(cache.idle_usage().unwrap() >= fetched);
+        // A trim measures the closed entry after flushing it, then removes it.
+        let all = Cache::open(dir.path(), u64::MAX).unwrap().trim().unwrap();
+        assert!(all >= fetched, "{all} < {fetched}");
         assert_eq!(cache.trim().unwrap(), 0);
     }
 
