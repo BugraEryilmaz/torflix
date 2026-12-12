@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Torflix</title>
+  <path fill="#0E0D1B" d="M32 1C45 1 51 1 57 7S63 19 63 32 63 51 57 57 45 63 32 63 13 63 7 57 1 45 1 32 1 13 7 7 19 1 32 1Z"/>
+  <path fill="#FF530D" d="M13 15h7l-4.5 8h-7zm10 0h32.5L51 23H18.5z"/>
+  <path fill="#FF6240" d="M24 27.5c0-1.65 1.76-2.56 3.15-1.65l15.2 10.1a2 2 0 0 1 0 3.34l-15.2 10.1C25.76 50.3 24 49.39 24 47.74Z"/>
+</svg>
