@@ -6,7 +6,7 @@ Ship the complete desktop app through GitHub Releases. GitHub Actions builds the
 
 ## Distribution decision before the first release
 
-The source repository is [BugraEryilmaz/torflix](https://github.com/BugraEryilmaz/torflix) and is private. Set the release repository's owner and name at build time. Use a dedicated desktop release feed so a sync-server release can never replace the latest desktop release.
+The source repository is [BugraEryilmaz/torflix](https://github.com/BugraEryilmaz/torflix). Set the release repository's owner and name at build time. Use a dedicated desktop release feed so a sync-server release can never replace the latest desktop release.
 
 The simplest setup for friends is a GitHub repository with publicly readable releases. This makes the binaries public, even if the source lives elsewhere. If distribution must stay private, use a separate read-only credential per authorized viewer stored in the OS keyring. Never embed a shared GitHub token in the app. Decide visibility before publishing anything. See [GitHub's Releases API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release).
 
