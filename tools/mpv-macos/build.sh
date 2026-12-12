@@ -3,6 +3,8 @@
 # target/libmpv-mac. Upstream mpv ignores --wid on macOS and always opens its
 # own window. Dependencies come from Homebrew: `brew install meson ninja
 # pkgconf` plus the libraries of the mpv formula (`brew install --only-dependencies mpv`).
+# Extra arguments go to `meson setup`, e.g. -Dswift-flags=... for local
+# toolchain workarounds.
 set -eu
 
 version=0.41.0
@@ -37,7 +39,8 @@ meson setup build \
     -Dmacos-cocoa-cb=disabled \
     -Dgl-cocoa=disabled \
     -Dmanpage-build=disabled \
-    -Dhtml-build=disabled
+    -Dhtml-build=disabled \
+    "$@"
 meson compile -C build
 meson install -C build
 
