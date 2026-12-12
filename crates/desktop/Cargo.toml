@@ -1,0 +1,10 @@
+[package]
+name = "torflix-desktop"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "windows-manifest", "runtime_shaders"] }
+torflix-player = { path = "../player" }
+async-channel = "2"

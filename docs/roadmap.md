@@ -2,7 +2,7 @@
 
 [Product plan](plan.md) · [Architecture and folder layout](architecture.md)
 
-Everything below is future work. Start with the technical experiments. The first milestone is a playable local file on all three operating systems. The first end-to-end torrent milestone is one manually imported movie that resumes after restart. The full first release includes all stages.
+Work has started on the [Phase 0A local playback probe](playback-probe.md) for Windows and macOS. The first milestone is a playable local file on all three operating systems. The first end-to-end torrent milestone is one manually imported movie that resumes after restart. The full first release includes all stages.
 
 ## 0. Prove the risky integrations
 
