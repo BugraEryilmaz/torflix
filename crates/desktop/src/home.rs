@@ -745,7 +745,7 @@ impl Shell {
             "Working set after scrolling: {} posters kept",
             self.posters.loaded()
         );
-        cx.quit();
+        self.quit(cx);
     }
 }
 

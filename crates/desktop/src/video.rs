@@ -180,14 +180,14 @@ mod windows_host {
 
 #[cfg(target_os = "macos")]
 mod mac_host {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::ptr::NonNull;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     use gpui::{AnyElement, App, IntoElement, NativeView, Window, rgb};
     use objc2::rc::Retained;
-    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2::{MainThreadMarker, MainThreadOnly, Message};
     use objc2_app_kit::{NSView, NSWindowOcclusionState};
     use objc2_core_foundation::CGRect;
     use objc2_core_graphics::CGColorSpace;
@@ -198,8 +198,9 @@ mod mac_host {
         native: NativeView,
         /// Since when a visible EDR video layer has had no headroom.
         stuck_since: Cell<Option<Instant>>,
-        /// The video layer EDR was last requested again for.
-        renewed: Cell<*const CAMetalLayer>,
+        /// The video layer EDR was last requested again for, kept alive so
+        /// a later layer can never reuse its address.
+        renewed: RefCell<Option<Retained<CAMetalLayer>>>,
     }
 
     impl Host {
@@ -215,7 +216,7 @@ mod mac_host {
                 view,
                 native,
                 stuck_since: Cell::new(None),
-                renewed: Cell::new(std::ptr::null()),
+                renewed: RefCell::new(None),
             })
         }
 
@@ -255,11 +256,15 @@ mod mac_host {
             potential: f64,
             window: &objc2_app_kit::NSWindow,
         ) {
-            let ptr: *const CAMetalLayer = layer;
+            let renewed = self
+                .renewed
+                .borrow()
+                .as_deref()
+                .is_some_and(|r| std::ptr::eq(r, layer));
             let stuck = layer.wantsExtendedDynamicRangeContent()
                 && potential > 1.0
                 && current <= 1.0
-                && self.renewed.get() != ptr
+                && !renewed
                 && !self.view.isHiddenOrHasHiddenAncestor()
                 && window
                     .occlusionState()
@@ -274,7 +279,7 @@ mod mac_host {
                 Some(since) if now - since >= Duration::from_secs(1) => {
                     layer.setWantsExtendedDynamicRangeContent(false);
                     layer.setWantsExtendedDynamicRangeContent(true);
-                    self.renewed.set(ptr);
+                    *self.renewed.borrow_mut() = Some(layer.retain());
                     self.stuck_since.set(None);
                     eprintln!("Requested EDR headroom again for the video layer");
                 }
