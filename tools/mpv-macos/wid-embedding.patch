@@ -91,7 +91,7 @@
  
      init(frame: NSRect, common com: Common) {
          common = com
-@@ -41,6 +45,71 @@
+@@ -41,6 +45,52 @@
          fatalError("init(coder:) has not been implemented")
      }
  
@@ -139,25 +139,6 @@
 +        common.updateDisplaylink()
 +        common.windowDidChangeBackingProperties()
 +        common.windowDidResize()
-+        renewExtendedDynamicRange()
-+    }
-+
-+    override func viewDidUnhide() {
-+        super.viewDidUnhide()
-+        if isEmbedded {
-+            renewExtendedDynamicRange()
-+        }
-+    }
-+
-+    // A host can keep the view hidden until it first lays it out. macOS may
-+    // never grant headroom to an EDR request made meanwhile, so ask again once
-+    // the view can be seen.
-+    func renewExtendedDynamicRange() {
-+        guard let layer = layer as? CAMetalLayer, layer.wantsExtendedDynamicRangeContent else {
-+            return
-+        }
-+        layer.wantsExtendedDynamicRangeContent = false
-+        layer.wantsExtendedDynamicRangeContent = true
 +    }
 +
      override func updateTrackingAreas() {

@@ -170,7 +170,12 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
 /// Run on a worker while GPUI services the native event loop on the main thread.
 /// libmpv presents into `host`, a native view inside the app window: an HWND
 /// on Windows, an `NSView` on macOS. Playback begins `start` seconds in.
-pub fn play(
+///
+/// # Safety
+///
+/// `host` must be a live HWND or `NSView` pointer that stays valid until this
+/// returns. libmpv uses it as such, and the patched macOS build dereferences it.
+pub unsafe fn play(
     source: Source,
     start: f64,
     host: i64,

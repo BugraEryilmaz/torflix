@@ -180,16 +180,15 @@ mod windows_host {
 
 #[cfg(target_os = "macos")]
 mod mac_host {
+    use std::cell::Cell;
     use std::ptr::NonNull;
     use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
-    use gpui::{
-        AnyElement, App, InteractiveElement, IntoElement, NativeView, ParentElement, Styled,
-        Window, div, rgb,
-    };
+    use gpui::{AnyElement, App, IntoElement, NativeView, Window, rgb};
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::NSView;
+    use objc2_app_kit::{NSView, NSWindowOcclusionState};
     use objc2_core_foundation::CGRect;
     use objc2_core_graphics::CGColorSpace;
     use objc2_quartz_core::CAMetalLayer;
@@ -197,6 +196,10 @@ mod mac_host {
     pub struct Host {
         view: Retained<NSView>,
         native: NativeView,
+        /// Since when a visible EDR video layer has had no headroom.
+        stuck_since: Cell<Option<Instant>>,
+        /// The video layer EDR was last requested again for.
+        renewed: Cell<*const CAMetalLayer>,
     }
 
     impl Host {
@@ -208,7 +211,12 @@ mod mac_host {
             let native = unsafe { NativeView::new(NonNull::from(&*view).cast(), window, cx) }
                 .map_err(|e| format!("{e:#}"))?;
             native.set_background(rgb(0x000000), cx);
-            Ok(Self { view, native })
+            Ok(Self {
+                view,
+                native,
+                stuck_since: Cell::new(None),
+                renewed: Cell::new(std::ptr::null()),
+            })
         }
 
         /// The value for mpv's `wid` option.
@@ -219,16 +227,10 @@ mod mac_host {
         /// GPUI hides a native view whenever its element is not painted.
         pub fn hide(&self) {}
 
-        /// GPUI hands a native view the mouse wherever no GPUI hitbox covers
-        /// it. A transparent occluding layer keeps clicks and movement in
-        /// GPUI, so mpv's view never takes input or keyboard focus.
+        /// The player covers this with an occluding element, so GPUI keeps
+        /// the mouse and mpv's view never takes input or keyboard focus.
         pub fn element(self: &Rc<Self>) -> AnyElement {
-            div()
-                .relative()
-                .size_full()
-                .child(self.native.clone())
-                .child(div().absolute().inset_0().occlude())
-                .into_any_element()
+            self.native.clone().into_any_element()
         }
 
         /// The Metal layer mpv's macvk context added inside the host view.
@@ -242,14 +244,54 @@ mod mac_host {
             find(&self.view)
         }
 
+        /// macOS sometimes never grants headroom to the embedded layer's EDR
+        /// request, in about four runs in ten on the M2 Air. Asking once more
+        /// after a second without headroom fixed every such run. Only once per
+        /// layer, because no headroom is also correct at low brightness.
+        fn renew_edr(
+            &self,
+            layer: &CAMetalLayer,
+            current: f64,
+            potential: f64,
+            window: &objc2_app_kit::NSWindow,
+        ) {
+            let ptr: *const CAMetalLayer = layer;
+            let stuck = layer.wantsExtendedDynamicRangeContent()
+                && potential > 1.0
+                && current <= 1.0
+                && self.renewed.get() != ptr
+                && !self.view.isHiddenOrHasHiddenAncestor()
+                && window
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::Visible);
+            if !stuck {
+                self.stuck_since.set(None);
+                return;
+            }
+            let now = Instant::now();
+            match self.stuck_since.get() {
+                None => self.stuck_since.set(Some(now)),
+                Some(since) if now - since >= Duration::from_secs(1) => {
+                    layer.setWantsExtendedDynamicRangeContent(false);
+                    layer.setWantsExtendedDynamicRangeContent(true);
+                    self.renewed.set(ptr);
+                    self.stuck_since.set(None);
+                    eprintln!("Requested EDR headroom again for the video layer");
+                }
+                Some(_) => {}
+            }
+        }
+
         /// The output of the embedded video layer, never GPUI's own SDR Metal
         /// layer. Both the screen and its current headroom can change while
         /// playing.
         pub fn display(&self) -> Option<String> {
             let layer = self.video_layer()?;
-            let screen = self.view.window()?.screen()?;
+            let window = self.view.window()?;
+            let screen = window.screen()?;
             let current = screen.maximumExtendedDynamicRangeColorComponentValue();
             let potential = screen.maximumPotentialExtendedDynamicRangeColorComponentValue();
+            self.renew_edr(&layer, current, potential, &window);
             let space = CGColorSpace::name(layer.colorspace().as_deref())?.to_string();
             let space = space.strip_prefix("kCGColorSpace").unwrap_or(&space);
             let edr = if !layer.wantsExtendedDynamicRangeContent() {

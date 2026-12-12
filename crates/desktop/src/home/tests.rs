@@ -227,3 +227,106 @@ fn live_progress_reaches_the_card_and_focus_returns_after_fullscreen(cx: &mut Te
     assert_eq!(selection(&shell, cx), (1, 3));
     assert_eq!(focused(&shell, cx), Some(1));
 }
+
+/// Positions, counted from 1, of the rendered cards in a shelf of `size`.
+fn rendered_positions(tree: &str, size: usize) -> Vec<usize> {
+    let marker = format!("\"size_of_set\": {size}");
+    let mut positions = Vec::new();
+    let mut rest = tree;
+    while let Some(end) = rest.find(&marker) {
+        let before = &rest[..end];
+        let at = before.rfind("\"position_in_set\": ").expect("a position");
+        let digits = &before[at + 19..];
+        let digits: String = digits.chars().take_while(char::is_ascii_digit).collect();
+        positions.push(digits.parse().unwrap());
+        rest = &rest[end + marker.len()..];
+    }
+    positions
+}
+
+#[gpui::test]
+fn widening_at_the_end_of_a_shelf_renders_the_cards_it_reveals(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 200);
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(520.), px(800.)));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        let last = s.shelves.len() - 1;
+        s.select(last, 199, window, cx)
+    });
+    cx.run_until_parked();
+    // Layout clamps the offset to the wider viewport after the cards for this
+    // frame were chosen.
+    cx.simulate_resize(size(px(3440.), px(800.)));
+    cx.run_until_parked();
+    // Tests have no frame loop, so deliver the frame the shelf asks for.
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let left = shell.read_with(cx, |s, _| s.shelves[s.shelves.len() - 1].viewport().0);
+    let first_visible = (left / STRIDE).floor() as usize + 1;
+    // The tree of the last frame drawn, without forcing another one.
+    let tree = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("accessibility is active");
+    let first = rendered_positions(&tree, 200).into_iter().min().unwrap();
+    assert!(
+        first <= first_visible,
+        "cards from {first}, view from {first_visible}"
+    );
+}
+
+#[gpui::test]
+fn the_mouse_over_the_video_reaches_the_player(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
+
+    let (shell, cx) = open(cx, 50);
+    let _sent = fake_session(&shell, cx);
+    let over_video = point(px(200.), px(200.));
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: over_video,
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: over_video,
+            modifiers: Modifiers::default(),
+            click_count,
+        });
+    }
+    assert!(
+        cx.update(|window, _| window.is_fullscreen()),
+        "double click"
+    );
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    let bar = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| shell.read(cx).bar_visible(window, cx))
+    };
+    assert!(!bar(&shell, cx));
+    cx.simulate_event(MouseMoveEvent {
+        position: point(px(240.), px(220.)),
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    });
+    assert!(bar(&shell, cx), "moving over the video shows the bar");
+}
+
+#[gpui::test]
+fn the_control_bar_fits_the_narrowest_window(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let _sent = fake_session(&shell, cx);
+    cx.simulate_resize(size(px(420.), px(480.)));
+    cx.run_until_parked();
+    for button in ["Pause", "Fullscreen", "Quit"] {
+        let bounds = cx.debug_bounds(button).expect(button);
+        assert!(
+            bounds.right() <= px(420.),
+            "{button} ends at {:?}",
+            bounds.right()
+        );
+    }
+}

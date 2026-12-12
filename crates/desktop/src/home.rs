@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Context, FocusHandle, FontWeight, KeyBinding, Orientation, Role, ScrollHandle,
-    SharedString, Task, Window, actions, div, point, prelude::*, px, rgb,
+    SharedString, Task, Window, actions, canvas, div, point, prelude::*, px, rgb,
 };
 use torflix_player::{Action, Snapshot};
 
@@ -64,10 +64,7 @@ pub struct Shelf {
 impl Shelf {
     /// Left edge of the viewport and its width, in content pixels.
     fn viewport(&self) -> (f32, f32) {
-        (
-            -f32::from(self.scroll.offset().x),
-            f32::from(self.scroll.bounds().size.width),
-        )
+        viewport(&self.scroll)
     }
 
     fn scroll_to(&self, left: f32) {
@@ -91,6 +88,14 @@ impl Shelf {
     }
 }
 
+/// Left edge of a shelf's viewport and its width, in content pixels.
+fn viewport(scroll: &ScrollHandle) -> (f32, f32) {
+    (
+        -f32::from(scroll.offset().x),
+        f32::from(scroll.bounds().size.width),
+    )
+}
+
 #[derive(PartialEq)]
 pub enum Page {
     Home,
@@ -111,6 +116,10 @@ enum Event {
 
 /// Scrolls the large shelf every frame and reports frame pacing.
 struct Bench {
+    /// The shelf it scrolls. Focus decides `current`, so keep it here.
+    shelf: usize,
+    /// Pixels scrolled, to show the bench moved the shelf.
+    scrolled: f32,
     until: Instant,
     last: Option<Instant>,
     intervals: Vec<f32>,
@@ -190,6 +199,8 @@ impl Shell {
         self.current = self.shelves.len() - 1;
         self.page_scroll.scroll_to_item(self.current);
         self.bench = Some(Bench {
+            shelf: self.current,
+            scrolled: 0.,
             until: Instant::now() + Duration::from_secs_f64(seconds),
             last: None,
             intervals: Vec::new(),
@@ -283,9 +294,13 @@ impl Shell {
                 })));
             }
             let result = crate::open(&input, &config).and_then(|(source, engine)| {
-                let result = torflix_player::play(source, start, host, receive, |state| {
-                    let _ = send.try_send(Event::Snapshot(Box::new(state)));
-                });
+                // SAFETY: The host surface belongs to `Shell`, which lives as long
+                // as the window. Quitting waits for this session to end first.
+                let result = unsafe {
+                    torflix_player::play(source, start, host, receive, |state| {
+                        let _ = send.try_send(Event::Snapshot(Box::new(state)));
+                    })
+                };
                 if let Some((engine, cache)) = engine {
                     // Release the entry, then return idle usage to the target.
                     drop(engine);
@@ -506,7 +521,8 @@ impl Shell {
         let shelf = &self.shelves[index];
         let count = shelf.works.len();
         let focused = shelf.focus.is_focused(window);
-        let (left, width) = shelf.viewport();
+        let used = shelf.viewport();
+        let (left, width) = used;
         let width = if width > 0. { width } else { viewport_fallback };
         // Render only the cards in view, plus two on each side.
         let first = ((left / STRIDE).floor() as usize).saturating_sub(2);
@@ -605,7 +621,26 @@ impl Shell {
                             .relative()
                             .h_full()
                             .w(px((count as f32 * STRIDE - GAP).max(0.)))
-                            .children(cards),
+                            .children(cards)
+                            // Layout can resize the viewport or clamp its
+                            // offset after the cards were chosen, for example
+                            // when the window widens at the end of a shelf.
+                            .child({
+                                let scroll = shelf.scroll.clone();
+                                canvas(
+                                    move |_, window, _| {
+                                        let (left, width) = viewport(&scroll);
+                                        if (left - used.0).abs() > 0.5
+                                            || (width - used.1).abs() > 0.5
+                                        {
+                                            window.request_animation_frame();
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_0()
+                            }),
                     ),
             )
     }
@@ -674,10 +709,11 @@ impl Shell {
         bench.last = Some(now);
         if now < bench.until {
             // About 15 cards a second at 120 Hz, wrapping at the end.
-            let shelf = &self.shelves[self.current];
+            let shelf = &self.shelves[bench.shelf];
             let (left, width) = shelf.viewport();
             let end = shelf.works.len() as f32 * STRIDE - width;
             shelf.scroll_to(if left + 24. >= end { 0. } else { left + 24. });
+            bench.scrolled += (shelf.viewport().0 - left).abs();
             window.request_animation_frame();
             return;
         }
@@ -694,8 +730,11 @@ impl Shell {
         };
         let mut bench = self.bench.take().unwrap();
         println!(
-            "Scroll bench: {} frames, {} posters decoded",
+            "Scroll bench: {} frames over {:.0} px of {} ({} cards), {} posters decoded",
             bench.intervals.len(),
+            bench.scrolled,
+            self.shelves[bench.shelf].title,
+            self.shelves[bench.shelf].works.len(),
             self.posters.loaded()
         );
         if !bench.intervals.is_empty() {

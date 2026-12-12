@@ -35,6 +35,7 @@ impl Shell {
     ) -> impl IntoElement + use<> {
         button_style(active)
             .id(SharedString::from(format!("{action:?}")))
+            .debug_selector(move || format!("{action:?}"))
             .role(Role::Button)
             .aria_label(SharedString::from(description.to_owned()))
             .hover(|s| s.bg(rgb(0xd7471a)).text_color(rgb(0xffffff)))
@@ -156,7 +157,6 @@ impl Shell {
             )
             .child(
                 row()
-                    .flex_nowrap()
                     .child(
                         button_style(false)
                             .id("back-home")
@@ -359,15 +359,34 @@ impl Shell {
                             .id("video")
                             .role(Role::Video)
                             .aria_label(SharedString::from(format!("Video: {title}")))
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                if event.click_count() == 2 {
-                                    this.perform(Action::Fullscreen, window, cx);
-                                }
-                            }))
-                            .child(video),
+                            .child(video)
+                            // Takes the mouse over the video. On macOS a native
+                            // view would otherwise receive it, and blocking it
+                            // also hides it from the elements behind, so the
+                            // handlers live here.
+                            .child(
+                                div()
+                                    .id("video-input")
+                                    .absolute()
+                                    .inset_0()
+                                    .occlude()
+                                    .on_click(cx.listener(
+                                        |this, event: &ClickEvent, window, cx| {
+                                            if event.click_count() == 2 {
+                                                this.perform(Action::Fullscreen, window, cx);
+                                            }
+                                        },
+                                    ))
+                                    .on_mouse_move(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.activity(window, cx)
+                                        }),
+                                    ),
+                            ),
                     )
                     .children(details),
             )
