@@ -5,6 +5,9 @@ use gpui::{
 use std::{path::PathBuf, sync::mpsc, thread};
 use torflix_player::{Action, Edge, Snapshot, play, shortcut};
 
+#[cfg(target_os = "macos")]
+mod mac;
+
 struct Panel {
     focus: FocusHandle,
     actions: mpsc::Sender<Action>,
@@ -149,7 +152,8 @@ impl Render for Panel {
                     .child(row().child(label("Source")).child(s.source.clone()))
                     .child(row().child(label("Renderer")).child(s.renderer.clone()))
                     .child(s.timing.clone())
-                    .child(label("HDR output requires display verification."))
+                    .child(s.mapping)
+                    .child(label(&s.display))
                     .child(div().text_color(rgb(0xff956b)).child(s.notice.clone())),
             )
     }
@@ -161,10 +165,10 @@ fn main() {
         std::process::exit(2);
     };
     Application::new().run(move |cx: &mut App| {
-        let mut bounds = Bounds::centered(None, size(px(480.), px(580.)), cx);
+        let mut bounds = Bounds::centered(None, size(px(480.), px(620.)), cx);
         bounds.origin.x *= 0.1;
         let (actions, receive) = mpsc::channel();
-        let (send, updates) = async_channel::bounded(2);
+        let (send, updates) = async_channel::bounded::<Snapshot>(2);
         let stop = actions.clone();
         cx.open_window(
             WindowOptions {
@@ -182,6 +186,23 @@ fn main() {
                     focus.focus(window);
                     cx.spawn(async move |this, cx| {
                         while let Ok(state) = updates.recv().await {
+                            #[cfg(target_os = "macos")]
+                            let state = Snapshot {
+                                display: mac::display()
+                                    .unwrap_or_else(|| "Metal output unknown".into()),
+                                ..state
+                            };
+                            println!(
+                                "{} | {} | {} | {} | {:?} {} | {} | {}",
+                                state.position,
+                                state.source,
+                                state.renderer,
+                                state.timing,
+                                state.framing,
+                                state.notice,
+                                state.mapping,
+                                state.display.replace('\n', "  ")
+                            );
                             let _ = this.update(cx, |panel: &mut Panel, cx| {
                                 panel.state = state;
                                 cx.notify();
@@ -202,15 +223,6 @@ fn main() {
         cx.activate(false);
         thread::spawn(move || {
             let result = play(&path, receive, |state| {
-                println!(
-                    "{} | {} | {} | {} | {:?} {}",
-                    state.position,
-                    state.source,
-                    state.renderer,
-                    state.timing,
-                    state.framing,
-                    state.notice
-                );
                 let _ = send.try_send(state);
             });
             if let Err(error) = result {

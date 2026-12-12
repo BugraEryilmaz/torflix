@@ -30,7 +30,7 @@ def encode(folder, hdr):
     run([*ffmpeg, "-f", "lavfi", "-i", graph, "-f", "lavfi", "-i",
          "aevalsrc='0.025*sin(2*PI*440*t)*lt(mod(t,1),0.04)':s=48000:d=4",
          "-i", captions, "-c:v", "libx265", "-preset", "ultrafast", "-crf", "10",
-         "-x265-params", x265, "-c:a", "pcm_s16le", "-c:s", "srt",
+         "-x265-params", x265, "-c:a", "pcm_s16le", "-ac", "2", "-c:s", "srt",
          "-disposition:s:0", "default", clip], check=True)
     name = "hdr-bars" if hdr else "sdr-full"
     run([*ffmpeg, "-stream_loop", "149", "-i", clip, "-map", "0", "-c", "copy",

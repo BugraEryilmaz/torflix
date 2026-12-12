@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod dxgi;
 mod ffi;
 mod framing;
 mod stream;
@@ -9,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use ffi::{Mpv, Update};
 pub use framing::{Action, Edge, Framing};
+
+pub const VIDEO_TITLE: &str = "Torflix • Playback";
 
 const KEYS: &[(&str, Action)] = &[
     ("SPACE", Action::Pause),
@@ -44,11 +48,25 @@ pub fn shortcut(key: &str) -> Option<Action> {
 pub struct Snapshot {
     pub source: String,
     pub renderer: String,
+    pub mapping: &'static str,
+    pub display: String,
     pub timing: String,
     pub position: String,
     pub paused: bool,
     pub framing: Framing,
     pub notice: String,
+}
+
+fn mapping(source: &str, target: &str) -> &'static str {
+    let hdr = |trc: &str| matches!(trc, "pq" | "hlg");
+    let sdr = |trc: &str| matches!(trc, "srgb" | "bt.1886" | "gamma2.2" | "gamma2.4");
+    match (source, target) {
+        (s, t) if hdr(s) && hdr(t) => "HDR source → HDR target",
+        (s, t) if hdr(s) && sdr(t) => "HDR source → SDR tone mapping",
+        (s, t) if sdr(s) && hdr(t) => "SDR source → HDR target",
+        (s, t) if sdr(s) && sdr(t) => "SDR source → SDR target",
+        _ => "Color mapping unknown",
+    }
 }
 
 fn sample(mpv: &Mpv, framing: Framing, notice: &str) -> Snapshot {
@@ -60,6 +78,8 @@ fn sample(mpv: &Mpv, framing: Framing, notice: &str) -> Snapshot {
             .map(|v| format!("{v:.precision$}"))
             .unwrap_or(value)
     };
+    let source = get("video-params/gamma");
+    let target = get("video-target-params/gamma");
     Snapshot {
         source: format!(
             "{} × {}   {}   {} fps   {} / {}",
@@ -68,20 +88,27 @@ fn sample(mpv: &Mpv, framing: Framing, notice: &str) -> Snapshot {
             get("video-format"),
             number("container-fps", 3),
             get("video-params/primaries"),
-            get("video-params/gamma")
+            source
         ),
         renderer: format!(
             "{}   {}   {} / {}",
             get("hwdec-current"),
             get("current-vo"),
             get("video-target-params/primaries"),
-            get("video-target-params/gamma")
+            target
         ),
+        mapping: mapping(&source, &target),
+        #[cfg(windows)]
+        display: dxgi::display(&get("display-names"))
+            .unwrap_or_else(|| "DXGI output unknown".into()),
+        #[cfg(not(windows))]
+        display: String::new(), // AppKit must be sampled on the main thread.
         timing: format!(
-            "A/V {} s    Drops {} VO  ·  {} decoder",
+            "A/V {} s    Drops {} VO  ·  {} decoder  ·  {}",
             get("avsync"),
             get("frame-drop-count"),
-            get("decoder-frame-drop-count")
+            get("decoder-frame-drop-count"),
+            get("current-ao")
         ),
         position: format!("{} / {} s", number("time-pos", 1), number("duration", 1)),
         paused: get("pause") == "yes",
@@ -167,16 +194,23 @@ pub fn play(
             ("demuxer", "lavf"),
             ("demuxer-lavf-format", format),
             ("cache-on-disk", "no"),
-            ("title", "Torflix • Playback"),
+            ("title", VIDEO_TITLE),
             ("autofit", "55%x55%"),
             ("geometry", "+90%+50%"),
             ("auto-window-resize", "no"),
             ("vo", "gpu-next"),
+            #[cfg(windows)]
             ("target-colorspace-hint", "auto"),
             #[cfg(windows)]
             ("gpu-context", "d3d11"),
             #[cfg(windows)]
             ("hwdec", "d3d11va"),
+            // macvk doesn't report a target transfer to gpu-next. Ask the
+            // swapchain to follow each source so SDR stays SDR.
+            #[cfg(target_os = "macos")]
+            ("target-colorspace-hint", "yes"),
+            #[cfg(target_os = "macos")]
+            ("target-colorspace-hint-mode", "source"),
             #[cfg(target_os = "macos")]
             ("gpu-context", "macvk"),
             #[cfg(target_os = "macos")]
@@ -219,4 +253,18 @@ pub fn play(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_target_does_not_establish_display_output() {
+        assert_eq!(mapping("pq", "gamma2.2"), "HDR source → SDR tone mapping");
+        assert_eq!(mapping("pq", "pq"), "HDR source → HDR target");
+        assert_eq!(mapping("bt.1886", "pq"), "SDR source → HDR target");
+        assert_eq!(mapping("bt.1886", "bt.1886"), "SDR source → SDR target");
+        assert_eq!(mapping("pq", "—"), "Color mapping unknown");
+    }
 }
