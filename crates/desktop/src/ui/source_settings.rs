@@ -1,0 +1,554 @@
+//! Settings for finding sources: the profile's quality, HDR and region
+//! preferences, and this device's providers. Torznab endpoints and feeds
+//! can carry keys in their addresses, so they live in the credential store
+//! and the page shows only their labels and hosts.
+
+use gpui::{App, Context, KeyDownEvent, Role, SharedString, Window, div, prelude::*, rgb};
+use torflix_core::settings::{PEERTUBE_HOSTS_MAX, valid_host};
+use torflix_core::{HdrChoice, Quality};
+
+use crate::platform::credentials::Storage;
+use crate::sources::{self, Saved, SavedEndpoint, SavedFeed};
+use crate::ui::card::MUTED;
+use crate::ui::field::{Field, Outcome};
+use crate::ui::home::{Shell, button_style};
+use crate::ui::settings::{chip, choices, label, note, section, setting};
+
+/// Regions offered for release dates. Others can be added later.
+const REGIONS: &[(&str, &str)] = &[
+    ("US", "United States"),
+    ("GB", "United Kingdom"),
+    ("CA", "Canada"),
+    ("AU", "Australia"),
+    ("DE", "Germany"),
+    ("FR", "France"),
+    ("CH", "Switzerland"),
+    ("NL", "Netherlands"),
+    ("ES", "Spain"),
+    ("IT", "Italy"),
+    ("TR", "Türkiye"),
+    ("JP", "Japan"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    PeerTube,
+    TorznabLabel,
+    TorznabUrl,
+    TorznabKey,
+    FeedLabel,
+    FeedUrl,
+}
+
+pub struct SourceFields {
+    pub peertube: Field,
+    pub torznab_label: Field,
+    pub torznab_url: Field,
+    pub torznab_key: Field,
+    pub feed_label: Field,
+    pub feed_url: Field,
+    pub status: SharedString,
+    /// What the credential store holds, read when Settings opens.
+    pub saved: Saved,
+}
+
+impl SourceFields {
+    pub fn new(cx: &mut App) -> Self {
+        Self {
+            peertube: Field::new(cx.focus_handle(), 253, false),
+            torznab_label: Field::new(cx.focus_handle(), 40, false),
+            torznab_url: Field::new(cx.focus_handle(), 2048, true),
+            torznab_key: Field::new(cx.focus_handle(), 256, true),
+            feed_label: Field::new(cx.focus_handle(), 40, false),
+            feed_url: Field::new(cx.focus_handle(), 2048, true),
+            status: SharedString::default(),
+            saved: Saved::default(),
+        }
+    }
+
+    fn field(&mut self, input: Input) -> &mut Field {
+        match input {
+            Input::PeerTube => &mut self.peertube,
+            Input::TorznabLabel => &mut self.torznab_label,
+            Input::TorznabUrl => &mut self.torznab_url,
+            Input::TorznabKey => &mut self.torznab_key,
+            Input::FeedLabel => &mut self.feed_label,
+            Input::FeedUrl => &mut self.feed_url,
+        }
+    }
+}
+
+/// A label for a provider that is unique and safe to show.
+fn valid_label(label: &str, taken: &[&str]) -> Result<String, &'static str> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("Give it a short name");
+    }
+    if taken.iter().any(|t| t.eq_ignore_ascii_case(label)) {
+        return Err("That name is already used");
+    }
+    Ok(label.to_owned())
+}
+
+impl Shell {
+    fn save_sources(&mut self, saved: Saved) {
+        self.settings_page.sources.status = match saved.save(&mut self.credentials) {
+            Storage::Os => "Saved in the system credential store".into(),
+            Storage::Session { reason } => {
+                format!("Kept until Torflix quits. The credential store refused it: {reason}")
+                    .into()
+            }
+        };
+        self.settings_page.sources.saved = saved;
+    }
+
+    pub(crate) fn reload_sources(&mut self) {
+        self.settings_page.sources.saved = Saved::load(&self.credentials);
+    }
+
+    fn add_peertube(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self
+            .settings_page
+            .sources
+            .peertube
+            .text
+            .trim()
+            .trim_start_matches("https://")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !valid_host(&host) {
+            self.settings_page.sources.status =
+                "Type an instance host such as video.example.org".into();
+        } else if self.device.peertube_hosts.len() >= PEERTUBE_HOSTS_MAX {
+            self.settings_page.sources.status =
+                format!("At most {PEERTUBE_HOSTS_MAX} PeerTube instances").into();
+        } else if self.device.peertube_hosts.contains(&host) {
+            self.settings_page.sources.status = "That instance is already listed".into();
+        } else {
+            self.settings_page.sources.peertube.text.clear();
+            self.settings_page.sources.status = SharedString::default();
+            self.change_device(|d| d.peertube_hosts.push(host), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn add_torznab(&mut self, cx: &mut Context<Self>) {
+        let fields = &self.settings_page.sources;
+        let taken: Vec<&str> = fields
+            .saved
+            .torznab
+            .iter()
+            .map(|e| e.label.as_str())
+            .collect();
+        let label = match valid_label(&fields.torznab_label.text, &taken) {
+            Ok(label) => label,
+            Err(why) => {
+                self.settings_page.sources.status = why.into();
+                cx.notify();
+                return;
+            }
+        };
+        let url = fields.torznab_url.text.trim().to_owned();
+        if let Err(why) = sources::valid_url(&url) {
+            self.settings_page.sources.status = why.into();
+            cx.notify();
+            return;
+        }
+        let key = Some(fields.torznab_key.text.trim().to_owned()).filter(|k| !k.is_empty());
+        let mut saved = fields.saved.clone();
+        saved.torznab.push(SavedEndpoint { label, url, key });
+        self.save_sources(saved);
+        let fields = &mut self.settings_page.sources;
+        fields.torznab_label.text.clear();
+        fields.torznab_url.text.clear();
+        fields.torznab_key.text.clear();
+        cx.notify();
+    }
+
+    fn add_feed(&mut self, cx: &mut Context<Self>) {
+        let fields = &self.settings_page.sources;
+        let taken: Vec<&str> = fields
+            .saved
+            .feeds
+            .iter()
+            .map(|f| f.label.as_str())
+            .collect();
+        let label = match valid_label(&fields.feed_label.text, &taken) {
+            Ok(label) => label,
+            Err(why) => {
+                self.settings_page.sources.status = why.into();
+                cx.notify();
+                return;
+            }
+        };
+        let url = fields.feed_url.text.trim().to_owned();
+        if let Err(why) = sources::valid_url(&url) {
+            self.settings_page.sources.status = why.into();
+            cx.notify();
+            return;
+        }
+        let mut saved = fields.saved.clone();
+        saved.feeds.push(SavedFeed { label, url });
+        self.save_sources(saved);
+        let fields = &mut self.settings_page.sources;
+        fields.feed_label.text.clear();
+        fields.feed_url.text.clear();
+        cx.notify();
+    }
+
+    fn source_input_key(
+        &mut self,
+        input: Input,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        match self.settings_page.sources.field(input).key(event, cx) {
+            Outcome::Submit => match input {
+                Input::PeerTube => self.add_peertube(window, cx),
+                Input::TorznabLabel | Input::TorznabUrl | Input::TorznabKey => self.add_torznab(cx),
+                Input::FeedLabel | Input::FeedUrl => self.add_feed(cx),
+            },
+            Outcome::Cancel => {
+                self.settings_page.sources.field(input).text.clear();
+                self.settings_page.focus.focus(window, cx);
+            }
+            Outcome::Changed => self.settings_page.sources.status = SharedString::default(),
+            Outcome::Ignored => {}
+        }
+        cx.notify();
+    }
+
+    fn input(
+        &mut self,
+        input: Input,
+        id: &'static str,
+        name: &str,
+        placeholder: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        self.settings_page
+            .sources
+            .field(input)
+            .render(id, name, placeholder, window)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.source_input_key(input, event, window, cx)
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.settings_page
+                    .sources
+                    .field(input)
+                    .focus
+                    .focus(window, cx);
+                cx.notify();
+            }))
+    }
+
+    pub(crate) fn quality_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let s = self.settings.clone();
+        let mut quality = choices();
+        for q in Quality::ALL {
+            quality =
+                quality.child(
+                    chip(
+                        format!("quality-{q:?}"),
+                        q.label().into(),
+                        Role::RadioButton,
+                        s.quality == q,
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.change_profile(|s| s.quality = q, w, cx)
+                    })),
+                );
+        }
+        let insist = chip(
+            "insist-quality".into(),
+            "Only this quality".into(),
+            Role::CheckBox,
+            s.insist_quality,
+        )
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.change_profile(|s| s.insist_quality = !s.insist_quality, w, cx)
+        }));
+        let mut hdr = choices();
+        for h in HdrChoice::ALL {
+            hdr = hdr.child(
+                chip(
+                    format!("hdr-{h:?}"),
+                    h.label().into(),
+                    Role::RadioButton,
+                    s.hdr == h,
+                )
+                .on_click(
+                    cx.listener(move |this, _, w, cx| this.change_profile(|s| s.hdr = h, w, cx)),
+                ),
+            );
+        }
+        let mut region = choices().child(
+            chip(
+                "region-none".into(),
+                "Original".into(),
+                Role::RadioButton,
+                s.region.is_none(),
+            )
+            .on_click(
+                cx.listener(|this, _, w, cx| this.change_profile(|s| s.region = None, w, cx)),
+            ),
+        );
+        for (code, name) in REGIONS {
+            region = region.child(
+                chip(
+                    format!("region-{code}"),
+                    (*name).into(),
+                    Role::RadioButton,
+                    s.region.as_deref() == Some(code),
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_profile(|s| s.region = Some((*code).into()), w, cx)
+                })),
+            );
+        }
+        section("Sources and quality")
+            .child(note(
+                "quality-note",
+                "Automatic picks the best this display shows. Without “Only this quality”, a \
+                 better-seeded or checked source of another quality can still rank first.",
+            ))
+            .child(setting("Quality", quality.child(insist)))
+            .child(setting("HDR", hdr))
+            .child(setting("Release dates for", region))
+    }
+
+    pub(crate) fn providers_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let d = self.device.clone();
+        let archive = chip(
+            "archive-search".into(),
+            "Search the Internet Archive".into(),
+            Role::CheckBox,
+            d.archive_search,
+        )
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.change_device(|d| d.archive_search = !d.archive_search, w, cx)
+        }));
+        let mut hosts = choices();
+        for host in &d.peertube_hosts {
+            let gone = host.clone();
+            hosts = hosts.child(
+                chip(
+                    format!("peertube-{host}"),
+                    format!("{host}  ×"),
+                    Role::Button,
+                    false,
+                )
+                .aria_label(SharedString::from(format!("Remove {host}")))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    let gone = gone.clone();
+                    this.change_device(move |d| d.peertube_hosts.retain(|h| *h != gone), w, cx)
+                })),
+            );
+        }
+        let add_host = self.input(
+            Input::PeerTube,
+            "peertube-host",
+            "PeerTube instance",
+            "video.example.org",
+            window,
+            cx,
+        );
+        let saved = self.settings_page.sources.saved.clone();
+        let mut torznab = div().flex().flex_col().gap_2();
+        for (i, endpoint) in saved.torznab.iter().enumerate() {
+            let text = format!("{} · {}", endpoint.label, sources::host(&endpoint.url));
+            torznab = torznab.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().child(text.clone()))
+                    .child(
+                        button_style(false)
+                            .id(("remove-torznab", i))
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!("Remove {text}")))
+                            .text_sm()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut saved = this.settings_page.sources.saved.clone();
+                                if i < saved.torznab.len() {
+                                    saved.torznab.remove(i);
+                                }
+                                this.save_sources(saved);
+                                cx.notify();
+                            }))
+                            .child("Remove"),
+                    ),
+            );
+        }
+        let mut feeds = div().flex().flex_col().gap_2();
+        for (i, feed) in saved.feeds.iter().enumerate() {
+            let text = format!("{} · {}", feed.label, sources::host(&feed.url));
+            feeds = feeds.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().child(text.clone()))
+                    .child(
+                        button_style(false)
+                            .id(("remove-feed", i))
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!("Remove {text}")))
+                            .text_sm()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut saved = this.settings_page.sources.saved.clone();
+                                if i < saved.feeds.len() {
+                                    saved.feeds.remove(i);
+                                }
+                                this.save_sources(saved);
+                                cx.notify();
+                            }))
+                            .child("Remove"),
+                    ),
+            );
+        }
+        let torznab_label = self.input(
+            Input::TorznabLabel,
+            "torznab-label",
+            "Torznab name",
+            "Name",
+            window,
+            cx,
+        );
+        let torznab_url = self.input(
+            Input::TorznabUrl,
+            "torznab-url",
+            "Torznab address",
+            "https://…/api",
+            window,
+            cx,
+        );
+        let torznab_key = self.input(
+            Input::TorznabKey,
+            "torznab-key",
+            "Torznab API key",
+            "API key (optional)",
+            window,
+            cx,
+        );
+        let feed_label = self.input(
+            Input::FeedLabel,
+            "feed-label",
+            "Feed name",
+            "Name",
+            window,
+            cx,
+        );
+        let feed_url = self.input(
+            Input::FeedUrl,
+            "feed-url",
+            "Feed address",
+            "https://…/rss",
+            window,
+            cx,
+        );
+        let now = torflix_store::now_ms();
+        let mut health: Vec<_> = self.health.values().cloned().collect();
+        health.sort_by(|a, b| a.provider.cmp(&b.provider));
+        let mut status = div().flex().flex_col().gap_1().text_sm();
+        for h in &health {
+            let line = format!("{}: {}", h.provider, h.describe(now));
+            status = status.child(
+                div()
+                    .id(SharedString::from(format!("health-{}", h.provider)))
+                    .role(Role::Paragraph)
+                    .aria_label(SharedString::from(line.clone()))
+                    .text_color(rgb(if h.cooling(now) { 0xff956b } else { MUTED }))
+                    .child(line),
+            );
+        }
+        if health.is_empty() {
+            status = status.child(label("No searches yet"));
+        }
+        let add = |id: &'static str, text: &'static str| {
+            button_style(false)
+                .id(id)
+                .role(Role::Button)
+                .aria_label(text)
+                .child("Add")
+        };
+        section("Source providers")
+            .child(note(
+                "providers-note",
+                "Searches ask these directly from this computer. Torznab addresses, keys and feed \
+                 addresses are kept in the system credential store and never written to logs.",
+            ))
+            .child(setting("Internet Archive", archive))
+            .child(setting(
+                "PeerTube",
+                div().flex().flex_col().gap_2().child(hosts).child(
+                    div().flex().flex_wrap().gap_2().child(add_host).child(
+                        add("add-peertube", "Add PeerTube instance")
+                            .on_click(cx.listener(|this, _, w, cx| this.add_peertube(w, cx))),
+                    ),
+                ),
+            ))
+            .child(setting(
+                "Torznab",
+                div().flex().flex_col().gap_2().child(torznab).child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(torznab_label)
+                        .child(torznab_url)
+                        .child(torznab_key)
+                        .child(
+                            add("add-torznab", "Add Torznab endpoint")
+                                .on_click(cx.listener(|this, _, _, cx| this.add_torznab(cx))),
+                        ),
+                ),
+            ))
+            .child(setting(
+                "Feeds",
+                div().flex().flex_col().gap_2().child(feeds).child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(feed_label)
+                        .child(feed_url)
+                        .child(
+                            add("add-feed", "Add feed")
+                                .on_click(cx.listener(|this, _, _, cx| this.add_feed(cx))),
+                        ),
+                ),
+            ))
+            .child(
+                div()
+                    .id("sources-settings-status")
+                    .role(Role::Status)
+                    .aria_label(self.settings_page.sources.status.clone())
+                    .text_sm()
+                    .text_color(rgb(0xff956b))
+                    .child(self.settings_page.sources.status.clone()),
+            )
+            .child(setting("Provider health", status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_are_unique_and_present() {
+        assert_eq!(valid_label(" Home ", &["Other"]), Ok("Home".into()));
+        assert!(valid_label("", &[]).is_err());
+        assert!(valid_label("home", &["Home"]).is_err());
+    }
+}

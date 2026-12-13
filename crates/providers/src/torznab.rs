@@ -90,6 +90,21 @@ pub enum Query<'a> {
     },
 }
 
+/// The endpoint's address ending in `/api`. A query, which can hold the
+/// key, is kept as given.
+fn endpoint(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url.trim()) else {
+        return url.trim().to_owned();
+    };
+    let path = parsed.path().trim_end_matches('/').to_owned();
+    if path.ends_with("/api") {
+        parsed.set_path(&path);
+    } else {
+        parsed.set_path(&format!("{path}/api"));
+    }
+    parsed.into()
+}
+
 pub struct Torznab<'a> {
     http: &'a Http,
     /// The endpoint, ending in `/api`.
@@ -101,13 +116,11 @@ impl<'a> Torznab<'a> {
     /// `url` is the endpoint as the indexer shows it, with or without the
     /// trailing `/api`.
     pub fn new(http: &'a Http, url: &str, key: Option<String>) -> Self {
-        let url = url.trim_end_matches('/');
-        let url = if url.ends_with("/api") {
-            url.to_owned()
-        } else {
-            format!("{url}/api")
-        };
-        Self { http, url, key }
+        Self {
+            http,
+            url: endpoint(url),
+            key,
+        }
     }
 
     /// Ask by IMDb ID or season and episode first. An endpoint that does not
@@ -151,6 +164,15 @@ impl<'a> Torznab<'a> {
         self.get(&[("t", "search".into()), ("q", text)], category)
     }
 
+    /// A plain text search in the movie or TV category, for titles without
+    /// an IMDb ID.
+    pub fn search_text(&self, text: &str, tv: bool) -> Result<Vec<Item>> {
+        self.get(
+            &[("t", "search".into()), ("q", text.to_owned())],
+            if tv { TV } else { MOVIES },
+        )
+    }
+
     fn get(&self, params: &[(&str, String)], category: &str) -> Result<Vec<Item>> {
         let mut request = self
             .http
@@ -168,6 +190,33 @@ impl<'a> Torznab<'a> {
 /// Fetch a plain RSS feed. Matching is the caller's job.
 pub fn feed(http: &Http, url: &str) -> Result<Vec<Item>> {
     parse(FEED, &http.send(FEED, http.client().get(url))?)
+}
+
+/// Fetch a feed only if it changed since the given ETag or Last-Modified
+/// value. `Ok(None)` means it did not; otherwise the items and the new
+/// values to send next time.
+#[allow(clippy::type_complexity)]
+pub fn feed_conditional(
+    http: &Http,
+    url: &str,
+    etag: Option<&str>,
+    modified: Option<&str>,
+) -> Result<Option<(Vec<Item>, Option<String>, Option<String>)>> {
+    let mut request = http.client().get(url);
+    if let Some(etag) = etag {
+        request = request.header("If-None-Match", etag);
+    }
+    if let Some(modified) = modified {
+        request = request.header("If-Modified-Since", modified);
+    }
+    let Some(reply) = http.send_conditional(FEED, request)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        parse(FEED, &reply.body)?,
+        reply.etag,
+        reply.modified,
+    )))
 }
 
 /// Read the items of an RSS or Torznab answer.
@@ -489,5 +538,29 @@ mod tests {
     fn rejects_other_documents() {
         let e = parse(FEED, b"<html><body>Sign in</body></html>").unwrap_err();
         assert!(matches!(e.failure, Failure::Parse(_)));
+    }
+
+    #[test]
+    fn endpoints_end_in_api_and_keep_their_query() {
+        assert_eq!(
+            endpoint("https://idx.example/torznab/"),
+            "https://idx.example/torznab/api"
+        );
+        assert_eq!(
+            endpoint("https://idx.example/x/api"),
+            "https://idx.example/x/api"
+        );
+        assert_eq!(
+            endpoint("https://idx.example/x/api?apikey=s"),
+            "https://idx.example/x/api?apikey=s"
+        );
+        assert_eq!(
+            endpoint("https://idx.example/x/api/?apikey=s"),
+            "https://idx.example/x/api?apikey=s"
+        );
+        assert_eq!(
+            endpoint("https://idx.example/x?apikey=s"),
+            "https://idx.example/x/api?apikey=s"
+        );
     }
 }

@@ -1,4 +1,5 @@
-//! Seekable input via libmpv's stream_cb.h. One source per player.
+//! Seekable input via libmpv's stream_cb.h. Each load opens the input that
+//! is pending at the time; a quality switch places the next one first.
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -27,6 +28,25 @@ unsafe extern "C" {
 }
 
 pub const URI: &str = "torflix://source";
+
+/// The URI of the `n`th load. Each load opens the input pending at the time.
+pub fn uri(n: u64) -> String {
+    if n == 0 {
+        URI.to_owned()
+    } else {
+        format!("{URI}/{n}")
+    }
+}
+
+fn ours(uri: &[u8]) -> bool {
+    let Some(rest) = uri.strip_prefix(URI.as_bytes()) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix(b"/")
+            .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+}
 
 pub trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
@@ -81,8 +101,9 @@ struct Cookie {
     interrupt: Box<dyn Fn() + Send + Sync>,
 }
 
-// The player holds this allocation through mpv_terminate_destroy. The single
-// open transfers ownership of the input to the cookie until libmpv closes it.
+// The player holds this allocation through mpv_terminate_destroy. Each open
+// transfers ownership of the pending input to its cookie until libmpv
+// closes it.
 pub unsafe fn register(ctx: *mut c_void, input: &Mutex<Option<Input>>) -> i32 {
     unsafe {
         mpv_stream_cb_add_ro(
@@ -95,7 +116,7 @@ pub unsafe fn register(ctx: *mut c_void, input: &Mutex<Option<Input>>) -> i32 {
 }
 
 unsafe extern "C" fn open(data: *mut c_void, uri: *const c_char, out: *mut Stream) -> c_int {
-    if unsafe { CStr::from_ptr(uri) }.to_bytes() != URI.as_bytes() {
+    if !ours(unsafe { CStr::from_ptr(uri) }.to_bytes()) {
         return -13;
     }
     let input = unsafe { &*data.cast::<Mutex<Option<Input>>>() };
@@ -223,6 +244,30 @@ mod tests {
                 -13
             );
         }
+        // A switch places the next input, which the next load opens.
+        let next = Source::file(Path::new("Cargo.toml")).unwrap();
+        *source.lock().unwrap() = Some(Input {
+            size: next.size,
+            reader: next.reader,
+            interrupt: next.interrupt,
+        });
+        unsafe {
+            assert_eq!(
+                open(data, c"torflix://source/x".as_ptr(), out.as_mut_ptr()),
+                -13
+            );
+            assert_eq!(
+                open(data, c"torflix://source/2".as_ptr(), out.as_mut_ptr()),
+                0
+            );
+            let s = out.assume_init_ref();
+            let mut buf = [0; 8];
+            assert_eq!((s.read)(s.cookie, buf.as_mut_ptr(), 8), 8);
+            assert_eq!(buf, bytes[..8]);
+            (s.close)(s.cookie);
+        }
+        assert_eq!(uri(0), URI);
+        assert_eq!(uri(3), "torflix://source/3");
     }
 
     /// Blocks every read until interrupted, like a torrent with no peers.

@@ -2,6 +2,7 @@
 //! request in its own transaction, so the interface never waits on disk and
 //! there is exactly one writer.
 
+mod catalog;
 mod migrate;
 mod repo;
 
@@ -12,6 +13,7 @@ use std::thread;
 use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 
+pub use catalog::{CatalogId, CatalogImported, CatalogLink, NewSource, SavedCatalog, SavedSource};
 pub use migrate::SCHEMA_VERSION;
 pub use repo::{Applied, Imported, NewTorrent, Repo, now_ms};
 

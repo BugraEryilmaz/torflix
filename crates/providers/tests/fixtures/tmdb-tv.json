@@ -1,0 +1,18 @@
+{
+ "id": 2,
+ "name": "Torflix Fixture Show",
+ "original_name": "Torflix Fixture Show",
+ "original_language": "en",
+ "first_air_date": "2010-07-25",
+ "episode_run_time": [60],
+ "status": "Ended",
+ "overview": "An invented series for parser tests.",
+ "poster_path": "/show.jpg",
+ "genres": [{"id": 1, "name": "Crime"}],
+ "networks": [{"id": 1, "name": "Fixture Network"}],
+ "created_by": [{"id": 1, "name": "Cy Creator"}],
+ "seasons": [{"season_number": 0}, {"season_number": 1}, {"season_number": 2}],
+ "next_episode_to_air": null,
+ "external_ids": {"imdb_id": "tt0000002", "tvdb_id": 42},
+ "credits": {"cast": [{"name": "Bo Lead", "character": "Detective"}], "crew": []}
+}

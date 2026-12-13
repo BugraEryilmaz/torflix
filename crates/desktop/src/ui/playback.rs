@@ -4,6 +4,7 @@
 //! else happens.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -19,9 +20,11 @@ use torflix_store::Applied;
 use torflix_torrent::Cancel;
 
 use crate::platform::redact::Sensitive;
+use crate::sources::{self, Origin};
 use crate::torrents;
 use crate::ui::home::{AfterStop, Page, Shell};
 use crate::ui::library::Source;
+use crate::ui::switching::Switcher;
 
 /// Free space is checked this often while a torrent plays.
 const SPACE_CHECK: Duration = Duration::from_secs(5);
@@ -85,6 +88,8 @@ pub struct Session {
     pub cancel: Cancel,
     /// Set while a torrent plays.
     pub space: Option<SpaceGuard>,
+    /// Other sources of this title, and a switch in progress.
+    pub switcher: Switcher,
 }
 
 impl Session {
@@ -102,6 +107,7 @@ impl Session {
             tracks_chosen: true,
             cancel: Cancel::new(),
             space: None,
+            switcher: Switcher::new(mpsc::channel().0),
         }
     }
 }
@@ -111,6 +117,8 @@ pub enum Event {
     Started {
         revision: i64,
     },
+    /// The source is open. A switch can reopen it from here.
+    Opened(Origin),
     Snapshot(Box<Snapshot>),
     Ended(Result<End, String>),
 }
@@ -132,6 +140,7 @@ impl Shell {
             hardware_decoding: self.device.hardware_decoding,
             subtitle_files: Vec::new(),
             read_ahead: false,
+            headless: false,
         }
     }
 
@@ -171,6 +180,9 @@ impl Shell {
         let (card, title) = (work.id, work.title.clone());
         log::info!("Playing {}", Sensitive(&title));
         let (actions, receive) = mpsc::channel();
+        let (switches, switch_requests) = mpsc::channel();
+        let switcher = Switcher::new(switches);
+        let keep = switcher.keep.clone();
         let (send, events) = async_channel::bounded(4);
         let store = self.store.clone();
         let config = self.config.clone();
@@ -207,48 +219,52 @@ impl Shell {
             };
             let opened = match source {
                 Source::File(path) => {
-                    if path.is_file() {
-                        torflix_player::Source::file(&path)
-                            .map(|source| (source, None))
-                            .map_err(|e| e.to_string())
-                    } else {
-                        Err("Cannot find the file. Was it moved or its drive disconnected?".into())
-                    }
+                    let origin = Origin::File(path);
+                    sources::open_origin(&origin, &config, &device, limit, &keep, &opening)
+                        .map(|source| (source, origin))
                 }
                 Source::Torrent { info_hash, file } => {
                     notice("Opening the torrent and checking cached pieces");
+                    let hash = info_hash.clone();
                     store
-                        .run_blocking(move |r| r.metainfo(&info_hash))
+                        .run_blocking(move |r| r.metainfo(&hash))
                         .map_err(|e| format!("{e:#}"))
                         .and_then(|metainfo| {
-                            torrents::open(&metainfo, file, &config, &device, limit, &opening)
-                        })
-                        .map(|opened| {
+                            let opened =
+                                torrents::open(&metainfo, file, &config, &device, limit, &opening)?;
                             options.subtitle_files = opened.subtitles;
                             options.read_ahead = true;
-                            (opened.source, Some((opened.engine, opened.cache)))
+                            // Switch targets and rollbacks share this engine.
+                            *keep.lock().unwrap() = Some((Arc::new(opened.engine), opened.cache));
+                            let origin = Origin::Torrent {
+                                info_hash,
+                                metainfo: Arc::new(metainfo),
+                                file,
+                            };
+                            Ok((opened.source, origin))
                         })
                 }
             };
-            let result = opened.and_then(|(source, engine)| {
+            let result = opened.and_then(|(source, origin)| {
+                let _ = send.send_blocking(Event::Opened(origin));
                 // SAFETY: The host surface belongs to `Shell`, which lives as long
                 // as the window. Quitting waits for this session to end first.
-                let result = unsafe {
-                    torflix_player::play(source, &options, host, receive, |state| {
-                        let _ = send.try_send(Event::Snapshot(Box::new(state)));
-                    })
-                };
-                if let Some((engine, cache)) = engine {
-                    // Stop every transfer, release the entry, then return
-                    // idle usage to the target.
-                    drop(engine);
-                    match cache.trim() {
-                        Ok(kept) => log::info!("Cache trimmed to {} MiB", kept >> 20),
-                        Err(e) => log::warn!("Cache trim failed: {e}"),
-                    }
+                unsafe {
+                    torflix_player::play(
+                        source,
+                        &options,
+                        host,
+                        receive,
+                        switch_requests,
+                        |state| {
+                            let _ = send.try_send(Event::Snapshot(Box::new(state)));
+                        },
+                    )
                 }
-                result
             });
+            // Stop every transfer, release the cache entries, then return
+            // idle usage to the target.
+            sources::release(&keep);
             // Stopping while it opened is a stop, not a failure.
             let result = match result {
                 Err(_) if opening.is_cancelled() => Ok(End::Stopped),
@@ -284,6 +300,7 @@ impl Shell {
             tracks_chosen: false,
             cancel,
             space,
+            switcher,
         });
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
@@ -375,6 +392,11 @@ impl Shell {
                     saving.revision = Some(revision);
                 }
             }
+            Event::Opened(origin) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.switcher.origin = Some(origin);
+                }
+            }
             Event::Snapshot(state) => {
                 let state = *state;
                 #[cfg(target_os = "macos")]
@@ -425,6 +447,7 @@ impl Shell {
                     }
                 }
                 self.choose_tracks(&state);
+                self.follow_switch(&state, window, cx);
                 self.guard_space();
                 let session = self.session.as_mut().expect("checked above");
                 let checkpoint = state.time.and_then(|time| {
@@ -455,6 +478,8 @@ impl Shell {
                 let Some(session) = self.session.take() else {
                     return;
                 };
+                // A switch target still opening stops, and releases the engine.
+                session.switcher.cancel.cancel();
                 if let Err(error) = result {
                     log::warn!("Playback failed: {error}");
                     if self.quit_after_play {

@@ -7,17 +7,34 @@
 //! not removed behind a live engine. Only folders that Torflix created are
 //! entries. Anything else in the cache folder is left alone and not counted.
 //! Only one Torflix process uses a cache at a time.
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 /// Marks a folder as an entry and records when it was last used.
 const MARKER: &str = ".torflix-entry";
 
-type Active = Arc<Mutex<HashSet<PathBuf>>>;
+/// How many entries hold each folder.
+type Active = Arc<Mutex<HashMap<PathBuf, usize>>>;
+
+/// One holder of `path` is done with it.
+fn release(active: &Active, path: &Path) {
+    let mut active = active.lock().unwrap();
+    if let Some(held) = active.get_mut(path) {
+        *held -= 1;
+        if *held == 0 {
+            active.remove(path);
+        }
+    }
+}
+
+/// Entries in use anywhere in this process. Every `Cache` shares it, so a
+/// cache opened while another plays, to check a source or warm a switch
+/// target, never trims the playing entry.
+static ACTIVE: LazyLock<Active> = LazyLock::new(Active::default);
 
 #[derive(Clone)]
 pub struct Cache {
@@ -42,7 +59,7 @@ impl Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         let _ = self.marker.set_modified(SystemTime::now());
-        self.active.lock().unwrap().remove(&self.path);
+        release(&self.active, &self.path);
     }
 }
 
@@ -55,7 +72,7 @@ impl Cache {
         let cache = Self {
             root: root.to_owned(),
             target,
-            active: Active::default(),
+            active: ACTIVE.clone(),
         };
         cache.trim()?;
         Ok(cache)
@@ -68,19 +85,28 @@ impl Cache {
     /// Marks the folder for `key` in use, creating it if needed.
     pub fn entry(&self, key: &str) -> io::Result<Entry> {
         let path = self.root.join(key);
-        fs::create_dir_all(&path)?;
-        let marker = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.join(MARKER))?;
-        marker.set_modified(SystemTime::now())?;
-        self.active.lock().unwrap().insert(path.clone());
-        Ok(Entry {
-            path,
-            marker,
-            active: self.active.clone(),
-        })
+        // In use before it exists, so a trim running now cannot delete it.
+        *self.active.lock().unwrap().entry(path.clone()).or_default() += 1;
+        let opened = fs::create_dir_all(&path).and_then(|()| {
+            let marker = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path.join(MARKER))?;
+            marker.set_modified(SystemTime::now())?;
+            Ok(marker)
+        });
+        match opened {
+            Ok(marker) => Ok(Entry {
+                path,
+                marker,
+                active: self.active.clone(),
+            }),
+            Err(e) => {
+                release(&self.active, &path);
+                Err(e)
+            }
+        }
     }
 
     /// Entry folders not in use.
@@ -89,7 +115,7 @@ impl Cache {
         let mut idle = Vec::new();
         for item in fs::read_dir(&self.root)? {
             let path = item?.path();
-            if path.join(MARKER).is_file() && !active.contains(&path) {
+            if path.join(MARKER).is_file() && !active.contains_key(&path) {
                 idle.push(path);
             }
         }
@@ -127,6 +153,12 @@ impl Cache {
         for (_, size, path) in idle {
             if kept + size <= self.target {
                 kept += size;
+                continue;
+            }
+            // Checked again under the lock, held while deleting, so an entry
+            // opened since the scan is never removed.
+            let active = self.active.lock().unwrap();
+            if active.contains_key(&path) {
                 continue;
             }
             if let Err(e) = remove(&path) {
@@ -255,6 +287,36 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_folder_stays_in_use_until_its_last_holder_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 0).unwrap();
+        let playing = cache.entry("shared").unwrap();
+        fs::write(playing.path().join("data"), vec![1u8; 64 << 10]).unwrap();
+        // Checking the same torrent while it plays, then finishing the check.
+        drop(cache.entry("shared").unwrap());
+        cache.trim().unwrap();
+        assert!(dir.path().join("shared/data").is_file());
+        drop(playing);
+        cache.trim().unwrap();
+        assert!(!dir.path().join("shared").exists());
+    }
+
+    #[test]
+    fn a_second_cache_never_trims_an_entry_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let playing = Cache::open(dir.path(), 0).unwrap();
+        let held = playing.entry("playing").unwrap();
+        fs::write(held.path().join("data"), vec![1u8; 64 << 10]).unwrap();
+        // Checking a source opens the same folder again with no room.
+        let checking = Cache::open(dir.path(), 0).unwrap();
+        checking.trim().unwrap();
+        assert!(dir.path().join("playing/data").is_file());
+        drop(held);
+        checking.trim().unwrap();
+        assert!(!dir.path().join("playing").exists());
     }
 
     #[test]

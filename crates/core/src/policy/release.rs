@@ -1,0 +1,1114 @@
+//! Comparing torrent releases of one movie or episode: what a release name
+//! claims, merging the same torrent listed by several providers, and ranking
+//! by resolution, HDR, language, availability and match confidence.
+//!
+//! Names and tracker counts are hints. A release whose bytes were read and
+//! whose container was recognized ranks above one that was only listed, and
+//! one that failed to read is rejected. Low-confidence matches are never
+//! chosen automatically; the source picker shows them with the reason.
+
+use crate::policy::names::{hdr_in, height_in, words};
+use crate::settings::{HdrChoice, Quality, normalize_language};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Hdr {
+    Hdr10,
+    Hdr10Plus,
+    DolbyVision,
+    Hlg,
+}
+
+impl Hdr {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hdr10 => "HDR10",
+            Self::Hdr10Plus => "HDR10+",
+            Self::DolbyVision => "Dolby Vision",
+            Self::Hlg => "HLG",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+    Other,
+}
+
+impl Codec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+            Self::Other => "other codec",
+        }
+    }
+}
+
+/// Where the release says its picture came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// Recorded in a cinema or a pre-release screener. Never offered.
+    Camera,
+    Dvd,
+    Tv,
+    Web,
+    BluRay,
+    Remux,
+}
+
+/// What a release name claims about its contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Traits {
+    pub height: Option<u32>,
+    pub hdr: Option<Hdr>,
+    pub codec: Option<Codec>,
+    pub origin: Option<Origin>,
+    /// A cut other than the usual one, in lowercase: "extended",
+    /// "director's cut", "theatrical", "unrated", "imax", "final cut".
+    pub edition: Option<String>,
+    /// Two-letter spoken languages named in the release.
+    pub languages: Vec<String>,
+    /// Several audio languages.
+    pub multi: bool,
+    /// A sample, trailer or other extra.
+    pub extra: bool,
+}
+
+/// Spoken-language words in release names. Subtitle-only tags such as
+/// VOSTFR are not spoken languages.
+const LANGUAGE_WORDS: &[(&str, &str)] = &[
+    ("english", "en"),
+    ("eng", "en"),
+    ("french", "fr"),
+    ("truefrench", "fr"),
+    ("vff", "fr"),
+    ("vfq", "fr"),
+    ("german", "de"),
+    ("ger", "de"),
+    ("deutsch", "de"),
+    ("spanish", "es"),
+    ("castellano", "es"),
+    ("esp", "es"),
+    ("latino", "es"),
+    ("italian", "it"),
+    ("ita", "it"),
+    ("portuguese", "pt"),
+    ("dutch", "nl"),
+    ("turkish", "tr"),
+    ("japanese", "ja"),
+    ("jpn", "ja"),
+    ("korean", "ko"),
+    ("kor", "ko"),
+    ("chinese", "zh"),
+    ("russian", "ru"),
+    ("rus", "ru"),
+    ("hindi", "hi"),
+];
+
+/// Read what a release or file name claims.
+pub fn traits(name: &str) -> Traits {
+    let lower = name.to_lowercase();
+    let w = words(name);
+    let has = |word: &str| w.iter().any(|x| x == word);
+    let hdr = if lower.contains("dolby vision") || has("dv") || has("dovi") {
+        // A release naming HDR10 beside DV carries an HDR10 base layer.
+        if has("hdr10") || has("hdr") {
+            Some(Hdr::Hdr10)
+        } else {
+            Some(Hdr::DolbyVision)
+        }
+    } else if lower.contains("hdr10+") || has("hdr10plus") {
+        Some(Hdr::Hdr10Plus)
+    } else if has("hlg") {
+        Some(Hdr::Hlg)
+    } else if hdr_in(name) {
+        Some(Hdr::Hdr10)
+    } else {
+        None
+    };
+    let codec = if has("x265") || has("h265") || has("hevc") {
+        Some(Codec::Hevc)
+    } else if has("x264") || has("h264") || has("avc") {
+        Some(Codec::H264)
+    } else if has("av1") {
+        Some(Codec::Av1)
+    } else if has("xvid") || has("divx") || has("mpeg2") {
+        Some(Codec::Other)
+    } else {
+        None
+    };
+    let origin = if has("remux") || has("bdremux") {
+        Some(Origin::Remux)
+    } else if has("bluray") || has("bdrip") || has("brrip") || lower.contains("blu-ray") {
+        Some(Origin::BluRay)
+    } else if has("webrip") || has("webdl") || lower.contains("web-dl") || has("web") {
+        Some(Origin::Web)
+    } else if has("hdtv") || has("pdtv") {
+        Some(Origin::Tv)
+    } else if has("dvdrip") || has("dvd") || has("dvd5") || has("dvd9") {
+        Some(Origin::Dvd)
+    } else if has("cam")
+        || has("hdcam")
+        || has("ts")
+        || has("telesync")
+        || has("hdts")
+        || has("scr")
+        || has("screener")
+        || has("dvdscr")
+    {
+        Some(Origin::Camera)
+    } else {
+        None
+    };
+    let edition = if lower.contains("director's cut")
+        || lower.contains("directors cut")
+        || lower.contains("directors.cut")
+        || lower.contains("director’s cut")
+    {
+        Some("director's cut")
+    } else if lower.contains("final cut") || lower.contains("final.cut") {
+        Some("final cut")
+    } else if has("extended") {
+        Some("extended")
+    } else if has("unrated") || has("uncut") {
+        Some("unrated")
+    } else if has("theatrical") {
+        Some("theatrical")
+    } else if has("imax") {
+        Some("imax")
+    } else {
+        None
+    };
+    let mut languages: Vec<String> = Vec::new();
+    for word in &w {
+        if let Some((_, code)) = LANGUAGE_WORDS.iter().find(|(name, _)| name == word)
+            && !languages.iter().any(|l| l == code)
+        {
+            languages.push((*code).to_owned());
+        }
+    }
+    let extra = ["sample", "trailer", "teaser", "featurette"]
+        .iter()
+        .any(|x| has(x));
+    Traits {
+        height: height_in(name),
+        hdr,
+        codec,
+        origin,
+        edition: edition.map(str::to_owned),
+        languages,
+        multi: has("multi") || has("dual") || has("multi-audio"),
+        extra,
+    }
+}
+
+/// How likely a search result is the wanted movie or episode, from the
+/// matching heuristics in the providers crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Confidence {
+    /// Probably another title. Shown, never chosen automatically.
+    Low,
+    /// Plausible, with something unconfirmed such as a missing year.
+    Medium,
+    /// The title and year or episode match.
+    High,
+}
+
+/// Matches below this are never queued or played without the viewer.
+pub const AUTO_CONFIDENCE: Confidence = Confidence::High;
+
+/// Where a torrent can be fetched from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Locator {
+    Magnet(String),
+    /// An HTTP(S) URL of a `.torrent` file. It may carry a key in its query,
+    /// so it is never shown or logged.
+    Torrent(String),
+    /// A `.torrent` file on this computer.
+    File(String),
+}
+
+impl Locator {
+    /// The info hash in a magnet link.
+    pub fn info_hash(&self) -> Option<String> {
+        let Self::Magnet(link) = self else {
+            return None;
+        };
+        let start = link.to_ascii_lowercase().find("urn:btih:")? + "urn:btih:".len();
+        let hash: String = link[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        (hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    }
+
+    /// What two listings of the same torrent share: the magnet's hash, or
+    /// the whole torrent URL. A query can choose the download, as on an
+    /// indexer's shared endpoint, so it is part of the identity. Keys stay
+    /// in memory and are never shown or saved.
+    fn key(&self) -> String {
+        match self {
+            Self::Magnet(_) => self.info_hash().map(|h| format!("btih:{h}")),
+            Self::Torrent(url) => Some(format!("url:{url}")),
+            Self::File(path) => Some(format!("file:{path}")),
+        }
+        .unwrap_or_default()
+    }
+}
+
+/// One provider's listing of a release.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Provenance {
+    /// "archive", "peertube", "torznab", "feed" or "manual".
+    pub provider: String,
+    /// The instance, indexer or feed host. Never a URL with a key.
+    pub host: String,
+    /// A web page for the release, safe to show.
+    pub page: Option<String>,
+    pub seeders: Option<u32>,
+    pub peers: Option<u32>,
+    /// When the source was published, as the provider reports it.
+    pub published: Option<String>,
+    /// The licence the uploader declared.
+    pub license: Option<String>,
+}
+
+/// What reading the release's bytes showed. Set after verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verified {
+    /// Bytes arrived and the container was recognized.
+    Readable {
+        /// Bits per second while reading the start.
+        rate_bps: u64,
+    },
+    Failed(String),
+}
+
+/// A release of the wanted title, merged across providers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// The release or item name.
+    pub name: String,
+    /// Lowercase hex, when a provider or the magnet link states it.
+    pub info_hash: Option<String>,
+    /// Every way to fetch it, best first: a magnet, then torrent URLs.
+    pub locators: Vec<Locator>,
+    /// The video file inside the torrent, when the provider names it.
+    pub file: Option<String>,
+    pub size: Option<u64>,
+    /// The height a provider states apart from the name.
+    pub height: Option<u32>,
+    /// The length a provider states.
+    pub seconds: Option<u32>,
+    /// A two-letter spoken language a provider states.
+    pub language: Option<String>,
+    /// Served over HTTP web seeds, so a missing swarm does not matter.
+    pub web_seeded: bool,
+    pub provenance: Vec<Provenance>,
+    pub confidence: Confidence,
+    /// Why matching doubts it, for the source picker.
+    pub doubt: Option<String>,
+    pub verified: Option<Verified>,
+}
+
+impl Candidate {
+    pub fn new(name: impl Into<String>, locator: Locator, provenance: Provenance) -> Self {
+        let locator_hash = locator.info_hash();
+        Self {
+            name: name.into(),
+            info_hash: locator_hash,
+            locators: vec![locator],
+            file: None,
+            size: None,
+            height: None,
+            seconds: None,
+            language: None,
+            web_seeded: false,
+            provenance: vec![provenance],
+            confidence: Confidence::Medium,
+            doubt: None,
+            verified: None,
+        }
+    }
+
+    /// The release's claims, with provider facts taking precedence over
+    /// the name.
+    pub fn traits(&self) -> Traits {
+        let mut traits = traits(&self.name);
+        if let Some(file) = &self.file {
+            let from_file = self::traits(file);
+            traits.height = traits.height.or(from_file.height);
+            traits.hdr = traits.hdr.or(from_file.hdr);
+            traits.codec = traits.codec.or(from_file.codec);
+            traits.edition = traits.edition.or(from_file.edition);
+            traits.extra |= from_file.extra;
+        }
+        if let Some(height) = self.height {
+            traits.height = Some(height);
+        }
+        if let Some(language) = &self.language {
+            let language = normalize_language(language);
+            if !traits.languages.contains(&language) {
+                traits.languages.insert(0, language);
+            }
+        }
+        traits
+    }
+
+    /// The most seeders any provider reports.
+    pub fn seeders(&self) -> Option<u32> {
+        self.provenance.iter().filter_map(|p| p.seeders).max()
+    }
+
+    /// A short quality label: "2160p · HDR10 · HEVC".
+    pub fn quality(&self) -> String {
+        let t = self.traits();
+        let mut parts = vec![match t.height {
+            Some(h) => format!("{h}p"),
+            None => "Resolution unknown".into(),
+        }];
+        if let Some(hdr) = t.hdr {
+            parts.push(hdr.label().into());
+        }
+        if let Some(codec) = t.codec {
+            parts.push(codec.label().into());
+        }
+        if let Some(edition) = &t.edition {
+            parts.push(title_case(edition));
+        }
+        parts.join(" · ")
+    }
+
+    /// Provider names, without repeats: "archive, torznab".
+    pub fn providers(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for p in &self.provenance {
+            if !names.contains(&p.provider.as_str()) {
+                names.push(&p.provider);
+            }
+        }
+        names.join(", ")
+    }
+
+    /// Whether `other` lists this release, perhaps after merging grew
+    /// either one: a shared locator or hash, and no conflicting hash or file.
+    pub fn same_release(&self, other: &Candidate) -> bool {
+        let differ =
+            |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a != b);
+        if differ(&self.info_hash, &other.info_hash) || differ(&self.file, &other.file) {
+            return false;
+        }
+        // A locator with no key, such as a base32 magnet, still matches
+        // itself.
+        if self.locators.iter().any(|l| other.locators.contains(l)) {
+            return true;
+        }
+        let keys = other.keys();
+        self.keys().iter().any(|k| keys.contains(k))
+    }
+
+    fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.locators.iter().map(Locator::key).collect();
+        if let Some(hash) = &self.info_hash {
+            keys.push(format!("btih:{hash}"));
+        }
+        keys.retain(|k| !k.is_empty());
+        keys
+    }
+
+    /// Fold another listing of the same release into this one.
+    fn absorb(&mut self, other: Candidate) {
+        for locator in other.locators {
+            if !self.locators.contains(&locator) {
+                self.locators.push(locator);
+            }
+        }
+        // A magnet first: it needs no request to a provider that may hold
+        // a key in its URL.
+        self.locators
+            .sort_by_key(|l| !matches!(l, Locator::Magnet(_)));
+        self.info_hash = self.info_hash.take().or(other.info_hash);
+        self.file = self.file.take().or(other.file);
+        self.size = self.size.or(other.size);
+        self.height = self.height.or(other.height);
+        self.seconds = self.seconds.or(other.seconds);
+        self.language = self.language.take().or(other.language);
+        self.web_seeded |= other.web_seeded;
+        if other.confidence > self.confidence {
+            self.confidence = other.confidence;
+            self.doubt = other.doubt;
+        }
+        for p in other.provenance {
+            if !self.provenance.contains(&p) {
+                self.provenance.push(p);
+            }
+        }
+    }
+}
+
+fn title_case(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Merge listings of the same torrent: the same info hash, magnet or
+/// torrent URL. A release page is not enough: PeerTube lists every
+/// resolution on one page. Listings whose known hashes differ, and
+/// different files of one torrent, stay apart. A listing that names no
+/// file joins the first one that does. Every provider's listing is kept as provenance.
+pub fn merge(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let mut merged: Vec<Candidate> = Vec::new();
+    for candidate in candidates {
+        // The same rule finds a row again after verification.
+        let same = merged.iter().position(|m| m.same_release(&candidate));
+        match same {
+            Some(i) => merged[i].absorb(candidate),
+            None => merged.push(candidate),
+        }
+    }
+    merged
+}
+
+/// What the viewer wants from a release, from their profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preferences {
+    pub quality: Quality,
+    /// Reject other resolutions instead of falling back.
+    pub insist: bool,
+    pub hdr: HdrChoice,
+    /// The preferred spoken language, if not the original.
+    pub audio: Option<String>,
+    /// Languages the viewer understands.
+    pub understood: Vec<String>,
+}
+
+/// What this computer can show, when known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capability {
+    /// The display reported HDR output.
+    pub hdr_output: Option<bool>,
+    /// Vertical pixels of the display.
+    pub display_height: Option<u32>,
+}
+
+/// The work a search is for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Want {
+    /// Minutes, from the catalog.
+    pub runtime_minutes: Option<u32>,
+    pub original_language: Option<String>,
+    /// A cut the viewer chose before.
+    pub edition: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tier {
+    /// Confident and suitable: may be played without asking.
+    Recommended,
+    /// Suitable, but the match is not certain. The viewer chooses.
+    Uncertain,
+    /// Not offered for playback.
+    Rejected(String),
+}
+
+/// A candidate's place in the ranking and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ranked {
+    /// Index into the candidates that were ranked.
+    pub index: usize,
+    pub score: i64,
+    pub tier: Tier,
+    /// Plain explanations, best reasons first.
+    pub reasons: Vec<String>,
+}
+
+/// The resolution Auto aims for: the display's height up to 2160, or 1080
+/// when the display is unknown.
+fn target_height(prefs: &Preferences, capability: &Capability) -> u32 {
+    match prefs.quality {
+        Quality::Auto => match capability.display_height {
+            Some(h) if h >= 2000 => 2160,
+            Some(h) if h >= 1000 => 1080,
+            Some(_) => 720,
+            None => 1080,
+        },
+        quality => quality.height().unwrap_or(1080),
+    }
+}
+
+/// Resolution steps. 576p counts as 720p and 1440p as 2160p.
+const HEIGHTS: &[u32] = &[240, 360, 480, 720, 1080, 2160];
+
+fn steps(from: u32, to: u32) -> i64 {
+    let index = |h: u32| {
+        HEIGHTS
+            .iter()
+            .position(|&x| x >= h)
+            .unwrap_or(HEIGHTS.len()) as i64
+    };
+    index(to) - index(from)
+}
+
+/// Rank merged candidates for one work. The best comes first. Resolution
+/// and HDR are scored separately, then language, availability and match
+/// confidence. Verified bytes outrank claims.
+pub fn rank(
+    candidates: &[Candidate],
+    prefs: &Preferences,
+    capability: &Capability,
+    want: &Want,
+) -> Vec<Ranked> {
+    let target = target_height(prefs, capability);
+    let mut ranked: Vec<Ranked> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, c)| score(index, c, target, prefs, capability, want))
+        .collect();
+    ranked.sort_by_key(|r| {
+        (
+            matches!(r.tier, Tier::Rejected(_)),
+            std::cmp::Reverse(r.score),
+            r.index,
+        )
+    });
+    ranked
+}
+
+fn score(
+    index: usize,
+    c: &Candidate,
+    target: u32,
+    prefs: &Preferences,
+    capability: &Capability,
+    want: &Want,
+) -> Ranked {
+    let t = c.traits();
+    let mut score: i64 = 0;
+    let mut reasons: Vec<String> = Vec::new();
+    let mut rejected: Option<String> = None;
+    let reject = |slot: &mut Option<String>, why: String| {
+        slot.get_or_insert(why);
+    };
+
+    // Verification first: it settles what the claims only suggest.
+    match &c.verified {
+        Some(Verified::Failed(why)) => reject(&mut rejected, format!("Could not be read: {why}")),
+        Some(Verified::Readable { rate_bps }) => {
+            score += 150;
+            reasons.push(format!(
+                "Verified: its start played back at {:.1} Mbit/s",
+                *rate_bps as f64 / 1e6
+            ));
+        }
+        None => {}
+    }
+
+    if t.extra {
+        reject(&mut rejected, "A sample, trailer or other extra".into());
+    }
+    if t.origin == Some(Origin::Camera) {
+        reject(&mut rejected, "Recorded in a cinema or a screener".into());
+    }
+
+    // Resolution, scored apart from HDR.
+    match t.height {
+        Some(h) => {
+            let diff = steps(target, h);
+            if prefs.insist && prefs.quality != Quality::Auto && h != target {
+                reject(
+                    &mut rejected,
+                    format!("{h}p, and Settings insists on {target}p"),
+                );
+            } else if diff == 0 {
+                score += 300;
+                reasons.push(format!("{h}p, the resolution you prefer"));
+            } else if diff < 0 {
+                score += 300 + diff * 80;
+                reasons.push(format!("{h}p, below the {target}p you prefer"));
+            } else {
+                score += 250 - diff * 40;
+                reasons.push(format!("{h}p, above {target}p: larger than needed"));
+            }
+        }
+        None => {
+            score += 100;
+            reasons.push("Resolution not stated".into());
+        }
+    }
+
+    // HDR, scored apart from resolution.
+    if let Some(hdr) = t.hdr {
+        match prefs.hdr {
+            HdrChoice::Avoid => {
+                score -= 300;
+                reasons.push(format!("{}, which you avoid", hdr.label()));
+            }
+            HdrChoice::Prefer | HdrChoice::Auto => match capability.hdr_output {
+                Some(true) => {
+                    score += 80;
+                    reasons.push(format!("{} on an HDR display", hdr.label()));
+                }
+                _ if prefs.hdr == HdrChoice::Prefer => {
+                    score += 40;
+                    reasons.push(format!(
+                        "{}, preferred, but this display may tone map it to SDR",
+                        hdr.label()
+                    ));
+                }
+                _ => reasons.push(format!("{}, tone mapped to SDR here", hdr.label())),
+            },
+        }
+        if hdr == Hdr::DolbyVision {
+            score -= 60;
+            reasons.push(
+                "Dolby Vision alone may not play correctly; an HDR10 release is safer".into(),
+            );
+        }
+    } else if prefs.hdr == HdrChoice::Prefer && capability.hdr_output == Some(true) {
+        score -= 40;
+        reasons.push("SDR, where you prefer HDR".into());
+    }
+
+    match t.codec {
+        Some(Codec::Other) => {
+            score -= 80;
+            reasons.push("An old codec that may not play".into());
+        }
+        Some(Codec::Av1) => {
+            score -= 10;
+            reasons.push("AV1, which older hardware decodes in software".into());
+        }
+        _ => {}
+    }
+
+    // Language hints.
+    let wanted_audio = prefs
+        .audio
+        .clone()
+        .or_else(|| want.original_language.clone())
+        .map(|l| normalize_language(&l));
+    if !t.languages.is_empty() {
+        let speaks = |l: &str| t.languages.iter().any(|x| x == l);
+        match &wanted_audio {
+            Some(l) if speaks(l) => {
+                score += 60;
+                reasons.push(format!("Audio in {}", crate::settings::language_name(l)));
+            }
+            Some(_) if t.multi => {
+                score += 10;
+                reasons.push("Several audio languages".into());
+            }
+            Some(l) => {
+                let understood = t
+                    .languages
+                    .iter()
+                    .any(|x| prefs.understood.iter().any(|u| normalize_language(u) == *x));
+                score -= if understood { 20 } else { 60 };
+                reasons.push(format!(
+                    "Audio may be {} rather than {}",
+                    crate::settings::language_name(&t.languages[0]),
+                    crate::settings::language_name(l)
+                ));
+            }
+            None => {}
+        }
+    } else if t.multi {
+        score += 20;
+        reasons.push("Several audio languages".into());
+    }
+
+    if let (Some(edition), Some(wanted)) = (&t.edition, &want.edition)
+        && edition != wanted
+    {
+        score -= 50;
+        reasons.push(format!("{} cut, not the {wanted} one", title_case(edition)));
+    } else if let Some(edition) = &t.edition {
+        reasons.push(format!("{} cut", title_case(edition)));
+    }
+
+    // Availability. Counts are hints; web seeds serve without a swarm.
+    if c.web_seeded {
+        score += 80;
+        reasons.push("Served by the provider's web seed".into());
+    } else {
+        match c.seeders() {
+            Some(0) => {
+                score -= 100;
+                reasons.push("No seeders reported".into());
+            }
+            Some(n) => {
+                score += (((n as f64).log2() * 15.) as i64).min(100);
+                reasons.push(format!("{n} seeders reported"));
+            }
+            None => reasons.push("Availability unknown".into()),
+        }
+    }
+
+    // Bitrate against the runtime: tiny files are clips, not the work.
+    if let (Some(size), Some(minutes)) = (c.size, want.runtime_minutes.filter(|m| *m > 0)) {
+        let bps = size.saturating_mul(8) / (u64::from(minutes) * 60);
+        if bps < 200_000 {
+            reject(
+                &mut rejected,
+                "Too small for the runtime: a clip or promo".into(),
+            );
+        } else {
+            reasons.push(format!("About {:.1} Mbit/s", bps as f64 / 1e6));
+        }
+    }
+    if let (Some(seconds), Some(minutes)) = (c.seconds, want.runtime_minutes.filter(|m| *m > 0))
+        && seconds < minutes * 60 / 2
+    {
+        reject(&mut rejected, "Shorter than half the runtime".into());
+    }
+
+    let providers = c
+        .provenance
+        .iter()
+        .map(|p| &p.provider)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    if providers > 1 {
+        score += 10;
+        reasons.push(format!("Listed by {providers} providers"));
+    }
+
+    // Confidence decides whether it may be chosen without asking.
+    let tier = match (rejected, c.confidence) {
+        (Some(why), _) => Tier::Rejected(why),
+        (None, Confidence::High) => Tier::Recommended,
+        (None, confidence) => {
+            score -= if confidence == Confidence::Medium {
+                120
+            } else {
+                300
+            };
+            reasons.insert(
+                0,
+                match &c.doubt {
+                    Some(doubt) => format!("Uncertain match: {doubt}"),
+                    None => "Uncertain match".into(),
+                },
+            );
+            Tier::Uncertain
+        }
+    };
+    Ranked {
+        index,
+        score,
+        tier,
+        reasons,
+    }
+}
+
+/// The candidate that may be played without asking, if any.
+pub fn automatic(ranked: &[Ranked]) -> Option<&Ranked> {
+    ranked.first().filter(|r| r.tier == Tier::Recommended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(provider: &str, name: &str, locator: Locator) -> Candidate {
+        let mut c = Candidate::new(
+            name,
+            locator,
+            Provenance {
+                provider: provider.into(),
+                host: format!("{provider}.example"),
+                ..Default::default()
+            },
+        );
+        c.confidence = Confidence::High;
+        c
+    }
+
+    fn magnet(hash: char) -> Locator {
+        Locator::Magnet(format!(
+            "magnet:?xt=urn:btih:{}&dn=x",
+            hash.to_string().repeat(40)
+        ))
+    }
+
+    #[test]
+    fn names_state_quality_hdr_edition_and_language() {
+        let t = traits("Film.2019.2160p.UHD.BluRay.REMUX.HDR10.HEVC.Extended.MULTi.FRENCH-GRP");
+        assert_eq!(t.height, Some(2160));
+        assert_eq!(t.hdr, Some(Hdr::Hdr10));
+        assert_eq!(t.codec, Some(Codec::Hevc));
+        assert_eq!(t.origin, Some(Origin::Remux));
+        assert_eq!(t.edition.as_deref(), Some("extended"));
+        assert_eq!(t.languages, ["fr"]);
+        assert!(t.multi);
+        assert!(!t.extra);
+        let dv = traits("Film 2160p WEB-DL DV x265");
+        assert_eq!(dv.hdr, Some(Hdr::DolbyVision));
+        assert_eq!(dv.origin, Some(Origin::Web));
+        assert_eq!(
+            traits("Film 2160p DV HDR10 x265").hdr,
+            Some(Hdr::Hdr10),
+            "a DV release with an HDR10 base"
+        );
+        assert_eq!(traits("Film.2023.HDCAM.x264").origin, Some(Origin::Camera));
+        assert_eq!(
+            traits("Film Directors Cut 1080p").edition.as_deref(),
+            Some("director's cut")
+        );
+        assert!(traits("Film.Sample.mkv").extra);
+        assert_eq!(traits("Film VOSTFR 720p").languages, Vec::<String>::new());
+    }
+
+    #[test]
+    fn magnets_name_their_hash() {
+        let link = magnet('A');
+        assert_eq!(link.info_hash(), Some("a".repeat(40)));
+        assert_eq!(Locator::Magnet("magnet:?dn=x".into()).info_hash(), None);
+        assert_eq!(
+            Locator::Torrent("https://x/y.torrent".into()).info_hash(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_same_torrent_from_several_providers_merges_with_provenance() {
+        let mut a = listing("torznab", "Film 1080p", magnet('a'));
+        a.provenance[0].seeders = Some(4);
+        let mut b = listing(
+            "feed",
+            "Film.1080p.x264",
+            Locator::Torrent("https://feed.example/dl/1.torrent?passkey=s".into()),
+        );
+        b.info_hash = Some("a".repeat(40));
+        b.provenance[0].seeders = Some(9);
+        // The same feed link listed again.
+        let c = listing(
+            "torznab",
+            "Film 1080p",
+            Locator::Torrent("https://feed.example/dl/1.torrent?passkey=s".into()),
+        );
+        // A shared endpoint chooses the download by its query.
+        let d = listing(
+            "torznab",
+            "Other 1080p",
+            Locator::Torrent("https://feed.example/dl/?path=2".into()),
+        );
+        let e = listing(
+            "torznab",
+            "Another 1080p",
+            Locator::Torrent("https://feed.example/dl/?path=3".into()),
+        );
+        let other = listing("archive", "Other 720p", magnet('b'));
+        let merged = merge(vec![a, b, c, d, e, other]);
+        assert_eq!(merged.len(), 4);
+        let film = &merged[0];
+        assert_eq!(film.provenance.len(), 3);
+        assert_eq!(film.seeders(), Some(9));
+        assert_eq!(film.providers(), "torznab, feed");
+        assert!(matches!(film.locators[0], Locator::Magnet(_)));
+        assert_eq!(film.locators.len(), 2);
+    }
+
+    #[test]
+    fn files_of_one_torrent_stay_apart() {
+        let page =
+            |c: &mut Candidate| c.provenance[0].page = Some("https://archive.org/details/x".into());
+        let mut one = listing(
+            "archive",
+            "x",
+            Locator::Torrent("https://archive.org/download/x/x_archive.torrent".into()),
+        );
+        one.file = Some("x.mp4".into());
+        one.info_hash = Some("d".repeat(40));
+        page(&mut one);
+        let mut two = one.clone();
+        two.file = Some("x.ogv".into());
+        let mut bare = one.clone();
+        bare.file = None;
+        bare.provenance[0].provider = "torznab".into();
+        // PeerTube lists each resolution on one page, with its own torrent.
+        let mut low = listing(
+            "peertube",
+            "v",
+            Locator::Torrent("https://video.example/download/torrents/v-480.torrent".into()),
+        );
+        low.provenance[0].page = Some("https://video.example/w/v".into());
+        let mut high = low.clone();
+        high.locators = vec![Locator::Torrent(
+            "https://video.example/download/torrents/v-1080.torrent".into(),
+        )];
+        // The same address, but the listings name different torrents.
+        let mut moved = one.clone();
+        moved.file = None;
+        moved.info_hash = Some("c".repeat(40));
+        let merged = merge(vec![one, two, bare, low, high, moved]);
+        assert_eq!(merged.len(), 5);
+        assert_eq!(
+            merged[0].provenance.len(),
+            2,
+            "the file-less listing joins the first"
+        );
+    }
+
+    #[test]
+    fn a_release_is_found_again_after_new_listings_merge() {
+        let mut added = listing("archive", "x", magnet('a'));
+        added.file = Some("x.mp4".into());
+        let mut other_file = added.clone();
+        other_file.file = Some("x.ogv".into());
+        let pasted = listing("manual", "y", magnet('b'));
+        let mut feed = listing(
+            "feed",
+            "x",
+            Locator::Torrent("https://feed.example/x.torrent".into()),
+        );
+        feed.info_hash = Some("a".repeat(40));
+        let rows = merge(vec![pasted, other_file, added.clone(), feed]);
+        let found: Vec<usize> = (0..rows.len())
+            .filter(|&i| rows[i].same_release(&added))
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(rows[found[0]].file.as_deref(), Some("x.mp4"));
+        assert!(!rows[0].same_release(&added), "the pasted magnet");
+        let base32 = listing(
+            "feed",
+            "z",
+            Locator::Magnet("magnet:?xt=urn:btih:MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U".into()),
+        );
+        assert!(base32.same_release(&base32.clone()));
+        let mut twice = base32.clone();
+        twice.provenance[0].provider = "torznab".into();
+        let rows = merge(vec![base32, twice]);
+        assert_eq!(rows.len(), 1, "one base32 magnet from two feeds");
+        assert_eq!(rows[0].provenance.len(), 2);
+    }
+
+    #[test]
+    fn resolution_and_hdr_follow_preferences_and_the_display() {
+        let candidates = vec![
+            listing("t", "Film 720p x264", magnet('1')),
+            listing("t", "Film 1080p x264", magnet('2')),
+            listing("t", "Film 2160p HDR10 x265", magnet('3')),
+        ];
+        let auto = Preferences::default();
+        let ranked = rank(&candidates, &auto, &Capability::default(), &Want::default());
+        assert_eq!(ranked[0].index, 1, "1080p when the display is unknown");
+        let hdr_display = Capability {
+            hdr_output: Some(true),
+            display_height: Some(2160),
+        };
+        let ranked = rank(&candidates, &auto, &hdr_display, &Want::default());
+        assert_eq!(ranked[0].index, 2);
+        assert!(
+            ranked[0]
+                .reasons
+                .iter()
+                .any(|r| r.contains("HDR10 on an HDR display"))
+        );
+        let avoid = Preferences {
+            hdr: HdrChoice::Avoid,
+            ..auto.clone()
+        };
+        let ranked = rank(&candidates, &avoid, &hdr_display, &Want::default());
+        assert_ne!(ranked[0].index, 2);
+        let insist = Preferences {
+            quality: Quality::P720,
+            insist: true,
+            ..auto
+        };
+        let ranked = rank(&candidates, &insist, &hdr_display, &Want::default());
+        assert_eq!(ranked[0].index, 0);
+        assert!(matches!(ranked[1].tier, Tier::Rejected(_)));
+        assert!(matches!(ranked[2].tier, Tier::Rejected(_)));
+    }
+
+    #[test]
+    fn uncertain_and_unsuitable_releases_are_never_automatic() {
+        let mut doubtful = listing("t", "Film 1080p", magnet('1'));
+        doubtful.confidence = Confidence::Medium;
+        doubtful.doubt = Some("no year in the name".into());
+        let mut sample = listing("t", "Film 1080p sample", magnet('2'));
+        sample.confidence = Confidence::High;
+        let cam = listing("t", "Film 2024 HDCAM", magnet('3'));
+        let mut tiny = listing("t", "Film 1080p", magnet('4'));
+        tiny.size = Some(30 << 20);
+        let candidates = vec![doubtful, sample, cam, tiny];
+        let want = Want {
+            runtime_minutes: Some(120),
+            ..Default::default()
+        };
+        let ranked = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &want,
+        );
+        assert_eq!(ranked[0].index, 0);
+        assert_eq!(ranked[0].tier, Tier::Uncertain);
+        assert!(ranked[0].reasons[0].contains("no year in the name"));
+        assert!(automatic(&ranked).is_none());
+        assert!(
+            ranked[1..]
+                .iter()
+                .all(|r| matches!(r.tier, Tier::Rejected(_)))
+        );
+    }
+
+    #[test]
+    fn verified_bytes_outrank_claims_and_failures_are_rejected() {
+        let mut claimed = listing("t", "Film 1080p", magnet('1'));
+        claimed.provenance[0].seeders = Some(200);
+        let mut read = listing("t", "Film 1080p", magnet('2'));
+        read.verified = Some(Verified::Readable {
+            rate_bps: 9_000_000,
+        });
+        let mut broken = listing("t", "Film 1080p", magnet('3'));
+        broken.verified = Some(Verified::Failed("not a video container".into()));
+        let ranked = rank(
+            &[claimed, read, broken],
+            &Preferences::default(),
+            &Capability::default(),
+            &Want::default(),
+        );
+        assert_eq!(ranked[0].index, 1);
+        assert_eq!(automatic(&ranked).map(|r| r.index), Some(1));
+        assert!(matches!(&ranked[2].tier, Tier::Rejected(why) if why.contains("not a video")));
+    }
+
+    #[test]
+    fn audio_language_hints_count() {
+        let fr = listing("t", "Film 1080p FRENCH", magnet('1'));
+        let en = listing("t", "Film 1080p ENGLISH", magnet('2'));
+        let prefs = Preferences {
+            audio: Some("fr".into()),
+            ..Default::default()
+        };
+        let ranked = rank(&[en, fr], &prefs, &Capability::default(), &Want::default());
+        assert_eq!(ranked[0].index, 1);
+        assert!(ranked[0].reasons.iter().any(|r| r == "Audio in French"));
+        assert!(
+            ranked[1]
+                .reasons
+                .iter()
+                .any(|r| r.contains("rather than French"))
+        );
+    }
+
+    #[test]
+    fn quality_labels() {
+        let c = listing("t", "Film.2160p.HDR10.HEVC.Extended", magnet('1'));
+        assert_eq!(c.quality(), "2160p · HDR10 · HEVC · Extended");
+        let mut seeded = listing("archive", "Film", magnet('2'));
+        seeded.height = Some(720);
+        seeded.web_seeded = true;
+        assert_eq!(seeded.quality(), "720p");
+    }
+}

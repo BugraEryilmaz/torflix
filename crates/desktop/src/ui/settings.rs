@@ -13,6 +13,7 @@ use crate::platform::credentials::{Credentials, Storage};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::source_settings::SourceFields;
 
 /// The credential name of the TMDB API read access token.
 pub const TMDB: &str = "tmdb";
@@ -29,6 +30,7 @@ pub struct SettingsPage {
     pub tmdb: Field,
     pub tmdb_saved: bool,
     pub key_status: SharedString,
+    pub sources: SourceFields,
 }
 
 impl SettingsPage {
@@ -39,6 +41,7 @@ impl SettingsPage {
             tmdb: Field::new(cx.focus_handle(), 1024, true),
             tmdb_saved: credentials.get(TMDB).is_some(),
             key_status: SharedString::default(),
+            sources: SourceFields::new(cx),
         }
     }
 }
@@ -129,6 +132,7 @@ impl Shell {
             return;
         }
         self.page = Page::Settings;
+        self.reload_sources();
         self.settings_page.focus.focus(window, cx);
         cx.notify();
     }
@@ -201,6 +205,7 @@ impl Shell {
         }
         if previous.torrents_allowed && !next.torrents_allowed && self.config.peers.is_empty() {
             self.stop_resolving("Stopped: torrent transfers are no longer allowed");
+            self.discover.cancel_adding();
         }
         let reply = self.store.run(move |r| r.save_device_settings(&next));
         cx.spawn_in(window, async move |this, cx| {
@@ -638,10 +643,12 @@ impl Shell {
                     .child(if page.key_status.is_empty() {
                         if page.tmdb_saved {
                             SharedString::from(
-                                "A token is saved. Catalog search arrives in a later stage.",
+                                "A token is saved. Discover (D on Home) searches the catalog.",
                             )
                         } else {
-                            SharedString::from("Not set. Catalog search arrives in a later stage.")
+                            SharedString::from(
+                                "Not set. Discover needs it to search movies and series.",
+                            )
                         }
                     } else {
                         page.key_status.clone()
@@ -671,6 +678,8 @@ impl Shell {
         let playback = self.playback_section(cx);
         let device = self.device_section(cx);
         let torrents = self.torrents_section(cx);
+        let quality = self.quality_section(cx);
+        let providers = self.providers_section(window, cx);
         let keys = self.keys_section(window, cx);
         let storage = self.storage_section();
         div()
@@ -735,7 +744,9 @@ impl Shell {
                     .gap_6()
                     .child(playback)
                     .child(device)
+                    .child(quality)
                     .child(torrents)
+                    .child(providers)
                     .child(keys)
                     .child(storage),
             )

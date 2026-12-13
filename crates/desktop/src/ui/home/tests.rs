@@ -27,6 +27,7 @@ fn services(store: Store, samples: usize) -> Services {
             cache: None,
             limit: None,
         },
+        http: Arc::new(torflix_providers::Http::new(None).unwrap()),
         samples,
         artwork_delay: Duration::ZERO,
     }
@@ -1123,4 +1124,586 @@ fn stopping_while_a_torrent_opens_cancels_the_open(cx: &mut TestAppContext) {
     shell.update(cx, |s, cx| s.quit(cx));
     assert!(cancel.is_cancelled());
     assert_eq!(sent.try_recv(), Ok(Action::Quit));
+}
+
+fn film() -> torflix_core::catalog::CatalogTitle {
+    use torflix_core::catalog::*;
+    CatalogTitle {
+        kind: TitleKind::Movie,
+        name: "Sprite Fright".into(),
+        original_name: None,
+        year: Some(2021),
+        original_language: Some("en".into()),
+        overview: "Teenagers meet the forest's mushroom folk.".into(),
+        runtime: Some(10),
+        status: "Released".into(),
+        genres: vec!["Comedy".into(), "Horror".into()],
+        poster: None,
+        ids: vec![ExternalId {
+            provider: ids::TMDB_MOVIE.into(),
+            value: "885113".into(),
+        }],
+        releases: vec![
+            RegionalRelease {
+                country: "US".into(),
+                kind: ReleaseKind::Digital,
+                date: "2021-10-29".into(),
+                note: String::new(),
+            },
+            RegionalRelease {
+                country: "DE".into(),
+                kind: ReleaseKind::Digital,
+                date: "2021-11-05".into(),
+                note: String::new(),
+            },
+        ],
+        credits: vec![
+            Credit {
+                name: "Matthew Luhn".into(),
+                role: "Director".into(),
+                cast: false,
+            },
+            Credit {
+                name: "Sarah Dee".into(),
+                role: "Ellie".into(),
+                cast: true,
+            },
+        ],
+        seasons: Vec::new(),
+        network: None,
+        timezone: None,
+    }
+}
+
+/// A store with Ada, no source providers (so nothing reaches the network)
+/// and `title` saved in the catalog.
+fn catalog_store(
+    title: torflix_core::catalog::CatalogTitle,
+    episodes: Vec<torflix_core::catalog::CatalogEpisode>,
+    region: Option<&str>,
+) -> (Store, torflix_store::SavedCatalog) {
+    let store = memory_store();
+    let region = region.map(str::to_owned);
+    let saved = store
+        .run_blocking(move |r| {
+            let profile = r.create_profile("Ada")?.id;
+            let mut settings = r.profile_settings(profile)?;
+            settings.region = region;
+            r.save_profile_settings(profile, &settings)?;
+            let mut device = r.device_settings()?;
+            device.archive_search = false;
+            device.peertube_hosts.clear();
+            r.save_device_settings(&device)?;
+            let id = r.save_catalog(&title, &episodes)?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    (store, saved)
+}
+
+fn candidate(
+    name: &str,
+    hash: char,
+    provider: &str,
+    seeders: u32,
+    confidence: torflix_core::policy::release::Confidence,
+) -> torflix_core::policy::release::Candidate {
+    use torflix_core::policy::release::*;
+    let hash = hash.to_string().repeat(40);
+    let mut c = Candidate::new(
+        name,
+        Locator::Magnet(format!("magnet:?xt=urn:btih:{hash}")),
+        Provenance {
+            provider: provider.into(),
+            host: format!("{provider}.example"),
+            page: None,
+            seeders: Some(seeders),
+            peers: None,
+            published: None,
+            license: None,
+        },
+    );
+    c.size = Some(1_200_000_000);
+    c.confidence = confidence;
+    c
+}
+
+#[gpui::test]
+fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
+    use torflix_core::policy::release::Confidence;
+    use torflix_providers::search::Event as SearchEvent;
+
+    let (store, saved) = catalog_store(film(), Vec::new(), Some("DE"));
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_keystrokes("d");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
+    assert!(a11y(cx).contains("Search movies and series"));
+
+    shell.update_in(cx, |s, window, cx| s.show_title(saved, None, window, cx));
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("Sprite Fright (2021)"), "{tree}");
+    assert!(tree.contains("Movie · 2021 · 10 min · Comedy, Horror · Released"));
+    assert!(tree.contains("mushroom folk"));
+    // The profile's region decides which dates show.
+    assert!(tree.contains("Releases: Digital 2021-11-05 (DE)"), "{tree}");
+    assert!(!tree.contains("2021-10-29"));
+
+    // No provider is enabled, so the search says so and asks nothing.
+    shell.update_in(cx, |s, window, cx| s.find_sources(window, cx));
+    assert!(a11y(cx).contains("No source providers are enabled"));
+
+    // Answers arrive per provider. The same torrent from two providers is
+    // one row that names both.
+    shell.update_in(cx, |s, window, cx| {
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "torznab:Home".into(),
+                candidates: vec![
+                    candidate(
+                        "Sprite.Fright.2021.1080p.WEB.x264",
+                        'a',
+                        "torznab",
+                        40,
+                        Confidence::High,
+                    ),
+                    candidate(
+                        "Sprite.Fright.2021.2160p.HDR.HEVC",
+                        'b',
+                        "torznab",
+                        3,
+                        Confidence::High,
+                    ),
+                    candidate("Spring.2019.720p", 'c', "torznab", 90, Confidence::Low),
+                ],
+                elapsed: Duration::from_millis(800),
+            },
+            window,
+            cx,
+        );
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "feed:Mine".into(),
+                candidates: vec![candidate(
+                    "Sprite.Fright.2021.1080p.WEB.x264",
+                    'a',
+                    "feed",
+                    0,
+                    Confidence::High,
+                )],
+                elapsed: Duration::from_millis(300),
+            },
+            window,
+            cx,
+        );
+        s.apply_search(
+            SearchEvent::Failed {
+                provider: "torznab:Slow".into(),
+                message: "No answer within 40 s".into(),
+                outcome: torflix_core::policy::health::Outcome::Failed("timeout".into()),
+                elapsed: Duration::from_secs(40),
+            },
+            window,
+            cx,
+        );
+        s.apply_search(SearchEvent::Done, window, cx);
+    });
+    let tree = a11y(cx);
+    assert!(tree.contains("torznab:Home: 3 found in 0.8 s"), "{tree}");
+    assert!(tree.contains("torznab:Slow: Failed: No answer within 40 s"));
+    shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        assert_eq!(search.candidates.len(), 3, "the duplicate merged");
+        let names: Vec<&str> = search
+            .ranked
+            .iter()
+            .map(|r| search.candidates[r.index].name.as_str())
+            .collect();
+        // The test display is 4K, so Automatic prefers 2160p.
+        assert_eq!(
+            names,
+            [
+                "Sprite.Fright.2021.2160p.HDR.HEVC",
+                "Sprite.Fright.2021.1080p.WEB.x264",
+                "Spring.2019.720p"
+            ]
+        );
+        let merged = &search.candidates[search.ranked[1].index];
+        assert_eq!(merged.providers(), "torznab, feed");
+        assert!(
+            search.ranked[1]
+                .reasons
+                .iter()
+                .any(|r| r == "Listed by 2 providers")
+        );
+        // Health remembers the failure for the next search.
+        assert!(s.health["torznab:Slow"].failures > 0);
+    });
+    assert!(tree.contains("Recommended"), "{tree}");
+
+    // A pasted magnet joins the list.
+    shell.update_in(cx, |s, window, cx| {
+        s.discover.manual.text = format!("magnet:?xt=urn:btih:{}&dn=Mine", "d".repeat(40));
+        s.add_manual(window, cx);
+    });
+    shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        assert_eq!(search.candidates.len(), 4);
+    });
+
+    // Escape returns to the results, then Home.
+    shell.update_in(cx, |s, window, cx| s.discover.focus.focus(window, cx));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert!(s.discover.title.is_none()));
+}
+
+#[gpui::test]
+fn an_uncertain_search_does_not_play_on_its_own(cx: &mut TestAppContext) {
+    use torflix_core::policy::release::Confidence;
+    use torflix_providers::search::Event as SearchEvent;
+
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, window, cx);
+        s.find_sources(window, cx);
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "archive".into(),
+                candidates: vec![candidate(
+                    "Sprite Fright",
+                    'e',
+                    "archive",
+                    0,
+                    Confidence::Medium,
+                )],
+                elapsed: Duration::from_millis(100),
+            },
+            window,
+            cx,
+        );
+        s.play_best(window, cx);
+    });
+    let tree = a11y(cx);
+    assert!(tree.contains("No source is a confident match"), "{tree}");
+    shell.read_with(cx, |s, _| assert!(s.session.is_none()));
+}
+
+#[gpui::test]
+fn a_series_needs_an_episode_and_lists_seasons(cx: &mut TestAppContext) {
+    use torflix_core::catalog::*;
+    let series = CatalogTitle {
+        kind: TitleKind::Series,
+        name: "Coastline".into(),
+        runtime: Some(50),
+        network: Some("Channel 4".into()),
+        ..film()
+    };
+    let episode = |season, number: Option<u32>, name: &str, date: Option<&str>| CatalogEpisode {
+        season,
+        number,
+        name: name.into(),
+        date: date.map(str::to_owned),
+        stamp_ms: None,
+        special: season == 0,
+        providers: vec!["tmdb".into()],
+        conflict: None,
+    };
+    let episodes = vec![
+        episode(0, None, "Behind the scenes", None),
+        episode(1, Some(1), "Pilot", Some("2020-01-01")),
+        episode(1, Some(2), "Lies", Some("2020-01-08")),
+        episode(2, Some(1), "Return", None),
+    ];
+    let (store, saved) = catalog_store(series, episodes, None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| s.show_title(saved, None, window, cx));
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    // Season 1 opens first; specials sort last.
+    assert!(tree.contains("E1 · Pilot · 2020-01-01"), "{tree}");
+    assert!(tree.contains("Specials"));
+    assert!(!tree.contains("Return"));
+    assert!(tree.contains("Choose an episode to find sources"));
+    shell.update_in(cx, |s, window, cx| s.find_sources(window, cx));
+    shell.read_with(cx, |s, _| {
+        assert!(s.discover.title.as_ref().unwrap().search.is_none());
+        assert_eq!(s.discover.status.as_ref(), "Choose an episode first");
+    });
+    shell.update_in(cx, |s, _, cx| s.select_season(2, cx));
+    let tree = a11y(cx);
+    assert!(tree.contains("E1 · Return · Date not announced"), "{tree}");
+    shell.update_in(cx, |s, window, cx| s.select_episode(3, window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        assert_eq!(view.link().episode, Some((2, 1)));
+    });
+    assert!(a11y(cx).contains("Find sources"));
+}
+
+/// A torrent work with two sources: `a` plays, `b` is another release.
+fn two_sources(store: &Store, runtimes: Option<(u64, u64)>) -> WorkId {
+    store
+        .run_blocking(move |r| {
+            r.create_profile("Ada")?;
+            let first = crate::torrents::chosen(&pack('a'), 1).unwrap();
+            let work = r.add_torrent(&first, "Coastline S01E02", true)?.work().id;
+            let other = torflix_store::NewSource {
+                torrent: crate::torrents::chosen(&pack('b'), 1).unwrap(),
+                quality: "2160p · HEVC".into(),
+                height: Some(2160),
+                hdr: None,
+                edition: None,
+                provenance: "[]".into(),
+                verified: None,
+            };
+            assert!(r.add_source(work, &other)?);
+            if let Some((a, b)) = runtimes {
+                r.record_duration(&"a".repeat(40), 1, a)?;
+                r.record_duration(&"b".repeat(40), 1, b)?;
+            }
+            Ok(work)
+        })
+        .unwrap()
+}
+
+fn torrent_origin(hash: char) -> crate::sources::Origin {
+    crate::sources::Origin::Torrent {
+        info_hash: hash.to_string().repeat(40),
+        metainfo: std::sync::Arc::new(vec![hash as u8; 32]),
+        file: 1,
+    }
+}
+
+fn current_source(store: &Store, work: WorkId) -> String {
+    store
+        .run_blocking(move |r| r.sources(work))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.current)
+        .unwrap()
+        .info_hash
+}
+
+#[gpui::test]
+fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
+    use torflix_player::SwitchStatus;
+
+    let store = memory_store();
+    let work = two_sources(&store, None);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let (shelf, item) = shell.read_with(cx, |s, _| s.find(work.0 as u64).unwrap());
+    let _sent = session_on(&shell, cx, shelf, item);
+    cx.simulate_keystrokes("o");
+    let tree = a11y(cx);
+    assert!(tree.contains("2160p · HEVC"), "{tree}");
+    assert!(tree.contains(", playing"));
+
+    let pending = |token: &str| crate::ui::switching::Pending {
+        token: token.into(),
+        label: "2160p · HEVC".into(),
+        info_hash: "b".repeat(40),
+        file: 1,
+        origin: Some(torrent_origin('b')),
+    };
+    let status = |shell: &Entity<Shell>, cx: &mut VisualTestContext, generation, switch| {
+        shell.update_in(cx, |s, window, cx| {
+            s.handle(
+                Event::Snapshot(Box::new(Snapshot {
+                    time: Some(600.),
+                    duration: Some(1500.),
+                    generation,
+                    switch,
+                    ..Default::default()
+                })),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+    };
+    shell.update(cx, |s, _| {
+        let switcher = &mut s.session.as_mut().unwrap().switcher;
+        switcher.origin = Some(torrent_origin('a'));
+        switcher.pending = Some(pending("switch-2"));
+    });
+    // An earlier request's status is not this one's.
+    status(
+        &shell,
+        cx,
+        0,
+        SwitchStatus::Switched {
+            label: "switch-1".into(),
+            from: 1.,
+            to: 1.,
+            seconds: 0.5,
+        },
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.as_ref().unwrap().switcher.pending.is_some())
+    });
+    // Rolled back: the old source stays, and the viewer is told.
+    status(
+        &shell,
+        cx,
+        1,
+        SwitchStatus::RolledBack {
+            label: "switch-2".into(),
+            reason: "The new file could not be played".into(),
+        },
+    );
+    shell.read_with(cx, |s, _| {
+        let switcher = &s.session.as_ref().unwrap().switcher;
+        assert!(switcher.pending.is_none());
+        assert!(matches!(&switcher.origin, Some(crate::sources::Origin::Torrent { info_hash, .. }) if *info_hash == "a".repeat(40)));
+        assert!(s.notice.contains("Kept the current source"));
+    });
+    assert_eq!(current_source(&store, work), "a".repeat(40));
+
+    // Confirmed: the new source becomes the title's source.
+    shell.update(cx, |s, _| {
+        s.session.as_mut().unwrap().switcher.pending = Some(pending("switch-3"))
+    });
+    status(
+        &shell,
+        cx,
+        2,
+        SwitchStatus::Switched {
+            label: "switch-3".into(),
+            from: 600.,
+            to: 600.4,
+            seconds: 1.2,
+        },
+    );
+    assert_eq!(current_source(&store, work), "b".repeat(40));
+    shell.read_with(cx, |s, _| {
+        assert!(s.notice.contains("Switched to 2160p"));
+        let switcher = &s.session.as_ref().unwrap().switcher;
+        assert!(matches!(&switcher.origin, Some(crate::sources::Origin::Torrent { info_hash, .. }) if *info_hash == "b".repeat(40)));
+    });
+    // The measured runtime is saved for the next compatibility check.
+    let runtime = store
+        .run_blocking(move |r| r.sources(work))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.current)
+        .unwrap()
+        .duration_ms;
+    assert_eq!(runtime, Some(1_500_000));
+}
+
+#[gpui::test]
+fn another_cut_asks_before_starting_over(cx: &mut TestAppContext) {
+    let store = memory_store();
+    // 25 minutes against 20: another cut.
+    let work = two_sources(&store, Some((1_500_000, 1_200_000)));
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let (shelf, item) = shell.read_with(cx, |s, _| s.find(work.0 as u64).unwrap());
+    let _sent = session_on(&shell, cx, shelf, item);
+    shell.update(cx, |s, _| {
+        let session = s.session.as_mut().unwrap();
+        session.switcher.origin = Some(torrent_origin('a'));
+        session.state.time = Some(600.);
+        session.state.duration = Some(1500.);
+    });
+    cx.simulate_keystrokes("o");
+    cx.run_until_parked();
+    let other = shell.read_with(cx, |s, _| {
+        let sources = &s.session.as_ref().unwrap().switcher.sources;
+        sources.iter().position(|s| !s.current).unwrap()
+    });
+    shell.update_in(cx, |s, window, cx| s.switch_to(other, false, window, cx));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("The runtimes differ by 5 min: another cut"),
+        "{tree}"
+    );
+    assert!(tree.contains("Play it from the beginning"));
+    shell.read_with(cx, |s, _| {
+        // Nothing was opened or sent.
+        assert!(s.session.as_ref().unwrap().switcher.pending.is_none())
+    });
+}
+
+#[gpui::test]
+fn torznab_addresses_and_keys_stay_out_of_the_tree(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+    cx.simulate_keystrokes("s");
+    shell.update_in(cx, |s, window, cx| {
+        let fields = &mut s.settings_page.sources;
+        fields.torznab_label.text = "Home".into();
+        fields.torznab_url.text = "https://idx.example:9117/api?apikey=hunter2".into();
+        fields.torznab_key.text = "k3y".into();
+        fields.torznab_key.focus.focus(window, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    let tree = a11y(cx);
+    assert!(tree.contains("Home · idx.example:9117"), "{tree}");
+    assert!(!tree.contains("hunter2") && !tree.contains("k3y"));
+    shell.read_with(cx, |s, _| {
+        let saved = crate::sources::Saved::load(&s.credentials);
+        assert_eq!(saved.torznab.len(), 1);
+        assert_eq!(saved.torznab[0].key.as_deref(), Some("k3y"));
+        assert!(s.settings_page.sources.torznab_url.text.is_empty());
+    });
+    // PeerTube instances are device settings; a bad host is refused.
+    shell.update_in(cx, |s, window, cx| {
+        s.settings_page.sources.peertube.text = "not a host".into();
+        s.settings_page.sources.peertube.focus.focus(window, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    shell.read_with(cx, |s, _| {
+        assert!(s.settings_page.sources.status.contains("instance host"));
+        assert_eq!(s.device.peertube_hosts.len(), 3);
+    });
+}
+
+/// Opens a session on `work`'s card with its sources loaded, at 10 minutes
+/// of 25, and returns the index of the source not playing.
+fn sources_open(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    work: WorkId,
+) -> (mpsc::Receiver<Action>, usize) {
+    let (shelf, item) = shell.read_with(cx, |s, _| s.find(work.0 as u64).unwrap());
+    let sent = session_on(shell, cx, shelf, item);
+    shell.update(cx, |s, _| {
+        let session = s.session.as_mut().unwrap();
+        session.switcher.origin = Some(torrent_origin('a'));
+        session.state.time = Some(600.);
+        session.state.duration = Some(1500.);
+    });
+    cx.simulate_keystrokes("o");
+    cx.run_until_parked();
+    let other = shell.read_with(cx, |s, _| {
+        let sources = &s.session.as_ref().unwrap().switcher.sources;
+        sources.iter().position(|s| !s.current).unwrap()
+    });
+    (sent, other)
+}
+
+#[gpui::test]
+fn a_nearly_equal_runtime_asks_first(cx: &mut TestAppContext) {
+    // 25:00 against 24:20 may be another cut.
+    let store = memory_store();
+    let work = two_sources(&store, Some((1_500_000, 1_460_000)));
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let (_sent, other) = sources_open(&shell, cx, work);
+    shell.update_in(cx, |s, window, cx| s.switch_to(other, false, window, cx));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("The runtimes differ by 40 s, so it may be another cut"),
+        "{tree}"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.as_ref().unwrap().switcher.pending.is_none())
+    });
 }

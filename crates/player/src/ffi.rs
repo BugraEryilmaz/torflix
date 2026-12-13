@@ -17,6 +17,12 @@ struct Event {
 struct EndFile {
     reason: c_int,
     error: c_int,
+    playlist_entry_id: i64,
+}
+
+#[repr(C)]
+struct StartFile {
+    playlist_entry_id: i64,
 }
 
 #[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
@@ -33,21 +39,40 @@ unsafe extern "C" {
     fn mpv_wait_event(ctx: *mut c_void, timeout: f64) -> *const Event;
 }
 
+/// `mpv_end_file_reason`: the file played to its end.
+pub const END_EOF: i32 = 0;
+
 pub enum Update {
     Idle,
+    /// The player is shutting down.
     Close,
-    Finished,
+    /// A playlist entry began loading.
+    Start(i64),
+    /// A playlist entry ended. `error` is set when it failed.
+    End {
+        entry: i64,
+        reason: i32,
+        error: Option<String>,
+    },
+    /// The current file was opened and its tracks are known.
+    Loaded,
+    /// Playback (re)started after loading or seeking: a frame is ready.
+    Restart,
     Other,
 }
 
 pub struct Mpv(*mut c_void, Box<Mutex<Option<Input>>>);
 
+fn error_text(code: i32) -> String {
+    // libmpv owns this static, nul-terminated error description.
+    unsafe { CStr::from_ptr(mpv_error_string(code)) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn check(code: i32) -> Result<(), String> {
     if code < 0 {
-        // libmpv owns this static, nul-terminated error description.
-        Err(unsafe { CStr::from_ptr(mpv_error_string(code)) }
-            .to_string_lossy()
-            .into_owned())
+        Err(error_text(code))
     } else {
         Ok(())
     }
@@ -69,6 +94,11 @@ impl Mpv {
         check(unsafe { mpv_initialize(handle) })?;
         check(unsafe { crate::stream::register(handle, &mpv.1) })?;
         Ok(mpv)
+    }
+
+    /// The input the next `torflix://source` load opens.
+    pub fn set_input(&self, input: Input) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(input);
     }
 
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
@@ -93,24 +123,28 @@ impl Mpv {
         value
     }
 
-    pub fn poll(&self) -> Result<Update, String> {
+    pub fn poll(&self) -> Update {
         // libmpv owns the event and its typed payload until the next wait.
         let event = unsafe { &*mpv_wait_event(self.0, 0.02) };
-        Ok(match event.id {
+        match event.id {
             0 => Update::Idle,
             1 => Update::Close,
+            6 => {
+                let start = unsafe { &*event.data.cast::<StartFile>() };
+                Update::Start(start.playlist_entry_id)
+            }
             7 => {
                 let end = unsafe { &*event.data.cast::<EndFile>() };
-                check(end.error)?;
-                // MPV_END_FILE_REASON_EOF. Other reasons end the session too.
-                if end.reason == 0 {
-                    Update::Finished
-                } else {
-                    Update::Close
+                Update::End {
+                    entry: end.playlist_entry_id,
+                    reason: end.reason,
+                    error: (end.error < 0).then(|| error_text(end.error)),
                 }
             }
+            8 => Update::Loaded,
+            21 => Update::Restart,
             _ => Update::Other,
-        })
+        }
     }
 }
 

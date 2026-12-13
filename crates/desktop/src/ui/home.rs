@@ -4,20 +4,25 @@
 //! own worker: this view sends requests and applies replies, so it never
 //! waits on disk.
 
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     App, Context, FocusHandle, FontWeight, KeyBinding, Orientation, PathPromptOptions, Role,
     ScrollHandle, SharedString, Task, Window, actions, canvas, div, point, prelude::*, px, rgb,
 };
+use torflix_core::policy::health::Health;
 use torflix_core::{DeviceSettings, Profile, ProfileId, ProfileSettings, WorkId};
+use torflix_providers::Http;
 use torflix_store::Store;
 
 use crate::Config;
 use crate::platform::credentials::Credentials;
 use crate::platform::paths::Paths;
 use crate::ui::card::{ACCENT, CARD_HEIGHT, CARD_WIDTH, GAP, MUTED, PosterCard, STRIDE, SURFACE};
+use crate::ui::discover::DiscoverPage;
 use crate::ui::import::ImportPage;
 use crate::ui::library::{self, Saved, ShelfData, Work};
 use crate::ui::playback::Session;
@@ -45,6 +50,7 @@ actions!(
         ToggleWatched,
         ImportTorrent,
         CorrectTitle,
+        ShowDiscover,
     ]
 );
 
@@ -68,6 +74,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("m", ToggleWatched, home),
         KeyBinding::new("i", ImportTorrent, home),
         KeyBinding::new("e", CorrectTitle, home),
+        KeyBinding::new("d", ShowDiscover, home),
     ]);
 }
 
@@ -125,6 +132,8 @@ pub enum Page {
     Settings,
     /// Adding a torrent, or correcting a saved title.
     Import,
+    /// Catalog search, a title's details and its sources.
+    Discover,
 }
 
 /// Long-lived services the window uses.
@@ -133,6 +142,8 @@ pub struct Services {
     pub credentials: Credentials,
     pub paths: Paths,
     pub config: Config,
+    /// Catalog and source providers share one client.
+    pub http: Arc<Http>,
     /// Generated cards for layout and scroll checks.
     pub samples: usize,
     pub artwork_delay: Duration,
@@ -149,6 +160,8 @@ pub struct Active {
 pub struct Start {
     pub profiles: Vec<Profile>,
     pub device: DeviceSettings,
+    /// Provider failures and cooldowns from earlier runs.
+    pub health: Vec<Health>,
     pub active: Option<Active>,
 }
 
@@ -184,6 +197,7 @@ impl Start {
             Ok(Self {
                 profiles,
                 device: r.device_settings()?,
+                health: r.health()?,
                 active,
             })
         })
@@ -199,7 +213,7 @@ pub(crate) fn load_active(r: &torflix_store::Repo, profile: Profile) -> anyhow::
     })
 }
 
-fn load_saved(r: &torflix_store::Repo, profile: ProfileId) -> anyhow::Result<Saved> {
+pub(crate) fn load_saved(r: &torflix_store::Repo, profile: ProfileId) -> anyhow::Result<Saved> {
     Ok(Saved {
         continuing: r.continue_watching(profile, CONTINUING)?,
         library: r.library(profile)?,
@@ -246,7 +260,11 @@ pub struct Shell {
     pub(crate) credentials: Credentials,
     pub(crate) paths: Paths,
     pub(crate) config: Config,
-    samples: usize,
+    pub(crate) samples: usize,
+    pub(crate) http: Arc<Http>,
+    /// Provider health by provider key.
+    pub(crate) health: HashMap<String, Health>,
+    pub(crate) discover: DiscoverPage,
     pub(crate) profiles: Vec<Profile>,
     pub(crate) profile: Option<Profile>,
     pub(crate) settings: ProfileSettings,
@@ -278,6 +296,7 @@ impl Shell {
             credentials,
             paths,
             config,
+            http,
             samples,
             artwork_delay,
         } = services;
@@ -300,6 +319,13 @@ impl Shell {
             paths,
             config,
             samples,
+            http,
+            health: start
+                .health
+                .into_iter()
+                .map(|h| (h.provider.clone(), h))
+                .collect(),
+            discover: DiscoverPage::new(cx),
             profiles: start.profiles,
             profile: None,
             settings: ProfileSettings::default(),
@@ -677,6 +703,7 @@ impl Shell {
             Page::Profiles => self.picker.focus(window, cx),
             Page::Settings => self.settings_page.focus.focus(window, cx),
             Page::Import => self.import.focus.focus(window, cx),
+            Page::Discover => self.discover.focus.focus(window, cx),
         }
         cx.notify();
     }
@@ -688,6 +715,7 @@ impl Shell {
         if let Some(cancel) = self.import.cancel.take() {
             cancel.cancel();
         }
+        self.discover.cancel_adding();
         if self.session.is_some() {
             self.after_stop = AfterStop::Quit;
             self.send(torflix_player::Action::Quit);
@@ -783,6 +811,15 @@ impl Shell {
                         .child(format!("▶  {playing}   ·   Controls (C)")),
                 )
             })
+            .child(
+                action(
+                    "discover",
+                    "Discover movies and series".into(),
+                    "D",
+                    "Discover".into(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.show_discover(window, cx))),
+            )
             .child(
                 action(
                     "open-file",
@@ -1022,6 +1059,7 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ToggleWatched, w, cx| this.toggle_watched(w, cx)))
             .on_action(cx.listener(|this, _: &ImportTorrent, w, cx| this.show_import(w, cx)))
             .on_action(cx.listener(|this, _: &CorrectTitle, w, cx| this.correct_selected(w, cx)))
+            .on_action(cx.listener(|this, _: &ShowDiscover, w, cx| this.show_discover(w, cx)))
             .child(header)
             .child(
                 div()
@@ -1103,6 +1141,7 @@ impl Render for Shell {
             Page::Profiles => self.profiles_page(window, cx),
             Page::Settings => self.settings_view(window, cx),
             Page::Import => self.import_view(window, cx),
+            Page::Discover => self.discover_view(window, cx),
         };
         if self.page != Page::Player
             && let Ok(host) = &self.video

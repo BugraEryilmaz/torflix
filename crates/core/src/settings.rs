@@ -118,6 +118,63 @@ pub enum Framing {
     Fill,
 }
 
+/// The resolution a profile prefers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quality {
+    /// The display's resolution, up to 2160p.
+    #[default]
+    Auto,
+    P720,
+    P1080,
+    P2160,
+}
+
+impl Quality {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::P720, Self::P1080, Self::P2160];
+
+    pub fn height(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::P720 => Some(720),
+            Self::P1080 => Some(1080),
+            Self::P2160 => Some(2160),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P2160 => "2160p",
+        }
+    }
+}
+
+/// Whether a profile wants HDR releases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HdrChoice {
+    /// HDR when the display reports HDR output.
+    #[default]
+    Auto,
+    Prefer,
+    Avoid,
+}
+
+impl HdrChoice {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Prefer, Self::Avoid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Prefer => "Prefer HDR",
+            Self::Avoid => "Avoid HDR",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invalid {
     pub field: &'static str,
@@ -148,6 +205,12 @@ pub struct ProfileSettings {
     pub framing: Framing,
     /// Percent.
     pub volume: u8,
+    pub quality: Quality,
+    /// Never fall back to another resolution.
+    pub insist_quality: bool,
+    pub hdr: HdrChoice,
+    /// ISO 3166-1 alpha-2 country for release dates. `None` shows all.
+    pub region: Option<String>,
 }
 
 impl Default for ProfileSettings {
@@ -160,6 +223,10 @@ impl Default for ProfileSettings {
             subtitle_lift: 0,
             framing: Framing::Fit,
             volume: 100,
+            quality: Quality::Auto,
+            insist_quality: false,
+            hdr: HdrChoice::Auto,
+            region: None,
         }
     }
 }
@@ -197,6 +264,13 @@ impl ProfileSettings {
         if self.volume > 100 {
             fail("volume", "use 0 to 100");
         }
+        if self
+            .region
+            .as_deref()
+            .is_some_and(|r| r.len() != 2 || !r.bytes().all(|b| b.is_ascii_uppercase()))
+        {
+            fail("region", "use a two-letter country code such as US");
+        }
         if invalid.is_empty() {
             Ok(())
         } else {
@@ -217,6 +291,7 @@ impl ProfileSettings {
                 "subtitle_language" => self.subtitle_language = default.subtitle_language.clone(),
                 "subtitle_lift" => self.subtitle_lift = default.subtitle_lift,
                 "volume" => self.volume = default.volume,
+                "region" => self.region = default.region.clone(),
                 _ => unreachable!("every validated field has a default"),
             }
         }
@@ -235,6 +310,24 @@ pub const CACHE_LIMIT_MIN_MIB: u64 = 256;
 pub const CACHE_LIMIT_MAX_MIB: u64 = 1 << 20;
 /// Transfer limits in Mbit/s. Zero means unlimited.
 pub const TRANSFER_LIMIT_MAX_MBPS: u32 = 10_000;
+/// At most this many PeerTube instances are searched.
+pub const PEERTUBE_HOSTS_MAX: usize = 8;
+
+/// A host name such as `video.blender.org`, with no scheme, port or path.
+pub fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
 
 /// Settings for this installation, shared by every profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +348,10 @@ pub struct DeviceSettings {
     /// Torrent playback pauses rather than let free space on the cache's
     /// volume fall below this many MiB.
     pub free_space_floor_mib: u64,
+    /// Search the Internet Archive for sources.
+    pub archive_search: bool,
+    /// PeerTube instances searched for sources. Empty turns PeerTube off.
+    pub peertube_hosts: Vec<String>,
 }
 
 impl Default for DeviceSettings {
@@ -267,6 +364,12 @@ impl Default for DeviceSettings {
             download_limit_mbps: 0,
             upload_limit_mbps: 10,
             free_space_floor_mib: 5120,
+            archive_search: true,
+            peertube_hosts: vec![
+                "video.blender.org".into(),
+                "vod.newellijay.tv".into(),
+                "fedi.video".into(),
+            ],
         }
     }
 }
@@ -292,6 +395,14 @@ impl DeviceSettings {
         if self.free_space_floor_mib > CACHE_LIMIT_MAX_MIB {
             fail("free_space_floor_mib", "use at most 1 TiB");
         }
+        if self.peertube_hosts.len() > PEERTUBE_HOSTS_MAX
+            || !self.peertube_hosts.iter().all(|h| valid_host(h))
+        {
+            fail(
+                "peertube_hosts",
+                "use up to 8 host names such as video.blender.org",
+            );
+        }
         if invalid.is_empty() {
             Ok(())
         } else {
@@ -311,6 +422,7 @@ impl DeviceSettings {
                 "download_limit_mbps" => self.download_limit_mbps = default.download_limit_mbps,
                 "upload_limit_mbps" => self.upload_limit_mbps = default.upload_limit_mbps,
                 "free_space_floor_mib" => self.free_space_floor_mib = default.free_space_floor_mib,
+                "peertube_hosts" => self.peertube_hosts = default.peertube_hosts.clone(),
                 _ => unreachable!("every validated field has a default"),
             }
         }
@@ -382,6 +494,32 @@ mod tests {
             serde_json::from_str(r#"{"volume": 40, "future": true}"#).unwrap();
         assert_eq!(settings.volume, 40);
         assert_eq!(settings.subtitles, SubtitleMode::Auto);
+    }
+
+    #[test]
+    fn source_preferences_validate() {
+        let settings = ProfileSettings {
+            region: Some("usa".into()),
+            quality: Quality::P2160,
+            ..Default::default()
+        };
+        let (fixed, errors) = settings.sanitized();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(fixed.region, None);
+        assert_eq!(fixed.quality, Quality::P2160);
+        let old: ProfileSettings = serde_json::from_str(r#"{"volume": 40}"#).unwrap();
+        assert_eq!((old.quality, old.hdr), (Quality::Auto, HdrChoice::Auto));
+        let device = DeviceSettings {
+            peertube_hosts: vec!["https://x.org".into()],
+            ..Default::default()
+        };
+        let (fixed, errors) = device.sanitized();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(fixed.peertube_hosts.len(), 3);
+        assert!(valid_host("video.blender.org"));
+        assert!(!valid_host("localhost"));
+        assert!(!valid_host("a..b"));
+        assert!(!valid_host("Video.org"));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use rusqlite::Connection;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_torrents.sql"),
+    include_str!("../migrations/0003_catalog.sql"),
 ];
 
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();

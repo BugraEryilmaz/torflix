@@ -118,14 +118,19 @@ impl<'a> PeerTube<'a> {
     /// One source per resolution that has a torrent, highest first. Web
     /// video files come before HLS fragments of the same resolution.
     pub fn sources(&self, host: &str, uuid: &str) -> Result<Vec<Source>> {
-        let video: Video = self.http.json(
+        let body = self.http.send(
             NAME,
             self.http
                 .client()
                 .get(format!("https://{host}/api/v1/videos/{uuid}")),
         )?;
-        Ok(convert(host, uuid, video))
+        sources_from(host, uuid, &body)
     }
+}
+
+/// The torrent sources in a video record.
+pub(crate) fn sources_from(host: &str, uuid: &str, body: &[u8]) -> Result<Vec<Source>> {
+    Ok(convert(host, uuid, crate::parse(NAME, body)?))
 }
 
 fn convert(host: &str, uuid: &str, video: Video) -> Vec<Source> {

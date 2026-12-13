@@ -1,0 +1,583 @@
+//! Switching a playing title to another saved source: the Sources panel,
+//! the compatibility check, opening and warming the target on a worker,
+//! and saving the new source only once the player confirms it plays.
+//!
+//! The player owns the transaction. It keeps the old file until the new
+//! one shows its first frame at the confirmed time, and reopens the old one
+//! if anything fails. This side never marks progress during a switch: the
+//! player reports no time until it settles.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use gpui::{Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, px, rgb};
+use torflix_core::WorkId;
+use torflix_core::policy::switch::{Compat, Cut, compatibility};
+use torflix_player::{Switch, SwitchStatus};
+use torflix_store::SavedSource;
+use torflix_torrent::Cancel;
+
+use crate::sources::{self, Keep, Origin};
+use crate::ui::card::MUTED;
+use crate::ui::home::{Shell, button_style};
+
+/// The target is warmed for at most this long before the switch starts.
+const WARM_BUDGET: Duration = Duration::from_secs(12);
+/// The player rolls back if the target shows no frame within this.
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Numbers switch requests, so the player's status names the request it
+/// describes and an earlier switch's status is never taken for this one.
+static REQUESTS: AtomicU64 = AtomicU64::new(1);
+
+/// A switch being opened or sent to the player, not yet confirmed or
+/// rolled back.
+pub struct Pending {
+    /// The label the player reports this request by.
+    pub token: String,
+    /// What the viewer reads.
+    pub label: String,
+    pub info_hash: String,
+    pub file: usize,
+    /// Known once the target's metainfo is read.
+    pub origin: Option<Origin>,
+}
+
+/// A session's sources and switch state.
+pub struct Switcher {
+    pub sender: mpsc::Sender<Switch>,
+    pub keep: Keep,
+    /// What plays now. Known once the session has opened it.
+    pub origin: Option<Origin>,
+    pub sources: Vec<SavedSource>,
+    /// A source waiting for the viewer to confirm a different cut.
+    pub confirm: Option<(usize, String)>,
+    pub pending: Option<Pending>,
+    /// The player's switch generation last seen.
+    pub generation: u64,
+    /// The runtime of the current source was saved.
+    pub recorded: bool,
+    pub status: SharedString,
+    /// Stops opening or warming a target.
+    pub cancel: Cancel,
+}
+
+impl Switcher {
+    pub fn new(sender: mpsc::Sender<Switch>) -> Self {
+        Self {
+            sender,
+            keep: Keep::default(),
+            origin: None,
+            sources: Vec::new(),
+            confirm: None,
+            pending: None,
+            generation: 0,
+            recorded: false,
+            status: SharedString::default(),
+            cancel: Cancel::new(),
+        }
+    }
+}
+
+/// How to switch, given what is known of the two cuts.
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    /// Continue at the confirmed time. The player still checks the runtime.
+    SameTime,
+    /// The viewer confirmed another cut: start it from the beginning.
+    FromStart,
+    /// It may be another cut. Say why and ask.
+    Ask(String),
+}
+
+/// `deferrable` says the only doubt is a runtime not known yet, with the
+/// same edition on both sides.
+fn plan(compat: &Compat, deferrable: bool, different_cut: bool) -> Plan {
+    match compat {
+        Compat::Compatible => Plan::SameTime,
+        // The viewer agreed to another cut, perhaps after the player found
+        // a runtime the store does not know yet.
+        _ if different_cut => Plan::FromStart,
+        // The player checks a runtime not known yet as soon as the new file
+        // opens, and rolls back rather than jump to another cut. It cannot
+        // see an edition, so a different or unknown edition always asks.
+        Compat::Uncertain(_) if deferrable => Plan::SameTime,
+        Compat::Uncertain(why) | Compat::Incompatible(why) => Plan::Ask(why.clone()),
+    }
+}
+
+/// Whether a rollback reason is the player's runtime check.
+fn is_runtime_gap(reason: &str) -> bool {
+    reason.starts_with("The runtimes differ")
+}
+
+/// The source and runtime a saved source describes.
+pub(crate) fn cut(source: &SavedSource, measured: Option<f64>) -> Cut {
+    Cut {
+        edition: source.edition.clone(),
+        duration: measured.or(source.duration_ms.map(|ms| ms as f64 / 1000.)),
+        episode: None,
+    }
+}
+
+/// How a source row describes itself.
+pub fn describe(source: &SavedSource) -> String {
+    let mut parts = vec![if source.quality.is_empty() {
+        "Unknown quality".to_owned()
+    } else {
+        source.quality.clone()
+    }];
+    parts.push(format!("{:.1} GB", source.size as f64 / 1e9));
+    if let Some(ms) = source.duration_ms {
+        parts.push(format!("{} min", ms / 60_000));
+    }
+    if let Some(rate) = source.rate_bps {
+        parts.push(format!("checked at {:.1} Mbit/s", rate as f64 / 1e6));
+    }
+    parts.join(" · ")
+}
+
+impl Shell {
+    fn session_work(&self) -> Option<WorkId> {
+        self.session.as_ref()?.saving.as_ref().map(|s| s.work)
+    }
+
+    /// Read the playing title's saved sources for the panel.
+    pub(crate) fn load_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(work), Some(id)) = (self.session_work(), self.session.as_ref().map(|s| s.id))
+        else {
+            return;
+        };
+        let reply = self.store.run(move |r| r.sources(work));
+        cx.spawn_in(window, async move |this, cx| {
+            let found = reply.await;
+            let _ = this.update_in(cx, |shell, _, cx| {
+                let Some(session) = shell.session.as_mut().filter(|s| s.id == id) else {
+                    return;
+                };
+                match found {
+                    Ok(sources) => session.switcher.sources = sources,
+                    Err(e) => {
+                        session.switcher.status = format!("Cannot read the sources: {e:#}").into()
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Switch to saved source `index`. `different_cut` is the viewer's
+    /// confirmation that it may start from the beginning.
+    pub(crate) fn switch_to(
+        &mut self,
+        index: usize,
+        different_cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let limit = self.config.limit.unwrap_or(self.device.cache_limit_mib);
+        let (config, device, store) =
+            (self.config.clone(), self.device.clone(), self.store.clone());
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let switcher = &mut session.switcher;
+        let Some(target) = switcher.sources.get(index).cloned() else {
+            return;
+        };
+        if switcher.pending.is_some() {
+            switcher.status = "A switch is already in progress".into();
+            cx.notify();
+            return;
+        }
+        let Some(current_origin) = switcher.origin.clone() else {
+            switcher.status = "Wait until playback has started".into();
+            cx.notify();
+            return;
+        };
+        if target.current {
+            switcher.status = "That source is playing now".into();
+            cx.notify();
+            return;
+        }
+        let Some(time) = session.state.time else {
+            switcher.status = "Wait until playback shows a position".into();
+            cx.notify();
+            return;
+        };
+        let current = switcher.sources.iter().find(|s| s.current);
+        let (from, to) = (
+            current.map(|c| cut(c, session.state.duration)),
+            cut(&target, None),
+        );
+        let deferrable = from.as_ref().is_some_and(|from| {
+            from.edition == to.edition && (from.duration.is_none() || to.duration.is_none())
+        });
+        let compat = match &from {
+            Some(from) => compatibility(from, &to),
+            None => Compat::Uncertain("The current source is unknown".into()),
+        };
+        let same_time = match plan(&compat, deferrable, different_cut) {
+            Plan::SameTime => true,
+            Plan::FromStart => false,
+            Plan::Ask(why) => {
+                switcher.confirm = Some((index, why));
+                cx.notify();
+                return;
+            }
+        };
+        switcher.confirm = None;
+        let label = describe(&target);
+        let token = format!("switch-{}", REQUESTS.fetch_add(1, Ordering::Relaxed));
+        switcher.status = format!("Opening {label}").into();
+        let info_hash = target.info_hash.clone();
+        let file = target.file;
+        switcher.pending = Some(Pending {
+            token: token.clone(),
+            label: label.clone(),
+            info_hash: info_hash.clone(),
+            file,
+            origin: None,
+        });
+        let keep = switcher.keep.clone();
+        let sender = switcher.sender.clone();
+        let cancel = switcher.cancel.clone();
+        let duration = session.state.duration;
+        let id = session.id;
+        let (send, receive) = async_channel::bounded(1);
+        let hash = info_hash.clone();
+        let worker_token = token.clone();
+        std::thread::spawn(move || {
+            let opened = store
+                .run_blocking(move |r| r.metainfo(&hash))
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|metainfo| {
+                    let origin = Origin::Torrent {
+                        info_hash: info_hash.clone(),
+                        metainfo: Arc::new(metainfo),
+                        file,
+                    };
+                    let mut source =
+                        sources::open_origin(&origin, &config, &device, limit, &keep, &cancel)?;
+                    let at = if same_time { time } else { 0. };
+                    sources::warm(&mut source, at, duration, WARM_BUDGET, &cancel)?;
+                    Ok((origin, source))
+                });
+            let (origin, source) = match opened {
+                Ok(opened) if !cancel.is_cancelled() => opened,
+                Ok(_) => return,
+                Err(e) => {
+                    let _ = send.send_blocking(Err(e));
+                    return;
+                }
+            };
+            // Before the player has it, so the commit knows what plays.
+            let _ = send.send_blocking(Ok(origin));
+            let rollback = {
+                let (keep, cancel) = (keep.clone(), cancel.clone());
+                Box::new(move || {
+                    sources::open_origin(&current_origin, &config, &device, limit, &keep, &cancel)
+                })
+            };
+            let switch = Switch {
+                source,
+                rollback,
+                same_time,
+                allow_different_cut: !same_time,
+                label: worker_token,
+                timeout: SWITCH_TIMEOUT,
+            };
+            if sender.send(switch).is_err() {
+                // The session ended while the target opened.
+                sources::release(&keep);
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(sent) = receive.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, _, cx| {
+                let Some(session) = shell.session.as_mut().filter(|s| s.id == id) else {
+                    return;
+                };
+                let switcher = &mut session.switcher;
+                let Some(pending) = switcher.pending.as_mut().filter(|p| p.token == token) else {
+                    return;
+                };
+                match sent {
+                    Ok(origin) => {
+                        pending.origin = Some(origin);
+                        switcher.status = format!("Switching to {label}").into();
+                    }
+                    Err(e) => {
+                        switcher.pending = None;
+                        switcher.status = format!("Not switched: {e}").into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Follow the player's switch state: save the new source once it plays,
+    /// report a rollback, and save the measured runtime.
+    pub(crate) fn follow_switch(
+        &mut self,
+        state: &torflix_player::Snapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let work = self.session_work();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let switcher = &mut session.switcher;
+        if state.generation != switcher.generation {
+            // Another file loaded: a switch or a rollback. The time moved
+            // without a seek the viewer made.
+            switcher.generation = state.generation;
+            session.watch.seeked();
+            switcher.recorded = false;
+        }
+        let ours = |label: &str| switcher.pending.as_ref().is_some_and(|p| p.token == label);
+        match &state.switch {
+            SwitchStatus::Switched {
+                label,
+                from,
+                to,
+                seconds,
+            } if ours(label) => {
+                let pending = switcher.pending.take().expect("checked above");
+                log::info!("Switched at {from:.2} s to {to:.2} s in {seconds:.2} s");
+                switcher.origin = pending.origin;
+                switcher.status = format!("Now playing {}", pending.label).into();
+                self.notice = format!("Switched to {}", pending.label).into();
+                if let Some(work) = work {
+                    let (hash, file) = (pending.info_hash, pending.file);
+                    let reply = self.store.run(move |r| r.use_source(work, &hash, file));
+                    cx.spawn_in(window, async move |this, cx| {
+                        let saved = reply.await;
+                        let _ = this.update_in(cx, |shell, window, cx| match saved {
+                            Ok(_) => shell.load_sources(window, cx),
+                            Err(e) => {
+                                shell.report(format!("Cannot save the new source: {e:#}"), cx)
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            SwitchStatus::RolledBack { label, reason } if ours(label) => {
+                let pending = switcher.pending.take().expect("checked above");
+                switcher.status = format!("Kept the current source: {reason}").into();
+                self.notice = format!("Kept the current source: {reason}").into();
+                // The player found another runtime once the file opened. Ask,
+                // as for a runtime known up front, instead of failing again.
+                if is_runtime_gap(reason)
+                    && let Some(index) = switcher
+                        .sources
+                        .iter()
+                        .position(|s| s.info_hash == pending.info_hash && s.file == pending.file)
+                {
+                    switcher.confirm = Some((index, reason.clone()));
+                }
+            }
+            _ => {}
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let switcher = &mut session.switcher;
+        if !switcher.recorded
+            && switcher.pending.is_none()
+            && let (
+                Some(duration),
+                Some(Origin::Torrent {
+                    info_hash, file, ..
+                }),
+            ) = (state.duration.filter(|d| *d > 0.), &switcher.origin)
+        {
+            switcher.recorded = true;
+            let (hash, file) = (info_hash.clone(), *file);
+            let ms = (duration * 1000.) as u64;
+            let reply = self.store.run(move |r| r.record_duration(&hash, file, ms));
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = reply.await {
+                        log::warn!("Cannot save the runtime: {e:#}");
+                    }
+                })
+                .detach();
+        }
+    }
+
+    pub(crate) fn sources_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let session = self.session.as_ref().expect("a session");
+        let switcher = &session.switcher;
+        let busy = switcher.pending.is_some();
+        let mut list = div()
+            .id("sources-list")
+            .role(Role::RadioGroup)
+            .aria_label("Sources")
+            .flex()
+            .flex_col()
+            .gap_2();
+        for (index, source) in switcher.sources.iter().enumerate() {
+            let text = describe(source);
+            let on = source.current;
+            list = list.child(
+                button_style(on)
+                    .id(("source-option", index))
+                    .role(Role::RadioButton)
+                    .aria_label(SharedString::from(format!(
+                        "{text}{}",
+                        if on { ", playing" } else { "" }
+                    )))
+                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                    .hover(|s| s.bg(rgb(0xd7471a)).text_color(rgb(0xffffff)))
+                    .when(!busy && !on, |b| {
+                        b.on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_to(index, false, window, cx)
+                        }))
+                    })
+                    .child(div().child(text))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(if on { 0x100e17 } else { MUTED }))
+                            .truncate()
+                            .child(source.path.clone()),
+                    ),
+            );
+        }
+        if switcher.sources.is_empty() {
+            list =
+                list.child(div().text_color(rgb(MUTED)).child(
+                    "This title has one source. Discover (D on Home) finds and adds others.",
+                ));
+        }
+        let confirm = switcher.confirm.clone().map(|(index, why)| {
+            div()
+                .id("confirm-cut")
+                .role(Role::AlertDialog)
+                .aria_label(SharedString::from(format!(
+                    "{why}. Start it from the beginning?"
+                )))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(0x2a2236))
+                .child(format!("{why}. It cannot continue at this point."))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button_style(true)
+                                .id("confirm-cut-start")
+                                .role(Role::Button)
+                                .aria_label("Play it from the beginning")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.switch_to(index, true, window, cx)
+                                }))
+                                .child("Play from the beginning"),
+                        )
+                        .child(
+                            button_style(false)
+                                .id("confirm-cut-cancel")
+                                .role(Role::Button)
+                                .aria_label("Keep the current source")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = this.session.as_mut() {
+                                        s.switcher.confirm = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Keep this one"),
+                        ),
+                )
+        });
+        div()
+            .id("sources-panel")
+            .role(Role::Region)
+            .aria_label("Sources")
+            .w(px(340.))
+            .h_full()
+            .flex_none()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .bg(rgb(0x14131f))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
+            .child(
+                div()
+                    .text_color(rgb(MUTED))
+                    .child("Another encode of the same cut continues at this moment, paused or playing as now."),
+            )
+            .child(list)
+            .children(confirm)
+            .child(
+                div()
+                    .id("switch-status")
+                    .role(Role::Status)
+                    .aria_label(switcher.status.clone())
+                    .text_color(rgb(0xff956b))
+                    .child(switcher.status.clone()),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_known_same_runtime_or_an_unknown_one_switches_at_the_same_time() {
+        let maybe = Compat::Uncertain("The runtimes differ by 40 s".into());
+        let other = Compat::Incompatible("The runtimes differ by 5 min".into());
+        assert_eq!(plan(&Compat::Compatible, true, false), Plan::SameTime);
+        assert_eq!(plan(&maybe, true, false), Plan::SameTime);
+        // Another or unknown edition with an unknown runtime still asks.
+        let edition =
+            Compat::Uncertain("It may be another cut: unknown rather than Director's".into());
+        assert_eq!(
+            plan(&edition, false, false),
+            Plan::Ask("It may be another cut: unknown rather than Director's".into())
+        );
+        assert_eq!(plan(&edition, false, true), Plan::FromStart);
+        assert_eq!(
+            plan(&maybe, false, false),
+            Plan::Ask("The runtimes differ by 40 s".into())
+        );
+        assert_eq!(
+            plan(&other, false, false),
+            Plan::Ask("The runtimes differ by 5 min".into())
+        );
+        assert_eq!(
+            plan(&other, true, false),
+            Plan::Ask("The runtimes differ by 5 min".into())
+        );
+        assert_eq!(plan(&other, false, true), Plan::FromStart);
+        assert_eq!(plan(&maybe, false, true), Plan::FromStart);
+        // After a runtime rollback the target's runtime is still unknown.
+        assert_eq!(plan(&maybe, true, true), Plan::FromStart);
+    }
+
+    #[test]
+    fn a_runtime_rollback_offers_the_other_cut() {
+        assert!(is_runtime_gap("The runtimes differ by 6 s: another cut"));
+        assert!(is_runtime_gap(
+            "The runtimes differ by 40 s, so it may be another cut"
+        ));
+        assert!(!is_runtime_gap("It holds S01E03, not S01E02"));
+        assert!(!is_runtime_gap("No data in 20 s"));
+    }
+}

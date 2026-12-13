@@ -1,0 +1,9 @@
+{
+ "page": 1,
+ "results": [
+  {"id": 1, "media_type": "movie", "title": "Fixture Night", "release_date": "1968-10-01", "overview": "A film.", "poster_path": "/n.jpg"},
+  {"id": 9, "media_type": "person", "name": "Some Person"},
+  {"id": 2, "media_type": "tv", "name": "Fixture Show", "first_air_date": "2010-07-25", "overview": "A show.", "poster_path": null}
+ ],
+ "total_results": 3
+}
