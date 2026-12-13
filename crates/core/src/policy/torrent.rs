@@ -71,6 +71,68 @@ pub fn default_video(files: &[TorrentFile]) -> Option<usize> {
     videos(files).first().copied()
 }
 
+/// Words in a path that mark a file as something other than the work.
+fn extra(file: &TorrentFile) -> bool {
+    let lower = file.path.to_lowercase();
+    lower
+        .split(['/', '.', '_', '-', ' ', '(', ')', '[', ']'])
+        .any(|w| {
+            matches!(
+                w,
+                "sample" | "trailer" | "teaser" | "extras" | "featurettes" | "featurette" | "bonus"
+            )
+        })
+        || lower.contains("behind the scenes")
+        || lower.contains("making of")
+}
+
+/// The video a provider named, matched by its whole path or its last
+/// parts, when exactly one file matches.
+pub fn named_video(files: &[TorrentFile], wanted: Option<&str>) -> Option<usize> {
+    let wanted = wanted?.replace('\\', "/");
+    let wanted = wanted.trim_matches('/');
+    if wanted.is_empty() {
+        return None;
+    }
+    let videos = videos(files);
+    if let Some(&exact) = videos.iter().find(|&&i| files[i].path == wanted) {
+        return Some(exact);
+    }
+    let suffix = format!("/{wanted}");
+    let mut found = videos
+        .into_iter()
+        .filter(|&i| files[i].path.ends_with(&suffix));
+    match (found.next(), found.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
+/// The file that holds the wanted work, or `None` when the choice is the
+/// viewer's. For an episode, the largest video named with its season and
+/// episode. For a film, the largest video that is not a sample or extra,
+/// when it clearly dominates: a torrent of several similar videos is
+/// ambiguous.
+pub fn choose_video(files: &[TorrentFile], episode: Option<(u32, u32)>) -> Option<usize> {
+    let found = videos(files);
+    match episode {
+        Some(wanted) => found.into_iter().find(|&i| {
+            crate::policy::names::episode_in(files[i].name()) == Some(wanted)
+                || crate::policy::names::episode_in(&files[i].path) == Some(wanted)
+        }),
+        None => {
+            let main: Vec<usize> = found.into_iter().filter(|&i| !extra(&files[i])).collect();
+            match main.as_slice() {
+                [] => None,
+                [only] => Some(*only),
+                [first, second, ..] => {
+                    (files[*first].size >= files[*second].size.saturating_mul(2)).then_some(*first)
+                }
+            }
+        }
+    }
+}
+
 /// A subtitle file shipped beside a video.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sidecar {
@@ -284,6 +346,33 @@ pub fn provisional_title(name: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_named_file_wins_over_the_largest() {
+        let files = [
+            TorrentFile::new("Pack/Extras/Making of.mkv", 900),
+            TorrentFile::new("Pack/Film.mkv", 800),
+            TorrentFile::new("Pack/Film.nfo", 1),
+        ];
+        assert_eq!(named_video(&files, Some("Film.mkv")), Some(1));
+        assert_eq!(
+            named_video(&files, Some("Pack/Extras/Making of.mkv")),
+            Some(0)
+        );
+        assert_eq!(named_video(&files, Some("Film.nfo")), None);
+        assert_eq!(named_video(&files, Some("ilm.mkv")), None);
+        assert_eq!(named_video(&files, None), None);
+        let twins = [
+            TorrentFile::new("A/Film.mkv", 1),
+            TorrentFile::new("B/Film.mkv", 1),
+        ];
+        assert_eq!(named_video(&twins, Some("Film.mkv")), None);
+        let nested = [
+            TorrentFile::new("Pack/Film.mp4", 1),
+            TorrentFile::new("Alternate/Pack/Film.mp4", 9),
+        ];
+        assert_eq!(named_video(&nested, Some("Pack/Film.mp4")), Some(0));
+    }
+
     fn files(list: &[(&str, u64)]) -> Vec<TorrentFile> {
         list.iter().map(|(p, s)| TorrentFile::new(*p, *s)).collect()
     }
@@ -300,6 +389,29 @@ mod tests {
         assert_eq!(videos(&list), [1, 3, 0]);
         assert_eq!(default_video(&list), Some(1));
         assert_eq!(default_video(&files(&[("a.avi", 1)])), None);
+    }
+
+    #[test]
+    fn the_work_is_chosen_from_packs_and_extras() {
+        let film = files(&[
+            ("Film/Sample/film-sample.mkv", 50),
+            ("Film/Extras/Making of.mkv", 900),
+            ("Film/Film.2019.1080p.mkv", 700),
+        ]);
+        assert_eq!(choose_video(&film, None), Some(2));
+        let two = files(&[("a/Part1.mkv", 700), ("a/Part2.mkv", 650)]);
+        assert_eq!(
+            choose_video(&two, None),
+            None,
+            "two similar videos are ambiguous"
+        );
+        let pack = files(&[
+            ("Show.S01/Show.S01E01.1080p.mkv", 900),
+            ("Show.S01/Show.S01E02.1080p.mkv", 950),
+            ("Show.S01/Show.S01E03.1080p.mkv", 940),
+        ]);
+        assert_eq!(choose_video(&pack, Some((1, 2))), Some(1));
+        assert_eq!(choose_video(&pack, Some((1, 9))), None);
     }
 
     #[test]

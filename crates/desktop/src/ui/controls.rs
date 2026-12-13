@@ -22,6 +22,7 @@ pub enum Panel {
     Details,
     Audio,
     Subtitles,
+    Sources,
 }
 
 fn row() -> gpui::Div {
@@ -108,6 +109,9 @@ impl Shell {
 
     fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = (self.panel != Some(panel)).then_some(panel);
+        if self.panel == Some(Panel::Sources) {
+            self.load_sources(window, cx);
+        }
         self.activity(window, cx);
         cx.notify();
     }
@@ -126,6 +130,7 @@ impl Shell {
             "i" => self.toggle_panel(Panel::Details, window, cx),
             "l" => self.toggle_panel(Panel::Audio, window, cx),
             "v" => self.toggle_panel(Panel::Subtitles, window, cx),
+            "o" => self.toggle_panel(Panel::Sources, window, cx),
             key => match shortcut(key) {
                 Some(action) => self.perform(action, window, cx),
                 None => self.activity(window, cx),
@@ -213,6 +218,7 @@ impl Shell {
                     .child(label(&position).flex_none())
                     .children(
                         [
+                            (Panel::Sources, "sources", "Other sources", "O", "Sources"),
                             (Panel::Audio, "audio", "Audio tracks", "L", "Audio"),
                             (
                                 Panel::Subtitles,
@@ -353,7 +359,7 @@ impl Shell {
             .child(label(
                 "Space pause · ←/→ seek · F fullscreen · Esc leave fullscreen · 1/2 Fit/Fill · \
                  B bars · R reset · =/− zoom · WASD pan · ↑/↓ subtitles · L audio · V subtitle tracks · \
-                 I details · H Home · Q stop",
+                 O sources · I details · H Home · Q stop",
             ))
     }
 
@@ -456,6 +462,7 @@ impl Shell {
         let details = match self.panel {
             Some(Panel::Details) => Some(self.details_panel(cx).into_any_element()),
             Some(Panel::Audio) => Some(self.tracks_panel(TrackKind::Audio, cx).into_any_element()),
+            Some(Panel::Sources) => Some(self.sources_panel(cx).into_any_element()),
             Some(Panel::Subtitles) => Some(
                 self.tracks_panel(TrackKind::Subtitle, cx)
                     .into_any_element(),

@@ -1,14 +1,18 @@
-//! Phase 0C provider adapters. Each adapter calls one free provider directly
-//! and normalizes its answer: TMDB and TVmaze for metadata and schedules,
-//! the Internet Archive and PeerTube for torrent sources, OpenSubtitles and
+//! Provider adapters. Each adapter calls one free provider directly and
+//! normalizes its answer: TMDB and TVmaze for metadata and schedules, the
+//! Internet Archive and PeerTube for torrent sources, OpenSubtitles and
 //! SubDL for subtitles, and a Torznab endpoint or RSS feed the user brings.
-//! Keys are passed in by the caller and never logged.
+//! `meta` builds catalog records from TMDB and TVmaze, and `search` queries
+//! every enabled source provider at once. Keys are passed in by the caller
+//! and never logged.
 pub mod archive;
 pub mod catalog;
 pub mod matching;
+pub mod meta;
 pub mod metainfo;
 pub mod opensubtitles;
 pub mod peertube;
+pub mod search;
 pub mod subdl;
 pub mod tmdb;
 pub mod torznab;
@@ -84,10 +88,15 @@ pub struct Call {
     pub quota: Option<String>,
 }
 
+/// The report keeps this many of the latest calls, so a long-running app
+/// does not grow the list without end.
+const CALLS_KEPT: usize = 4096;
+
 /// A blocking HTTP client that records every call and classifies failures.
 pub struct Http {
     client: Client,
-    calls: Mutex<Vec<Call>>,
+    /// The latest calls, at most `CALLS_KEPT`, and how many were made.
+    calls: Mutex<(std::collections::VecDeque<Call>, usize)>,
     /// Write each response body here, numbered, for picking test fixtures.
     save: Option<PathBuf>,
 }
@@ -111,8 +120,20 @@ impl Http {
         &self.client
     }
 
+    /// The latest calls, oldest first.
     pub fn calls(&self) -> Vec<Call> {
-        self.calls.lock().unwrap().clone()
+        self.calls.lock().unwrap().0.iter().cloned().collect()
+    }
+
+    /// Record a call and return its number, counting from 1.
+    fn record(&self, call: Call) -> usize {
+        let mut calls = self.calls.lock().unwrap();
+        if calls.0.len() == CALLS_KEPT {
+            calls.0.pop_front();
+        }
+        calls.0.push_back(call);
+        calls.1 += 1;
+        calls.1
     }
 
     /// Send a request and return the body of a successful response. A rate
@@ -138,6 +159,45 @@ impl Http {
     }
 
     fn send_once(&self, provider: &'static str, request: RequestBuilder) -> Result<Vec<u8>> {
+        let reply = self.exchange(provider, request, u64::MAX)?;
+        classify(provider, reply)
+    }
+
+    /// Send a request whose body may not exceed `max` bytes, and return the
+    /// body of a successful response. The URL never appears in errors.
+    pub fn send_capped(
+        &self,
+        provider: &'static str,
+        request: RequestBuilder,
+        max: u64,
+    ) -> Result<Vec<u8>> {
+        let reply = self.exchange(provider, request, max)?;
+        classify(provider, reply)
+    }
+
+    /// Send a conditional request. `Ok(None)` means 304 Not Modified;
+    /// otherwise the body, the new ETag and the new Last-Modified.
+    pub fn send_conditional(
+        &self,
+        provider: &'static str,
+        request: RequestBuilder,
+    ) -> Result<Option<Conditional>> {
+        let reply = self.exchange(provider, request, u64::MAX)?;
+        if reply.status == 304 {
+            return Ok(None);
+        }
+        let (etag, modified) = (reply.etag.clone(), reply.modified.clone());
+        let body = classify(provider, reply)?;
+        Ok(Some(Conditional {
+            body,
+            etag,
+            modified,
+        }))
+    }
+
+    /// Execute one request and record it. Fails only without a response,
+    /// or with a body over `max` bytes.
+    fn exchange(&self, provider: &'static str, request: RequestBuilder, max: u64) -> Result<Reply> {
         let error = |failure, body: String| Error {
             provider,
             failure,
@@ -163,7 +223,7 @@ impl Http {
         let response = match result {
             Ok(response) => response,
             Err(e) => {
-                self.calls.lock().unwrap().push(call);
+                self.record(call);
                 return Err(error(
                     Failure::Network(e.without_url().to_string()),
                     String::new(),
@@ -173,20 +233,38 @@ impl Http {
         let status = response.status().as_u16();
         call.status = Some(status);
         call.quota = quota(&response);
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok()?.trim().parse().ok());
-        let body = response.bytes();
-        call.elapsed = start.elapsed();
-        let index = {
-            let mut calls = self.calls.lock().unwrap();
-            calls.push(call);
-            calls.len()
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.trim().to_owned())
         };
-        let body = body
-            .map_err(|e| error(Failure::Network(e.without_url().to_string()), String::new()))?
-            .to_vec();
+        let retry_after = header("retry-after").and_then(|v| v.parse().ok());
+        let etag = header("etag");
+        let modified = header("last-modified");
+        let too_large = || {
+            error(
+                Failure::Parse(format!("the response is larger than {max} bytes")),
+                String::new(),
+            )
+        };
+        if response.content_length().is_some_and(|len| len > max) {
+            call.elapsed = start.elapsed();
+            self.record(call);
+            return Err(too_large());
+        }
+        let mut body = Vec::new();
+        let read = std::io::Read::read_to_end(
+            &mut std::io::Read::take(response, max.saturating_add(1)),
+            &mut body,
+        );
+        call.elapsed = start.elapsed();
+        let index = self.record(call);
+        read.map_err(|e| error(Failure::Network(e.to_string()), String::new()))?;
+        if body.len() as u64 > max {
+            return Err(too_large());
+        }
         // A login response carries a session token, so it is never saved.
         if let Some(dir) = self.save.as_ref().filter(|_| !path.ends_with("/login")) {
             let _ = std::fs::write(
@@ -194,14 +272,13 @@ impl Http {
                 &body,
             );
         }
-        let failure = match status {
-            200..=299 => return Ok(body),
-            401 | 403 => Failure::Unauthorized,
-            404 => Failure::NotFound,
-            429 => Failure::RateLimited(retry_after),
-            s => Failure::Status(s),
-        };
-        Err(error(failure, excerpt(&body)))
+        Ok(Reply {
+            status,
+            body,
+            retry_after,
+            etag,
+            modified,
+        })
     }
 
     pub fn json<T: DeserializeOwned>(
@@ -212,6 +289,37 @@ impl Http {
         let body = self.send(provider, request)?;
         parse(provider, &body)
     }
+}
+
+/// A response as received, before its status is judged.
+struct Reply {
+    status: u16,
+    body: Vec<u8>,
+    retry_after: Option<u64>,
+    etag: Option<String>,
+    modified: Option<String>,
+}
+
+/// A changed response to a conditional request.
+pub struct Conditional {
+    pub body: Vec<u8>,
+    pub etag: Option<String>,
+    pub modified: Option<String>,
+}
+
+fn classify(provider: &'static str, reply: Reply) -> Result<Vec<u8>> {
+    let failure = match reply.status {
+        200..=299 => return Ok(reply.body),
+        401 | 403 => Failure::Unauthorized,
+        404 => Failure::NotFound,
+        429 => Failure::RateLimited(reply.retry_after),
+        s => Failure::Status(s),
+    };
+    Err(Error {
+        provider,
+        failure,
+        body: excerpt(&reply.body),
+    })
 }
 
 pub fn parse<T: DeserializeOwned>(provider: &'static str, body: &[u8]) -> Result<T> {

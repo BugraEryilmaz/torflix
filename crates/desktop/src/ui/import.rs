@@ -593,7 +593,10 @@ impl Shell {
         .child(found)
     }
 
-    fn disclosure_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn disclosure_section(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let allowed = self.device.torrents_allowed;
         let limits = |mbps: u32| {
             if mbps == 0 {

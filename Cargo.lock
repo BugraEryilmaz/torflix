@@ -7274,9 +7274,12 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-quartz-core 0.3.2",
  "raw-window-handle",
+ "serde",
+ "serde_json",
  "tempfile",
  "torflix-core",
  "torflix-player",
+ "torflix-providers",
  "torflix-store",
  "torflix-torrent",
  "tray-icon",
@@ -7297,12 +7300,14 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "jiff 0.2.46",
+ "log",
  "quick-xml",
  "reqwest",
  "serde",
  "serde_json",
  "sha1_smol",
  "toml 1.2.3+spec-1.1.0",
+ "torflix-core",
 ]
 
 [[package]]

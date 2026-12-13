@@ -78,7 +78,7 @@ When the player first lists the tracks, the profile's preferences choose them. A
 
 ## Credentials
 
-Provider keys go to the system credential store: Credential Manager on Windows and the login Keychain on macOS. Torflix checks the store at startup. If it is missing or locked, or refuses a write, the key is kept in memory until Torflix quits, and Settings says so. Keys never go to the database or the logs, and the field never exposes its value to screen readers. Settings accepts a TMDB read access token now. The catalog that uses it arrives in stage 3.
+Provider keys go to the system credential store: Credential Manager on Windows and the login Keychain on macOS. Torflix checks the store at startup. If it is missing or locked, or refuses a write, the key is kept in memory until Torflix quits, and Settings says so. Keys never go to the database or the logs, and the field never exposes its value to screen readers. Settings accepts a TMDB read access token, which [Discover](catalog-sources.md#discover) uses.
 
 ## Keys
 
@@ -92,8 +92,9 @@ On Home, in addition to the [GPUI probe keys](gpui-probe.md#keys):
 | M | Mark the selected title watched or unwatched |
 | I | Add a torrent or magnet link |
 | E | Correct the selected title or replace its torrent |
+| D | Discover movies and series, and their sources ([stage 3](catalog-sources.md)) |
 
-On the player page L and V open the audio and subtitle menus.
+On the player page L and V open the audio and subtitle menus, and O the title's other sources.
 
 ## Shutdown
 

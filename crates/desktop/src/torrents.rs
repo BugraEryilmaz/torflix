@@ -119,6 +119,78 @@ pub fn check_space(folder: &Path, floor: u64) -> Result<(), String> {
     }
 }
 
+/// Parse `.torrent` bytes fetched from a provider.
+pub fn read(bytes: &[u8], config: &Config, device: &DeviceSettings) -> Result<Metainfo, String> {
+    if bytes.len() as u64 > torflix_torrent::METAINFO_MAX_BYTES {
+        return Err("The torrent file is larger than 16 MiB".into());
+    }
+    let metainfo = engine(config, device)?.read(bytes).map_err(describe)?;
+    if default_video(&metainfo.files).is_none() {
+        return Err("This torrent has no .mkv or .mp4 file".into());
+    }
+    Ok(metainfo)
+}
+
+/// A stream of one file with the engine and cache it needs, which must
+/// outlive every read.
+pub struct Streaming {
+    pub stream: torflix_torrent::Stream,
+    pub files: Vec<torflix_torrent::TorrentFile>,
+    pub engine: Engine,
+    pub cache: Cache,
+}
+
+/// An engine and the cache it writes to. `limit` is the cache target in
+/// MiB.
+pub fn session(
+    config: &Config,
+    device: &DeviceSettings,
+    limit: u64,
+) -> Result<(Engine, Cache), String> {
+    let folder = config.folder();
+    let target = limit
+        .checked_mul(1 << 20)
+        .ok_or("The cache limit is too large")?;
+    // Trims what earlier sessions left, including after a crash.
+    let cache = Cache::open(&folder, target).map_err(|e| e.to_string())?;
+    check_space(&folder, device.free_space_floor_mib.saturating_mul(1 << 20))?;
+    Ok((engine(config, device)?, cache))
+}
+
+/// Open file `file` of the saved `metainfo` as a stream. `limit` is the
+/// cache target in MiB.
+pub fn open_stream(
+    metainfo: &[u8],
+    file: usize,
+    config: &Config,
+    device: &DeviceSettings,
+    limit: u64,
+    cancel: &Cancel,
+) -> Result<Streaming, String> {
+    let (engine, cache) = session(config, device, limit)?;
+    let files = engine.read(metainfo).map_err(describe)?.files;
+    let stream = engine
+        .open_file(metainfo, file, config.peers.clone(), &cache, cancel)
+        .map_err(describe)?;
+    Ok(Streaming {
+        stream,
+        files,
+        engine,
+        cache,
+    })
+}
+
+/// The player's view of a stream.
+pub fn into_source(stream: torflix_torrent::Stream) -> Source {
+    Source {
+        name: stream.name.clone(),
+        size: stream.size,
+        status: Box::new(stream.status()),
+        interrupt: Box::new(stream.interrupt()),
+        reader: Box::new(stream.into_reader()),
+    }
+}
+
 /// A saved torrent title, ready for the player. The engine and cache must
 /// outlive the player, which owns the stream until it closes.
 pub struct Opened {
@@ -138,18 +210,23 @@ pub fn open(
     limit: u64,
     cancel: &Cancel,
 ) -> Result<Opened, String> {
-    let folder = config.folder();
-    let target = limit
-        .checked_mul(1 << 20)
-        .ok_or("The cache limit is too large")?;
-    // Trims what earlier sessions left, including after a crash.
-    let cache = Cache::open(&folder, target).map_err(|e| e.to_string())?;
-    check_space(&folder, device.free_space_floor_mib.saturating_mul(1 << 20))?;
-    let engine = engine(config, device)?;
-    let files = engine.read(metainfo).map_err(describe)?.files;
-    let stream = engine
-        .open_file(metainfo, file, config.peers.clone(), &cache, cancel)
-        .map_err(describe)?;
+    open_with(metainfo, file, config, device, limit, cancel)
+}
+
+fn open_with(
+    metainfo: &[u8],
+    file: usize,
+    config: &Config,
+    device: &DeviceSettings,
+    limit: u64,
+    cancel: &Cancel,
+) -> Result<Opened, String> {
+    let Streaming {
+        stream,
+        files,
+        engine,
+        cache,
+    } = open_stream(metainfo, file, config, device, limit, cancel)?;
     let started = Instant::now();
     let mut subtitles = Vec::new();
     for sidecar in sidecars(&files, file) {
@@ -170,15 +247,8 @@ pub fn open(
             Err(e) => log::warn!("Cannot read a subtitle sidecar: {}", describe(e)),
         }
     }
-    let source = Source {
-        name: stream.name.clone(),
-        size: stream.size,
-        status: Box::new(stream.status()),
-        interrupt: Box::new(stream.interrupt()),
-        reader: Box::new(stream.into_reader()),
-    };
     Ok(Opened {
-        source,
+        source: into_source(stream),
         subtitles,
         engine,
         cache,

@@ -1,5 +1,6 @@
 //! TVmaze: series schedules with broadcast timestamps and specials. No key.
 use serde::Deserialize;
+use torflix_core::catalog::ProviderEpisode;
 
 use crate::{Episode, Failure, Http, Result};
 
@@ -109,12 +110,33 @@ impl<'a> Tvmaze<'a> {
         self.get("/singlesearch/shows", &[("q", name)])
     }
 
+    /// All episodes including specials in catalog form, in broadcast order.
+    pub fn provider_episodes(&self, show: u64) -> Result<Vec<ProviderEpisode>> {
+        Ok(self
+            .episodes(show)?
+            .into_iter()
+            .map(provider_episode)
+            .collect())
+    }
+
     /// All episodes including specials, in broadcast order.
     pub fn episodes(&self, show: u64) -> Result<Vec<Episode>> {
         let episodes: Vec<Ep> = self
             .get(&format!("/shows/{show}/episodes"), &[("specials", "1")])?
             .unwrap_or_default();
         Ok(episodes.into_iter().map(convert).collect())
+    }
+}
+
+fn provider_episode(e: Episode) -> ProviderEpisode {
+    ProviderEpisode {
+        provider: NAME.into(),
+        season: e.season,
+        number: e.number,
+        name: e.name,
+        date: e.date.map(|d| d.to_string()),
+        stamp_ms: e.stamp.map(|s| s.as_millisecond()),
+        special: e.special,
     }
 }
 
@@ -147,5 +169,9 @@ mod tests {
         assert!(episodes.iter().any(|e| e.special && e.number.is_none()));
         assert!(episodes.iter().all(|e| e.date.is_some()));
         assert!(episodes.iter().any(|e| e.stamp.is_some()));
+        let first = provider_episode(episodes[0].clone());
+        assert_eq!(first.date.as_deref(), Some("2010-07-25"));
+        assert_eq!(first.stamp_ms, Some(1_280_088_000_000));
+        assert_eq!(first.provider, "tvmaze");
     }
 }

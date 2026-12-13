@@ -1,0 +1,62 @@
+//! Catalog lookup: a movie or series from TMDB, with a series' schedule
+//! cross-checked against TVmaze. TVmaze is optional: when it fails or does
+//! not know the show, TMDB's episode list stands alone.
+use torflix_core::catalog::{
+    CatalogEpisode, CatalogTitle, ExternalId, ProviderEpisode, TitleKind, ids, merge_episodes,
+};
+
+use crate::tmdb::{self, Hit, Tmdb};
+use crate::tvmaze::Tvmaze;
+use crate::{Http, Kind, Result};
+
+/// TMDB season requests per lookup, at most.
+const SEASONS_MAX: usize = 40;
+
+/// Movies and series matching `query`.
+pub fn search(http: &Http, key: &str, query: &str) -> Result<Vec<Hit>> {
+    Tmdb::new(http, key.to_owned()).search_titles(query)
+}
+
+/// A title and, for a series, its episodes merged across providers.
+pub fn lookup(
+    http: &Http,
+    key: &str,
+    kind: TitleKind,
+    tmdb_id: u64,
+) -> Result<(CatalogTitle, Vec<CatalogEpisode>)> {
+    let tmdb = Tmdb::new(http, key.to_owned());
+    let kind = match kind {
+        TitleKind::Movie => Kind::Movie,
+        TitleKind::Series => Kind::Series,
+    };
+    let details = tmdb.details(kind, tmdb_id)?;
+    let mut title = tmdb::catalog_title(&details);
+    if kind == Kind::Movie {
+        return Ok((title, Vec::new()));
+    }
+    let tvmaze = Tvmaze::new(http);
+    let mut scheduled: Vec<ProviderEpisode> = Vec::new();
+    match tvmaze.lookup(details.imdb.as_deref(), details.tvdb) {
+        Ok(Some(show)) => {
+            title
+                .ids
+                .push(ExternalId::new(ids::TVMAZE, show.id.to_string()));
+            let channel = show.channel();
+            if title.network.is_none() && !channel.is_empty() {
+                title.network = Some(channel);
+            }
+            title.timezone = show.timezone().map(str::to_owned);
+            match tvmaze.provider_episodes(show.id) {
+                Ok(episodes) => scheduled = episodes,
+                Err(e) => log::warn!("TVmaze episodes unavailable: {e}"),
+            }
+        }
+        Ok(None) => log::info!("TVmaze does not list this show"),
+        Err(e) => log::warn!("TVmaze lookup failed: {e}"),
+    }
+    let mut listed = Vec::new();
+    for &season in details.seasons.iter().take(SEASONS_MAX) {
+        listed.extend(tmdb.season_episodes(tmdb_id, season)?);
+    }
+    Ok((title, merge_episodes(&[scheduled, listed])))
+}

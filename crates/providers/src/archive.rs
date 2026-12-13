@@ -112,9 +112,14 @@ impl<'a> Archive<'a> {
     /// item's torrent, which also holds every other file of the item.
     pub fn sources(&self, item: &str) -> Result<Vec<Source>> {
         let url = format!("https://archive.org/metadata/{item}");
-        let meta: Metadata = self.http.json(NAME, self.http.client().get(url))?;
-        Ok(convert(item, meta))
+        let body = self.http.send(NAME, self.http.client().get(url))?;
+        sources_from(item, &body)
     }
+}
+
+/// The video sources in an item's metadata response.
+pub(crate) fn sources_from(item: &str, body: &[u8]) -> Result<Vec<Source>> {
+    Ok(convert(item, crate::parse(NAME, body)?))
 }
 
 fn convert(item: &str, meta: Metadata) -> Vec<Source> {

@@ -77,12 +77,14 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 ## 3. Catalog, source comparison and quality switching
 
-- [ ] Implement TMDB and TVmaze normalization, stable identity, artwork caching, regional release dates, season navigation, credits and provider health.
-- [ ] Integrate the two validated torrent search providers, feed import, direct Torznab support and manual sources. Merge duplicates while preserving provenance.
-- [ ] Add release ranking, quality and HDR preferences, language hints, confidence thresholds, file selection and actual stream verification.
-- [ ] Implement the switch transaction for compatible cuts, including a warm target, confirmed position, pause state, language choices, framing revalidation and rollback.
+- [x] Implement TMDB and TVmaze normalization, stable identity, artwork caching, regional release dates, season navigation, credits and provider health.
+- [x] Integrate the two validated torrent search providers, feed import, direct Torznab support and manual sources. Merge duplicates while preserving provenance.
+- [x] Add release ranking, quality and HDR preferences, language hints, confidence thresholds, file selection and actual stream verification.
+- [x] Implement the switch transaction for compatible cuts, including a warm target, confirmed position, pause state, language choices, framing revalidation and rollback.
 
 **Pass when** two compatible encodes switch within two seconds of the last confirmed presentation timestamp on controlled fixtures after buffering. Switching while paused stays paused. A failed or incompatible switch cannot mark the movie watched or silently move to another cut.
+
+**Status:** Passes headless on Windows, with live provider checks. The [stage 3 guide](catalog-sources.md) describes Discover, saved catalog titles with regional release dates, credits, seasons and cached posters, the source search across the Internet Archive, PeerTube, Torznab endpoints, feeds and pasted links with merged provenance and provider health, the ranking and its reasons, file choice and stream checks, the player's Sources panel and switch transaction, and migration 3. A test seeds two encodes of one pattern from a local engine, plays one through the desktop's torrent path and switches at 3.292 s to 3.292 s through the session's shared engine. Paused, it switches back and stays paused, and an unreadable target rolls back to the original encode, still paused, at the saved time. Window tests check that only a switch the player confirms changes the saved source and that another cut asks first. Live, the search found the open film on the Archive, and its best release resolved and read at 3 to 9 Mbit/s through its web seed. Still open: the new pages on a real display and on macOS, a TMDB search from the running app, and a switch between two public-swarm releases.
 
 ## 4. Languages, subtitles and offline downloads
 

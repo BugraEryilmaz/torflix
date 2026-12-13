@@ -26,7 +26,7 @@ pub enum Applied {
 }
 
 pub struct Repo<'a> {
-    tx: &'a Transaction<'a>,
+    pub(crate) tx: &'a Transaction<'a>,
 }
 
 /// Every work has a row in exactly one of `local_files` and `torrent_files`.
@@ -297,7 +297,7 @@ impl<'a> Repo<'a> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn save_torrent(&self, torrent: &NewTorrent) -> Result<()> {
+    pub(crate) fn save_torrent(&self, torrent: &NewTorrent) -> Result<()> {
         if torrent.info_hash.len() != 40
             || !torrent.info_hash.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -316,12 +316,13 @@ impl<'a> Repo<'a> {
         Ok(())
     }
 
-    /// The work that plays this file of this torrent, if any.
-    fn torrent_work(&self, info_hash: &str, file: usize) -> Result<Option<WorkId>> {
+    /// The work this file of this torrent belongs to, as its current source
+    /// or another one, if any.
+    pub(crate) fn torrent_work(&self, info_hash: &str, file: usize) -> Result<Option<WorkId>> {
         Ok(self
             .tx
             .query_row(
-                "SELECT work_id FROM torrent_files WHERE info_hash = ?1 AND file_index = ?2",
+                "SELECT work_id FROM work_sources WHERE info_hash = ?1 AND file_index = ?2",
                 params![info_hash.to_ascii_lowercase(), file as i64],
                 |r| r.get(0),
             )
@@ -362,10 +363,45 @@ impl<'a> Repo<'a> {
                 torrent.size as i64
             ],
         )?;
+        self.insert_source(WorkId(id), torrent)?;
         let work = self
             .work(WorkId(id))?
             .ok_or_else(|| anyhow!("The work was not saved"))?;
         Ok(Imported::Added(work))
+    }
+
+    /// Record `torrent`'s file as one of `work`'s sources, with no quality
+    /// details yet.
+    pub(crate) fn insert_source(&self, work: WorkId, torrent: &NewTorrent) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO work_sources (info_hash, file_index, work_id, path, size, added_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                torrent.info_hash.to_ascii_lowercase(),
+                torrent.file as i64,
+                work.0,
+                torrent.path,
+                torrent.size as i64,
+                now_ms()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Make one of `work`'s sources the one it plays.
+    pub(crate) fn point_at(&self, work: WorkId, info_hash: &str, file: usize) -> Result<()> {
+        let changed = self.tx.execute(
+            "UPDATE torrent_files SET info_hash = s.info_hash, file_index = s.file_index,
+                                      path = s.path, size = s.size
+             FROM (SELECT info_hash, file_index, path, size FROM work_sources
+                   WHERE work_id = ?1 AND info_hash = ?2 AND file_index = ?3) AS s
+             WHERE torrent_files.work_id = ?1",
+            params![work.0, info_hash.to_ascii_lowercase(), file as i64],
+        )?;
+        if changed == 0 {
+            bail!("That source does not belong to this title");
+        }
+        Ok(())
     }
 
     /// Play `work` from another torrent file from now on. Its history stays.
@@ -373,39 +409,46 @@ impl<'a> Repo<'a> {
         let current = self
             .work(work)?
             .ok_or_else(|| anyhow!("That title no longer exists"))?;
-        let WorkKind::Torrent { info_hash, .. } = &current.kind else {
+        let WorkKind::Torrent {
+            info_hash, file, ..
+        } = &current.kind
+        else {
             bail!("Only a torrent title can take another torrent as its source");
         };
+        let same = info_hash.eq_ignore_ascii_case(&torrent.info_hash) && *file == torrent.file;
+        if same {
+            return Ok(current);
+        }
         match self.torrent_work(&torrent.info_hash, torrent.file)? {
-            Some(id) if id == work => return Ok(current),
+            // Already one of its other sources: it becomes the current one.
+            Some(id) if id == work => {}
             Some(id) => {
                 let other = self.work(id)?.map(|w| w.title).unwrap_or_default();
                 bail!("That file is already the source of {other}");
             }
-            None => {}
+            None => {
+                self.save_torrent(torrent)?;
+                self.insert_source(work, torrent)?;
+            }
         }
-        self.save_torrent(torrent)?;
+        self.point_at(work, &torrent.info_hash, torrent.file)?;
+        // The replaced source is dropped, not kept as an alternative.
         self.tx.execute(
-            "UPDATE torrent_files SET info_hash = ?2, file_index = ?3, path = ?4, size = ?5
-             WHERE work_id = ?1",
-            params![
-                work.0,
-                torrent.info_hash.to_ascii_lowercase(),
-                torrent.file as i64,
-                torrent.path,
-                torrent.size as i64
-            ],
+            "DELETE FROM work_sources WHERE work_id = ?1 AND info_hash = ?2 AND file_index = ?3",
+            params![work.0, info_hash, *file as i64],
         )?;
         self.forget_unused(info_hash)?;
         self.work(work)?
             .ok_or_else(|| anyhow!("The work was not saved"))
     }
 
-    /// Delete a torrent's metainfo once no work plays from it.
-    fn forget_unused(&self, info_hash: &str) -> Result<()> {
+    /// Delete a torrent's metainfo once no work plays from it or keeps it
+    /// as another source.
+    pub(crate) fn forget_unused(&self, info_hash: &str) -> Result<()> {
         self.tx.execute(
             "DELETE FROM torrents WHERE info_hash = ?1
-             AND NOT EXISTS (SELECT 1 FROM torrent_files WHERE info_hash = ?1)",
+             AND NOT EXISTS (SELECT 1 FROM torrent_files WHERE info_hash = ?1)
+             AND NOT EXISTS (SELECT 1 FROM work_sources WHERE info_hash = ?1)",
             [info_hash],
         )?;
         Ok(())

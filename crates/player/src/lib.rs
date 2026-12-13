@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ffi::{Mpv, Update};
+use ffi::{END_EOF, Mpv, Update};
 pub use framing::{Action, Edge, Framing};
 use stream::Input;
 pub use stream::{ReadSeek, Source};
+use torflix_core::policy::switch::{self, Compat, Handoff};
 pub use torflix_core::policy::tracks::{Track, TrackKind};
 pub use torflix_core::policy::watch::End;
 
@@ -34,6 +35,8 @@ pub struct Options {
     /// Read ahead into memory, for sources whose reads can wait on the
     /// network. It smooths short stalls and keeps the next pieces requested.
     pub read_ahead: bool,
+    /// No video or audio output, for tests. The host surface is ignored.
+    pub headless: bool,
 }
 
 impl Default for Options {
@@ -47,8 +50,50 @@ impl Default for Options {
             hardware_decoding: true,
             subtitle_files: Vec::new(),
             read_ahead: false,
+            headless: false,
         }
     }
+}
+
+/// A request to continue the same work from another encode.
+pub struct Switch {
+    pub source: Source,
+    /// Reopens the source playing now, for rollback. The old stream is
+    /// closed by the time it runs.
+    pub rollback: Box<dyn FnOnce() -> Result<Source, String> + Send>,
+    /// Resume at the confirmed position. False starts the new file from the
+    /// beginning (a confirmed different cut).
+    pub same_time: bool,
+    /// Skip the runtime check: the viewer confirmed a different cut.
+    pub allow_different_cut: bool,
+    pub label: String,
+    /// Give up and roll back after this long without the new file's first
+    /// frame.
+    pub timeout: Duration,
+}
+
+/// Where the latest switch stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum SwitchStatus {
+    #[default]
+    Idle,
+    Switching {
+        label: String,
+    },
+    /// The new file plays. `from` is the confirmed time before the switch
+    /// and `to` the first confirmed time of the new file.
+    Switched {
+        label: String,
+        from: f64,
+        to: f64,
+        seconds: f64,
+    },
+    /// The new file failed or was another cut. The original plays again at
+    /// the saved position.
+    RolledBack {
+        label: String,
+        reason: String,
+    },
 }
 
 /// Playback keys, in GPUI's key names. The video surface takes no input,
@@ -99,6 +144,13 @@ pub struct Snapshot {
     pub notice: String,
     /// Audio and subtitle tracks, once the file is open.
     pub tracks: Vec<Track>,
+    pub switch: SwitchStatus,
+    /// 0 for the first file, one more for each file loaded since. A change
+    /// means the position belongs to another load.
+    pub generation: u64,
+    /// Video size in pixels, once known.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 fn mapping(source: &str, target: &str) -> &'static str {
@@ -212,7 +264,29 @@ fn sample(
         framing,
         notice: notice.into(),
         tracks: tracks(mpv),
+        switch: SwitchStatus::Idle,
+        generation: 0,
+        width: get("width").parse().ok(),
+        height: get("height").parse().ok(),
     }
+}
+
+/// Apply crop, fill, zoom, pan and subtitle position for a frame of
+/// `width` × `height`.
+fn apply_framing(mpv: &Mpv, framing: &Framing, width: u32, height: u32) -> Result<(), String> {
+    let [x, y] = framing.pan;
+    for (name, value) in [
+        ("video-crop", framing.crop(width, height)),
+        ("panscan", (framing.fill as u8).to_string()),
+        ("video-zoom", (framing.zoom as f32 / 10.).to_string()),
+        ("video-pan-x", (x as f32 / 20.).to_string()),
+        ("video-pan-y", (y as f32 / 20.).to_string()),
+        ("sub-pos", (100 - framing.subtitle_lift).to_string()),
+    ] {
+        mpv.command(&["set", name, &value])
+            .map_err(|e| format!("{name} {e}"))?;
+    }
+    Ok(())
 }
 
 fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), String> {
@@ -230,18 +304,7 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
             let (width, height) = (dimension("width")?, dimension("height")?);
             let mut next = *framing;
             next.adjust(action, width, height)?;
-            let [x, y] = next.pan;
-            for (name, value) in [
-                ("video-crop", next.crop(width, height)),
-                ("panscan", (next.fill as u8).to_string()),
-                ("video-zoom", (next.zoom as f32 / 10.).to_string()),
-                ("video-pan-x", (x as f32 / 20.).to_string()),
-                ("video-pan-y", (y as f32 / 20.).to_string()),
-                ("sub-pos", (100 - next.subtitle_lift).to_string()),
-            ] {
-                mpv.command(&["set", name, &value])
-                    .map_err(|e| format!("{name} {e}"))?;
-            }
+            apply_framing(mpv, &next, width, height)?;
             *framing = next;
             let status = format!(
                 "{}   {:.2}×   •   Crop {}   •   Subtitle lift {}%",
@@ -259,32 +322,92 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
     }
 }
 
-/// Run on a worker while GPUI services the native event loop on the main thread.
-/// libmpv presents into `host`, a native view inside the app window: an HWND
-/// on Windows, an `NSView` on macOS. Playback begins `start` seconds in.
-///
-/// # Safety
-///
-/// `host` must be a live HWND or `NSView` pointer that stays valid until this
-/// returns. libmpv uses it as such, and the patched macOS build dereferences it.
-pub unsafe fn play(
-    source: Source,
-    options: &Options,
-    host: i64,
-    actions: Receiver<Action>,
-    mut emit: impl FnMut(Snapshot),
-) -> Result<End, String> {
-    let format = match Path::new(&source.name)
+/// The demuxer for a file name.
+fn format_of(name: &str) -> Result<&'static str, String> {
+    match Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("mkv") => "matroska",
-        Some("mp4") => "mov",
-        _ => return Err("Choose an .mkv or .mp4 file".into()),
-    };
-    let status = source.status;
+        Some("mkv") => Ok("matroska"),
+        Some("mp4") => Ok("mov"),
+        _ => Err("Choose an .mkv or .mp4 file".into()),
+    }
+}
+
+type Status = Box<dyn Fn(bool) -> String + Send>;
+type Rollback = Box<dyn FnOnce() -> Result<Source, String> + Send>;
+
+/// Open `source` as the next load, paused at `start` seconds. Returns its
+/// transfer status sampler.
+fn load(mpv: &Mpv, source: Source, start: f64, n: u64) -> Result<Status, String> {
+    let format = format_of(&source.name)?;
+    mpv.set_input(Input {
+        size: source.size,
+        reader: source.reader,
+        interrupt: source.interrupt,
+    });
+    mpv.command(&["set", "demuxer-lavf-format", format])?;
+    mpv.command(&["set", "pause", "yes"])?;
+    mpv.command(&["set", "start", &format!("{:.3}", start.max(0.))])?;
+    mpv.command(&["loadfile", &stream::uri(n)])?;
+    Ok(source.status)
+}
+
+/// A switch in progress: the new file is loading, or the original is
+/// loading again after the new one failed.
+struct Pending {
+    label: String,
+    handoff: Handoff,
+    began: Instant,
+    deadline: Instant,
+    timeout: Duration,
+    same_time: bool,
+    allow_different_cut: bool,
+    old_duration: Option<f64>,
+    old_dims: Option<(u32, u32)>,
+    /// Taken when the rollback starts.
+    rollback: Option<Rollback>,
+    /// Set while the original loads again, with the reason.
+    rolling_back: Option<String>,
+    /// The loading entry reported FILE_LOADED.
+    loaded: bool,
+}
+
+fn dims(mpv: &Mpv) -> Option<(u32, u32)> {
+    Some((
+        mpv.get("width").parse().ok()?,
+        mpv.get("height").parse().ok()?,
+    ))
+}
+
+/// Run on a worker while GPUI services the native event loop on the main thread.
+/// libmpv presents into `host`, a native view inside the app window: an HWND
+/// on Windows, an `NSView` on macOS. Playback begins `start` seconds in.
+///
+/// A [`Switch`] received on `switches` moves playback to another encode of
+/// the same work: the new file loads paused at the confirmed position, its
+/// tracks, speed and framing follow the viewer's choices, and it resumes
+/// only once its first frame is ready. A failed, late or mismatched file
+/// rolls back to the original at the saved position. Neither the retired
+/// file's end nor a jump during the switch counts as watching to the end.
+///
+/// # Safety
+///
+/// `host` must be a live HWND or `NSView` pointer that stays valid until this
+/// returns. libmpv uses it as such, and the patched macOS build dereferences it.
+/// With `options.headless` it is not used.
+pub unsafe fn play(
+    source: Source,
+    options: &Options,
+    host: i64,
+    actions: Receiver<Action>,
+    switches: Receiver<Switch>,
+    mut emit: impl FnMut(Snapshot),
+) -> Result<End, String> {
+    let format = format_of(&source.name)?;
+    let mut status = source.status;
     let host = host.to_string();
     // Diagnostics only: the swapchain mode and colorspace mpv chose.
     let log = std::env::var("TORFLIX_MPV_LOG").unwrap_or_default();
@@ -299,41 +422,45 @@ pub unsafe fn play(
             "no"
         }
     };
-    let mpv = Mpv::new(
-        Input {
-            size: source.size,
-            reader: source.reader,
-            interrupt: source.interrupt,
-        },
-        &[
-            ("config", "no"),
-            ("load-scripts", "no"),
-            ("ytdl", "no"),
-            ("osc", "no"),
-            ("access-references", "no"),
-            ("sub-auto", "no"),
-            ("audio-file-auto", "no"),
-            ("input-default-bindings", "no"),
-            // The app window keeps keyboard focus and handles the mouse.
-            ("input-vo-keyboard", "no"),
-            ("input-cursor", "no"),
-            ("cursor-autohide", "no"),
-            ("drag-and-drop", "no"),
-            ("demuxer", "lavf"),
-            ("demuxer-lavf-format", format),
-            ("cache-on-disk", "no"),
-            ("cache", cache),
-            // Bounded RAM for the read-ahead cache. The torrent engine keeps
-            // its own window of verified pieces on disk.
-            ("demuxer-max-bytes", "64MiB"),
-            ("demuxer-max-back-bytes", "16MiB"),
-            ("volume", &volume),
-            ("panscan", if options.fill { "1" } else { "0" }),
-            ("sub-pos", &sub_pos),
-            ("alang", &alang),
-            ("sid", "no"),
-            ("wid", &host),
-            ("log-file", &log),
+    let mut settings: Vec<(&str, &str)> = vec![
+        ("config", "no"),
+        ("load-scripts", "no"),
+        ("ytdl", "no"),
+        ("osc", "no"),
+        ("access-references", "no"),
+        ("sub-auto", "no"),
+        ("audio-file-auto", "no"),
+        ("input-default-bindings", "no"),
+        // The app window keeps keyboard focus and handles the mouse.
+        ("input-vo-keyboard", "no"),
+        ("input-cursor", "no"),
+        ("cursor-autohide", "no"),
+        ("drag-and-drop", "no"),
+        // Stay open between files, so a failed switch can load the
+        // original again.
+        ("idle", "yes"),
+        // Exact start positions, so a switch resumes where it left off.
+        ("hr-seek", "yes"),
+        ("demuxer", "lavf"),
+        ("demuxer-lavf-format", format),
+        ("cache-on-disk", "no"),
+        ("cache", cache),
+        // Bounded RAM for the read-ahead cache. The torrent engine keeps
+        // its own window of verified pieces on disk.
+        ("demuxer-max-bytes", "64MiB"),
+        ("demuxer-max-back-bytes", "16MiB"),
+        ("volume", &volume),
+        ("panscan", if options.fill { "1" } else { "0" }),
+        ("sub-pos", &sub_pos),
+        ("alang", &alang),
+        ("sid", "no"),
+        ("log-file", &log),
+    ];
+    if options.headless {
+        settings.extend([("vo", "null"), ("ao", "null")]);
+    } else {
+        settings.extend([
+            ("wid", host.as_str()),
             ("vo", "gpu-next"),
             #[cfg(windows)]
             ("target-colorspace-hint", "auto"),
@@ -355,7 +482,15 @@ pub unsafe fn play(
             ("focus-on", "never"),
             #[cfg(target_os = "macos")]
             ("hwdec", hwdec("videotoolbox")),
-        ],
+        ]);
+    }
+    let mpv = Mpv::new(
+        Input {
+            size: source.size,
+            reader: source.reader,
+            interrupt: source.interrupt,
+        },
+        &settings,
     )?;
     mpv.command(&["set", "start", &format!("{:.3}", options.start.max(0.))])?;
     for file in &options.subtitle_files {
@@ -377,33 +512,239 @@ pub unsafe fn play(
     let mut notice = String::new();
     let mut deadline = Instant::now();
     let mut last = Snapshot::default();
+    // Playlist entries: the one playing, and replaced ones whose end must
+    // be ignored.
+    let mut current: Option<i64> = None;
+    let mut retired: Vec<i64> = Vec::new();
+    let mut loaded = false;
+    let mut loads: u64 = 0;
+    let mut generation: u64 = 0;
+    let mut switch_status = SwitchStatus::Idle;
+    let mut pending: Option<Pending> = None;
+    // Why a switch failed, to act on outside the event match.
+    let mut failure: Option<String> = None;
+    // The loading entry showed its first frame.
+    let mut restarted = false;
     loop {
-        let action = match mpv.poll()? {
+        match mpv.poll() {
             Update::Close => return Ok(End::Stopped),
-            Update::Finished => {
-                // The last sample can be half a second short of the end.
-                if let Some(end) = last.duration {
-                    last.time = Some(end);
-                    last.clock = began.elapsed().as_secs_f64();
-                    emit(last);
+            Update::Start(entry) => {
+                current = Some(entry);
+                loaded = false;
+            }
+            Update::Loaded => {
+                loaded = true;
+                if let Some(p) = &mut pending {
+                    p.loaded = true;
                 }
-                return Ok(End::Natural);
             }
-            _ => match actions.try_recv() {
-                Ok(action) => Some(action),
-                Err(TryRecvError::Disconnected) => return Ok(End::Stopped),
-                Err(TryRecvError::Empty) => None,
-            },
-        };
-        if let Some(action) = action {
-            if action == Action::Quit {
-                return Ok(End::Stopped);
+            Update::Restart => {
+                if pending.as_ref().is_some_and(|p| p.loaded) {
+                    restarted = true;
+                }
             }
-            notice = control(&mpv, &mut framing, action)
-                .err()
-                .unwrap_or_default();
+            Update::End { entry, .. } if retired.contains(&entry) => {
+                retired.retain(|&e| e != entry);
+            }
+            Update::End {
+                reason,
+                error,
+                entry,
+            } if current.is_none_or(|c| c == entry) => {
+                if pending.is_some() {
+                    failure = Some(match error {
+                        Some(e) => format!("The new file could not be played: {e}"),
+                        None => "The new file ended before it played".into(),
+                    });
+                    current = None;
+                } else if let Some(e) = error {
+                    return Err(e);
+                } else if reason == END_EOF {
+                    // The last sample can be half a second short of the end.
+                    if let Some(end) = last.duration {
+                        last.time = Some(end);
+                        last.clock = began.elapsed().as_secs_f64();
+                        emit(last);
+                    }
+                    return Ok(End::Natural);
+                } else {
+                    // Stopped or quit by the player itself.
+                    return Ok(End::Stopped);
+                }
+            }
+            _ => {}
+        }
+
+        match actions.try_recv() {
+            Ok(Action::Quit) | Err(TryRecvError::Disconnected) => return Ok(End::Stopped),
+            // Other controls wait until the switch is over.
+            Ok(_) if pending.is_some() => {}
+            Ok(action) => {
+                notice = control(&mpv, &mut framing, action)
+                    .err()
+                    .unwrap_or_default();
+                deadline = Instant::now();
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+
+        if let Ok(request) = switches.try_recv() {
+            let time = mpv.get("time-pos").parse::<f64>().ok().or(last.time);
+            let refuse = if pending.is_some() {
+                Some("Another switch is still in progress".to_owned())
+            } else if !loaded || time.is_none() {
+                Some("Wait for playback to start before switching".to_owned())
+            } else {
+                format_of(&request.source.name).err()
+            };
+            if let Some(reason) = refuse {
+                switch_status = SwitchStatus::RolledBack {
+                    label: request.label,
+                    reason,
+                };
+            } else {
+                let time = time.expect("checked above");
+                let paused = mpv.get("pause") == "yes";
+                let speed = mpv.get("speed").parse().unwrap_or(1.);
+                let handoff = Handoff::new(time, paused, speed, &tracks(&mpv));
+                let start = if request.same_time { time } else { 0. };
+                retired.extend(current.take());
+                loads += 1;
+                let now = Instant::now();
+                let p = Pending {
+                    label: request.label.clone(),
+                    handoff,
+                    began: now,
+                    deadline: now + request.timeout,
+                    timeout: request.timeout,
+                    same_time: request.same_time,
+                    allow_different_cut: request.allow_different_cut,
+                    old_duration: mpv.get("duration").parse().ok().or(last.duration),
+                    old_dims: dims(&mpv),
+                    rollback: Some(request.rollback),
+                    rolling_back: None,
+                    loaded: false,
+                };
+                restarted = false;
+                match load(&mpv, request.source, start, loads) {
+                    Ok(next) => status = next,
+                    Err(e) => failure = Some(e),
+                }
+                if failure.is_none() {
+                    switch_status = SwitchStatus::Switching {
+                        label: request.label,
+                    };
+                }
+                pending = Some(p);
+            }
             deadline = Instant::now();
         }
+
+        if failure.is_none()
+            && let Some(p) = &pending
+            && Instant::now() >= p.deadline
+        {
+            failure = Some(format!("No picture after {:.0} s", p.timeout.as_secs_f64()));
+        }
+
+        // The loading file showed its first frame: check it and hand over.
+        if failure.is_none() && restarted {
+            restarted = false;
+            let p = pending.as_ref().expect("restart only counts while pending");
+            let confirmed = mpv.get("time-pos").parse::<f64>().ok();
+            let duration = mpv.get("duration").parse::<f64>().ok();
+            let check = if p.rolling_back.is_some() {
+                None
+            } else if p.same_time && !p.allow_different_cut {
+                match switch::durations(p.old_duration, duration) {
+                    Compat::Compatible => None,
+                    Compat::Uncertain(why) | Compat::Incompatible(why) => Some(why),
+                }
+            } else {
+                None
+            };
+            let check = check.or_else(|| match confirmed {
+                None => Some("The new file reported no position".into()),
+                Some(t) if p.same_time && !switch::resumed_in_time(p.handoff.time, t) => Some(
+                    format!("It resumed at {t:.1} s instead of {:.1} s", p.handoff.time),
+                ),
+                _ => None,
+            });
+            match check {
+                Some(why) => failure = Some(why),
+                None => {
+                    let p = pending.take().expect("checked above");
+                    let (audio, subtitle) = p.handoff.reselect(&tracks(&mpv));
+                    if let Some(id) = audio {
+                        let _ = mpv.command(&["set", "aid", &id.to_string()]);
+                    }
+                    let sid = if subtitle == 0 {
+                        "no".to_owned()
+                    } else {
+                        subtitle.to_string()
+                    };
+                    let _ = mpv.command(&["set", "sid", &sid]);
+                    let _ = mpv.command(&["set", "speed", &p.handoff.speed.to_string()]);
+                    let new_dims = dims(&mpv);
+                    let survives = match (p.old_dims, new_dims) {
+                        (Some(old), Some(new)) => switch::crop_survives(old, new),
+                        _ => false,
+                    };
+                    if !survives {
+                        framing.edges = [0; 4];
+                    }
+                    if let Some((w, h)) = new_dims
+                        && let Err(e) = apply_framing(&mpv, &framing, w, h)
+                    {
+                        notice = e;
+                    }
+                    if !p.handoff.paused {
+                        let _ = mpv.command(&["set", "pause", "no"]);
+                    }
+                    generation += 1;
+                    switch_status = match p.rolling_back {
+                        Some(reason) => SwitchStatus::RolledBack {
+                            label: p.label,
+                            reason,
+                        },
+                        None => SwitchStatus::Switched {
+                            label: p.label,
+                            from: p.handoff.time,
+                            to: confirmed.unwrap_or(p.handoff.time),
+                            seconds: p.began.elapsed().as_secs_f64(),
+                        },
+                    };
+                    deadline = Instant::now();
+                }
+            }
+        }
+
+        // The new file failed: load the original again at the saved time.
+        if let Some(reason) = failure.take() {
+            let Some(p) = pending.as_mut() else {
+                continue;
+            };
+            if p.rolling_back.is_some() {
+                return Err(format!(
+                    "The switch failed and the original source could not be reopened: {reason}"
+                ));
+            }
+            let rollback = p.rollback.take().expect("a switch keeps its rollback");
+            let original = rollback().map_err(|e| {
+                format!("The switch failed and the original source could not be reopened: {e}")
+            })?;
+            retired.extend(current.take());
+            loads += 1;
+            restarted = false;
+            p.rolling_back = Some(reason);
+            p.loaded = false;
+            p.deadline = Instant::now() + p.timeout;
+            status = load(&mpv, original, p.handoff.time, loads).map_err(|e| {
+                format!("The switch failed and the original source could not be reopened: {e}")
+            })?;
+            deadline = Instant::now();
+        }
+
         if Instant::now() >= deadline {
             // Opening, seeking or buffering: playback waits for data.
             let starving = mpv.get("paused-for-cache") == "yes"
@@ -418,6 +759,20 @@ pub unsafe fn play(
                 transfer,
                 starving,
             );
+            last.generation = generation;
+            last.switch = switch_status.clone();
+            if let Some(p) = &pending {
+                // Positions during a switch belong to no settled file.
+                last.time = None;
+                last.duration = p.old_duration;
+                last.notice = match &p.rolling_back {
+                    Some(_) => format!(
+                        "Returning to the original source after “{}” failed",
+                        p.label
+                    ),
+                    None => format!("Switching to {}", p.label),
+                };
+            }
             emit(last.clone());
             deadline = Instant::now() + Duration::from_millis(500);
         }

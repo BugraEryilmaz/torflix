@@ -11,6 +11,7 @@ use torflix_torrent::Cancel;
 compile_error!("Torflix supports Windows and macOS only.");
 
 mod platform;
+mod sources;
 mod torrents;
 mod ui;
 
@@ -230,11 +231,14 @@ fn main() {
         fail("--play needs a profile: add --profile NAME", 2);
     }
     let play = play.filter(|_| args.play);
+    let http = torflix_providers::Http::new(None)
+        .unwrap_or_else(|e| fail(format!("Cannot start the HTTP client: {e:#}"), 1));
     let services = Services {
         store,
         credentials: Credentials::os(),
         paths,
         config,
+        http: std::sync::Arc::new(http),
         samples: args.samples,
         artwork_delay: args.artwork_delay,
     };

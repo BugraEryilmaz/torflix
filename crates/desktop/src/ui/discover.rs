@@ -1,0 +1,1871 @@
+//! Discover: search TMDB, open a movie or series, read its details, move
+//! between seasons and episodes, then compare sources from every enabled
+//! provider and add or play one.
+//!
+//! Catalog lookups, artwork, source searches, torrent resolution and stream
+//! checks run on workers. Every reply carries the generation it was asked
+//! for, so leaving a page or asking again drops stale replies.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
+    SharedString, Window, div, img, prelude::*, px, rgb,
+};
+use torflix_core::catalog::{CatalogEpisode, TitleKind, ids};
+use torflix_core::policy::health::{Health, Outcome};
+use torflix_core::policy::release::{
+    Candidate, Capability, Ranked, Tier, Verified, automatic, merge, rank,
+};
+use torflix_core::policy::switch::{Compat, Cut, compatibility};
+use torflix_core::policy::torrent::{choose_video, named_video, videos};
+use torflix_providers::search::{self, Event as SearchEvent};
+use torflix_providers::tmdb::Hit;
+use torflix_store::{CatalogImported, CatalogLink, SavedCatalog};
+use torflix_torrent::{Cancel, Metainfo};
+
+use crate::sources;
+use crate::ui::card::{ACCENT, MUTED, SURFACE};
+use crate::ui::field::{Field, Outcome as FieldOutcome};
+use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::settings::{TMDB, chip, choices, note, section, setting};
+
+/// The source search gives up waiting for providers after this long.
+const SEARCH_DEADLINE: Duration = Duration::from_secs(40);
+/// Rows of ranked sources shown before "Show all".
+const SHOWN: usize = 12;
+/// Artwork larger than this is not cached.
+const ARTWORK_MAX: usize = 5 << 20;
+
+/// One provider's part in a source search.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProviderState {
+    Searching,
+    Found {
+        count: usize,
+        seconds: f64,
+    },
+    Failed(String),
+    /// In its cooldown after earlier failures.
+    Skipped(String),
+}
+
+/// Choosing, resolving, checking and saving one candidate.
+pub enum Adding {
+    Resolving,
+    /// The torrent has several videos and none is clearly the work.
+    ChoosingFile {
+        metainfo: Arc<Metainfo>,
+        videos: Vec<usize>,
+    },
+    Checking,
+    Saving,
+}
+
+/// Why playing a newly saved source must not take over a title's saved
+/// position: it resumes, and the new source may be another cut.
+fn keep_current(
+    sources: &[torflix_store::SavedSource],
+    (hash, file): (&str, usize),
+    mut target: Cut,
+    resumes: bool,
+) -> Option<String> {
+    let is_target =
+        |s: &&torflix_store::SavedSource| s.info_hash.eq_ignore_ascii_case(hash) && s.file == file;
+    let current = sources.iter().find(|s| s.current)?;
+    if !resumes || is_target(&current) {
+        return None;
+    }
+    // Only a runtime the player measured for this file counts: a listing's
+    // runtime is a claim, and the title opens at the saved position with
+    // no check by the player.
+    target.duration = sources
+        .iter()
+        .find(is_target)
+        .and_then(|s| s.duration_ms)
+        .map(|ms| ms as f64 / 1000.);
+    match compatibility(&crate::ui::switching::cut(current, None), &target) {
+        Compat::Compatible => None,
+        Compat::Uncertain(why) | Compat::Incompatible(why) => Some(why),
+    }
+}
+
+pub struct SourceSearch {
+    pub candidates: Vec<Candidate>,
+    pub ranked: Vec<Ranked>,
+    pub providers: Vec<(String, ProviderState)>,
+    pub done: bool,
+    pub show_all: bool,
+    /// The candidate being added and whether to play it after. Rows can
+    /// move while it runs, so it is found again by `same_release`.
+    pub adding: Option<(Candidate, bool, Adding, Cancel)>,
+    pub status: SharedString,
+    started: Instant,
+}
+
+pub struct TitleView {
+    pub catalog: SavedCatalog,
+    pub poster: Option<PathBuf>,
+    pub season: Option<u32>,
+    /// Index into the catalog's episodes.
+    pub episode: Option<usize>,
+    /// The library title for the selected movie or episode.
+    pub work: Option<torflix_core::Work>,
+    pub search: Option<SourceSearch>,
+}
+
+impl TitleView {
+    pub fn link(&self) -> CatalogLink {
+        CatalogLink {
+            id: self.catalog.id,
+            episode: self
+                .episode
+                .and_then(|i| self.catalog.episodes.get(i))
+                .and_then(|e| Some((e.season, e.number?))),
+        }
+    }
+
+    fn selected_episode(&self) -> Option<&CatalogEpisode> {
+        self.episode.and_then(|i| self.catalog.episodes.get(i))
+    }
+
+    /// Sources can be searched for a movie, or a numbered episode.
+    fn searchable(&self) -> bool {
+        match self.catalog.title.kind {
+            TitleKind::Movie => true,
+            TitleKind::Series => self.selected_episode().is_some_and(|e| e.number.is_some()),
+        }
+    }
+}
+
+pub struct DiscoverPage {
+    pub focus: FocusHandle,
+    scroll: ScrollHandle,
+    pub query: Field,
+    pub manual: Field,
+    pub status: SharedString,
+    pub hits: Vec<Hit>,
+    pub searching: bool,
+    pub title: Option<TitleView>,
+    /// Bumped by every request, so stale replies are dropped.
+    pub generation: u64,
+    /// Bumped by every source search.
+    pub search_generation: u64,
+}
+
+impl DiscoverPage {
+    pub fn new(cx: &mut App) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            query: Field::new(cx.focus_handle(), 200, false),
+            manual: Field::new(cx.focus_handle(), 8192, false),
+            status: SharedString::default(),
+            hits: Vec::new(),
+            searching: false,
+            title: None,
+            generation: 0,
+            search_generation: 0,
+        }
+    }
+
+    pub(crate) fn cancel_adding(&mut self) {
+        if let Some(search) = self.title.as_mut().and_then(|t| t.search.as_mut())
+            && let Some((_, _, _, cancel)) = search.adding.take()
+        {
+            cancel.cancel();
+        }
+    }
+}
+
+/// The cached copy of a TMDB poster, fetched if missing.
+pub fn poster(
+    http: &torflix_providers::Http,
+    folder: &std::path::Path,
+    path: &str,
+) -> Option<PathBuf> {
+    let name: String = path
+        .trim_start_matches('/')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    if name.is_empty() || name.starts_with('.') {
+        return None;
+    }
+    let file = folder.join(format!("w342-{name}"));
+    if file.is_file() {
+        return Some(file);
+    }
+    let url = format!("https://image.tmdb.org/t/p/w342/{name}");
+    let bytes = http
+        .send("tmdb-image", http.client().get(url))
+        .inspect_err(|e| log::warn!("Cannot fetch artwork: {e}"))
+        .ok()?;
+    if bytes.len() > ARTWORK_MAX {
+        return None;
+    }
+    std::fs::create_dir_all(folder).ok()?;
+    let partial = folder.join(format!(".{name}.partial"));
+    std::fs::write(&partial, &bytes).ok()?;
+    std::fs::rename(&partial, &file).ok()?;
+    Some(file)
+}
+
+fn megabytes(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1e6)
+    }
+}
+
+impl Shell {
+    pub fn show_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile.is_none() {
+            return;
+        }
+        self.page = Page::Discover;
+        if self.discover.title.is_none() {
+            self.discover.query.focus.focus(window, cx);
+        } else {
+            self.discover.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Back one level: from a title to the results, from the results Home.
+    pub fn discover_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.discover.title.is_some() {
+            self.discover.cancel_adding();
+            self.discover.title = None;
+            self.discover.generation += 1;
+            self.discover.search_generation += 1;
+            self.discover.query.focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.show_home(window, cx);
+        }
+    }
+
+    fn tmdb_key(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let key = self.credentials.get(TMDB).filter(|k| !k.trim().is_empty());
+        if key.is_none() {
+            self.discover.status =
+                "Add a TMDB API read access token in Settings (S) to search the catalog.".into();
+            cx.notify();
+        }
+        key
+    }
+
+    /// Search TMDB for movies and series.
+    pub fn search_titles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.discover.query.text.trim().to_owned();
+        if query.is_empty() {
+            self.discover.status = "Type a title to search for".into();
+            cx.notify();
+            return;
+        }
+        let Some(key) = self.tmdb_key(cx) else {
+            return;
+        };
+        self.discover.generation += 1;
+        let generation = self.discover.generation;
+        self.discover.searching = true;
+        self.discover.status = "Searching TMDB".into();
+        let http = self.http.clone();
+        let (send, receive) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = send.send_blocking(torflix_providers::meta::search(&http, &key, &query));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(found) = receive.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, _, cx| {
+                if shell.discover.generation != generation {
+                    return;
+                }
+                shell.discover.searching = false;
+                match found {
+                    Ok(hits) => {
+                        shell.discover.status = if hits.is_empty() {
+                            "Nothing found. Try the original title or fewer words.".into()
+                        } else {
+                            SharedString::default()
+                        };
+                        shell.discover.hits = hits;
+                    }
+                    Err(e) => {
+                        shell.discover.status = format!("Search failed: {e}").into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Open a search result: look it up, save it, cache its poster.
+    pub fn open_hit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.discover.hits.get(index).cloned() else {
+            return;
+        };
+        let Some(key) = self.tmdb_key(cx) else {
+            return;
+        };
+        let kind = match hit.kind {
+            torflix_providers::Kind::Movie => TitleKind::Movie,
+            torflix_providers::Kind::Series => TitleKind::Series,
+        };
+        self.discover.generation += 1;
+        let generation = self.discover.generation;
+        self.discover.status = format!("Opening “{}”", hit.name).into();
+        let (http, store) = (self.http.clone(), self.store.clone());
+        let artwork = self.paths.cache.join("artwork");
+        let (send, receive) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let tmdb_id = hit.id.to_string();
+            let looked_up = torflix_providers::meta::lookup(&http, &key, kind, hit.id);
+            let (saved, warning) = match looked_up {
+                Ok((title, episodes)) => {
+                    let saved = store.run_blocking(move |r| {
+                        let id = r.save_catalog(&title, &episodes)?;
+                        r.catalog(id)?
+                            .ok_or_else(|| anyhow::anyhow!("The saved title is missing"))
+                    });
+                    (saved.map_err(|e| format!("{e:#}")), None)
+                }
+                // Keep the last successful lookup visible offline.
+                Err(e) => {
+                    let error = e.to_string();
+                    let saved = store.run_blocking(move |r| {
+                        match r.catalog_by_id(ids::tmdb(kind), &tmdb_id)? {
+                            Some(id) => r.catalog(id),
+                            None => Ok(None),
+                        }
+                    });
+                    match saved {
+                        Ok(Some(saved)) => {
+                            (Ok(saved), Some(format!("Showing saved details: {error}")))
+                        }
+                        Ok(None) => (Err(error), None),
+                        Err(e) => (Err(format!("{e:#}")), None),
+                    }
+                }
+            };
+            let poster = saved
+                .as_ref()
+                .ok()
+                .and_then(|s| s.title.poster.clone())
+                .and_then(|path| poster(&http, &artwork, &path));
+            let _ = send.send_blocking((saved, warning, poster));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((saved, warning, poster)) = receive.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.discover.generation != generation {
+                    return;
+                }
+                match saved {
+                    Ok(catalog) => {
+                        shell.discover.status = warning.unwrap_or_default().into();
+                        shell.show_title(catalog, poster, window, cx);
+                    }
+                    Err(e) => {
+                        shell.discover.status = format!("Cannot open it: {e}").into();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Show a saved catalog title.
+    pub fn show_title(
+        &mut self,
+        catalog: SavedCatalog,
+        poster: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.discover.cancel_adding();
+        let season = match catalog.title.kind {
+            TitleKind::Movie => None,
+            // The first regular season, else specials.
+            TitleKind::Series => catalog
+                .episodes
+                .iter()
+                .map(|e| e.season)
+                .filter(|s| *s > 0)
+                .min()
+                .or_else(|| catalog.episodes.first().map(|e| e.season)),
+        };
+        self.discover.title = Some(TitleView {
+            catalog,
+            poster,
+            season,
+            episode: None,
+            work: None,
+            search: None,
+        });
+        self.page = Page::Discover;
+        self.discover.focus.focus(window, cx);
+        self.load_work(window, cx);
+        cx.notify();
+    }
+
+    /// Look up the library title for the selected movie or episode.
+    fn load_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &self.discover.title else {
+            return;
+        };
+        let link = view.link();
+        if view.catalog.title.kind == TitleKind::Series && link.episode.is_none() {
+            return;
+        }
+        let generation = self.discover.generation;
+        let reply = self.store.run(move |r| r.work_for(&link));
+        cx.spawn_in(window, async move |this, cx| {
+            let work = reply.await;
+            let _ = this.update_in(cx, |shell, _, cx| {
+                if shell.discover.generation != generation {
+                    return;
+                }
+                if let Some(view) = shell.discover.title.as_mut() {
+                    match work {
+                        Ok(work) => view.work = work,
+                        Err(e) => log::warn!("Cannot read the library: {e:#}"),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_season(&mut self, season: u32, cx: &mut Context<Self>) {
+        if let Some(view) = self.discover.title.as_mut() {
+            view.season = Some(season);
+            view.episode = None;
+            view.work = None;
+            view.search = None;
+            self.discover.search_generation += 1;
+        }
+        cx.notify();
+    }
+
+    pub fn select_episode(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.discover.cancel_adding();
+        if let Some(view) = self.discover.title.as_mut() {
+            view.episode = Some(index);
+            view.work = None;
+            view.search = None;
+            self.discover.search_generation += 1;
+        }
+        self.load_work(window, cx);
+        cx.notify();
+    }
+
+    fn capability(&self, window: &Window, cx: &App) -> Capability {
+        Capability {
+            hdr_output: None,
+            display_height: window
+                .display(cx)
+                .map(|d| (f32::from(d.bounds().size.height) * window.scale_factor()) as u32),
+        }
+    }
+
+    fn rerank(&mut self, capability: Capability) {
+        let prefs = sources::preferences(&self.settings);
+        let Some(view) = self.discover.title.as_mut() else {
+            return;
+        };
+        let want = sources::want(&view.catalog.title);
+        if let Some(search) = view.search.as_mut() {
+            search.ranked = rank(&search.candidates, &prefs, &capability, &want);
+        }
+    }
+
+    /// Ask every enabled provider for sources of the selected movie or
+    /// episode. Results appear as each provider answers.
+    pub fn find_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.discover.title.as_mut() else {
+            return;
+        };
+        if !view.searchable() {
+            self.discover.status = "Choose an episode first".into();
+            cx.notify();
+            return;
+        }
+        let saved = sources::Saved::load(&self.credentials);
+        let enabled = sources::sources(&self.device, &saved);
+        let names = sources::provider_names(&enabled);
+        let request = sources::request(&view.catalog.title, view.selected_episode());
+        let now = torflix_store::now_ms();
+        let providers: Vec<(String, ProviderState)> = names
+            .iter()
+            .map(|name| {
+                let state = match self.health.get(name) {
+                    Some(h) if h.cooling(now) => ProviderState::Skipped(h.describe(now)),
+                    _ => ProviderState::Searching,
+                };
+                (name.clone(), state)
+            })
+            .collect();
+        let none = providers.is_empty();
+        view.search = Some(SourceSearch {
+            candidates: Vec::new(),
+            ranked: Vec::new(),
+            providers,
+            done: none,
+            show_all: false,
+            adding: None,
+            status: if none {
+                "No source providers are enabled. Settings lists them.".into()
+            } else {
+                SharedString::default()
+            },
+            started: Instant::now(),
+        });
+        self.discover.search_generation += 1;
+        if none {
+            cx.notify();
+            return;
+        }
+        let generation = self.discover.search_generation;
+        let skipped: Vec<String> = self
+            .health
+            .iter()
+            .filter(|(_, h)| h.cooling(now))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let events = search::search(
+            self.http.clone(),
+            enabled,
+            request,
+            SEARCH_DEADLINE,
+            move |provider| skipped.iter().any(|s| s == provider),
+        );
+        let (send, receive) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            for event in events {
+                let done = matches!(event, SearchEvent::Done);
+                if send.send_blocking(event).is_err() || done {
+                    break;
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = receive.recv().await {
+                let applied = this.update_in(cx, |shell, window, cx| {
+                    if shell.discover.search_generation == generation {
+                        shell.apply_search(event, window, cx);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !matches!(applied, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn record_health(&mut self, provider: &str, outcome: &Outcome, cx: &mut Context<Self>) {
+        let health = self
+            .health
+            .entry(provider.to_owned())
+            .or_insert_with(|| Health::new(provider));
+        health.record(outcome, torflix_store::now_ms());
+        let saved = health.clone();
+        let reply = self.store.run(move |r| r.save_health(&saved));
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(e) = reply.await {
+                    log::warn!("Cannot save provider health: {e:#}");
+                }
+            })
+            .detach();
+    }
+
+    /// Apply one provider's answer to the source search.
+    pub fn apply_search(
+        &mut self,
+        event: SearchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let capability = self.capability(window, cx);
+        match event {
+            SearchEvent::Results {
+                provider,
+                candidates,
+                elapsed,
+            } => {
+                self.record_health(&provider, &Outcome::Ok, cx);
+                if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
+                    set_state(
+                        &mut search.providers,
+                        &provider,
+                        ProviderState::Found {
+                            count: candidates.len(),
+                            seconds: elapsed.as_secs_f64(),
+                        },
+                    );
+                    let mut all = std::mem::take(&mut search.candidates);
+                    all.extend(candidates);
+                    search.candidates = merge(all);
+                }
+                self.rerank(capability);
+            }
+            SearchEvent::Failed {
+                provider,
+                message,
+                outcome,
+                ..
+            } => {
+                self.record_health(&provider, &outcome, cx);
+                if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
+                    set_state(
+                        &mut search.providers,
+                        &provider,
+                        ProviderState::Failed(message),
+                    );
+                }
+            }
+            SearchEvent::Done => {
+                if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
+                    search.done = true;
+                    for (_, state) in &mut search.providers {
+                        if *state == ProviderState::Searching {
+                            *state = ProviderState::Failed(format!(
+                                "No answer within {} s",
+                                SEARCH_DEADLINE.as_secs()
+                            ));
+                        }
+                    }
+                    if search.candidates.is_empty() {
+                        search.status = "No sources found. Add a magnet link or .torrent URL below, or add a Torznab endpoint or feed in Settings.".into();
+                    }
+                    log::info!(
+                        "Source search finished in {:.1} s with {} releases",
+                        search.started.elapsed().as_secs_f64(),
+                        search.candidates.len()
+                    );
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Add a magnet link or `.torrent` URL the viewer pasted as a candidate.
+    pub fn add_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.discover.manual.text.trim().to_owned();
+        let capability = self.capability(window, cx);
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+            return;
+        };
+        if search.adding.is_some() {
+            search.status = "Wait until the source being added is done".into();
+            cx.notify();
+            return;
+        }
+        match search::manual(&text) {
+            Some(candidate) => {
+                let mut all = std::mem::take(&mut search.candidates);
+                all.insert(0, candidate);
+                search.candidates = merge(all);
+                search.status = "Added. Choose it below to check and play it.".into();
+                self.discover.manual.text.clear();
+                self.rerank(capability);
+            }
+            None => search.status = "Paste a magnet link or an http(s) .torrent address".into(),
+        }
+        cx.notify();
+    }
+
+    /// Play the best source if it is confident enough, else say why not.
+    pub fn play_best(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = self.discover.title.as_ref().and_then(|t| t.search.as_ref()) else {
+            return;
+        };
+        match automatic(&search.ranked).map(|r| r.index) {
+            Some(index) => self.add_candidate(index, true, window, cx),
+            None => {
+                if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
+                    search.status =
+                        "No source is a confident match. Choose one below after reading why."
+                            .into();
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Resolve candidate `index`, choose its file, check its stream, save
+    /// it as the title's source and optionally play it.
+    pub fn add_candidate(
+        &mut self,
+        index: usize,
+        play: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.peers.is_empty() && !self.device.torrents_allowed {
+            if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
+                search.status =
+                    format!("{}. See Peers below.", crate::torrents::NOT_ALLOWED).into();
+            }
+            cx.notify();
+            return;
+        }
+        self.discover.cancel_adding();
+        let Some(view) = self.discover.title.as_mut() else {
+            return;
+        };
+        let episode = view.link().episode;
+        let Some(search) = view.search.as_mut() else {
+            return;
+        };
+        let Some(candidate) = search.candidates.get(index).cloned() else {
+            return;
+        };
+        let cancel = Cancel::new();
+        search.adding = Some((candidate.clone(), play, Adding::Resolving, cancel.clone()));
+        search.status = format!("Fetching the file list of “{}”", candidate.name).into();
+        let generation = self.discover.search_generation;
+        let (http, config, device) = (self.http.clone(), self.config.clone(), self.device.clone());
+        let (send, receive) = async_channel::bounded(1);
+        let worker = cancel.clone();
+        let wanted = candidate.file.clone();
+        std::thread::spawn(move || {
+            let _ = send.send_blocking(sources::resolve(
+                &candidate, &http, &config, &device, &worker,
+            ));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(resolved) = receive.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.discover.search_generation != generation || cancel.is_cancelled() {
+                    return;
+                }
+                match resolved {
+                    Ok(metainfo) => match named_video(&metainfo.files, wanted.as_deref())
+                        .or_else(|| choose_video(&metainfo.files, episode))
+                    {
+                        Some(file) => shell.check_candidate(Arc::new(metainfo), file, window, cx),
+                        None => {
+                            let found = videos(&metainfo.files);
+                            let search = shell
+                                .discover
+                                .title
+                                .as_mut()
+                                .and_then(|t| t.search.as_mut());
+                            if let Some(search) = search
+                                && let Some(adding) = search.adding.as_mut()
+                            {
+                                if found.is_empty() {
+                                    search.status = "That torrent has no .mkv or .mp4 file".into();
+                                    search.adding = None;
+                                } else {
+                                    search.status = "Choose the file that holds this title".into();
+                                    adding.2 = Adding::ChoosingFile {
+                                        metainfo: Arc::new(metainfo),
+                                        videos: found,
+                                    };
+                                }
+                            }
+                            cx.notify();
+                        }
+                    },
+                    Err(e) => shell.candidate_failed(e, window, cx),
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The viewer chose the file of an ambiguous torrent.
+    pub fn choose_candidate_file(
+        &mut self,
+        file: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let metainfo = self
+            .discover
+            .title
+            .as_ref()
+            .and_then(|t| t.search.as_ref())
+            .and_then(|s| s.adding.as_ref())
+            .and_then(|(_, _, adding, _)| match adding {
+                Adding::ChoosingFile { metainfo, .. } => Some(metainfo.clone()),
+                _ => None,
+            });
+        if let Some(metainfo) = metainfo {
+            self.check_candidate(metainfo, file, window, cx);
+        }
+    }
+
+    fn candidate_failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
+        let capability = self.capability(window, cx);
+        if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
+            search.status = format!("Not added: {error}").into();
+            if let Some((added, ..)) = search.adding.take()
+                && let Some(candidate) = search
+                    .candidates
+                    .iter_mut()
+                    .find(|c| c.same_release(&added))
+            {
+                candidate.verified = Some(Verified::Failed(error));
+            }
+        }
+        self.rerank(capability);
+        cx.notify();
+    }
+
+    /// Read the start of the chosen file, then save it.
+    fn check_candidate(
+        &mut self,
+        metainfo: Arc<Metainfo>,
+        file: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+            return;
+        };
+        let Some((_, _, adding, cancel)) = search.adding.as_mut() else {
+            return;
+        };
+        *adding = Adding::Checking;
+        let cancel = cancel.clone();
+        search.status = "Checking that its video can be read".into();
+        let generation = self.discover.search_generation;
+        let (config, device) = (self.config.clone(), self.device.clone());
+        let limit = self.config.limit.unwrap_or(self.device.cache_limit_mib);
+        let (send, receive) = async_channel::bounded(1);
+        let worker = cancel.clone();
+        let checked = metainfo.clone();
+        std::thread::spawn(move || {
+            let _ = send.send_blocking(sources::verify(
+                &checked, file, &config, &device, limit, &worker,
+            ));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(verified) = receive.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.discover.search_generation != generation || cancel.is_cancelled() {
+                    return;
+                }
+                match verified {
+                    Verified::Failed(why) => shell.candidate_failed(why, window, cx),
+                    readable => shell.save_candidate(readable, &metainfo, file, window, cx),
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_candidate(
+        &mut self,
+        verified: Verified,
+        metainfo: &Metainfo,
+        file: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let capability = self.capability(window, cx);
+        let Some(view) = self.discover.title.as_mut() else {
+            return;
+        };
+        let link = view.link();
+        let title = sources::work_title(&view.catalog.title, view.selected_episode());
+        let Some(search) = view.search.as_mut() else {
+            return;
+        };
+        let Some((added, play, adding, _)) = search.adding.as_mut() else {
+            return;
+        };
+        *adding = Adding::Saving;
+        added.verified = Some(verified.clone());
+        let play = *play;
+        // Save the row as it is now: listings merged into it while it was
+        // checked add their provenance. A row that came to name another
+        // file of the torrent describes that file, not this one.
+        let row = search.candidates.iter_mut().find(|c| {
+            c.same_release(added)
+                && (c.file.is_none()
+                    || named_video(&metainfo.files, c.file.as_deref()) == Some(file))
+        });
+        let latest = match row {
+            Some(candidate) => {
+                candidate.verified = Some(verified);
+                candidate.clone()
+            }
+            None => added.clone(),
+        };
+        let Some(source) = sources::new_source(&latest, metainfo, file) else {
+            search.adding = None;
+            return;
+        };
+        // Playing it means watching this source, not the one saved before.
+        let choose = play && self.session.is_none();
+        let profile = self.profile.as_ref().map(|p| p.id);
+        let target = Cut {
+            edition: source.edition.clone(),
+            duration: latest.seconds.map(f64::from),
+            episode: None,
+        };
+        let (hash, index) = (source.torrent.info_hash.clone(), source.torrent.file);
+        self.rerank(capability);
+        let reply = self.store.run(move |r| {
+            let imported = r.add_catalog_torrent(&link, &title, &source)?;
+            let work = match &imported {
+                CatalogImported::AddedSource(work) | CatalogImported::Existing(work) if choose => {
+                    work.id
+                }
+                _ => return Ok((imported, None)),
+            };
+            let resumes = match profile {
+                Some(profile) => r.progress(profile, work)?.position_ms > 0,
+                None => false,
+            };
+            let sources = r.sources(work)?;
+            if let Some(why) = keep_current(&sources, (&hash, index), target, resumes) {
+                return Ok((imported, Some(why)));
+            }
+            let chosen = r.use_source(work, &hash, index)?;
+            Ok((
+                match imported {
+                    CatalogImported::AddedSource(_) => CatalogImported::AddedSource(chosen),
+                    _ => CatalogImported::Existing(chosen),
+                },
+                None,
+            ))
+        });
+        let generation = self.discover.search_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                let current = shell.discover.search_generation == generation;
+                let (saved, kept) = match saved {
+                    Ok((imported, kept)) => (Ok(imported), kept),
+                    Err(e) => (Err(e), None),
+                };
+                let message = match (&saved, &kept) {
+                    (Ok(_), Some(why)) => format!(
+                        "Saved as another source but not played: {why}. Its saved position \
+                         belongs to the source it played before. Choose it under Sources (O) \
+                         while playing: the player checks its runtime and asks before \
+                         starting another cut from the beginning."
+                    ),
+                    _ => match &saved {
+                        Ok(CatalogImported::Added(work)) => {
+                            format!("Added “{}” to the library", work.title)
+                        }
+                        Ok(CatalogImported::AddedSource(work)) => {
+                            format!("Added another source to “{}”", work.title)
+                        }
+                        Ok(CatalogImported::Existing(work)) => {
+                            format!("“{}” already plays from this source", work.title)
+                        }
+                        Err(e) => format!("Not saved: {e:#}"),
+                    },
+                };
+                if current && let Some(view) = shell.discover.title.as_mut() {
+                    if let Ok(imported) = &saved {
+                        view.work = Some(imported.work().clone());
+                    }
+                    if let Some(search) = view.search.as_mut() {
+                        search.adding = None;
+                        search.status = message.clone().into();
+                    }
+                }
+                let Ok(imported) = saved else {
+                    cx.notify();
+                    return;
+                };
+                let card = imported.work().id.0 as u64;
+                if play && current && kept.is_none() {
+                    shell.play_saved(card, window, cx);
+                } else {
+                    shell.refresh(Some(card), window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Play a library title by its card once Home has it.
+    pub fn play_saved(&mut self, card: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let reply = self
+            .store
+            .run(move |r| crate::ui::home::load_saved(r, profile));
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| match saved {
+                Ok(saved) => {
+                    let data = crate::ui::library::shelves(&saved, shell.samples);
+                    shell.set_shelves(data, Some(card), window, cx);
+                    match shell.find(card) {
+                        Some((shelf, item)) => shell.play(shelf, item, window, cx),
+                        None => shell.report("The new title is not in the library".into(), cx),
+                    }
+                }
+                Err(e) => shell.report(format!("Cannot load the library: {e:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn discover_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(event.keystroke.key.as_str(), "escape" | "backspace") {
+            self.discover_back(window, cx);
+        }
+    }
+
+    fn query_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        match self.discover.query.key(event, cx) {
+            FieldOutcome::Submit => self.search_titles(window, cx),
+            FieldOutcome::Cancel => self.discover_back(window, cx),
+            FieldOutcome::Changed | FieldOutcome::Ignored => {}
+        }
+        cx.notify();
+    }
+
+    fn manual_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        match self.discover.manual.key(event, cx) {
+            FieldOutcome::Submit => self.add_manual(window, cx),
+            FieldOutcome::Cancel => self.discover.focus.focus(window, cx),
+            FieldOutcome::Changed | FieldOutcome::Ignored => {}
+        }
+        cx.notify();
+    }
+
+    fn results_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let field = self
+            .discover
+            .query
+            .render(
+                "discover-query",
+                "Search movies and series",
+                "Title",
+                window,
+            )
+            .on_key_down(cx.listener(Self::query_key))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.discover.query.focus.focus(window, cx);
+                cx.notify();
+            }));
+        let mut list = div()
+            .id("discover-results")
+            .role(Role::List)
+            .aria_label("Search results")
+            .flex()
+            .flex_col()
+            .gap_2();
+        for (i, hit) in self.discover.hits.iter().enumerate() {
+            let kind = match hit.kind {
+                torflix_providers::Kind::Movie => "Movie",
+                torflix_providers::Kind::Series => "Series",
+            };
+            let year = hit
+                .year
+                .map(|y| y.to_string())
+                .unwrap_or_else(|| "Year unknown".into());
+            let label = format!("{} · {kind} · {year}", hit.name);
+            list = list.child(
+                div()
+                    .id(("hit", i))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(label.clone()))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x1b1a2a))
+                    .hover(|s| s.bg(rgb(0x2a2940)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, w, cx| this.open_hit(i, w, cx)))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                    .when(!hit.overview.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .line_clamp(2)
+                                .child(hit.overview.clone()),
+                        )
+                    }),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(field)
+                    .child(
+                        button_style(true)
+                            .id("discover-search")
+                            .role(Role::Button)
+                            .aria_label("Search")
+                            .on_click(cx.listener(|this, _, w, cx| this.search_titles(w, cx)))
+                            .child(if self.discover.searching {
+                                "Searching…"
+                            } else {
+                                "Search"
+                            }),
+                    ),
+            )
+            .child(note(
+                "tmdb-credit",
+                "This product uses the TMDB API but is not endorsed or certified by TMDB. Episode \
+                 schedules come from TVmaze.",
+            ))
+            .child(list)
+    }
+
+    fn title_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let region = self.settings.region.clone();
+        let view = self.discover.title.as_ref().expect("a title");
+        let t = &view.catalog.title;
+        let mut facts: Vec<String> = Vec::new();
+        facts.push(match t.kind {
+            TitleKind::Movie => "Movie".into(),
+            TitleKind::Series => "Series".into(),
+        });
+        if let Some(year) = t.year {
+            facts.push(year.to_string());
+        }
+        if let Some(runtime) = t.runtime {
+            facts.push(format!("{runtime} min"));
+        }
+        if !t.genres.is_empty() {
+            facts.push(t.genres.join(", "));
+        }
+        if let Some(network) = &t.network {
+            facts.push(network.clone());
+        }
+        if !t.status.is_empty() {
+            facts.push(t.status.clone());
+        }
+        let poster = div()
+            .flex_none()
+            .w(px(171.))
+            .h(px(256.))
+            .rounded_md()
+            .bg(rgb(SURFACE))
+            .overflow_hidden()
+            .when_some(view.poster.clone(), |frame, path| {
+                frame.child(img(path).size_full())
+            });
+        let mut about = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_1()
+            .min_w(px(260.))
+            .child(
+                div()
+                    .id("title-facts")
+                    .role(Role::Paragraph)
+                    .aria_label(SharedString::from(facts.join(" · ")))
+                    .text_color(rgb(MUTED))
+                    .child(facts.join(" · ")),
+            )
+            .child(
+                div()
+                    .id("title-overview")
+                    .role(Role::Paragraph)
+                    .aria_label(SharedString::from(t.overview.clone()))
+                    .child(if t.overview.is_empty() {
+                        "No synopsis.".to_owned()
+                    } else {
+                        t.overview.clone()
+                    }),
+            );
+        let releases = t.releases_in(region.as_deref());
+        if !releases.is_empty() {
+            let line = releases
+                .iter()
+                .map(|r| format!("{} {} ({})", r.kind.label(), r.date, r.country))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            about = about.child(
+                div()
+                    .id("title-releases")
+                    .role(Role::Paragraph)
+                    .aria_label(SharedString::from(format!("Releases: {line}")))
+                    .text_sm()
+                    .child(format!("Releases: {line}")),
+            );
+        }
+        let cast: Vec<String> = t
+            .credits
+            .iter()
+            .filter(|c| c.cast)
+            .take(8)
+            .map(|c| {
+                if c.role.is_empty() {
+                    c.name.clone()
+                } else {
+                    format!("{} as {}", c.name, c.role)
+                }
+            })
+            .collect();
+        let crew: Vec<String> = t
+            .credits
+            .iter()
+            .filter(|c| !c.cast)
+            .take(4)
+            .map(|c| format!("{} ({})", c.name, c.role))
+            .collect();
+        if !crew.is_empty() {
+            about = about.child(div().text_sm().child(format!("By {}", crew.join(", "))));
+        }
+        if !cast.is_empty() {
+            about = about.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(format!("With {}", cast.join(", "))),
+            );
+        }
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(div().flex().flex_wrap().gap_6().child(poster).child(about));
+        if t.kind == TitleKind::Series {
+            body = body.child(self.episodes_view(window, cx));
+        }
+        body.child(self.sources_view(window, cx))
+    }
+
+    fn episodes_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let view = self.discover.title.as_ref().expect("a title");
+        let mut seasons: Vec<u32> = view.catalog.episodes.iter().map(|e| e.season).collect();
+        seasons.sort_by_key(|s| (*s == 0, *s));
+        seasons.dedup();
+        let mut chips = choices();
+        for season in seasons {
+            let text = if season == 0 {
+                "Specials".to_owned()
+            } else {
+                format!("Season {season}")
+            };
+            chips = chips.child(
+                chip(
+                    format!("season-{season}"),
+                    text,
+                    Role::RadioButton,
+                    view.season == Some(season),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.select_season(season, cx))),
+            );
+        }
+        let mut list = div()
+            .id("episodes")
+            .role(Role::List)
+            .aria_label("Episodes")
+            .flex()
+            .flex_col()
+            .gap_1();
+        for (i, e) in view.catalog.episodes.iter().enumerate() {
+            if Some(e.season) != view.season {
+                continue;
+            }
+            let number = match e.number {
+                Some(n) => format!("E{n}"),
+                None => "Special".into(),
+            };
+            let mut line = format!(
+                "{number} · {}",
+                if e.name.is_empty() {
+                    "Untitled"
+                } else {
+                    &e.name
+                }
+            );
+            match (&e.date, e.stamp_ms) {
+                (_, Some(stamp)) => {
+                    // In the viewer's own time zone.
+                    let when = jiff::Timestamp::from_millisecond(stamp)
+                        .map(|t| {
+                            t.to_zoned(jiff::tz::TimeZone::system())
+                                .strftime("%Y-%m-%d %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    line += &format!(" · Airs {when}");
+                }
+                (Some(date), None) => line += &format!(" · {date}"),
+                (None, None) => line += " · Date not announced",
+            }
+            if let Some(conflict) = &e.conflict {
+                line += &format!(" · Providers disagree: {conflict}");
+            }
+            let selected = view.episode == Some(i);
+            list = list.child(
+                div()
+                    .id(("episode", i))
+                    .role(Role::RadioButton)
+                    .aria_label(SharedString::from(line.clone()))
+                    .aria_toggled(if selected {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgb(if selected { 0x2f2d4a } else { 0x1b1a2a }))
+                    .border_1()
+                    .border_color(rgb(if selected { ACCENT } else { 0x1b1a2a }))
+                    .hover(|s| s.bg(rgb(0x2a2940)))
+                    .text_sm()
+                    .on_click(cx.listener(move |this, _, w, cx| this.select_episode(i, w, cx)))
+                    .child(line),
+            );
+        }
+        let _ = window;
+        section("Episodes").child(chips).child(list).child(note(
+            "schedule-note",
+            "An air date says when an episode was broadcast, not that a source exists.",
+        ))
+    }
+
+    fn sources_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let view = self.discover.title.as_ref().expect("a title");
+        let searchable = view.searchable();
+        let in_library = view.work.as_ref().map(|w| (w.id.0 as u64, w.title.clone()));
+        let find = if searchable {
+            "Find sources"
+        } else {
+            "Choose an episode to find sources"
+        };
+        let mut top = div().flex().flex_wrap().items_center().gap_2();
+        if let Some((card, title)) = in_library.clone() {
+            top = top.child(
+                button_style(true)
+                    .id("play-library")
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "Play “{title}” from the library"
+                    )))
+                    .on_click(cx.listener(move |this, _, w, cx| this.play_saved(card, w, cx)))
+                    .child("▶ Play from library"),
+            );
+        }
+        top = top.child(
+            button_style(in_library.is_none() && searchable)
+                .id("find-sources")
+                .role(Role::Button)
+                .aria_label(find)
+                .on_click(cx.listener(|this, _, w, cx| this.find_sources(w, cx)))
+                .child(find),
+        );
+        let mut group = section("Sources").child(top);
+        let Some(search) = view.search.as_ref() else {
+            return group;
+        };
+        let mut providers = div().flex().flex_col().gap_1().text_sm();
+        for (name, state) in &search.providers {
+            let text = match state {
+                ProviderState::Searching => "Searching…".to_owned(),
+                ProviderState::Found { count, seconds } => {
+                    format!("{count} found in {seconds:.1} s")
+                }
+                ProviderState::Failed(why) => format!("Failed: {why}"),
+                ProviderState::Skipped(why) => format!("Skipped: {why}"),
+            };
+            let line = format!("{name}: {text}");
+            providers = providers.child(
+                div()
+                    .id(SharedString::from(format!("provider-{name}")))
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(line.clone()))
+                    .text_color(rgb(match state {
+                        ProviderState::Failed(_) | ProviderState::Skipped(_) => 0xff956b,
+                        _ => MUTED,
+                    }))
+                    .child(line),
+            );
+        }
+        let has_best = automatic(&search.ranked).is_some();
+        let busy = search.adding.is_some();
+        group = group
+            .child(providers)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button_style(has_best && !busy)
+                            .id("play-best")
+                            .role(Role::Button)
+                            .aria_label("Play the best source")
+                            .on_click(cx.listener(|this, _, w, cx| this.play_best(w, cx)))
+                            .child("▶ Play best"),
+                    )
+                    .when(busy, |row| {
+                        row.child(
+                            button_style(false)
+                                .id("cancel-adding")
+                                .role(Role::Button)
+                                .aria_label("Stop adding this source")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.discover.cancel_adding();
+                                    if let Some(s) =
+                                        this.discover.title.as_mut().and_then(|t| t.search.as_mut())
+                                    {
+                                        s.status = "Stopped".into();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Stop"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("sources-status")
+                    .role(Role::Status)
+                    .aria_label(search.status.clone())
+                    .text_sm()
+                    .text_color(rgb(0xff956b))
+                    .child(search.status.clone()),
+            );
+        if let Some((_, _, Adding::ChoosingFile { metainfo, videos }, _)) = &search.adding {
+            let mut files = choices().flex_col().items_start();
+            for &index in videos {
+                let file = &metainfo.files[index];
+                files = files.child(
+                    chip(
+                        format!("candidate-file-{index}"),
+                        format!("{}   ·   {}", file.path, megabytes(file.size)),
+                        Role::Button,
+                        false,
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.choose_candidate_file(index, w, cx)),
+                    ),
+                );
+            }
+            group = group.child(setting("Which file?", files));
+        }
+        let mut rows = div()
+            .id("source-list")
+            .role(Role::List)
+            .aria_label("Sources, best first")
+            .flex()
+            .flex_col()
+            .gap_2();
+        let shown = if search.show_all { usize::MAX } else { SHOWN };
+        for ranked in search.ranked.iter().take(shown) {
+            let candidate = &search.candidates[ranked.index];
+            rows = rows.child(source_row(ranked, candidate, busy, cx));
+        }
+        group = group.child(rows);
+        if search.ranked.len() > SHOWN && !search.show_all {
+            group = group.child(
+                button_style(false)
+                    .id("show-all-sources")
+                    .role(Role::Button)
+                    .aria_label("Show all sources")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(s) =
+                            this.discover.title.as_mut().and_then(|t| t.search.as_mut())
+                        {
+                            s.show_all = true;
+                        }
+                        cx.notify();
+                    }))
+                    .child(format!("Show all {}", search.ranked.len())),
+            );
+        }
+        let manual = self
+            .discover
+            .manual
+            .render(
+                "manual-source",
+                "Magnet link or .torrent address",
+                "magnet:?xt=urn:btih:… or https://…/file.torrent",
+                window,
+            )
+            .on_key_down(cx.listener(Self::manual_key))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.discover.manual.focus.focus(window, cx);
+                cx.notify();
+            }));
+        group
+            .child(setting(
+                "Your own source",
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(manual)
+                    .child(
+                        button_style(false)
+                            .id("add-manual")
+                            .role(Role::Button)
+                            .aria_label("Add this source to the list")
+                            .on_click(cx.listener(|this, _, w, cx| this.add_manual(w, cx)))
+                            .child("Add"),
+                    ),
+            ))
+            .child(self.disclosure_section(cx))
+    }
+
+    pub(crate) fn discover_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (heading, body): (SharedString, gpui::Div) = match &self.discover.title {
+            Some(view) => {
+                let t = &view.catalog.title;
+                let heading = match t.year {
+                    Some(y) => format!("{} ({y})", t.name),
+                    None => t.name.clone(),
+                };
+                (heading.into(), self.title_view(window, cx))
+            }
+            None => ("Discover".into(), self.results_view(window, cx)),
+        };
+        let back = if self.discover.title.is_some() {
+            "‹ Results"
+        } else {
+            "‹ Home"
+        };
+        div()
+            .id("discover")
+            .key_context("Discover")
+            .role(Role::Main)
+            .aria_label(heading.clone())
+            .track_focus(&self.discover.focus)
+            .on_key_down(cx.listener(Self::discover_key))
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .px_6()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(rgb(SURFACE))
+                    .child(
+                        button_style(false)
+                            .id("discover-back")
+                            .role(Role::Button)
+                            .aria_label(if self.discover.title.is_some() {
+                                "Back to the results"
+                            } else {
+                                "Back to Home"
+                            })
+                            .aria_keyshortcuts("Escape")
+                            .on_click(cx.listener(|this, _, w, cx| this.discover_back(w, cx)))
+                            .child(back),
+                    )
+                    .child(
+                        div()
+                            .id("discover-heading")
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .aria_label(heading.clone())
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .max_w(px(640.))
+                            .truncate()
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .id("discover-status")
+                            .role(Role::Status)
+                            .aria_label(self.discover.status.clone())
+                            .flex_1()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(0xff956b))
+                            .child(self.discover.status.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("discover-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.discover.scroll)
+                    .p_6()
+                    .child(body),
+            )
+            .into_any_element()
+    }
+}
+
+fn set_state(providers: &mut Vec<(String, ProviderState)>, provider: &str, state: ProviderState) {
+    match providers.iter_mut().find(|(name, _)| name == provider) {
+        Some((_, slot)) => *slot = state,
+        None => providers.push((provider.to_owned(), state)),
+    }
+}
+
+fn source_row(
+    ranked: &Ranked,
+    candidate: &Candidate,
+    busy: bool,
+    cx: &mut Context<Shell>,
+) -> impl IntoElement + use<> {
+    let index = ranked.index;
+    let (badge, color) = match &ranked.tier {
+        Tier::Recommended => ("Recommended".to_owned(), 0x7ee2a8),
+        Tier::Uncertain => ("Uncertain".to_owned(), 0xffc46b),
+        Tier::Rejected(why) => (format!("Not offered: {why}"), 0xff7b7b),
+    };
+    let rejected = matches!(ranked.tier, Tier::Rejected(_));
+    let mut facts = vec![candidate.quality()];
+    if let Some(size) = candidate.size {
+        facts.push(megabytes(size));
+    }
+    facts.push(candidate.providers());
+    let reasons = ranked
+        .reasons
+        .iter()
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let label = format!(
+        "{}. {}. {}. {}",
+        candidate.name,
+        facts.join(", "),
+        badge,
+        reasons
+    );
+    let mut row = div()
+        .id(("source", index))
+        .role(Role::ListItem)
+        .aria_label(SharedString::from(label))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_3()
+        .rounded_md()
+        .bg(rgb(0x1b1a2a))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .max_w(px(560.))
+                        .child(candidate.name.clone()),
+                )
+                .child(div().text_sm().text_color(rgb(color)).child(badge)),
+        )
+        .child(div().text_sm().child(facts.join("  ·  ")))
+        .child(div().text_sm().text_color(rgb(MUTED)).child(reasons));
+    if !rejected {
+        row = row.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    button_style(false)
+                        .id(("source-play", index))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "Check and play {}",
+                            candidate.name
+                        )))
+                        .text_sm()
+                        .when(!busy, |b| {
+                            b.on_click(cx.listener(move |this, _, w, cx| {
+                                this.add_candidate(index, true, w, cx)
+                            }))
+                        })
+                        .child("▶ Play"),
+                )
+                .child(
+                    button_style(false)
+                        .id(("source-add", index))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "Check and add {}",
+                            candidate.name
+                        )))
+                        .text_sm()
+                        .when(!busy, |b| {
+                            b.on_click(cx.listener(move |this, _, w, cx| {
+                                this.add_candidate(index, false, w, cx)
+                            }))
+                        })
+                        .child("Add to library"),
+                ),
+        );
+    }
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(edition: Option<&str>, duration_ms: Option<u64>) -> torflix_store::SavedSource {
+        torflix_store::SavedSource {
+            info_hash: "a".repeat(40),
+            file: 0,
+            path: "Film.mkv".into(),
+            size: 1,
+            quality: String::new(),
+            height: None,
+            hdr: None,
+            edition: edition.map(Into::into),
+            duration_ms,
+            provenance: "[]".into(),
+            verified_ms: None,
+            rate_bps: None,
+            current: true,
+        }
+    }
+
+    #[test]
+    fn a_saved_position_only_carries_over_to_the_same_cut() {
+        let target = |edition: Option<&str>, seconds: Option<f64>| Cut {
+            edition: edition.map(Into::into),
+            duration: seconds,
+            episode: None,
+        };
+        let new = "b".repeat(40);
+        let theatrical = saved(None, Some(6_000_000));
+        // Nothing to resume: any source may play.
+        assert_eq!(
+            keep_current(
+                std::slice::from_ref(&theatrical),
+                (&new, 0),
+                target(Some("Extended"), None),
+                false
+            ),
+            None
+        );
+        // A listing's runtime is only a claim: matching it is not enough.
+        assert!(
+            keep_current(
+                std::slice::from_ref(&theatrical),
+                (&new, 0),
+                target(None, Some(6_000.)),
+                true
+            )
+            .is_some()
+        );
+        // A runtime the player measured for the target decides.
+        let measured = |ms| {
+            let mut other = saved(None, Some(ms));
+            other.info_hash = new.clone();
+            other.current = false;
+            [theatrical.clone(), other]
+        };
+        assert_eq!(
+            keep_current(
+                &measured(6_001_000),
+                (&new, 0),
+                target(None, Some(7_200.)),
+                true
+            ),
+            None
+        );
+        assert!(
+            keep_current(
+                &measured(7_200_000),
+                (&new, 0),
+                target(None, Some(6_000.)),
+                true
+            )
+            .is_some(),
+            "a 120 min cut listed as 100 min"
+        );
+        // Another edition, or a runtime not known, does not.
+        assert!(
+            keep_current(
+                std::slice::from_ref(&theatrical),
+                (&new, 0),
+                target(Some("Extended"), None),
+                true
+            )
+            .is_some()
+        );
+        assert!(
+            keep_current(
+                std::slice::from_ref(&theatrical),
+                (&new, 0),
+                target(None, None),
+                true
+            )
+            .is_some()
+        );
+        // Playing the source it already plays changes nothing.
+        let same = "a".repeat(40);
+        assert_eq!(
+            keep_current(
+                std::slice::from_ref(&theatrical),
+                (&same, 0),
+                target(None, None),
+                true
+            ),
+            None
+        );
+        assert_eq!(keep_current(&[], (&new, 0), target(None, None), true), None);
+    }
+}

@@ -1,6 +1,9 @@
 //! TMDB v3: identity, movie release dates by region and season episode lists.
 //! Accepts either a v3 API key or an API read access token.
 use serde::Deserialize;
+use torflix_core::catalog::{
+    self, CatalogTitle, Credit, ExternalId, ProviderEpisode, RegionalRelease, TitleKind, ids,
+};
 
 use crate::{Episode, Http, Kind, Result};
 
@@ -62,6 +65,71 @@ pub struct Title {
     /// Series only: season numbers, 0 for specials.
     pub seasons: Vec<u32>,
     pub next_episode: Option<(u32, u32, String)>,
+    pub overview: String,
+    /// Image path such as "/abc.jpg".
+    pub poster: Option<String>,
+    pub genres: Vec<String>,
+    pub original_name: Option<String>,
+    /// The first network, for series.
+    pub network: Option<String>,
+    /// Cast in billing order, then directors, writers and creators.
+    pub credits: Vec<Credit>,
+}
+
+/// A search result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub id: u64,
+    pub kind: Kind,
+    pub name: String,
+    pub year: Option<i32>,
+    pub overview: String,
+    pub poster: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Multi {
+    results: Vec<MultiHit>,
+}
+
+#[derive(Deserialize)]
+struct MultiHit {
+    id: u64,
+    media_type: Option<String>,
+    title: Option<String>,
+    name: Option<String>,
+    release_date: Option<String>,
+    first_air_date: Option<String>,
+    #[serde(default)]
+    overview: String,
+    poster_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+struct Credits {
+    #[serde(default)]
+    cast: Vec<CastMember>,
+    #[serde(default)]
+    crew: Vec<CrewMember>,
+}
+
+#[derive(Deserialize)]
+struct CastMember {
+    name: String,
+    #[serde(default)]
+    character: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CrewMember {
+    name: String,
+    #[serde(default)]
+    job: String,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +165,18 @@ struct Details {
     next_episode_to_air: Option<Ep>,
     external_ids: Option<ExternalIds>,
     release_dates: Option<ReleaseDates>,
+    #[serde(default)]
+    overview: Option<String>,
+    poster_path: Option<String>,
+    #[serde(default)]
+    genres: Vec<Named>,
+    original_title: Option<String>,
+    original_name: Option<String>,
+    #[serde(default)]
+    networks: Vec<Named>,
+    #[serde(default)]
+    created_by: Vec<Named>,
+    credits: Option<Credits>,
 }
 
 #[derive(Deserialize)]
@@ -184,14 +264,26 @@ impl<'a> Tmdb<'a> {
         let d: Details = match kind {
             Kind::Movie => self.get(
                 &format!("/movie/{id}"),
-                &[("append_to_response", "external_ids,release_dates")],
+                &[("append_to_response", "external_ids,release_dates,credits")],
             )?,
             Kind::Series => self.get(
                 &format!("/tv/{id}"),
-                &[("append_to_response", "external_ids")],
+                &[("append_to_response", "external_ids,credits")],
             )?,
         };
         Ok(convert(kind, d))
+    }
+
+    /// Movies and series matching `query`, in TMDB's order, at most 20.
+    pub fn search_titles(&self, query: &str) -> Result<Vec<Hit>> {
+        let found: Multi = self.get("/search/multi", &[("query", query)])?;
+        Ok(hits(found))
+    }
+
+    /// One season's episodes in catalog form. Season 0 holds specials.
+    pub fn season_episodes(&self, id: u64, season: u32) -> Result<Vec<ProviderEpisode>> {
+        let s: Season = self.get(&format!("/tv/{id}/season/{season}"), &[])?;
+        Ok(provider_episodes(s))
     }
 
     /// Episodes of one season. Season 0 holds specials.
@@ -208,6 +300,129 @@ impl<'a> Tmdb<'a> {
                 special: e.season_number == 0,
             })
             .collect())
+    }
+}
+
+fn hits(found: Multi) -> Vec<Hit> {
+    found
+        .results
+        .into_iter()
+        .filter_map(|h| {
+            let kind = match h.media_type.as_deref() {
+                Some("movie") => Kind::Movie,
+                Some("tv") => Kind::Series,
+                _ => return None,
+            };
+            Some(Hit {
+                id: h.id,
+                kind,
+                name: h.title.or(h.name).unwrap_or_default(),
+                year: year(h.release_date.or(h.first_air_date).as_deref()),
+                overview: h.overview,
+                poster: h.poster_path.filter(|p| !p.is_empty()),
+            })
+        })
+        .take(20)
+        .collect()
+}
+
+fn provider_episodes(s: Season) -> Vec<ProviderEpisode> {
+    s.episodes
+        .into_iter()
+        .map(|e| ProviderEpisode {
+            provider: NAME.into(),
+            season: e.season_number,
+            number: Some(e.episode_number),
+            name: e.name,
+            date: e.air_date.filter(|d| !d.is_empty()),
+            stamp_ms: None,
+            special: e.season_number == 0,
+        })
+        .collect()
+}
+
+/// The year of a YYYY-MM-DD date.
+fn year(date: Option<&str>) -> Option<i32> {
+    date?.get(..4)?.parse().ok()
+}
+
+/// Crew jobs worth showing on a title page.
+const JOBS: &[&str] = &["Director", "Writer", "Screenplay", "Creator", "Showrunner"];
+
+fn credits(credits: Option<Credits>, created_by: Vec<Named>) -> Vec<Credit> {
+    let credits = credits.unwrap_or_default();
+    let cast = credits.cast.into_iter().take(12).map(|c| Credit {
+        name: c.name,
+        role: c.character.unwrap_or_default(),
+        cast: true,
+    });
+    let crew: Vec<Credit> = created_by
+        .into_iter()
+        .map(|c| Credit {
+            name: c.name,
+            role: "Creator".into(),
+            cast: false,
+        })
+        .chain(
+            credits
+                .crew
+                .into_iter()
+                .filter(|c| JOBS.contains(&c.job.as_str()))
+                .map(|c| Credit {
+                    name: c.name,
+                    role: c.job,
+                    cast: false,
+                }),
+        )
+        .take(8)
+        .collect();
+    cast.chain(crew).collect()
+}
+
+/// The title in catalog form.
+pub fn catalog_title(title: &Title) -> CatalogTitle {
+    let kind = match title.kind {
+        Kind::Movie => TitleKind::Movie,
+        Kind::Series => TitleKind::Series,
+    };
+    let mut external = vec![ExternalId::new(ids::tmdb(kind), title.id.to_string())];
+    if let Some(imdb) = &title.imdb {
+        external.push(ExternalId::new(ids::IMDB, imdb.clone()));
+    }
+    if let Some(tvdb) = title.tvdb {
+        external.push(ExternalId::new(ids::TVDB, tvdb.to_string()));
+    }
+    CatalogTitle {
+        kind,
+        name: title.name.clone(),
+        original_name: title
+            .original_name
+            .clone()
+            .filter(|n| *n != title.name && !n.is_empty()),
+        year: year(title.date.as_deref()),
+        original_language: Some(title.original_language.clone()).filter(|l| !l.is_empty()),
+        overview: title.overview.clone(),
+        runtime: title.runtime,
+        status: title.status.clone(),
+        genres: title.genres.clone(),
+        poster: title.poster.clone(),
+        ids: external,
+        releases: title
+            .releases
+            .iter()
+            .filter_map(|r| {
+                Some(RegionalRelease {
+                    country: r.country.clone(),
+                    kind: catalog::ReleaseKind::from_number(r.kind as i64)?,
+                    date: r.date.clone(),
+                    note: r.note.clone(),
+                })
+            })
+            .collect(),
+        credits: title.credits.clone(),
+        seasons: title.seasons.clone(),
+        network: title.network.clone(),
+        timezone: None,
     }
 }
 
@@ -259,6 +474,12 @@ fn convert(kind: Kind, d: Details) -> Title {
                 e.air_date.unwrap_or_default(),
             )
         }),
+        overview: d.overview.unwrap_or_default(),
+        poster: d.poster_path.filter(|p| !p.is_empty()),
+        genres: d.genres.into_iter().map(|g| g.name).collect(),
+        original_name: d.original_title.or(d.original_name),
+        network: d.networks.into_iter().next().map(|n| n.name),
+        credits: credits(d.credits, d.created_by),
     }
 }
 
@@ -293,10 +514,55 @@ mod tests {
     }
 
     #[test]
+    fn movie_catalog_fields() {
+        let d: Details =
+            crate::parse(NAME, include_bytes!("../tests/fixtures/tmdb-movie.json")).unwrap();
+        let t = catalog_title(&convert(Kind::Movie, d));
+        assert_eq!(t.kind, TitleKind::Movie);
+        assert_eq!(t.year, Some(2023));
+        assert_eq!(t.original_name.as_deref(), Some("Film Fixture"));
+        assert_eq!(t.poster.as_deref(), Some("/fixture.jpg"));
+        assert_eq!(t.genres, ["Drama"]);
+        assert_eq!(t.id(ids::IMDB), Some("tt0000001"));
+        // A movie and a series may share a TMDB number; the kinds keep them apart.
+        assert!(t.id(ids::TMDB_MOVIE).is_some() && t.id(ids::TMDB_TV).is_none());
+        assert_eq!(t.releases.len(), 4);
+        let roles: Vec<_> = t
+            .credits
+            .iter()
+            .map(|c| (c.name.as_str(), c.cast))
+            .collect();
+        assert_eq!(roles, [("Ada Actor", true), ("Dee Director", false)]);
+    }
+
+    #[test]
+    fn series_fields_and_search() {
+        let d: Details =
+            crate::parse(NAME, include_bytes!("../tests/fixtures/tmdb-tv.json")).unwrap();
+        let t = catalog_title(&convert(Kind::Series, d));
+        assert_eq!(t.kind, TitleKind::Series);
+        assert_eq!(t.network.as_deref(), Some("Fixture Network"));
+        assert_eq!(t.seasons, [0, 1, 2]);
+        assert_eq!(t.id(ids::TVDB), Some("42"));
+        assert!(t.id(ids::TMDB_TV).is_some() && t.id(ids::TMDB_MOVIE).is_none());
+        assert_eq!(t.credits[1].role, "Creator");
+        let found: Multi =
+            crate::parse(NAME, include_bytes!("../tests/fixtures/tmdb-multi.json")).unwrap();
+        let hits = hits(found);
+        assert_eq!(hits.len(), 2, "people are dropped");
+        assert_eq!((hits[0].kind, hits[0].year), (Kind::Movie, Some(1968)));
+        assert_eq!(hits[1].kind, Kind::Series);
+        assert_eq!(hits[1].poster, None);
+    }
+
+    #[test]
     fn season_fixture() {
         let s: Season =
             crate::parse(NAME, include_bytes!("../tests/fixtures/tmdb-season.json")).unwrap();
         assert!(s.episodes.iter().all(|e| e.season_number == 0));
         assert!(s.episodes[1].air_date.is_none());
+        let episodes = provider_episodes(s);
+        assert!(episodes.iter().all(|e| e.special && e.provider == "tmdb"));
+        assert_eq!(episodes[0].date.as_deref(), Some("2010-12-24"));
     }
 }

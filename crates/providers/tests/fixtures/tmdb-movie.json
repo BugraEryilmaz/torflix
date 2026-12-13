@@ -1,6 +1,14 @@
 {
  "id": 1,
  "title": "Torflix Fixture Film",
+ "original_title": "Film Fixture",
+ "overview": "An invented film for parser tests.",
+ "poster_path": "/fixture.jpg",
+ "genres": [{"id": 18, "name": "Drama"}],
+ "credits": {
+  "cast": [{"name": "Ada Actor", "character": "Lead", "order": 0}],
+  "crew": [{"name": "Dee Director", "job": "Director"}, {"name": "Ed Editor", "job": "Editor"}]
+ },
  "original_language": "fr",
  "release_date": "2023-08-23",
  "runtime": 151,
