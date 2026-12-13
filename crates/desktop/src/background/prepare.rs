@@ -141,12 +141,18 @@ pub fn recheck(env: &Env) {
     for (plan, metainfo) in plans {
         let (done, assessment) = measure(env, &plan, &metainfo);
         // A start still marked as running was interrupted by a quit or a
-        // crash. It waits for a run that checks its header too.
+        // crash. It waits for a run that checks its header too. A run that
+        // finished meanwhile keeps what it saved.
         let was = match plan.state {
             PlanState::Running => {
                 let (hash, file) = (plan.info_hash.clone(), plan.file);
                 let _ = env.store.run_blocking(move |r| {
-                    r.set_plan_state(&hash, file, PlanState::Waiting, done, 0, None)
+                    if r.plan(&hash, file)?
+                        .is_some_and(|p| p.state == PlanState::Running)
+                    {
+                        r.set_plan_state(&hash, file, PlanState::Waiting, done, 0, None)?;
+                    }
+                    Ok(())
                 });
                 continue;
             }
@@ -439,6 +445,12 @@ fn fetch(
                     });
                 }
             }
+        }
+        // A file shorter than a header is checked as it is.
+        let head_end = plan.plan.ranges.first().map_or(0, |r| r.1);
+        if !checked && head_end < 8 && head.len() as u64 == head_end {
+            sources::container_ok(&name, &head).map_err(Stop::Rejected)?;
+            checked = true;
         }
         Ok(())
     })();
