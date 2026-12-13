@@ -199,6 +199,9 @@ impl Shell {
             self.send(torflix_player::Action::Quit);
             self.notice = "Stopped playback: torrent transfers are no longer allowed".into();
         }
+        if previous.torrents_allowed && !next.torrents_allowed && self.config.peers.is_empty() {
+            self.stop_resolving("Stopped: torrent transfers are no longer allowed");
+        }
         let reply = self.store.run(move |r| r.save_device_settings(&next));
         cx.spawn_in(window, async move |this, cx| {
             if let Err(e) = reply.await {
@@ -566,8 +569,8 @@ impl Shell {
             .child(setting("Keep free on the cache drive", floor))
             .child(note(
                 "floor-note",
-                "Torrent playback will not start, and pauses, when the cache drive has less free \
-                 space than this.",
+                "Torrent playback will not start, and stops, saving its position, when the cache \
+                 drive has less free space than this.",
             ))
     }
 

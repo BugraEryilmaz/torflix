@@ -1079,6 +1079,16 @@ fn withdrawing_the_allowance_stops_torrent_playback(cx: &mut TestAppContext) {
             "Stopped playback: torrent transfers are no longer allowed"
         );
     });
+    // A magnet link still being looked up stops looking too.
+    let looking = torflix_torrent::Cancel::new();
+    shell.update_in(cx, |s, window, cx| {
+        s.change_device(|d| d.torrents_allowed = true, window, cx);
+        s.import.cancel = Some(looking.clone());
+        s.import.stage = crate::ui::import::Stage::Resolving;
+        s.change_device(|d| d.torrents_allowed = false, window, cx);
+        assert!(matches!(s.import.stage, crate::ui::import::Stage::Idle));
+    });
+    assert!(looking.is_cancelled());
 }
 
 #[gpui::test]

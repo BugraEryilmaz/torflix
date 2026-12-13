@@ -197,6 +197,15 @@ impl Shell {
         cx.notify();
     }
 
+    /// Cancel a resolution still looking for the torrent.
+    pub(crate) fn stop_resolving(&mut self, status: &'static str) {
+        if let Some(cancel) = self.import.cancel.take() {
+            cancel.cancel();
+            self.import.stage = Stage::Idle;
+            self.import.status = status.into();
+        }
+    }
+
     /// Show what a resolution found.
     pub fn resolved(
         &mut self,
@@ -565,11 +574,7 @@ impl Shell {
                             .role(Role::Button)
                             .aria_label("Stop looking")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(cancel) = this.import.cancel.take() {
-                                    cancel.cancel();
-                                }
-                                this.import.stage = Stage::Idle;
-                                this.import.status = "Stopped".into();
+                                this.stop_resolving("Stopped");
                                 cx.notify();
                             }))
                             .child("Stop"),
