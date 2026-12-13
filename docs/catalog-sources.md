@@ -15,7 +15,7 @@ Each lookup is saved (migration 3, below). If TMDB cannot be reached, the last s
 
 ## Finding sources
 
-**Find sources** on a movie, or on a chosen episode, asks every enabled provider at once. Each one's line shows how many it found and how long it took, or why it failed. Answers appear as they arrive. The search stops waiting after 40 seconds and counts a silent provider as failed.
+**Find sources** on a movie, or on a chosen episode, asks every enabled provider at once. Each one's line shows how many it found and how long it took, or why it failed. Answers appear as they arrive. Each request may take 30 seconds, or 60 for a Torznab endpoint or feed, because a local Jackett or Prowlarr answers only once its slowest indexer has. A request that runs out of time says "No answer within N s". The search stops waiting after 75 seconds and counts a silent provider as failed. An indexer that is often slow is better added as its own endpoint than through an aggregate such as Jackett's `all`, so it delays only itself.
 
 | Provider | Setting | What it searches |
 | --- | --- | --- |

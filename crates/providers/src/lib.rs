@@ -28,6 +28,9 @@ use serde::de::DeserializeOwned;
 
 pub const USER_AGENT: &str = concat!("Torflix v", env!("CARGO_PKG_VERSION"));
 
+/// How long a call may take unless the request sets its own limit.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How a provider call failed, in the terms the app needs to react to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
@@ -38,8 +41,10 @@ pub enum Failure {
     NotFound,
     /// Any other HTTP status.
     Status(u16),
-    /// No HTTP response: DNS, TLS, connection or timeout.
+    /// No HTTP response: DNS, TLS or connection.
     Network(String),
+    /// No complete response within this limit.
+    Timeout(Duration),
     /// A response the adapter could not read.
     Parse(String),
 }
@@ -63,6 +68,12 @@ impl fmt::Display for Error {
             Failure::NotFound => write!(f, "{}: not found", self.provider)?,
             Failure::Status(s) => write!(f, "{}: HTTP {s}", self.provider)?,
             Failure::Network(e) => write!(f, "{}: network error: {e}", self.provider)?,
+            Failure::Timeout(limit) => write!(
+                f,
+                "{}: no answer within {} s",
+                self.provider,
+                limit.as_secs()
+            )?,
             Failure::Parse(e) => write!(f, "{}: unreadable response: {e}", self.provider)?,
         }
         if !self.body.is_empty() {
@@ -109,7 +120,7 @@ impl Http {
         Ok(Self {
             client: Client::builder()
                 .user_agent(USER_AGENT)
-                .timeout(Duration::from_secs(30))
+                .timeout(TIMEOUT)
                 .build()?,
             calls: Mutex::default(),
             save,
@@ -211,6 +222,7 @@ impl Http {
             request.url().host_str().unwrap_or_default(),
             request.url().path()
         );
+        let limit = request.timeout().copied().unwrap_or(TIMEOUT);
         let start = Instant::now();
         let result = self.client.execute(request);
         let mut call = Call {
@@ -224,10 +236,12 @@ impl Http {
             Ok(response) => response,
             Err(e) => {
                 self.record(call);
-                return Err(error(
-                    Failure::Network(e.without_url().to_string()),
-                    String::new(),
-                ));
+                let failure = if e.is_timeout() {
+                    Failure::Timeout(limit)
+                } else {
+                    Failure::Network(e.without_url().to_string())
+                };
+                return Err(error(failure, String::new()));
             }
         };
         let status = response.status().as_u16();
@@ -261,7 +275,14 @@ impl Http {
         );
         call.elapsed = start.elapsed();
         let index = self.record(call);
-        read.map_err(|e| error(Failure::Network(e.to_string()), String::new()))?;
+        read.map_err(|e| {
+            let failure = if e.kind() == std::io::ErrorKind::TimedOut {
+                Failure::Timeout(limit)
+            } else {
+                Failure::Network(e.to_string())
+            };
+            error(failure, String::new())
+        })?;
         if body.len() as u64 > max {
             return Err(too_large());
         }

@@ -1159,6 +1159,7 @@ impl FailureText for Error {
                 }
             ),
             Failure::Network(_) => "network error".into(),
+            Failure::Timeout(limit) => format!("no answer within {} s", limit.as_secs()),
             Failure::Parse(e) => format!("unreadable: {e}"),
         }
     }
