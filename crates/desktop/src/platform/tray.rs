@@ -4,6 +4,8 @@
 
 use gpui::{App, Window};
 
+// Only the tray sends these, and Linux has none.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub enum Command {
     Show,
     Quit,
