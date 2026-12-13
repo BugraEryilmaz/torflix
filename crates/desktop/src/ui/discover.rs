@@ -165,21 +165,20 @@ pub struct DiscoverPage {
     episode_rows: Rows,
 }
 
-/// The bounds of a list's rows at the last layout.
+/// A list row to bring into view once the list is laid out.
 #[derive(Clone, Default)]
-struct Rows(std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>);
+struct Rows(std::rc::Rc<std::cell::RefCell<Option<(usize, ScrollHandle)>>>);
 
 impl Rows {
+    /// Listens for the list's layout and scrolls just enough to show the
+    /// row asked for, if any.
     fn record(&self) -> impl Fn(Vec<gpui::Bounds<gpui::Pixels>>, &mut Window, &mut App) + 'static {
-        let rows = self.0.clone();
-        move |bounds, _, _| *rows.borrow_mut() = bounds
-    }
-
-    /// Scroll just enough to show row `index` once the next frame is laid out.
-    fn reveal(&self, scroll: &ScrollHandle, index: usize, window: &mut Window) {
-        let (rows, scroll) = (self.0.clone(), scroll.clone());
-        window.on_next_frame(move |window, _| {
-            let Some(row) = rows.borrow().get(index).copied() else {
+        let pending = self.0.clone();
+        move |rows, window, _| {
+            let Some((index, scroll)) = pending.borrow_mut().take() else {
+                return;
+            };
+            let Some(row) = rows.get(index).copied() else {
                 return;
             };
             let view = scroll.bounds();
@@ -194,7 +193,12 @@ impl Rows {
                 scroll.set_offset(offset);
                 window.refresh();
             }
-        });
+        }
+    }
+
+    /// Show row `index` after the next layout, which may list other rows.
+    fn reveal(&self, scroll: &ScrollHandle, index: usize, _window: &mut Window) {
+        *self.0.borrow_mut() = Some((index, scroll.clone()));
     }
 }
 
@@ -390,6 +394,7 @@ impl Shell {
             torflix_providers::Kind::Series => TitleKind::Series,
         };
         self.discover.generation += 1;
+        self.discover.searching = false;
         let generation = self.discover.generation;
         self.discover.status = format!("Opening “{}”", hit.name).into();
         let (http, store) = (self.http.clone(), self.store.clone());

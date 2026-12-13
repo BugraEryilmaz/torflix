@@ -326,6 +326,8 @@ pub struct Shell {
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
     /// Suggestions are being fetched.
     pub(crate) suggesting: bool,
+    /// Seeds changed while suggestions were being fetched.
+    pub(crate) suggest_again: bool,
     /// The active profile's favorites.
     pub(crate) favorites: std::collections::HashSet<torflix_core::policy::suggest::Key>,
     /// Suggestions dismissed this session, last first out, for U.
@@ -417,6 +419,7 @@ impl Shell {
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
             suggesting: false,
+            suggest_again: false,
             favorites: Default::default(),
             dismissed: Vec::new(),
             suggested: Vec::new(),
@@ -600,6 +603,10 @@ impl Shell {
             // Another profile's genre choice and title page are not this one's.
             self.welcome = None;
             self.discover.title = None;
+            // Lookups and searches started for the other profile are dropped.
+            self.discover.generation += 1;
+            self.discover.search_generation += 1;
+            self.discover.searching = false;
         }
         self.apply_saved(&active.saved, select, window, cx);
         self.focus_shelf(window, cx);
@@ -627,6 +634,19 @@ impl Shell {
         }
         let data = library::shelves(saved, self.samples);
         self.set_shelves(data, select, window, cx);
+        // The playing title's card shows live progress, not its last
+        // checkpoint.
+        if let Some(session) = &self.session {
+            let (card, time, duration) = (session.card, session.state.time, session.state.duration);
+            if let Some(work) = self.card_mut(card) {
+                if let Some(time) = time {
+                    work.played = time;
+                }
+                if duration.is_some() {
+                    work.duration = duration;
+                }
+            }
+        }
     }
 
     /// Reload Home from the database, then select `card` if given.
@@ -799,7 +819,9 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match marked {
                 Ok(_) => {
                     shell.background(BackgroundCommand::Reconcile);
-                    shell.refresh(Some(card), window, cx)
+                    shell.refresh(Some(card), window, cx);
+                    // A finished title seeds suggestions.
+                    shell.refresh_suggestions(window, cx);
                 }
                 Err(e) => shell.report(format!("Cannot save the watched state: {e:#}"), cx),
             });
@@ -1264,6 +1286,11 @@ impl Shell {
                 if this.shelves.is_empty() {
                     return;
                 }
+                // Back from the first shelf reaches the welcome above it.
+                if this.current == 0 && this.welcome.is_some() {
+                    this.focus_welcome(w, cx);
+                    return;
+                }
                 let next = (this.current + this.shelves.len() - 1) % this.shelves.len();
                 this.select(next, this.shelves[next].selected, w, cx)
             }))
@@ -1372,8 +1399,8 @@ impl Render for Shell {
             Page::Shortcuts => self.shortcuts_view(window, cx),
         };
         // The next episode's offer lapses once the viewer leaves Home.
-        if self.page != Page::Home {
-            self.autoplay = None;
+        if self.page != Page::Home && self.autoplay.take().is_some() {
+            self.notice = SharedString::default();
         }
         let rem = rem_size(self.settings.text_size, window.viewport_size());
         if window.rem_size() != rem {

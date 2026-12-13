@@ -358,6 +358,7 @@ impl Shell {
             return;
         };
         if self.suggesting {
+            self.suggest_again = true;
             return;
         }
         let Some(key) = self.credentials.get(TMDB).filter(|k| !k.trim().is_empty()) else {
@@ -404,6 +405,9 @@ impl Shell {
             };
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.suggesting = false;
+                if std::mem::take(&mut shell.suggest_again) {
+                    shell.refresh_suggestions(window, cx);
+                }
                 match result {
                     Ok((fetched, failure)) => {
                         if let Some(why) = failure {
@@ -437,7 +441,9 @@ impl Shell {
         });
         let artwork = self.paths.cache.join("artwork");
         // Whichever title the viewer opened last wins, saved or looked up.
+        // A title search still running is superseded.
         self.discover.generation += 1;
+        self.discover.searching = false;
         let generation = self.discover.generation;
         cx.spawn_in(window, async move |this, cx| {
             let found = reply.await;
