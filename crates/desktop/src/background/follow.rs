@@ -474,6 +474,10 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     let Some(source) = sources::new_source(&candidate, &metainfo, file) else {
         return Outcome::Done(None);
     };
+    // Paused, or torrents withdrawn, while the torrent was fetched.
+    if cancel.is_cancelled() {
+        return Outcome::Yield(now_ms(), None);
+    }
     let link = CatalogLink {
         id: catalog,
         episode: Some(number),

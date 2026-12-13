@@ -66,10 +66,16 @@ fn settle(env: &Env, plan: &PrefetchPlan, done: u64, assessment: &Assessment, wa
     };
     let (hash, file, work) = (plan.info_hash.clone(), plan.file, plan.work);
     let owners = plan.owners.clone();
+    let claimed = plan.clone();
+    // Paused, nothing is announced. Playback may have filled it.
+    let announce = !env.device.background_paused;
     let fresh = env.store.run_blocking(move |r| {
-        r.set_plan_state(&hash, file, state, done, seconds, None)?;
         let mut fresh = Vec::new();
-        if state != PlanState::Ready {
+        if !same(r, &claimed)? {
+            return Ok(fresh);
+        }
+        r.set_plan_state(&hash, file, state, done, seconds, None)?;
+        if state != PlanState::Ready || !announce {
             return Ok(fresh);
         }
         let Some(link) = r.work_link(work)? else {
@@ -180,10 +186,13 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
         return Outcome::Done(None);
     }
     let set = |state: PlanState, done: u64, error: Option<String>| {
-        let hash = plan.info_hash.clone();
-        let saved = env
-            .store
-            .run_blocking(move |r| r.set_plan_state(&hash, file, state, done, 0, error.as_deref()));
+        let (hash, claimed) = (plan.info_hash.clone(), plan.clone());
+        let saved = env.store.run_blocking(move |r| {
+            if same(r, &claimed)? {
+                r.set_plan_state(&hash, file, state, done, 0, error.as_deref())?;
+            }
+            Ok(())
+        });
         if let Err(e) = saved {
             log::warn!("Cannot save a prepared start: {e:#}");
         }
@@ -194,11 +203,9 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
         set(PlanState::Waiting, 0, Some(why.into()));
         return Outcome::Yield(now_ms() + ROOM_WAIT_MS, Some(why.into()));
     }
-    let (done, assessment) = measure(env, &plan, &metainfo);
-    if assessment == Assessment::Ready {
-        settle(env, &plan, done, &assessment, plan.state);
-        return Outcome::Done(None);
-    }
+    // Even a start already in the cache is read through, so its header is
+    // checked before it counts as ready.
+    let (done, _) = measure(env, &plan, &metainfo);
     set(PlanState::Running, done, None);
     log::info!(
         "Preparing {} MB of a start",
@@ -215,12 +222,12 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
         Err(Stop::Rejected(why)) => {
             // Not the video it claims to be: no amount of retrying helps.
             set(PlanState::Failed, done, Some(why));
-            return Outcome::Done(None);
+            return finished(env, &plan, Outcome::Done(None));
         }
         Err(Stop::Failed(e)) => Err(e),
         Ok(()) => Ok(()),
     };
-    match fetched {
+    let outcome = match fetched {
         Err(_) if cancel.is_cancelled() => {
             // Playback, a pause or quitting took over. What arrived stays
             // in the cache, and the rest follows later.
@@ -252,17 +259,31 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
                 }
             }
         }
+    };
+    finished(env, &plan, outcome)
+}
+
+/// A job whose plan was replaced while it ran gives the job back rather
+/// than ending it, so the new plan keeps its turn.
+fn finished(env: &Env, plan: &PrefetchPlan, outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Done(_) if !current(env, plan) => Outcome::Yield(now_ms(), None),
+        outcome => outcome,
     }
 }
 
-/// Whether `plan` is still wanted with the same ranges.
+/// Whether the stored plan is still the one a worker claimed: the same
+/// ranges for the same minutes.
+fn same(r: &torflix_store::Repo, claimed: &PrefetchPlan) -> anyhow::Result<bool> {
+    Ok(r.plan(&claimed.info_hash, claimed.file)?
+        .is_some_and(|p| p.plan == claimed.plan))
+}
+
+/// Whether `plan` is still wanted as it was claimed.
 fn current(env: &Env, plan: &PrefetchPlan) -> bool {
-    let (hash, file, ranges) = (plan.info_hash.clone(), plan.file, plan.plan.ranges.clone());
+    let claimed = plan.clone();
     env.store
-        .run_blocking(move |r| {
-            Ok(r.plan(&hash, file)?
-                .is_some_and(|p| p.plan.ranges == ranges))
-        })
+        .run_blocking(move |r| same(r, &claimed))
         .unwrap_or(true)
 }
 
@@ -320,17 +341,27 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
             stalled.clone(),
             cancel.clone(),
         );
+        let (env, claimed) = (env.clone(), plan.clone());
         std::thread::spawn(move || {
             let started = Instant::now();
-            let (mut last, mut since) = (0, Instant::now());
+            let (mut last, mut since, mut checked) = (0, Instant::now(), Instant::now());
             while !finished.load(Ordering::Acquire) {
                 let now = read.load(Ordering::Relaxed);
                 if now != last {
                     (last, since) = (now, Instant::now());
                 }
-                if cancel.is_cancelled() || since.elapsed() >= STALL || started.elapsed() >= BUDGET
+                // Stops within a second, even mid-read, once nobody wants
+                // it as claimed.
+                let wanted = checked.elapsed() < REPORT || {
+                    checked = Instant::now();
+                    current(&env, &claimed)
+                };
+                if !wanted
+                    || cancel.is_cancelled()
+                    || since.elapsed() >= STALL
+                    || started.elapsed() >= BUDGET
                 {
-                    stalled.store(!cancel.is_cancelled(), Ordering::Release);
+                    stalled.store(wanted && !cancel.is_cancelled(), Ordering::Release);
                     interrupt();
                     return;
                 }
@@ -364,9 +395,6 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
                 let done = read.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
                 if reported.elapsed() >= REPORT {
                     reported = Instant::now();
-                    if !current(env, plan) {
-                        return Err(Stop::Failed("Nobody wants it any more".into()));
-                    }
                     let seconds = started.elapsed().as_secs_f64().max(0.001);
                     let _ = env.events.try_send(Event::Progress {
                         info_hash: plan.info_hash.clone(),

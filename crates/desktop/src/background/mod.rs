@@ -87,8 +87,6 @@ pub enum Command {
     Reconcile,
     /// The cache may have lost prepared data.
     Recheck,
-    /// The profile on screen. Notifications for others stay generic.
-    Profile(Option<ProfileId>),
     /// Device settings changed: pause, limits, transfers allowed.
     Device(DeviceSettings),
     /// A lane finished its job.
@@ -197,6 +195,7 @@ pub struct Background {
     commands: mpsc::Sender<Command>,
     shared: Arc<Shared>,
     events: async_channel::Receiver<Event>,
+    active: Arc<Mutex<Option<ProfileId>>>,
 }
 
 /// Maintenance the checks lane runs before any job.
@@ -234,6 +233,7 @@ impl Background {
         let (commands, receive) = mpsc::channel();
         let (send, events) = async_channel::unbounded();
         let shared = Arc::new(Shared::default());
+        let active = Arc::new(Mutex::new(setup.profile));
         let env = Env {
             store: setup.store,
             providers: setup.providers,
@@ -241,7 +241,7 @@ impl Background {
             http: setup.http,
             config: setup.config,
             device: setup.device,
-            active: Arc::new(Mutex::new(setup.profile)),
+            active: active.clone(),
             events: send,
         };
         let coordinator = Coordinator {
@@ -258,7 +258,14 @@ impl Background {
             commands,
             shared,
             events,
+            active,
         }
+    }
+
+    /// The profile on screen. Notifications for others stay generic. Set
+    /// before the switch shows, so no notification lands on the wrong one.
+    pub fn set_profile(&self, profile: Option<ProfileId>) {
+        *self.active.lock().unwrap() = profile;
     }
 
     pub fn events(&self) -> async_channel::Receiver<Event> {
@@ -335,7 +342,6 @@ impl Coordinator {
                 None => {}
                 Some(Command::Reconcile) => pending.reconcile = true,
                 Some(Command::Recheck) => pending.recheck = true,
-                Some(Command::Profile(profile)) => *self.env.active.lock().unwrap() = profile,
                 Some(Command::Device(device)) => {
                     self.env.device = device;
                     if !self.transfers_ok() {

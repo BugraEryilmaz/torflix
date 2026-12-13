@@ -519,7 +519,9 @@ impl Shell {
             self.profiles.push(active.profile.clone());
         }
         self.settings = active.settings;
-        self.background(BackgroundCommand::Profile(Some(active.profile.id)));
+        if let Some(background) = &self.background {
+            background.set_profile(Some(active.profile.id));
+        }
         self.profile = Some(active.profile);
         self.page = Page::Home;
         let data = library::shelves(&active.saved, self.samples);
