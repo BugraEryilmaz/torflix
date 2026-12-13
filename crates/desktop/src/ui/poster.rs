@@ -1,12 +1,20 @@
-//! Delayed poster artwork. Each card asks for its poster while rendering.
-//! The art arrives after a simulated network delay and is painted on a
-//! background thread, never on the UI thread. Only cards in or near view
-//! request art, loads for cards scrolled away are cancelled, and a bounded
-//! number of decoded posters stay in memory and in GPUI's texture atlas.
+//! Poster artwork. Each card asks for its poster while rendering. A card
+//! with a TMDB poster reads it from the artwork cache, fetching it first
+//! when TMDB is set up; other cards get generated art after a simulated
+//! network delay. Decoding and painting happen on a background thread,
+//! never on the UI thread. Only cards in or near view request art, loads
+//! for cards scrolled away are cancelled, and a bounded number of decoded
+//! posters stay in memory and in GPUI's texture atlas.
+//!
+//! A cached file that no longer decodes is stale: it is deleted and
+//! fetched again once, and the card keeps its placeholder if that fails.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use torflix_providers::Http;
 
 use gpui::{AppContext, Context, RenderImage, Task, Window};
 use image::{Frame, RgbaImage};
@@ -41,6 +49,10 @@ pub struct Posters {
     frame: u64,
     /// The slowest simulated fetch. Each poster waits a stable share of it.
     max_delay: Duration,
+    /// The artwork cache.
+    folder: Option<PathBuf>,
+    /// Fetches missing artwork. None without a TMDB token, or offline.
+    pub fetch: Option<Arc<Http>>,
 }
 
 impl Posters {
@@ -50,11 +62,27 @@ impl Posters {
             seen: HashSet::new(),
             frame: 0,
             max_delay,
+            folder: None,
+            fetch: None,
         }
     }
 
-    /// The poster for a card of `width` × `height` device pixels.
-    pub fn get(&mut self, id: u64, width: u32, height: u32, cx: &mut Context<Shell>) -> Poster {
+    /// Read TMDB posters from this artwork cache.
+    pub fn with_artwork(mut self, folder: PathBuf) -> Self {
+        self.folder = Some(folder);
+        self
+    }
+
+    /// The poster for a card of `width` × `height` device pixels: its TMDB
+    /// `artwork` if it has one, else generated art.
+    pub fn get(
+        &mut self,
+        id: u64,
+        artwork: Option<&str>,
+        width: u32,
+        height: u32,
+        cx: &mut Context<Shell>,
+    ) -> Poster {
         let key = Key { id, width, height };
         self.seen.insert(key);
         match self.slots.get_mut(&key) {
@@ -66,11 +94,29 @@ impl Posters {
             Some(Slot::Loading(_)) => return Poster::Pending,
             None => {}
         }
-        let delay = self.max_delay.mul_f64((mix(id) % 1000) as f64 / 1000.);
+        let art = match (artwork, &self.folder) {
+            (Some(path), Some(folder)) => {
+                Some((path.to_owned(), folder.clone(), self.fetch.clone()))
+            }
+            _ => None,
+        };
+        let delay = match art {
+            Some(_) => Duration::ZERO,
+            None => self.max_delay.mul_f64((mix(id) % 1000) as f64 / 1000.),
+        };
         let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
             let image = cx
-                .background_spawn(async move { paint(id, width, height) })
+                .background_spawn(async move {
+                    match art {
+                        Some((path, folder, fetch)) => {
+                            artwork_image(&folder, &path, fetch.as_deref(), width, height)
+                        }
+                        None => paint(id, width, height),
+                    }
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 let slot = match image {
@@ -117,6 +163,62 @@ impl Posters {
             .filter(|s| matches!(s, Slot::Ready(..)))
             .count()
     }
+}
+
+/// A TMDB poster from the cache, cropped to fill `width` × `height`.
+pub fn artwork_image(
+    folder: &Path,
+    path: &str,
+    fetch: Option<&Http>,
+    width: u32,
+    height: u32,
+) -> Option<RenderImage> {
+    let name = crate::ui::discover::artwork_name(path)?;
+    let file = folder.join(format!("w342-{name}"));
+    for _ in 0..2 {
+        if !file.is_file() {
+            crate::ui::discover::poster(fetch?, folder, path)?;
+        }
+        match std::fs::read(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| image::load_from_memory(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(decoded) => return cover(decoded.to_rgba8(), width, height),
+            Err(e) => {
+                log::warn!("Cached artwork is unreadable and was removed: {e}");
+                let _ = std::fs::remove_file(&file);
+                fetch?;
+            }
+        }
+    }
+    None
+}
+
+/// Crop the middle of `image` to the card's shape and scale it to fill it.
+fn cover(image: RgbaImage, width: u32, height: u32) -> Option<RenderImage> {
+    if width == 0 || height == 0 || image.width() == 0 || image.height() == 0 {
+        return None;
+    }
+    let (w, h) = (image.width() as f32, image.height() as f32);
+    let target = width as f32 / height as f32;
+    let (cw, ch) = if w / h > target {
+        ((h * target).round().max(1.), h)
+    } else {
+        (w, (w / target).round().max(1.))
+    };
+    let (x, y) = (((w - cw) / 2.) as u32, ((h - ch) / 2.) as u32);
+    let cropped = image::imageops::crop_imm(&image, x, y, cw as u32, ch as u32).to_image();
+    let mut scaled = image::imageops::resize(
+        &cropped,
+        width,
+        height,
+        image::imageops::FilterType::Triangle,
+    );
+    // GPUI expects BGRA.
+    for pixel in scaled.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(RenderImage::new(vec![Frame::new(scaled)]))
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -205,6 +307,35 @@ mod tests {
             paint(id + 1, 30, 45).and_then(|c| c.as_bytes(0).map(<[u8]>::to_vec)),
             a.as_bytes(0).map(<[u8]>::to_vec)
         );
+    }
+
+    #[test]
+    fn cached_artwork_is_cropped_and_stale_files_are_dropped() {
+        let folder = tempfile::tempdir().unwrap();
+        // A wide red-and-blue image: the card keeps its middle.
+        let mut wide = RgbaImage::new(40, 10);
+        for (x, _, pixel) in wide.enumerate_pixels_mut() {
+            pixel.0 = if (10..30).contains(&x) {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+        }
+        let file = folder.path().join("w342-wide.png");
+        wide.save(&file).unwrap();
+        let art = artwork_image(folder.path(), "/wide.png", None, 4, 6).unwrap();
+        let bytes = art.as_bytes(0).unwrap();
+        assert_eq!(bytes.len(), 4 * 6 * 4);
+        // BGRA red.
+        assert_eq!(&bytes[..4], &[0, 0, 255, 255]);
+        // A truncated download no longer decodes: it is removed, and with
+        // no way to fetch it again the card keeps its placeholder.
+        std::fs::write(&file, b"\x89PNG\r\n").unwrap();
+        assert!(artwork_image(folder.path(), "/wide.png", None, 4, 6).is_none());
+        assert!(!file.exists());
+        // Missing and offline: nothing is fetched.
+        assert!(artwork_image(folder.path(), "/other.jpg", None, 4, 6).is_none());
+        assert!(artwork_image(folder.path(), "/..", None, 4, 6).is_none());
     }
 
     #[test]

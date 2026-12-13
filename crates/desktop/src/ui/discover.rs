@@ -151,6 +151,8 @@ pub struct DiscoverPage {
     pub manual: Field,
     pub status: SharedString,
     pub hits: Vec<Hit>,
+    /// The highlighted result, or suggestion before a search.
+    pub selected: usize,
     pub searching: bool,
     pub title: Option<TitleView>,
     /// Bumped by every request, so stale replies are dropped.
@@ -168,6 +170,7 @@ impl DiscoverPage {
             manual: Field::new(cx.focus_handle(), 8192, false),
             status: SharedString::default(),
             hits: Vec::new(),
+            selected: 0,
             searching: false,
             title: None,
             generation: 0,
@@ -184,20 +187,23 @@ impl DiscoverPage {
     }
 }
 
+/// A TMDB image path as a safe file name, if it has one.
+pub fn artwork_name(path: &str) -> Option<String> {
+    let name: String = path
+        .trim_start_matches('/')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    (!name.is_empty() && !name.starts_with('.')).then_some(name)
+}
+
 /// The cached copy of a TMDB poster, fetched if missing.
 pub fn poster(
     http: &torflix_providers::Http,
     folder: &std::path::Path,
     path: &str,
 ) -> Option<PathBuf> {
-    let name: String = path
-        .trim_start_matches('/')
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        .collect();
-    if name.is_empty() || name.starts_with('.') {
-        return None;
-    }
+    let name = artwork_name(path)?;
     let file = folder.join(format!("w342-{name}"));
     if file.is_file() {
         return Some(file);
@@ -287,28 +293,44 @@ impl Shell {
             let Ok(found) = receive.recv().await else {
                 return;
             };
-            let _ = this.update_in(cx, |shell, _, cx| {
-                if shell.discover.generation != generation {
-                    return;
-                }
-                shell.discover.searching = false;
-                match found {
-                    Ok(hits) => {
-                        shell.discover.status = if hits.is_empty() {
-                            "Nothing found. Try the original title or fewer words.".into()
-                        } else {
-                            SharedString::default()
-                        };
-                        shell.discover.hits = hits;
-                    }
-                    Err(e) => {
-                        shell.discover.status = format!("Search failed: {e}").into();
-                    }
-                }
-                cx.notify();
+            let _ = this.update(cx, |shell, cx| {
+                shell.titles_found(generation, found.map_err(|e| e.to_string()), cx)
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// A TMDB search answered. An answer to an older search, or one that
+    /// arrives after a title was opened, is dropped.
+    pub fn titles_found(
+        &mut self,
+        generation: u64,
+        found: Result<Vec<Hit>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.discover.generation != generation {
+            return;
+        }
+        self.discover.searching = false;
+        match found {
+            Ok(hits) => {
+                self.discover.status = if hits.is_empty() {
+                    "Nothing found. Try the original title or fewer words.".into()
+                } else {
+                    SharedString::default()
+                };
+                self.discover.hits = hits;
+                self.discover.selected = 0;
+            }
+            Err(e) => {
+                self.discover.status = format!(
+                    "Search failed: {e}. Check the connection, then press Enter to try again. \
+                     Saved titles still open from Home."
+                )
+                .into();
+            }
+        }
         cx.notify();
     }
 
@@ -355,7 +377,13 @@ impl Shell {
                         Ok(Some(saved)) => {
                             (Ok(saved), Some(format!("Showing saved details: {error}")))
                         }
-                        Ok(None) => (Err(error), None),
+                        Ok(None) => (
+                            Err(format!(
+                                "{error}. It is not saved on this computer yet, so it needs \
+                                 TMDB: try again once connected"
+                            )),
+                            None,
+                        ),
                         Err(e) => (Err(format!("{e:#}")), None),
                     }
                 }
@@ -889,6 +917,33 @@ impl Shell {
         cx.notify();
     }
 
+    /// As if candidate `index` had resolved to `metainfo` and its file had
+    /// been read: tests use it to save and play without a swarm.
+    #[cfg(test)]
+    pub(crate) fn checked(
+        &mut self,
+        index: usize,
+        metainfo: Metainfo,
+        file: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+            return;
+        };
+        let candidate = search.candidates[index].clone();
+        search.adding = Some((candidate, true, Adding::Checking, Cancel::new()));
+        self.save_candidate(
+            Verified::Readable {
+                rate_bps: 8_000_000,
+            },
+            &metainfo,
+            file,
+            window,
+            cx,
+        );
+    }
+
     fn save_candidate(
         &mut self,
         verified: Verified,
@@ -1047,13 +1102,133 @@ impl Shell {
     }
 
     fn discover_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(event.keystroke.key.as_str(), "escape" | "backspace") {
+        let key = event.keystroke.key.as_str();
+        if matches!(key, "escape" | "backspace") {
             self.discover_back(window, cx);
+            return;
         }
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let Some(view) = self.discover.title.as_ref() else {
+            let count = self.results_count();
+            match key {
+                "down" if count > 0 => {
+                    self.discover.selected = (self.discover.selected + 1).min(count - 1)
+                }
+                "up" if self.discover.selected == 0 => self.discover.query.focus.focus(window, cx),
+                "up" => self.discover.selected -= 1,
+                "enter" | "space" => self.open_result(self.discover.selected, window, cx),
+                "/" => self.discover.query.focus.focus(window, cx),
+                _ => return,
+            }
+            cx.notify();
+            return;
+        };
+        let library = view.work.as_ref().map(|w| w.id.0 as u64);
+        match key {
+            "f" => self.find_sources(window, cx),
+            "b" => self.play_best(window, cx),
+            "enter" | "p" => match library {
+                Some(card) => self.play_saved(card, window, cx),
+                None => self.find_sources(window, cx),
+            },
+            "l" => self.toggle_title_favorite(window, cx),
+            "down" => self.step_episode(1, window, cx),
+            "up" => self.step_episode(-1, window, cx),
+            "]" => self.step_season(1, cx),
+            "[" => self.step_season(-1, cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// Search results, or before a search the profile's suggestions.
+    fn results_count(&self) -> usize {
+        if self.discover.hits.is_empty() {
+            self.suggested.len()
+        } else {
+            self.discover.hits.len()
+        }
+    }
+
+    fn open_result(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.discover.hits.is_empty() {
+            self.open_hit(index, window, cx);
+        } else if let Some(open) = self.suggested.get(index).and_then(|c| c.open.clone()) {
+            self.open_card(open, window, cx);
+        }
+    }
+
+    /// The episode before or after the selected one, in viewing order:
+    /// seasons in order, specials last.
+    fn step_episode(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.discover.title.as_ref() else {
+            return;
+        };
+        let mut order: Vec<usize> = (0..view.catalog.episodes.len()).collect();
+        let episodes = &view.catalog.episodes;
+        order.sort_by_key(|&i| {
+            let e = &episodes[i];
+            (e.season == 0, e.season, e.number.is_none(), e.number, i)
+        });
+        let at = view
+            .episode
+            .and_then(|current| order.iter().position(|&i| i == current));
+        let next = match at {
+            Some(at) => at.checked_add_signed(delta).filter(|n| *n < order.len()),
+            // Start in the season shown.
+            None => order
+                .iter()
+                .position(|&i| Some(episodes[i].season) == view.season),
+        };
+        let Some(index) = next.map(|n| order[n]) else {
+            return;
+        };
+        let season = episodes[index].season;
+        if let Some(view) = self.discover.title.as_mut() {
+            view.season = Some(season);
+        }
+        self.select_episode(index, window, cx);
+    }
+
+    fn step_season(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(view) = self.discover.title.as_ref() else {
+            return;
+        };
+        let mut seasons: Vec<u32> = view.catalog.episodes.iter().map(|e| e.season).collect();
+        seasons.sort_by_key(|s| (*s == 0, *s));
+        seasons.dedup();
+        let at = seasons.iter().position(|s| Some(*s) == view.season);
+        let next = at
+            .and_then(|at| at.checked_add_signed(delta))
+            .and_then(|n| seasons.get(n).copied());
+        if let Some(season) = next {
+            self.select_season(season, cx);
+        }
+    }
+
+    /// L on a title page: like the title, or stop liking it.
+    pub(crate) fn toggle_title_favorite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self
+            .discover
+            .title
+            .as_ref()
+            .and_then(|v| torflix_store::TitleRef::of_catalog(&v.catalog.title))
+        else {
+            return;
+        };
+        let on = !self.favorites.contains(&title.key());
+        self.set_favorite(title, on, window, cx);
     }
 
     fn query_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        if event.keystroke.key == "down" && self.results_count() > 0 {
+            self.discover.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         match self.discover.query.key(event, cx) {
             FieldOutcome::Submit => self.search_titles(window, cx),
             FieldOutcome::Cancel => self.discover_back(window, cx),
@@ -1094,38 +1269,96 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2();
-        for (i, hit) in self.discover.hits.iter().enumerate() {
-            let kind = match hit.kind {
-                torflix_providers::Kind::Movie => "Movie",
-                torflix_providers::Kind::Series => "Series",
-            };
-            let year = hit
-                .year
-                .map(|y| y.to_string())
-                .unwrap_or_else(|| "Year unknown".into());
-            let label = format!("{} · {kind} · {year}", hit.name);
+        let focused = self.discover.focus.is_focused(window);
+        let suggesting = self.discover.hits.is_empty() && !self.suggested.is_empty();
+        let rows: Vec<(String, String)> = if suggesting {
+            self.suggested
+                .iter()
+                .map(|card| {
+                    let liked = card
+                        .open
+                        .as_ref()
+                        .is_some_and(|o| self.favorites.contains(&o.title.key()));
+                    let star = if liked { " · ★ Favorite" } else { "" };
+                    let overview = card
+                        .open
+                        .as_ref()
+                        .map(|o| o.title.overview.clone())
+                        .unwrap_or_default();
+                    (format!("{} · {}{star}", card.title, card.detail), overview)
+                })
+                .collect()
+        } else {
+            self.discover
+                .hits
+                .iter()
+                .map(|hit| {
+                    let kind = match hit.kind {
+                        torflix_providers::Kind::Movie => TitleKind::Movie,
+                        torflix_providers::Kind::Series => TitleKind::Series,
+                    };
+                    let year = hit
+                        .year
+                        .map(|y| y.to_string())
+                        .unwrap_or_else(|| "Year unknown".into());
+                    let star = if self.favorites.contains(&(kind, hit.id)) {
+                        " · ★ Favorite"
+                    } else {
+                        ""
+                    };
+                    let kind = match kind {
+                        TitleKind::Movie => "Movie",
+                        TitleKind::Series => "Series",
+                    };
+                    (
+                        format!("{} · {kind} · {year}{star}", hit.name),
+                        hit.overview.clone(),
+                    )
+                })
+                .collect()
+        };
+        if suggesting {
+            list = list.aria_label("Suggested for you").child(
+                div()
+                    .id("suggested-heading")
+                    .role(Role::Heading)
+                    .aria_level(2)
+                    .aria_label("Suggested for you")
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Suggested for you"),
+            );
+        }
+        for (i, (label, overview)) in rows.into_iter().enumerate() {
+            let highlighted = focused && self.discover.selected == i;
             list = list.child(
                 div()
                     .id(("hit", i))
                     .role(Role::Button)
                     .aria_label(SharedString::from(label.clone()))
+                    .aria_selected(highlighted)
                     .flex()
                     .flex_col()
                     .gap_1()
                     .p_3()
                     .rounded_md()
                     .bg(rgb(0x1b1a2a))
+                    .border_1()
+                    .border_color(rgb(if highlighted { ACCENT } else { 0x1b1a2a }))
                     .hover(|s| s.bg(rgb(0x2a2940)))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, w, cx| this.open_hit(i, w, cx)))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.discover.selected = i;
+                        this.open_result(i, w, cx)
+                    }))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
-                    .when(!hit.overview.is_empty(), |row| {
+                    .when(!overview.is_empty(), |row| {
                         row.child(
                             div()
                                 .text_sm()
                                 .text_color(rgb(MUTED))
                                 .line_clamp(2)
-                                .child(hit.overview.clone()),
+                                .child(overview),
                         )
                     }),
             );
@@ -1268,6 +1501,16 @@ impl Shell {
                     .child(format!("With {}", cast.join(", "))),
             );
         }
+        if let Some(title) = torflix_store::TitleRef::of_catalog(t) {
+            let liked = self.favorites.contains(&title.key());
+            about = about.child(
+                div().flex().child(
+                    chip("favorite".into(), "Favorite".into(), Role::CheckBox, liked)
+                        .aria_keyshortcuts("L")
+                        .on_click(cx.listener(|this, _, w, cx| this.toggle_title_favorite(w, cx))),
+                ),
+            );
+        }
         let mut body = div()
             .flex()
             .flex_col()
@@ -1321,8 +1564,10 @@ impl Shell {
             let seen = e
                 .number
                 .is_some_and(|n| view.following.watched.contains(&(e.season, n)));
+            let status = e.number.and_then(|n| view.following.status((e.season, n)));
             let number = match e.number {
                 Some(n) if seen => format!("✓ E{n}"),
+                Some(n) if view.following.next == Some((e.season, n)) => format!("▶ E{n}"),
                 Some(n) => format!("E{n}"),
                 None => "Special".into(),
             };
@@ -1351,6 +1596,9 @@ impl Shell {
             }
             if let Some(conflict) = &e.conflict {
                 line += &format!(" · Providers disagree: {conflict}");
+            }
+            if let Some(status) = status {
+                line += &format!(" · {status}");
             }
             let selected = view.episode == Some(i);
             list = list.child(

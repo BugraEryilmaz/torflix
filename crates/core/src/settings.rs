@@ -242,6 +242,52 @@ pub const LANGUAGE_LIST_MAX: usize = 16;
 /// Bounds of the prepared start, in minutes.
 pub const PREPARE_MINUTES_MIN: u8 = 1;
 pub const PREPARE_MINUTES_MAX: u8 = 20;
+/// Subtitle sizes, percent of libmpv's default.
+pub const SUBTITLE_SIZES: &[u8] = &[75, 100, 125, 150, 200];
+/// Interface text sizes, percent.
+pub const TEXT_SIZES: &[u8] = &[100, 125, 150, 175];
+/// Seconds the next-episode countdown can run.
+pub const AUTOPLAY_SECONDS: &[u8] = &[5, 10, 20, 30];
+/// At most this many liked genres.
+pub const GENRES_MAX: usize = 24;
+
+/// Genre names offered when a profile starts, as TMDB names them. Movies
+/// and series use slightly different lists; these cover both.
+pub const GENRES: &[&str] = &[
+    "Action",
+    "Adventure",
+    "Animation",
+    "Comedy",
+    "Crime",
+    "Documentary",
+    "Drama",
+    "Family",
+    "Fantasy",
+    "History",
+    "Horror",
+    "Music",
+    "Mystery",
+    "Romance",
+    "Science Fiction",
+    "Thriller",
+    "War",
+    "Western",
+];
+
+/// The [`GENRES`] a TMDB genre name stands for. Series use combined names
+/// such as "Sci-Fi & Fantasy"; unknown names stand for none.
+pub fn genre_names(name: &str) -> &'static [&'static str] {
+    match name {
+        "Action & Adventure" => &["Action", "Adventure"],
+        "Sci-Fi & Fantasy" => &["Science Fiction", "Fantasy"],
+        "War & Politics" => &["War"],
+        "Kids" => &["Family"],
+        other => match GENRES.iter().position(|g| *g == other) {
+            Some(i) => std::slice::from_ref(&GENRES[i]),
+            None => &[],
+        },
+    }
+}
 
 /// Playback defaults owned by one profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +331,21 @@ pub struct ProfileSettings {
     pub notify_ready: bool,
     /// Notify when an offline download completes.
     pub notify_downloads: bool,
+    /// Genres the viewer said they like, from [`GENRES`]. Recommendations
+    /// favor them, and a new profile starts from them.
+    pub genres: Vec<String>,
+    /// The viewer finished choosing what a new profile starts with, or
+    /// skipped it.
+    pub started: bool,
+    /// Offer the next episode with a countdown when one ends.
+    pub autoplay: bool,
+    /// Seconds of that countdown, from [`AUTOPLAY_SECONDS`].
+    pub autoplay_seconds: u8,
+    /// Subtitle size, percent of the default, from [`SUBTITLE_SIZES`].
+    pub subtitle_size: u8,
+    /// Interface text and spacing, percent, from [`TEXT_SIZES`]. The
+    /// system's own display scaling applies as well.
+    pub text_size: u8,
 }
 
 impl Default for ProfileSettings {
@@ -309,6 +370,12 @@ impl Default for ProfileSettings {
             notify_releases: true,
             notify_ready: true,
             notify_downloads: true,
+            genres: Vec::new(),
+            started: false,
+            autoplay: true,
+            autoplay_seconds: 10,
+            subtitle_size: 100,
+            text_size: 100,
         }
     }
 }
@@ -351,6 +418,20 @@ impl ProfileSettings {
         if !(PREPARE_MINUTES_MIN..=PREPARE_MINUTES_MAX).contains(&self.prepare_minutes) {
             fail("prepare_minutes", "use 1 to 20 minutes");
         }
+        if self.genres.len() > GENRES_MAX
+            || self.genres.iter().any(|g| !GENRES.contains(&g.as_str()))
+        {
+            fail("genres", "choose from the listed genres");
+        }
+        if !AUTOPLAY_SECONDS.contains(&self.autoplay_seconds) {
+            fail("autoplay_seconds", "use 5, 10, 20 or 30 seconds");
+        }
+        if !SUBTITLE_SIZES.contains(&self.subtitle_size) {
+            fail("subtitle_size", "use 75, 100, 125, 150 or 200%");
+        }
+        if !TEXT_SIZES.contains(&self.text_size) {
+            fail("text_size", "use 100, 125, 150 or 175%");
+        }
         if invalid.is_empty() {
             Ok(())
         } else {
@@ -375,6 +456,10 @@ impl ProfileSettings {
                 "volume" => self.volume = default.volume,
                 "region" => self.region = default.region.clone(),
                 "prepare_minutes" => self.prepare_minutes = default.prepare_minutes,
+                "genres" => self.genres = default.genres.clone(),
+                "autoplay_seconds" => self.autoplay_seconds = default.autoplay_seconds,
+                "subtitle_size" => self.subtitle_size = default.subtitle_size,
+                "text_size" => self.text_size = default.text_size,
                 _ => unreachable!("every validated field has a default"),
             }
         }
@@ -695,6 +780,47 @@ mod tests {
         assert_eq!(fixed.subtitle_lift, 0);
         assert_eq!(fixed.subtitle_languages, ["en"]);
         assert_eq!(fixed.framing, Framing::Fill, "valid fields are kept");
+    }
+
+    #[test]
+    fn series_genres_map_to_the_listed_ones() {
+        assert_eq!(
+            genre_names("Sci-Fi & Fantasy"),
+            ["Science Fiction", "Fantasy"]
+        );
+        assert_eq!(genre_names("Drama"), ["Drama"]);
+        assert!(genre_names("Talk").is_empty());
+    }
+
+    #[test]
+    fn home_and_reading_choices_are_bounded() {
+        let settings = ProfileSettings {
+            genres: vec!["Drama".into(), "Astrology".into()],
+            autoplay_seconds: 7,
+            subtitle_size: 90,
+            text_size: 250,
+            ..Default::default()
+        };
+        let fields: Vec<_> = settings
+            .validate()
+            .unwrap_err()
+            .iter()
+            .map(|i| i.field)
+            .collect();
+        assert_eq!(
+            fields,
+            ["genres", "autoplay_seconds", "subtitle_size", "text_size"]
+        );
+        let (fixed, _) = settings.sanitized();
+        assert!(fixed.genres.is_empty());
+        assert_eq!(
+            (fixed.autoplay_seconds, fixed.subtitle_size, fixed.text_size),
+            (10, 100, 100)
+        );
+        // Settings saved before these fields existed read as defaults.
+        let old: ProfileSettings = serde_json::from_str(r#"{"volume": 80}"#).unwrap();
+        assert!(old.autoplay && !old.started && old.genres.is_empty());
+        assert_eq!(old.volume, 80);
     }
 
     #[test]

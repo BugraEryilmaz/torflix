@@ -469,6 +469,25 @@ fn first_launch_names_a_profile(cx: &mut TestAppContext) {
         let titles: Vec<_> = s.shelves.iter().map(|s| s.title).collect();
         assert_eq!(titles, ["Library"], "an empty library still has a shelf");
     });
+    // A new profile starts by choosing genres it likes.
+    let welcomed = cx.update(|window, cx| {
+        shell
+            .read(cx)
+            .welcome
+            .as_ref()
+            .is_some_and(|w| w.focus.is_focused(window))
+    });
+    assert!(welcomed, "the genre choice has focus");
+    cx.simulate_accessibility_activation();
+    assert!(a11y(cx).contains("Welcome, Ada"));
+    // Space chooses, Enter finishes and keeps the choice.
+    cx.simulate_keystrokes("right space right right space enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.welcome.is_none());
+        assert_eq!(s.settings.genres, ["Adventure", "Comedy"]);
+        assert!(s.settings.started);
+    });
     assert_eq!(focused(&shell, cx), Some(0));
 }
 
@@ -2174,3 +2193,5 @@ fn a_subtitle_file_the_player_refused_does_not_hold_up_the_track_choice(cx: &mut
         [Action::Audio(1), Action::Subtitles(1)]
     );
 }
+
+mod journey;

@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 
 use gpui::SharedString;
+use torflix_core::policy::follow::Number;
 use torflix_core::{Progress, WorkId, WorkKind};
+use torflix_store::{CatalogId, TitleRef};
 
 /// What a card plays.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,7 +21,16 @@ pub enum Source {
 }
 
 /// Card IDs at or above this are not database works.
-const TRANSIENT: u64 = 1 << 40;
+pub(crate) const TRANSIENT: u64 = 1 << 40;
+
+/// A catalog movie or episode a card opens on its title page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Open {
+    pub title: TitleRef,
+    /// The saved catalog title, which opens without the network.
+    pub catalog: Option<CatalogId>,
+    pub episode: Option<Number>,
+}
 
 #[derive(Clone)]
 pub struct Work {
@@ -38,6 +49,12 @@ pub struct Work {
     pub played: f64,
     pub duration: Option<f64>,
     pub watched: bool,
+    /// The title page this card opens, or opens with T when it plays.
+    pub open: Option<Open>,
+    /// The TMDB poster path, from the artwork cache.
+    pub artwork: Option<String>,
+    /// A suggestion the viewer can dismiss.
+    pub suggestion: bool,
 }
 
 impl Work {
@@ -59,12 +76,34 @@ impl Work {
             label += ", title from its file name, press E to correct";
         }
         if self.source.is_none() {
-            label += ", sample";
+            label += if self.open.is_some() {
+                ", opens its page"
+            } else {
+                ", sample"
+            };
         }
         label.into()
     }
 
-    fn saved(work: &torflix_core::Work, progress: &Progress) -> Self {
+    /// A card that opens a title page rather than playing.
+    pub fn opening(id: u64, title: &str, detail: String, open: Open) -> Self {
+        Self {
+            id,
+            work: None,
+            title: title.to_owned().into(),
+            detail: detail.into(),
+            source: None,
+            provisional: false,
+            played: 0.,
+            duration: None,
+            watched: false,
+            artwork: open.title.poster.clone(),
+            open: Some(open),
+            suggestion: false,
+        }
+    }
+
+    pub(crate) fn saved(work: &torflix_core::Work, progress: &Progress) -> Self {
         let (kind, source) = match &work.kind {
             WorkKind::LocalFile { path, .. } => ("Local file", Source::File(path.clone())),
             WorkKind::Torrent {
@@ -91,6 +130,9 @@ impl Work {
             played: progress.resume_at(),
             duration: progress.duration_ms.map(|d| d as f64 / 1000.),
             watched: progress.watched,
+            open: None,
+            artwork: None,
+            suggestion: false,
         }
     }
 }
@@ -100,11 +142,20 @@ pub struct ShelfData {
     pub works: Vec<Work>,
 }
 
-/// The active profile's saved works.
+/// The active profile's saved works and what Home suggests.
 #[derive(Default)]
 pub struct Saved {
     pub continuing: Vec<(torflix_core::Work, Progress)>,
     pub library: Vec<(torflix_core::Work, Progress)>,
+    /// Catalog posters of linked works.
+    pub posters: std::collections::HashMap<WorkId, String>,
+    pub up_next: Vec<Work>,
+    pub newly: Vec<Work>,
+    pub coming: Vec<Work>,
+    pub recommended: Vec<Work>,
+    pub favorites: Vec<Work>,
+    /// A new profile that has not chosen what it likes yet.
+    pub fresh: bool,
 }
 
 /// Titles that stress wrapping, shaping and fallback fonts.
@@ -132,6 +183,9 @@ fn sample(id: u64, title: &str, detail: String) -> Work {
         played: 0.,
         duration: None,
         watched: false,
+        open: None,
+        artwork: None,
+        suggestion: false,
     }
 }
 
@@ -142,23 +196,26 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
         id += 1;
         id
     };
-    let mut continuing: Vec<Work> = saved
-        .continuing
-        .iter()
-        .map(|(work, progress)| Work::saved(work, progress))
-        .collect();
-    let library: Vec<Work> = saved
-        .library
-        .iter()
-        .map(|(work, progress)| Work::saved(work, progress))
-        .collect();
+    let card = |(work, progress): &(torflix_core::Work, Progress)| {
+        let mut card = Work::saved(work, progress);
+        card.artwork = saved.posters.get(&work.id).cloned();
+        card
+    };
+    let mut continuing: Vec<Work> = saved.continuing.iter().map(card).collect();
+    let library: Vec<Work> = saved.library.iter().map(card).collect();
     let mut shelves = Vec::new();
     if samples == 0 {
-        if !continuing.is_empty() {
-            shelves.push(ShelfData {
-                title: "Continue Watching",
-                works: continuing,
-            });
+        for (title, works) in [
+            ("Continue Watching", continuing),
+            ("Up Next", saved.up_next.clone()),
+            ("Newly Available", saved.newly.clone()),
+            ("Coming Soon", saved.coming.clone()),
+            ("Recommended", saved.recommended.clone()),
+            ("Favorites", saved.favorites.clone()),
+        ] {
+            if !works.is_empty() {
+                shelves.push(ShelfData { title, works });
+            }
         }
         shelves.push(ShelfData {
             title: "Library",
@@ -281,6 +338,7 @@ mod tests {
                 saved_work(2, "B", 25_000, false),
                 torrent,
             ],
+            ..Default::default()
         };
         let shelves = shelves(&saved, 0);
         let titles: Vec<_> = shelves.iter().map(|s| s.title).collect();

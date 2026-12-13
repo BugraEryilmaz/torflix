@@ -84,15 +84,45 @@ impl Framing {
     }
 
     pub(crate) fn crop(&self, width: u32, height: u32) -> String {
-        if self.edges == [0; 4] {
+        let [left, top, right, bottom] = self.edges;
+        if self.edges == [0; 4]
+            || left.saturating_add(right) >= width
+            || top.saturating_add(bottom) >= height
+        {
             return String::new();
         }
-        let [left, top, right, bottom] = self.edges;
         format!(
             "{}x{}+{left}+{top}",
             width - left - right,
             height - top - bottom
         )
+    }
+
+    /// Follow the frame size. A crop belongs to the size it was made for:
+    /// when the picture changes shape mid-stream, as a broadcast moving
+    /// between 4:3 and 16:9 can, the crop is dropped rather than cutting
+    /// into the new picture. Returns whether it was.
+    pub(crate) fn follow_size(
+        &mut self,
+        cropped: &mut Option<(u32, u32)>,
+        now: (u32, u32),
+    ) -> bool {
+        if self.edges == [0; 4] {
+            *cropped = None;
+            return false;
+        }
+        match *cropped {
+            None => {
+                *cropped = Some(now);
+                false
+            }
+            Some(size) if size == now => false,
+            Some(_) => {
+                self.edges = [0; 4];
+                *cropped = None;
+                true
+            }
+        }
     }
 }
 
@@ -116,6 +146,30 @@ mod tests {
         assert_eq!(f.subtitle_lift, 5);
         f.adjust(Action::Reset, 3840, 2160).unwrap();
         assert_eq!(f, Framing::default());
+    }
+
+    #[test]
+    fn a_crop_is_dropped_when_the_picture_changes_shape() {
+        let mut f = Framing::default();
+        let mut cropped = None;
+        assert!(!f.follow_size(&mut cropped, (3840, 2160)));
+        f.adjust(Action::Bars, 3840, 2160).unwrap();
+        f.adjust(Action::Fill, 3840, 2160).unwrap();
+        assert!(!f.follow_size(&mut cropped, (3840, 2160)));
+        assert!(!f.follow_size(&mut cropped, (3840, 2160)));
+        // A 4:3 segment: the bars preset would cut into it.
+        assert_eq!(f.crop(1440, 1080), "1440x528+0+276");
+        assert!(f.follow_size(&mut cropped, (1440, 1080)));
+        assert_eq!(f.edges, [0; 4]);
+        assert!(f.fill, "fill, zoom and pan stay");
+        assert_eq!(f.crop(1440, 1080), "");
+        assert!(!f.follow_size(&mut cropped, (3840, 2160)));
+        // A crop larger than a smaller frame never underflows.
+        let big = Framing {
+            edges: [0, 600, 0, 600],
+            ..Framing::default()
+        };
+        assert_eq!(big.crop(1920, 1080), "");
     }
 
     #[test]

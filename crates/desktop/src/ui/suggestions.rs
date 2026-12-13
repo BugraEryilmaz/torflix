@@ -1,0 +1,651 @@
+//! Home beyond the library: Up Next, Newly Available, Coming Soon,
+//! Recommended and Favorites, favorites and dismissals, opening a card's
+//! title page, and fetching TMDB's suggestions in the background.
+//!
+//! Everything Home shows is read from the database, so it works offline.
+//! Suggestions are fetched when TMDB is set up and kept for later.
+
+use std::collections::{HashMap, HashSet};
+
+use gpui::{Context, SharedString, Window};
+use torflix_core::catalog::{TitleKind, ids};
+use torflix_core::policy::follow::{RECENT_MS, available_from, find, next_episode};
+use torflix_core::policy::suggest::{self, Candidate, Key, Seed, SeedKind, Taste};
+use torflix_core::{ProfileId, ProfileSettings};
+use torflix_store::{CatalogLink, POPULAR, Repo, TitleRef, seed_key, seed_name};
+
+use crate::background::readiness::shows;
+use crate::ui::activity::{describe, when};
+use crate::ui::home::Shell;
+use crate::ui::library::{Open, Saved, TRANSIENT, Work};
+use crate::ui::settings::TMDB;
+
+/// Recommended holds at most this many cards.
+const RECOMMENDED: usize = 40;
+/// A seed's related titles are fetched again after this long.
+const RELATED_EVERY_MS: i64 = 3 * 86_400_000;
+/// Popular titles are fetched again after this long.
+const POPULAR_EVERY_MS: i64 = 86_400_000;
+
+/// A stable card ID for a title on one shelf.
+fn card_id(shelf: u64, key: Key, episode: Option<(u32, u32)>) -> u64 {
+    let (season, number) = episode.unwrap_or_default();
+    let mut x = (key.1)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(match key.0 {
+            TitleKind::Movie => 1,
+            TitleKind::Series => 2,
+        })
+        .wrapping_add((season as u64) << 20 | number as u64);
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 29;
+    TRANSIENT + (shelf << 36) + (x & ((1 << 36) - 1))
+}
+
+fn kind_name(kind: TitleKind) -> &'static str {
+    match kind {
+        TitleKind::Movie => "Movie",
+        TitleKind::Series => "Series",
+    }
+}
+
+fn episode_name(number: (u32, u32), name: &str) -> String {
+    if name.is_empty() {
+        format!("S{} E{}", number.0, number.1)
+    } else {
+        format!("S{} E{} · {name}", number.0, number.1)
+    }
+}
+
+/// The seeds of a profile's suggestions: favorites, finished titles and
+/// follows.
+fn taste_seeds(r: &Repo, profile: ProfileId) -> anyhow::Result<Vec<Seed>> {
+    let mut all = Vec::new();
+    for feedback in r.feedback(profile)? {
+        if feedback.favorite {
+            all.push(Seed {
+                key: feedback.title.key(),
+                name: feedback.title.name.clone(),
+                genres: feedback.title.genres.clone(),
+                kind: SeedKind::Favorite,
+                at_ms: feedback.updated_ms,
+            });
+        }
+    }
+    for (catalog, at) in r.finished_titles(profile)? {
+        if let Some(saved) = r.catalog(catalog)?
+            && let Some(title) = TitleRef::of_catalog(&saved.title)
+        {
+            all.push(Seed {
+                key: title.key(),
+                name: title.name,
+                genres: title.genres,
+                kind: SeedKind::Finished,
+                at_ms: at,
+            });
+        }
+    }
+    for follow in r.follows(profile)? {
+        if let Some(saved) = r.catalog(follow.catalog)?
+            && let Some(title) = TitleRef::of_catalog(&saved.title)
+        {
+            all.push(Seed {
+                key: title.key(),
+                name: title.name,
+                genres: title.genres,
+                kind: SeedKind::Following,
+                at_ms: follow.added_ms,
+            });
+        }
+    }
+    Ok(suggest::seeds(all))
+}
+
+/// Fill Home's suggested shelves for `profile` from the database.
+pub(crate) fn load(
+    r: &Repo,
+    profile: ProfileId,
+    settings: &ProfileSettings,
+    saved: &mut Saved,
+    now: i64,
+) -> anyhow::Result<()> {
+    let device = r.device_settings()?;
+    let allowed = device.torrents_allowed;
+    let followed: HashMap<i64, crate::background::readiness::Show> =
+        shows(r, profile, &device, allowed, now)?
+            .into_iter()
+            .map(|s| (s.follow.catalog, s))
+            .collect();
+    let continuing: HashSet<_> = saved.continuing.iter().map(|(w, _)| w.id).collect();
+    let mut series = r.started_series(profile)?;
+    for follow in r.follows(profile)? {
+        if !series.contains(&follow.catalog) {
+            series.push(follow.catalog);
+        }
+    }
+    let mut coming = Vec::new();
+    let mut newly = Vec::new();
+    for id in series {
+        let Some(catalog) = r.catalog(id)? else {
+            continue;
+        };
+        let Some(title) = TitleRef::of_catalog(&catalog.title) else {
+            continue;
+        };
+        let watched = r.watched_episodes(profile, id)?;
+        let next = next_episode(&catalog.episodes, &watched);
+        let open = |episode| Open {
+            title: title.clone(),
+            catalog: Some(id),
+            episode: Some(episode),
+        };
+        if let Some(number) = next
+            && let Some(episode) = find(&catalog.episodes, number)
+        {
+            let name = episode_name(number, &episode.name);
+            match available_from(episode) {
+                Some(at) if at <= now => {
+                    let link = CatalogLink {
+                        id,
+                        episode: Some(number),
+                    };
+                    let work = r.work_for(&link)?;
+                    let readiness = followed
+                        .get(&id)
+                        .map(|s| describe(&s.readiness))
+                        .filter(|_| work.is_none());
+                    let card = match work {
+                        // Continue Watching already shows it.
+                        Some(work) if continuing.contains(&work.id) => None,
+                        Some(work) => {
+                            let progress = r.progress(profile, work.id)?;
+                            let mut card = Work::saved(&work, &progress);
+                            card.title = title.name.clone().into();
+                            card.detail = name.into();
+                            card.open = Some(open(number));
+                            card.artwork = title.poster.clone();
+                            Some(card)
+                        }
+                        None => Some(Work::opening(
+                            card_id(1, title.key(), Some(number)),
+                            &title.name,
+                            format!(
+                                "{name} · {}",
+                                readiness.unwrap_or_else(|| "Find sources".into())
+                            ),
+                            open(number),
+                        )),
+                    };
+                    saved.up_next.extend(card);
+                }
+                Some(at) => coming.push((
+                    at,
+                    Work::opening(
+                        card_id(3, title.key(), Some(number)),
+                        &title.name,
+                        format!("{name} · Airs {}", when(at, episode.stamp_ms.is_none())),
+                        open(number),
+                    ),
+                )),
+                None => {}
+            }
+        }
+        // Episodes a followed series has had found lately, after the one
+        // that is next.
+        if followed.contains_key(&id) {
+            for (number, found) in r.finds(id)? {
+                let Some(episode) = find(&catalog.episodes, number) else {
+                    continue;
+                };
+                let Some(at) = available_from(episode).filter(|at| *at <= now) else {
+                    continue;
+                };
+                if now - at > RECENT_MS || watched.contains(&number) || Some(number) == next {
+                    continue;
+                }
+                let mut detail = format!("{} · Source found", episode_name(number, &episode.name));
+                if !found.quality.is_empty() {
+                    detail += &format!(" · {}", found.quality);
+                }
+                newly.push((
+                    at,
+                    Work::opening(
+                        card_id(2, title.key(), Some(number)),
+                        &title.name,
+                        detail,
+                        open(number),
+                    ),
+                ));
+            }
+        }
+    }
+    coming.sort_by_key(|(at, card)| (*at, card.id));
+    saved.coming = coming.into_iter().map(|(_, c)| c).collect();
+    newly.sort_by_key(|(at, card)| (std::cmp::Reverse(*at), card.id));
+    saved.newly = newly.into_iter().map(|(_, c)| c).collect();
+
+    // Recommended and Favorites.
+    let feedback = r.feedback(profile)?;
+    let catalog_of = |title: &TitleRef| -> anyhow::Result<Option<i64>> {
+        r.catalog_by_id(ids::tmdb(title.kind), &title.tmdb_id.to_string())
+    };
+    for f in feedback.iter().filter(|f| f.favorite) {
+        let year = f.title.year.map(|y| format!(" · {y}")).unwrap_or_default();
+        let mut card = Work::opening(
+            card_id(5, f.title.key(), None),
+            &f.title.name,
+            format!("{}{year} · ★ Favorite", kind_name(f.title.kind)),
+            Open {
+                title: f.title.clone(),
+                catalog: catalog_of(&f.title)?,
+                episode: None,
+            },
+        );
+        card.suggestion = false;
+        saved.favorites.push(card);
+    }
+    let seeds = taste_seeds(r, profile)?;
+    let mut names: Vec<String> = seeds.iter().map(|s| seed_name(s.key)).collect();
+    names.push(POPULAR.into());
+    let mut titles: HashMap<Key, TitleRef> = HashMap::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut index: HashMap<Key, usize> = HashMap::new();
+    for row in r.suggestions(&names)? {
+        let key = row.title.key();
+        let at = *index.entry(key).or_insert_with(|| {
+            candidates.push(Candidate {
+                key,
+                genres: row.title.genres.clone(),
+                related: Vec::new(),
+                popular: None,
+            });
+            candidates.len() - 1
+        });
+        match seed_key(&row.seed) {
+            Some(seed) => candidates[at].related.push((seed, row.position)),
+            None => candidates[at].popular = Some(row.position),
+        }
+        titles.entry(key).or_insert(row.title);
+    }
+    let mut exclude: HashSet<Key> = feedback
+        .iter()
+        .filter(|f| f.favorite || f.dismissed)
+        .map(|f| f.title.key())
+        .collect();
+    for (catalog, _) in r.finished_titles(profile)? {
+        if let Some(saved) = r.catalog(catalog)?
+            && let Some(title) = TitleRef::of_catalog(&saved.title)
+        {
+            exclude.insert(title.key());
+        }
+    }
+    let taste = Taste {
+        seeds,
+        genres: settings.genres.clone(),
+        exclude,
+        now_ms: now,
+    };
+    for suggestion in suggest::recommend(&candidates, &taste, RECOMMENDED) {
+        let Some(title) = titles.remove(&suggestion.key) else {
+            continue;
+        };
+        let year = title.year.map(|y| format!(" · {y}")).unwrap_or_default();
+        let name = title.name.clone();
+        let mut card = Work::opening(
+            card_id(4, title.key(), None),
+            &name,
+            format!("{}{year} · {}", kind_name(title.kind), suggestion.reason),
+            Open {
+                catalog: catalog_of(&title)?,
+                title,
+                episode: None,
+            },
+        );
+        card.suggestion = true;
+        saved.recommended.push(card);
+    }
+    saved.fresh = !settings.started && !r.has_history(profile)?;
+    Ok(())
+}
+
+/// Which suggestion lists are due, for the profile's seeds.
+fn due(r: &Repo, profile: ProfileId, now: i64) -> anyhow::Result<Vec<(String, Option<Key>)>> {
+    let mut due = Vec::new();
+    for seed in taste_seeds(r, profile)? {
+        let name = seed_name(seed.key);
+        if r.suggestions_fetched(&name)?
+            .is_none_or(|at| now - at > RELATED_EVERY_MS)
+        {
+            due.push((name, Some(seed.key)));
+        }
+    }
+    if r.suggestions_fetched(POPULAR)?
+        .is_none_or(|at| now - at > POPULAR_EVERY_MS)
+    {
+        due.push((POPULAR.into(), None));
+    }
+    Ok(due)
+}
+
+fn title_ref(suggested: torflix_providers::tmdb::Suggested) -> TitleRef {
+    let hit = suggested.hit;
+    TitleRef {
+        kind: match hit.kind {
+            torflix_providers::Kind::Movie => TitleKind::Movie,
+            torflix_providers::Kind::Series => TitleKind::Series,
+        },
+        tmdb_id: hit.id,
+        name: hit.name,
+        year: hit.year,
+        overview: hit.overview,
+        poster: hit.poster,
+        genres: suggested.genres,
+    }
+}
+
+/// The cached copy of a TMDB poster, without fetching it.
+pub(crate) fn cached_artwork(folder: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
+    let file = folder.join(format!("w342-{}", crate::ui::discover::artwork_name(path)?));
+    file.is_file().then_some(file)
+}
+
+impl Shell {
+    /// Fetch the suggestion lists that are due, then show them. Nothing is
+    /// asked without a TMDB token, and a failure keeps the saved lists.
+    pub(crate) fn refresh_suggestions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        if self.suggesting {
+            return;
+        }
+        let Some(key) = self.credentials.get(TMDB).filter(|k| !k.trim().is_empty()) else {
+            return;
+        };
+        self.suggesting = true;
+        let (store, http) = (self.store.clone(), self.http.clone());
+        let (send, receive) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let now = torflix_store::now_ms();
+            let lists = match store.run_blocking(move |r| due(r, profile, now)) {
+                Ok(lists) => lists,
+                Err(e) => {
+                    let _ = send.send_blocking(Err(format!("{e:#}")));
+                    return;
+                }
+            };
+            let mut fetched = 0;
+            let mut failure = None;
+            for (name, seed) in lists {
+                let listed = match seed {
+                    Some((kind, id)) => torflix_providers::meta::related(&http, &key, kind, id),
+                    None => torflix_providers::meta::popular(&http, &key),
+                };
+                match listed {
+                    Ok(listed) => {
+                        let titles: Vec<TitleRef> = listed.into_iter().map(title_ref).collect();
+                        if store
+                            .run_blocking(move |r| r.save_suggestions(&name, &titles))
+                            .is_ok()
+                        {
+                            fetched += 1;
+                        }
+                    }
+                    Err(e) => {
+                        failure = Some(e.to_string());
+                        // Offline: the rest would fail the same way.
+                        break;
+                    }
+                }
+            }
+            let _ = send.send_blocking(Ok((fetched, failure)));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = receive.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.suggesting = false;
+                match result {
+                    Ok((fetched, failure)) => {
+                        if let Some(why) = failure {
+                            log::info!("Suggestions not refreshed: {why}");
+                        }
+                        if fetched > 0 {
+                            shell.refresh(None, window, cx);
+                        }
+                    }
+                    Err(e) => log::warn!("Cannot read the suggestion seeds: {e}"),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open the title page a card stands for. A saved title opens from the
+    /// database, so it works offline; one only suggested is looked up.
+    pub(crate) fn open_card(&mut self, open: Open, window: &mut Window, cx: &mut Context<Self>) {
+        let title = open.title.clone();
+        let wanted = open.catalog;
+        let reply = self.store.run(move |r| {
+            let id = match wanted {
+                Some(id) => Some(id),
+                None => r.catalog_by_id(ids::tmdb(title.kind), &title.tmdb_id.to_string())?,
+            };
+            match id {
+                Some(id) => r.catalog(id),
+                None => Ok(None),
+            }
+        });
+        let artwork = self.paths.cache.join("artwork");
+        cx.spawn_in(window, async move |this, cx| {
+            let found = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| match found {
+                Ok(Some(catalog)) => {
+                    let poster = catalog
+                        .title
+                        .poster
+                        .as_deref()
+                        .and_then(|p| cached_artwork(&artwork, p));
+                    let episode = open.episode.and_then(|(season, number)| {
+                        catalog
+                            .episodes
+                            .iter()
+                            .position(|e| e.season == season && e.number == Some(number))
+                    });
+                    shell.discover.status = SharedString::default();
+                    shell.show_title(catalog, poster, window, cx);
+                    if let Some(index) = episode {
+                        if let Some(view) = shell.discover.title.as_mut() {
+                            view.season = open.episode.map(|(s, _)| s);
+                        }
+                        shell.select_episode(index, window, cx);
+                    }
+                }
+                Ok(None) => shell.open_suggested(&open.title, window, cx),
+                Err(e) => shell.report(format!("Cannot open it: {e:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Look up a title that is not saved yet, as a search result opens.
+    fn open_suggested(&mut self, title: &TitleRef, window: &mut Window, cx: &mut Context<Self>) {
+        if self.credentials.get(TMDB).is_none() {
+            self.report(
+                format!(
+                    "“{}” is not saved on this computer yet. Add a TMDB token in Settings (S) \
+                     to open it.",
+                    title.name
+                ),
+                cx,
+            );
+            return;
+        }
+        self.discover.hits = vec![torflix_providers::tmdb::Hit {
+            id: title.tmdb_id,
+            kind: match title.kind {
+                TitleKind::Movie => torflix_providers::Kind::Movie,
+                TitleKind::Series => torflix_providers::Kind::Series,
+            },
+            name: title.name.clone(),
+            year: title.year,
+            overview: title.overview.clone(),
+            poster: title.poster.clone(),
+        }];
+        self.discover.title = None;
+        self.show_discover(window, cx);
+        self.open_hit(0, window, cx);
+    }
+
+    /// The card selected on Home.
+    fn selected_open(&self) -> Option<(Open, bool)> {
+        let work = self.selected_work()?;
+        Some((work.open.clone()?, work.suggestion))
+    }
+
+    /// T on Home: the selected card's title page.
+    pub(crate) fn details_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected_open() {
+            Some((open, _)) => self.open_card(open, window, cx),
+            None => {
+                self.notice = "This card has no title page. Correct its title with E to link it \
+                               to the catalog."
+                    .into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Save a favorite or dismissal, then reload Home.
+    fn feedback(
+        &mut self,
+        title: TitleRef,
+        favorite: Option<bool>,
+        dismissed: Option<bool>,
+        done: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let reply = self
+            .store
+            .run(move |r| r.set_feedback(profile, &title, favorite, dismissed));
+        self.notice = done.into();
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| match saved {
+                Ok(()) => {
+                    shell.refresh(None, window, cx);
+                    // Liking a title adds a seed: fetch its related titles.
+                    shell.refresh_suggestions(window, cx);
+                    shell.load_favorite(cx);
+                }
+                Err(e) => shell.report(format!("Not saved: {e:#}"), cx),
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// F on Home: like the selected card's title, or stop liking it.
+    pub(crate) fn favorite_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((open, _)) = self.selected_open() else {
+            self.notice = "Only catalog titles can be favorites".into();
+            cx.notify();
+            return;
+        };
+        let on = !self.favorites.contains(&open.title.key());
+        self.set_favorite(open.title, on, window, cx);
+    }
+
+    pub(crate) fn set_favorite(
+        &mut self,
+        title: TitleRef,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let done = if on {
+            format!("Added “{}” to Favorites", title.name)
+        } else {
+            format!("Removed “{}” from Favorites", title.name)
+        };
+        if on {
+            self.favorites.insert(title.key());
+        } else {
+            self.favorites.remove(&title.key());
+        }
+        self.feedback(title, Some(on), None, done, window, cx);
+    }
+
+    /// X on Home: hide the selected suggestion. U brings it back.
+    pub(crate) fn dismiss_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((open, true)) = self.selected_open() else {
+            self.notice = "Only suggestions can be dismissed".into();
+            cx.notify();
+            return;
+        };
+        let done = format!("Dismissed “{}”. U brings it back.", open.title.name);
+        self.dismissed.push(open.title.clone());
+        self.feedback(open.title, None, Some(true), done, window, cx);
+    }
+
+    /// U on Home: bring back the last dismissed suggestion.
+    pub(crate) fn undo_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.dismissed.pop() else {
+            self.notice = "Nothing to bring back".into();
+            cx.notify();
+            return;
+        };
+        let done = format!("Brought back “{}”", title.name);
+        self.feedback(title, None, Some(false), done, window, cx);
+    }
+
+    /// Read which titles the active profile likes.
+    pub(crate) fn load_favorite(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let reply = self.store.run(move |r| r.feedback(profile));
+        cx.spawn(async move |this, cx| {
+            let Ok(feedback) = reply.await else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                if shell.profile.as_ref().map(|p| p.id) != Some(profile) {
+                    return;
+                }
+                shell.favorites = feedback
+                    .iter()
+                    .filter(|f| f.favorite)
+                    .map(|f| f.title.key())
+                    .collect();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_ids_are_stable_transient_and_per_shelf() {
+        let key = (TitleKind::Series, 77);
+        let a = card_id(1, key, Some((1, 2)));
+        assert_eq!(a, card_id(1, key, Some((1, 2))));
+        assert!(a >= TRANSIENT);
+        assert_ne!(a, card_id(2, key, Some((1, 2))));
+        assert_ne!(a, card_id(1, key, Some((1, 3))));
+        assert_ne!(
+            card_id(4, (TitleKind::Movie, 77), None),
+            card_id(4, (TitleKind::Series, 77), None)
+        );
+    }
+}

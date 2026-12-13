@@ -262,6 +262,50 @@ mod tests {
     }
 
     #[test]
+    fn atypical_numbering_keeps_viewing_order() {
+        let watched = |list: &[Number]| list.iter().copied().collect::<HashSet<_>>();
+        // Seasons named by year, a missing season, numbering that carries
+        // on across seasons, gaps, and a special inside a season.
+        let mut special = episode(2019, Some(3), Some("2019-12-24"));
+        special.special = true;
+        let episodes = vec![
+            episode(2021, Some(14), None),
+            episode(2019, Some(1), Some("2019-01-01")),
+            episode(2019, Some(2), Some("2019-01-08")),
+            special,
+            episode(2019, Some(5), Some("2019-02-01")),
+            episode(2021, Some(13), Some("2021-01-01")),
+            episode(0, Some(1), Some("2018-01-01")),
+        ];
+        assert_eq!(next_episode(&episodes, &watched(&[])), Some((2019, 1)));
+        assert_eq!(
+            next_episode(&episodes, &watched(&[(2019, 1), (2019, 2)])),
+            Some((2019, 5)),
+            "skips the gap and the special"
+        );
+        assert_eq!(
+            next_episode(&episodes, &watched(&[(2019, 5)])),
+            Some((2021, 13)),
+            "crosses the missing season"
+        );
+        assert_eq!(
+            next_episode(&episodes, &watched(&[(2021, 13)])),
+            Some((2021, 14))
+        );
+        // A watched special changes nothing.
+        assert_eq!(
+            next_episode(&episodes, &watched(&[(0, 1)])),
+            Some((2019, 1))
+        );
+        assert_eq!(next_episode(&episodes, &watched(&[(2021, 14)])), None);
+        // A series that lists only specials has no next episode.
+        assert_eq!(
+            next_episode(&[episode(0, Some(1), None)], &watched(&[])),
+            None
+        );
+    }
+
+    #[test]
     fn dates_without_a_time_start_at_midnight_utc() {
         assert_eq!(date_ms("1970-01-01"), Some(0));
         assert_eq!(date_ms("2024-03-01"), Some(1_709_251_200_000));

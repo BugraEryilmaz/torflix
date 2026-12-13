@@ -1,0 +1,677 @@
+//! Home beyond the library, offline: what to watch next, suggestions with
+//! reasons and feedback, the next-episode countdown, and the whole way from
+//! a suggestion to the next episode without a torrent URL.
+
+use std::time::Duration;
+
+use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use torflix_core::catalog::{CatalogEpisode, CatalogTitle, ExternalId, TitleKind, ids};
+use torflix_core::policy::release::Confidence;
+use torflix_core::policy::watch::End;
+use torflix_player::{Action, Snapshot};
+use torflix_providers::search::Event as SearchEvent;
+use torflix_store::{CatalogLink, Find, POPULAR, Store, TitleRef, seed_name};
+
+use super::{
+    a11y, candidate, film, memory_store, open, open_store, pack, play_through, session_on,
+    two_profiles,
+};
+use crate::ui::home::{Page, Shell};
+use crate::ui::playback::Event;
+
+const DAY: i64 = 86_400_000;
+
+fn series(name: &str, tmdb: &str) -> CatalogTitle {
+    CatalogTitle {
+        kind: TitleKind::Series,
+        name: name.into(),
+        runtime: Some(50),
+        genres: vec!["Drama".into(), "Mystery".into()],
+        ids: vec![ExternalId {
+            provider: ids::TMDB_TV.into(),
+            value: tmdb.into(),
+        }],
+        releases: Vec::new(),
+        ..film()
+    }
+}
+
+fn movie(name: &str, tmdb: u64) -> CatalogTitle {
+    CatalogTitle {
+        name: name.into(),
+        ids: vec![ExternalId {
+            provider: ids::TMDB_MOVIE.into(),
+            value: tmdb.to_string(),
+        }],
+        ..film()
+    }
+}
+
+fn episode(number: u32, name: &str, date: Option<&str>, stamp_ms: Option<i64>) -> CatalogEpisode {
+    CatalogEpisode {
+        season: 1,
+        number: Some(number),
+        name: name.into(),
+        date: date.map(str::to_owned),
+        stamp_ms,
+        special: false,
+        providers: vec!["tmdb".into()],
+        conflict: None,
+    }
+}
+
+fn suggested(kind: TitleKind, tmdb_id: u64, name: &str, genres: &[&str]) -> TitleRef {
+    TitleRef {
+        kind,
+        tmdb_id,
+        name: name.into(),
+        year: Some(2021),
+        overview: String::new(),
+        poster: None,
+        genres: genres.iter().map(|g| (*g).to_owned()).collect(),
+    }
+}
+
+/// A store with Ada, who has seen the welcome unless `fresh`, with torrents
+/// allowed and no source providers, so nothing reaches the network.
+fn ada_store(fresh: bool) -> (Store, torflix_core::ProfileId) {
+    let store = memory_store();
+    let ada = store
+        .run_blocking(move |r| {
+            let ada = r.create_profile("Ada")?.id;
+            let mut settings = r.profile_settings(ada)?;
+            settings.started = !fresh;
+            r.save_profile_settings(ada, &settings)?;
+            let mut device = r.device_settings()?;
+            device.archive_search = false;
+            device.peertube_hosts.clear();
+            device.torrents_allowed = true;
+            r.save_device_settings(&device)?;
+            Ok(ada)
+        })
+        .unwrap();
+    (store, ada)
+}
+
+/// Where the card titled `title` is on the shelf titled `shelf`.
+fn card(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    shelf: &str,
+    title: &str,
+) -> Option<(usize, usize)> {
+    shell.read_with(cx, |s, _| {
+        let at = s.shelves.iter().position(|x| x.title == shelf)?;
+        let item = s.shelves[at]
+            .works
+            .iter()
+            .position(|w| w.title.as_ref() == title)?;
+        Some((at, item))
+    })
+}
+
+fn shelf_titles(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Vec<&'static str> {
+    shell.read_with(cx, |s, _| s.shelves.iter().map(|x| x.title).collect())
+}
+
+fn choose(shell: &Entity<Shell>, cx: &mut VisualTestContext, shelf: &str, title: &str) {
+    let (at, item) = card(shell, cx, shelf, title).unwrap_or_else(|| panic!("{title} on {shelf}"));
+    shell.update_in(cx, |s, window, cx| s.select(at, item, window, cx));
+    cx.run_until_parked();
+}
+
+fn label(shell: &Entity<Shell>, cx: &mut VisualTestContext, shelf: &str, title: &str) -> String {
+    let (at, item) = card(shell, cx, shelf, title).unwrap_or_else(|| panic!("{title} on {shelf}"));
+    shell.read_with(cx, |s, _| s.shelves[at].works[item].label().to_string())
+}
+
+fn end(shell: &Entity<Shell>, cx: &mut VisualTestContext, how: End) {
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(how)), window, cx)
+    });
+    cx.run_until_parked();
+}
+
+fn playing(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<torflix_core::WorkId> {
+    shell.read_with(cx, |s, _| {
+        s.session.as_ref()?.saving.as_ref().map(|x| x.work)
+    })
+}
+
+fn fake_player(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+) -> std::sync::mpsc::Receiver<Action> {
+    let (actions, sent) = std::sync::mpsc::channel();
+    shell.update(cx, |s, _| s.fake_player = Some(actions));
+    sent
+}
+
+#[gpui::test]
+fn home_lists_next_new_and_coming_episodes_offline(cx: &mut TestAppContext) {
+    let now = torflix_store::now_ms();
+    let (store, ada) = ada_store(false);
+    store
+        .run_blocking(move |r| {
+            let coastline = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                    episode(3, "The Pier", None, Some(now - 2 * DAY)),
+                ],
+            )?;
+            let harbour = r.save_catalog(
+                &series("Harbour", "200"),
+                &[
+                    episode(1, "Arrival", Some("2020-01-01"), None),
+                    episode(2, "Storm", None, Some(now + 3 * DAY)),
+                ],
+            )?;
+            for id in [coastline, harbour] {
+                r.follow(ada, id)?;
+                r.mark_episodes(ada, id, &[(1, 1)], true)?;
+            }
+            r.save_find(
+                coastline,
+                (1, 3),
+                &Find {
+                    release: "Coastline.S01E03.1080p.WEB".into(),
+                    quality: "1080p".into(),
+                    providers: vec!["torznab".into()],
+                    info_hash: None,
+                    found_ms: now,
+                },
+            )
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    assert_eq!(
+        shelf_titles(&shell, cx),
+        ["Up Next", "Newly Available", "Coming Soon", "Library"]
+    );
+    let next = label(&shell, cx, "Up Next", "Coastline");
+    assert!(next.contains("S1 E2 · Lies"), "{next}");
+    assert!(next.contains("opens its page"), "{next}");
+    let newly = label(&shell, cx, "Newly Available", "Coastline");
+    assert!(
+        newly.contains("S1 E3 · The Pier · Source found · 1080p"),
+        "{newly}"
+    );
+    let coming = label(&shell, cx, "Coming Soon", "Harbour");
+    assert!(coming.contains("S1 E2 · Storm · Airs"), "{coming}");
+
+    // Enter on Up Next opens the series at that episode, from the database.
+    choose(&shell, cx, "Up Next", "Coastline");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Discover);
+        let view = s.discover.title.as_ref().expect("the title page");
+        assert_eq!(view.link().episode, Some((1, 2)));
+    });
+    let tree = a11y(cx);
+    assert!(tree.contains("✓ E1 · Pilot"), "{tree}");
+    assert!(tree.contains("▶ E2 · Lies"), "{tree}");
+    assert!(tree.contains("Source found"), "{tree}");
+
+    // T opens a Coming Soon card's page too.
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    choose(&shell, cx, "Coming Soon", "Harbour");
+    cx.simulate_keystrokes("t");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().expect("the title page");
+        assert_eq!(view.catalog.title.name, "Harbour");
+        assert_eq!(view.link().episode, Some((1, 2)));
+    });
+}
+
+#[gpui::test]
+fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    store
+        .run_blocking(move |r| {
+            let coastline = r.save_catalog(
+                &series("Coastline", "100"),
+                &[episode(1, "Pilot", Some("2020-01-01"), None)],
+            )?;
+            r.mark_episodes(ada, coastline, &[(1, 1)], true)?;
+            // Saved, so it opens offline.
+            r.save_catalog(&movie("Wing It", 1), &[])?;
+            r.save_suggestions(
+                &seed_name((TitleKind::Series, 100)),
+                &[
+                    suggested(TitleKind::Movie, 1, "Wing It", &["Comedy"]),
+                    suggested(TitleKind::Movie, 2, "Charge", &["Action"]),
+                    // What the viewer finished is never suggested back.
+                    suggested(TitleKind::Series, 100, "Coastline", &["Drama"]),
+                ],
+            )?;
+            r.save_suggestions(
+                POPULAR,
+                &[suggested(TitleKind::Movie, 3, "Spring", &["Fantasy"])],
+            )
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    assert_eq!(shelf_titles(&shell, cx), ["Recommended", "Library"]);
+    let wing = label(&shell, cx, "Recommended", "Wing It");
+    assert!(wing.contains("Because you finished Coastline"), "{wing}");
+    assert!(label(&shell, cx, "Recommended", "Spring").contains("Popular now"));
+    assert!(card(&shell, cx, "Recommended", "Coastline").is_none());
+
+    // One not saved here needs TMDB to open, and says so.
+    choose(&shell, cx, "Recommended", "Charge");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert!(
+            s.notice
+                .contains("“Charge” is not saved on this computer yet"),
+            "{}",
+            s.notice
+        );
+    });
+
+    // A saved one opens offline.
+    choose(&shell, cx, "Recommended", "Wing It");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().expect("the title page");
+        assert_eq!(view.catalog.title.name, "Wing It");
+    });
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.run_until_parked();
+
+    // X dismisses, U brings it back.
+    choose(&shell, cx, "Recommended", "Spring");
+    cx.simulate_keystrokes("x");
+    cx.run_until_parked();
+    assert!(card(&shell, cx, "Recommended", "Spring").is_none());
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice.as_ref(), "Dismissed “Spring”. U brings it back.")
+    });
+    cx.simulate_keystrokes("u");
+    cx.run_until_parked();
+    assert!(card(&shell, cx, "Recommended", "Spring").is_some());
+
+    // F makes a favorite: it moves to Favorites and seeds suggestions.
+    choose(&shell, cx, "Recommended", "Wing It");
+    cx.simulate_keystrokes("f");
+    cx.run_until_parked();
+    assert!(card(&shell, cx, "Recommended", "Wing It").is_none());
+    assert!(label(&shell, cx, "Favorites", "Wing It").contains("★ Favorite"));
+    let feedback = store.run_blocking(move |r| r.feedback(ada)).unwrap();
+    assert!(
+        feedback
+            .iter()
+            .any(|f| f.title.name == "Wing It" && f.favorite)
+    );
+
+    // Discover suggests the same titles before anything is searched.
+    // D returns to the page last open; Escape goes back to the results.
+    cx.simulate_keystrokes("d escape");
+    let tree = a11y(cx);
+    assert!(tree.contains("Suggested for you"), "{tree}");
+    assert!(tree.contains("Charge"), "{tree}");
+}
+
+/// Two episodes of Coastline, both in the library.
+fn two_episodes() -> (Store, torflix_core::WorkId, torflix_core::WorkId) {
+    let (store, _) = ada_store(false);
+    let (first, second) = store
+        .run_blocking(move |r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            let add = |number: u32| {
+                let found = candidate(
+                    &format!("Coastline.S01E0{number}.1080p.WEB"),
+                    'a',
+                    "torznab",
+                    10,
+                    Confidence::High,
+                );
+                let source =
+                    crate::sources::new_source(&found, &pack('a'), number as usize - 1).unwrap();
+                let link = CatalogLink {
+                    id,
+                    episode: Some((1, number)),
+                };
+                r.add_catalog_torrent(&link, &format!("Coastline S01E0{number}"), &source)
+                    .map(|imported| imported.work().id)
+            };
+            Ok((add(1)?, add(2)?))
+        })
+        .unwrap();
+    (store, first, second)
+}
+
+fn play_work(shell: &Entity<Shell>, cx: &mut VisualTestContext, work: torflix_core::WorkId) {
+    shell.update_in(cx, |s, window, cx| {
+        let (shelf, item) = s.find(work.0 as u64).expect("a card");
+        s.play(shelf, item, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(playing(shell, cx), Some(work));
+}
+
+#[gpui::test]
+fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+
+    // Played to the end: the next episode counts down, then plays.
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next episode in 10 s: Coastline · S1 E2 · Lies. Enter: Play now."),
+        "{tree}"
+    );
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("Next episode in 6 s"));
+    assert_eq!(playing(&shell, cx), None);
+    cx.executor().advance_clock(Duration::from_secs(7));
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), Some(second));
+
+    // Stopping early offers nothing.
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    end(&shell, cx, End::Stopped);
+    shell.read_with(cx, |s, _| assert!(s.autoplay.is_none()));
+
+    // Escape cancels the countdown.
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    shell.read_with(cx, |s, _| assert!(s.autoplay.is_some()));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| {
+        assert!(s.autoplay.is_none());
+        assert_eq!(
+            s.notice.as_ref(),
+            "Cancelled. Coastline · S1 E2 · Lies stays in Up Next."
+        );
+    });
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), None);
+
+    // With autoplay off it waits for Enter.
+    shell.update(cx, |s, _| s.settings.autoplay = false);
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next episode: Coastline · S1 E2 · Lies. Enter: Play."),
+        "{tree}"
+    );
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), None);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), Some(second));
+}
+
+/// Results for the episode on the page, then the best one saved as if its
+/// torrent resolved to `file` of the pack.
+fn find_and_save(shell: &Entity<Shell>, cx: &mut VisualTestContext, number: u32, file: usize) {
+    cx.simulate_keystrokes("f");
+    shell.update_in(cx, |s, window, cx| {
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "torznab:Home".into(),
+                candidates: vec![
+                    candidate(
+                        &format!("Coastline.S01E0{number}.720p.HDTV"),
+                        'c',
+                        "torznab",
+                        5,
+                        Confidence::High,
+                    ),
+                    candidate(
+                        &format!("Coastline.S01E0{number}.1080p.WEB.x264"),
+                        'a',
+                        "torznab",
+                        40,
+                        Confidence::High,
+                    ),
+                ],
+                elapsed: Duration::from_millis(500),
+            },
+            window,
+            cx,
+        );
+        s.apply_search(SearchEvent::Done, window, cx);
+    });
+    let best = shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        let names: Vec<&str> = search
+            .ranked
+            .iter()
+            .map(|r| search.candidates[r.index].name.as_str())
+            .collect();
+        assert!(names[0].contains("1080p"), "releases compared: {names:?}");
+        search.ranked[0].index
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.checked(best, pack('a'), file, window, cx)
+    });
+    cx.run_until_parked();
+}
+
+/// The pass criterion: discover a title, compare releases, watch, adjust
+/// framing and language, stop, resume and start the next episode, without
+/// entering a torrent URL.
+#[gpui::test]
+fn a_viewer_goes_from_a_suggestion_to_the_next_episode(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(true);
+    store
+        .run_blocking(|r| {
+            r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            r.save_suggestions(
+                POPULAR,
+                &[suggested(TitleKind::Series, 100, "Coastline", &["Drama"])],
+            )
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let sent = fake_player(&shell, cx);
+
+    // A new profile is welcomed; Escape skips it for good.
+    assert!(a11y(cx).contains("Welcome, Ada"));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let settings = store
+        .run_blocking(move |r| r.profile_settings(ada))
+        .unwrap();
+    assert!(settings.started);
+
+    // Discover: the suggestion opens its page; Down picks the first episode.
+    assert!(label(&shell, cx, "Recommended", "Coastline").contains("Popular now"));
+    choose(&shell, cx, "Recommended", "Coastline");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.discover.title.as_ref().unwrap().link().episode,
+            Some((1, 1))
+        )
+    });
+
+    // Compare releases and watch the best.
+    find_and_save(&shell, cx, 1, 0);
+    let first = playing(&shell, cx).expect("the first episode plays");
+
+    // Framing and language.
+    cx.simulate_keystrokes("2");
+    shell.update_in(cx, |s, window, cx| {
+        s.choose_track(Action::Audio(2), window, cx)
+    });
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert!(actions.contains(&Action::Fill), "{actions:?}");
+    assert!(actions.contains(&Action::Audio(2)), "{actions:?}");
+
+    // Stop, then resume from Continue Watching.
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 0., 100.);
+    end(&shell, cx, End::Stopped);
+    assert_eq!(shelf_titles(&shell, cx)[0], "Continue Watching");
+    shell.update_in(cx, |s, window, cx| s.select(0, 0, window, cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), Some(first));
+    let resumed = shell.read_with(cx, |s, _| s.session.as_ref().unwrap().state.time);
+    assert!(resumed.is_some_and(|t| t > 90.), "{resumed:?}");
+
+    // Played to the end, the next episode has no source yet: Enter opens
+    // its page, and the best release found plays.
+    play_through(&shell, cx, &mut clock, 100., 600.);
+    end(&shell, cx, End::Natural);
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next episode · no source yet: Coastline · S1 E2 · Lies"),
+        "{tree}"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.discover.title.as_ref().unwrap().link().episode,
+            Some((1, 2))
+        )
+    });
+    find_and_save(&shell, cx, 2, 1);
+    let second = playing(&shell, cx).expect("the next episode plays");
+    assert_ne!(second, first);
+}
+
+#[gpui::test]
+fn shortcuts_and_large_text_fit_any_window_shape(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    cx.simulate_accessibility_activation();
+    cx.simulate_keystrokes("f1");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Shortcuts));
+    let tree = a11y(cx);
+    assert!(tree.contains("Home shortcuts"), "{tree}");
+    assert!(tree.contains("Playback shortcuts"));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
+    assert!(
+        super::focused(&shell, cx).is_some(),
+        "focus returns to the shelf"
+    );
+
+    shell.update(cx, |s, _| s.settings.text_size = 175);
+    let _sent = super::fake_session(&shell, cx);
+    // Narrow, 4:3, 21:9 and portrait.
+    for (width, height) in [(420., 480.), (640., 480.), (1680., 720.), (480., 900.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        for button in ["Pause", "Fullscreen", "Quit"] {
+            let bounds = cx.debug_bounds(button).expect(button);
+            assert!(
+                bounds.right() <= px(width) && bounds.bottom() <= px(height),
+                "{button} at {width}×{height} ends at {:?}",
+                bounds.bottom_right()
+            );
+        }
+    }
+    // A window with room shows the full size.
+    cx.simulate_resize(size(px(1920.), px(1080.)));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|window, _| window.rem_size()), px(28.));
+}
+
+#[gpui::test]
+fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    let hit = |name: &str| torflix_providers::tmdb::Hit {
+        id: 1,
+        kind: torflix_providers::Kind::Movie,
+        name: name.into(),
+        year: None,
+        overview: String::new(),
+        poster: None,
+    };
+    shell.update(cx, |s, cx| {
+        s.discover.generation = 2;
+        s.discover.searching = true;
+        // The first search answers after the second was asked.
+        s.titles_found(1, Ok(vec![hit("Old")]), cx);
+        assert!(s.discover.hits.is_empty());
+        assert!(s.discover.searching);
+        s.titles_found(2, Err("timed out".into()), cx);
+        assert!(!s.discover.searching);
+        assert!(
+            s.discover
+                .status
+                .starts_with("Search failed: timed out. Check the connection"),
+            "{}",
+            s.discover.status
+        );
+        s.titles_found(2, Ok(vec![hit("New")]), cx);
+        assert_eq!(s.discover.hits[0].name, "New");
+    });
+}
+
+#[gpui::test]
+fn a_three_hour_session_keeps_its_place(cx: &mut TestAppContext) {
+    let (store, ada, _, work) = two_profiles(None);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = session_on(&shell, cx, 0, 0);
+    let hours = 4. * 3600.;
+    let mut time = 0.;
+    while time <= 3. * 3600. {
+        shell.update_in(cx, |s, window, cx| {
+            s.handle(
+                Event::Snapshot(Box::new(Snapshot {
+                    clock: time,
+                    time: Some(time),
+                    duration: Some(hours),
+                    ..Default::default()
+                })),
+                window,
+                cx,
+            )
+        });
+        time += 2.;
+    }
+    cx.run_until_parked();
+    let during = store.run_blocking(move |r| r.progress(ada, work)).unwrap();
+    assert!(
+        (10_740_000..=10_800_000).contains(&during.position_ms),
+        "{}",
+        during.position_ms
+    );
+    end(&shell, cx, End::Stopped);
+    let saved = store.run_blocking(move |r| r.progress(ada, work)).unwrap();
+    assert!(!saved.watched);
+    assert_eq!(saved.position_ms, 10_800_000);
+    assert_eq!(saved.duration_ms, Some(14_400_000));
+}
