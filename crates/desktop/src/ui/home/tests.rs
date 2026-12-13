@@ -1056,7 +1056,33 @@ fn events_from_a_stopped_session_are_ignored(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn low_disk_space_pauses_torrent_playback_once(cx: &mut TestAppContext) {
+fn withdrawing_the_allowance_stops_torrent_playback(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let sent = fake_session(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.change_device(|d| d.torrents_allowed = true, window, cx);
+        // A local title keeps playing.
+        s.change_device(|d| d.torrents_allowed = false, window, cx);
+        assert!(sent.try_iter().all(|a| a != Action::Quit));
+        s.session.as_mut().unwrap().space = Some(crate::ui::playback::SpaceGuard::new(
+            std::env::temp_dir(),
+            0,
+        ));
+        s.change_device(|d| d.torrents_allowed = true, window, cx);
+        s.change_device(|d| d.torrents_allowed = false, window, cx);
+    });
+    let stops: Vec<_> = sent.try_iter().filter(|a| *a == Action::Quit).collect();
+    assert_eq!(stops.len(), 1);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.notice.as_ref(),
+            "Stopped playback: torrent transfers are no longer allowed"
+        );
+    });
+}
+
+#[gpui::test]
+fn low_disk_space_stops_torrent_playback_once(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 50);
     let sent = fake_session(&shell, cx);
     shell.update(cx, |s, _| {
@@ -1067,12 +1093,12 @@ fn low_disk_space_pauses_torrent_playback_once(cx: &mut TestAppContext) {
     });
     snapshot(&shell, cx, 1., 10., 600.);
     snapshot(&shell, cx, 1.5, 10.5, 600.);
-    let held: Vec<_> = sent.try_iter().filter(|a| *a == Action::Hold).collect();
-    assert_eq!(held.len(), 1, "paused once, not on every sample");
+    let stops: Vec<_> = sent.try_iter().filter(|a| *a == Action::Quit).collect();
+    assert_eq!(stops.len(), 1, "stopped once, not on every sample");
     shell.read_with(cx, |s, _| {
         assert!(
             s.notice
-                .starts_with("Paused: the cache drive has less than")
+                .starts_with("Stopped: the cache drive has less than")
         );
         assert!(s.session.as_ref().unwrap().space.as_ref().unwrap().low);
     });

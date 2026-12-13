@@ -18,11 +18,11 @@ E on Home opens the selected title for correction. **Save title** renames it for
 
 ## Peers and limits
 
-Nothing connects to the public swarm until **Allow torrent transfers** is checked, on the import page or in Settings. Both say what it means: peers and trackers see this computer's address and what it plays, and it uploads pieces while a title plays. Transfers run only while a title is opening or playing, and stop when playback stops or Torflix quits.
+Nothing connects to the public swarm until **Allow torrent transfers** is checked, on the import page or in Settings. Both say what it means: peers and trackers see this computer's address and what it plays, and it uploads pieces while a title plays. Transfers run only while a title is opening or playing, and stop when playback stops or Torflix quits. Withdrawing the allowance stops a torrent that is playing.
 
-Allowed transfers use the torrent's trackers and the DHT, without UPnP, local discovery or a listening port, and without saving DHT state. With no peers named, BEP 19 web seeds are used too. `--peer ADDR` still connects only to the named addresses, without trackers or the DHT, and is allowed without the setting, for probes and tests.
+Allowed transfers use the torrent's trackers and the DHT, without UPnP, local discovery or a listening port, and without saving DHT state. With no peers named, BEP 19 web seeds are used too. `--peer ADDR` connects to the named addresses without trackers or the DHT, and is allowed without the setting, for probes and tests. librqbit cannot turn off peer exchange, so a named peer can still pass on other peers' addresses.
 
-Settings sets download and upload limits (unlimited, or 5 to 100 Mbit/s; uploads default to 10) and a floor of free space on the cache drive (1 to 20 GiB, 5 by default). A title will not start below the floor. While one plays, free space is checked every 5 seconds, and playback pauses once with a notice when it falls below.
+Settings sets download and upload limits (unlimited, or 5 to 100 Mbit/s; uploads default to 10) and a floor of free space on the cache drive (1 to 20 GiB, 5 by default). A title will not start below the floor. While one plays, free space is checked every 5 seconds, and playback stops with a notice when it falls below, saving the position. The download limit applies to peers in the public swarm. Named peers and web seeds are not limited yet.
 
 ## Playing
 
@@ -36,7 +36,7 @@ The controls show, beside the player diagnostics:
 
 If the file cannot be played, for example an unrecognized format, the notice says so and offers Enter to retry and E to replace the source.
 
-Stopping or switching profile cancels an open that is still resolving or waiting for peers, at once. Events from a session that has stopped are ignored, so a late reply cannot change the next title. When playback ends the session's transfers stop, its engine is dropped and the cache is trimmed back to its target. The cache is also trimmed at startup, which recovers space left by a crash.
+Stopping or switching profile cancels an open that is still resolving or waiting for peers, at once. Events from a session that has stopped are ignored, so a late reply cannot change the next title. When playback ends the session's transfers stop, its engine is dropped and the cache is trimmed back to its target. Each play trims the cache before opening, which also recovers space left by a crash.
 
 ## Database
 
@@ -45,6 +45,6 @@ Migration 2 adds `torrents` (the info hash, name and metainfo) and `torrent_file
 ## Evidence and limits
 
 - The pass criterion is checked headless in `crates/desktop/src/torrents.rs` (`an_imported_torrent_resumes_after_restart_with_the_cache_cleared`). It seeds a file from a local engine, imports the torrent into a database file, refuses a duplicate, reads and seeks before the download is complete, checkpoints, closes the store, deletes the cache folder, reopens the database, resumes from the saved position and reads again from the saved metainfo.
-- `crates/desktop/src/ui/home/tests.rs` drives the window on GPUI's test platform: importing and choosing a file, a provisional title, correcting a title and replacing its source, ignoring events from a stopped session, pausing once on low disk space and cancelling an open by stopping. The torrent crate tests cover cancelled resolves and opens, stall wording, the rate window, saved metainfo and sidecars over a web seed. The core tests cover file choice, sidecar matching and title cleanup.
+- `crates/desktop/src/ui/home/tests.rs` drives the window on GPUI's test platform: importing and choosing a file, a provisional title, correcting a title and replacing its source, ignoring events from a stopped session, stopping once on low disk space and cancelling an open by stopping, and stopping when the allowance is withdrawn. The torrent crate tests cover cancelled resolves and opens, stall wording, the rate window, saved metainfo and sidecars over a web seed. The core tests cover file choice, sidecar matching and title cleanup.
 - A live Windows run played a 150 s 1080p H.264 MKV from a local seeder limited to 8 Mbit/s. The first frame came after 2.6 s with 2.1 of 58.8 MB verified. The only TCP connection was to the seeder. Closing the window exited with status 0 and no process left. A second run, after deleting the cache folder, resumed from the saved position at 6 to 11 Mbit/s. A third reused the cached pieces and showed up to 25 s buffered with no wait or stall text. A file of random bytes failed with "unrecognized file format" and exit status 1. The library held one title per torrent.
 - Not yet checked: the public swarm from the app, the new pages on a real display and on macOS, season packs and many-file torrents, and a long run under disk pressure. Seeks waiting on slow peers are reported but not yet prioritized beyond librqbit's read-ahead.

@@ -32,7 +32,7 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
     if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
+    Ok(u64::from(stat.f_bavail) * stat.f_frsize)
 }
 
 #[cfg(test)]

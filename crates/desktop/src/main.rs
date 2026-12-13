@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use torflix_core::WorkId;
 use torflix_store::{Db, Imported, Store};
-use torflix_torrent::{Cache, Cancel};
+use torflix_torrent::Cancel;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 compile_error!("Torflix supports Windows and macOS only.");
@@ -206,19 +206,6 @@ fn main() {
     let device = store
         .run_blocking(|r| r.device_settings())
         .unwrap_or_else(|e| fail(format!("{e:#}"), 1));
-    // Return idle cache use to its target after an earlier crash, without
-    // holding up the window.
-    let (folder, target) = (
-        config.folder(),
-        config.limit.unwrap_or(device.cache_limit_mib) << 20,
-    );
-    std::thread::spawn(move || match Cache::open(&folder, target) {
-        Ok(cache) => log::info!(
-            "Cache holds {} MiB idle",
-            cache.idle_usage().unwrap_or_default() >> 20
-        ),
-        Err(e) => log::warn!("Cannot open the media cache: {e}"),
-    });
 
     // Files and torrents named on the command line join the library.
     let mut play: Option<WorkId> = None;

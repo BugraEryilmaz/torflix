@@ -127,7 +127,8 @@ fn tracks(mpv: &Mpv) -> Vec<Track> {
             Some(Track {
                 id: get("id").parse().ok()?,
                 kind,
-                language: text("lang"),
+                // libmpv leaves files added through sub-files untagged.
+                language: text("lang").or_else(|| file_language(&text("external-filename")?)),
                 title: text("title"),
                 forced: get("forced") == "yes",
                 default: get("default") == "yes",
@@ -135,6 +136,14 @@ fn tracks(mpv: &Mpv) -> Vec<Track> {
             })
         })
         .collect()
+}
+
+/// The `lang` of a `name.lang.ext` subtitle file.
+fn file_language(path: &str) -> Option<String> {
+    let stem = Path::new(path).file_stem()?;
+    let lang = Path::new(stem).extension()?.to_str()?;
+    ((2..=3).contains(&lang.len()) && lang.chars().all(|c| c.is_ascii_alphabetic()))
+        .then(|| lang.to_ascii_lowercase())
 }
 
 fn sample(
@@ -209,7 +218,6 @@ fn sample(
 fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), String> {
     match action {
         Action::Pause => mpv.command(&["cycle", "pause"]),
-        Action::Hold => mpv.command(&["set", "pause", "yes"]),
         Action::Seek(s) => mpv.command(&["seek", &s.to_string(), "relative+exact"]),
         Action::Audio(id) => mpv.command(&["set", "aid", &id.to_string()]),
         Action::Subtitles(0) => mpv.command(&["set", "sid", "no"]),
@@ -419,6 +427,17 @@ pub unsafe fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_file_names_give_the_language() {
+        assert_eq!(
+            file_language(r"C:\cache\.torflix-sidecars\2-Film 1968.en.srt").as_deref(),
+            Some("en")
+        );
+        assert_eq!(file_language("/c/3-Film.fre.ass").as_deref(), Some("fre"));
+        assert_eq!(file_language("/c/4-Film.srt"), None);
+        assert_eq!(file_language("/c/5-Film.forced.srt"), None);
+    }
 
     #[test]
     fn renderer_target_does_not_establish_display_output() {

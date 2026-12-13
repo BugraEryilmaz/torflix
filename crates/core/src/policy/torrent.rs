@@ -94,7 +94,15 @@ pub fn sidecars(files: &[TorrentFile], video: usize) -> Vec<Sidecar> {
         .enumerate()
         .filter(|(_, f)| f.has_extension(SUBTITLES) && f.size > 0 && f.size <= SIDECAR_MAX_BYTES)
         .filter(|(_, f)| {
-            let named = f.folder() == target.folder() && f.stem().to_lowercase().starts_with(&stem);
+            // The video's name, then the end or a separator, so `Film10.srt`
+            // does not belong to `Film1.mkv`.
+            let named = f.folder() == target.folder()
+                && f.stem()
+                    .to_lowercase()
+                    .strip_prefix(&stem)
+                    .is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(['.', '_', '-', ' ', '[', '('])
+                    });
             let in_named_folder = f
                 .folder()
                 .split('/')
@@ -330,6 +338,18 @@ mod tests {
         );
         assert_eq!(sidecars(&list, 1).len(), 1);
         assert!(sidecars(&list, 99).is_empty());
+    }
+
+    #[test]
+    fn a_longer_name_is_another_video() {
+        let list = files(&[
+            ("Film1.mkv", 900),
+            ("Film10.mkv", 900),
+            ("Film10.en.srt", 10),
+            ("Film1.en.srt", 10),
+        ]);
+        let found: Vec<_> = sidecars(&list, 0).into_iter().map(|s| s.index).collect();
+        assert_eq!(found, [3]);
     }
 
     #[test]

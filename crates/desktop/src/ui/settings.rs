@@ -188,6 +188,17 @@ impl Shell {
             return;
         }
         let previous = std::mem::replace(&mut self.device, next.clone());
+        // Withdrawing the allowance ends public transfers now, not at the
+        // next title. Named peers never needed it.
+        let torrent_playing = self.session.as_ref().is_some_and(|s| s.space.is_some());
+        if previous.torrents_allowed
+            && !next.torrents_allowed
+            && self.config.peers.is_empty()
+            && torrent_playing
+        {
+            self.send(torflix_player::Action::Quit);
+            self.notice = "Stopped playback: torrent transfers are no longer allowed".into();
+        }
         let reply = self.store.run(move |r| r.save_device_settings(&next));
         cx.spawn_in(window, async move |this, cx| {
             if let Err(e) = reply.await {

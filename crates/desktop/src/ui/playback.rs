@@ -29,7 +29,7 @@ const SPACE_CHECK: Duration = Duration::from_secs(5);
 /// Tells sessions apart, so events from one that has ended are ignored.
 static SESSIONS: AtomicU64 = AtomicU64::new(1);
 
-/// Pauses torrent playback before the cache's volume falls below the floor.
+/// Stops torrent playback before the cache's volume falls below the floor.
 pub struct SpaceGuard {
     pub folder: PathBuf,
     /// Bytes.
@@ -349,18 +349,19 @@ impl Shell {
         self.handle(event, window, cx);
     }
 
-    /// Pause before the cache's volume runs out of room.
+    /// Stop before the cache's volume runs out of room. Stopping also ends
+    /// the transfers, and the position is saved as on any stop.
     fn guard_space(&mut self) {
         let Some(session) = &mut self.session else {
             return;
         };
         if session.space.as_mut().is_some_and(SpaceGuard::fell) {
-            let _ = session.actions.send(Action::Hold);
             let floor = session.space.as_ref().map_or(0, |s| s.floor);
-            log::warn!("Paused: free space fell below the floor");
+            log::warn!("Stopped: free space fell below the floor");
+            self.send(Action::Quit);
             self.notice = format!(
-                "Paused: the cache drive has less than {:.1} GiB free. Free some space or lower \
-                 the floor in Settings, then resume.",
+                "Stopped: the cache drive has less than {:.1} GiB free. Free some space or lower \
+                 the floor in Settings, then play it again.",
                 floor as f64 / (1u64 << 30) as f64
             )
             .into();
