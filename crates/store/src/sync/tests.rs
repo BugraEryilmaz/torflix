@@ -544,3 +544,77 @@ fn the_first_merge_includes_series_page_marks() {
     assert!(space.records[&protocol::episode_key(SERIES, 1, 2)].watched);
     assert!(space.records[&protocol::episode_key(SERIES, 1, 3)].watched);
 }
+
+#[test]
+fn keeping_this_device_outlasts_checkpoints_held_in_the_conflict() {
+    let mut space = Space::default();
+    let (mut a, mut b) = (Device::new(true), Device::new(true));
+    a.play(a.movie, 600_000, false);
+    a.sync(&mut space);
+    b.sync(&mut space);
+    a.play(a.movie, 900_000, false);
+    b.play(b.movie, 4_800_000, false);
+    a.sync(&mut space);
+    b.sync(&mut space);
+    assert_eq!(b.conflicts().len(), 1);
+    // B keeps playing while A marks it unwatched.
+    b.play(b.movie, 5_000_000, false);
+    a.mark(a.movie, false);
+    a.sync(&mut space);
+    b.sync(&mut space);
+    let profile = b.profile;
+    b.db.transaction(|r| r.resolve_conflict(profile, MOVIE, true))
+        .unwrap();
+    b.sync(&mut space);
+    b.sync(&mut space);
+    assert_eq!(b.progress(b.movie), (5_000_000, false));
+    assert_eq!(space.records[MOVIE].position_ms, 5_000_000);
+}
+
+#[test]
+fn a_series_page_mark_counts_once_the_episode_is_in_the_library() {
+    let mut space = Space::default();
+    let mut b = Device::new(false);
+    let (profile, series) = (b.profile, b.series);
+    b.db.transaction(|r| r.mark_episodes(profile, series, &[(1, 2)], true))
+        .unwrap();
+    b.episode(2);
+    b.db.transaction(|r| r.link_sync(profile, "https://sync.example", "Home", 2))
+        .unwrap();
+    b.sync(&mut space);
+    let preview = b.db.transaction(|r| r.sync_preview(profile)).unwrap();
+    assert_eq!(preview.upload, 1);
+    b.db.transaction(|r| r.finish_review(profile, &HashSet::new()))
+        .unwrap();
+    b.sync(&mut space);
+    assert!(space.records[&protocol::episode_key(SERIES, 1, 2)].watched);
+}
+
+#[test]
+fn matching_a_played_file_keeps_its_history_for_the_viewer() {
+    let mut space = Space::default();
+    let (mut a, mut b) = (Device::new(true), Device::new(true));
+    let a1 = a.episode(1);
+    a.play(a1, 1_200_000, false);
+    a.sync(&mut space);
+    b.sync(&mut space);
+    let loose =
+        b.db.transaction(|r| r.add_local_file(Path::new("/tv/unknown.mkv"), 10))
+            .unwrap()
+            .id;
+    b.play(loose, 3_000_000, false);
+    let series = b.series;
+    b.db.transaction(|r| {
+        let link = CatalogLink {
+            id: series,
+            episode: Some((1, 1)),
+        };
+        r.link_work(loose, &link, "Dark S1 E1")
+    })
+    .unwrap();
+    assert_eq!(b.progress(loose), (3_000_000, false));
+    let conflicts = b.conflicts();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].local, (3_000_000, false));
+    assert_eq!(conflicts[0].remote.position_ms, 1_200_000);
+}

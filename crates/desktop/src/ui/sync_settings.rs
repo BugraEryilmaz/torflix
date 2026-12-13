@@ -582,11 +582,23 @@ impl Shell {
         let _ = self
             .credentials
             .delete(&credential_name(&link.space, link.device));
-        self.sync_command(Command::Credential(profile, None));
-        let reply = self.store.run(move |r| r.unlink_sync(profile));
+        // Only this link: the profile may have been linked again meanwhile.
+        let (space, device) = (link.space.clone(), link.device);
+        let reply = self.store.run(move |r| {
+            let same = r
+                .sync_link(profile)?
+                .is_some_and(|l| l.space == space && l.device == device);
+            if same {
+                r.unlink_sync(profile)?;
+            }
+            Ok(same)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let unlinked = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| {
+                if let Ok(true) = unlinked {
+                    shell.sync_command(Command::Credential(profile, None));
+                }
                 if shell.active_profile() != Some(profile) {
                     if let Err(e) = unlinked {
                         shell.report(format!("Cannot unlink: {e:#}"), cx);
@@ -594,11 +606,13 @@ impl Shell {
                     return;
                 }
                 match unlinked {
-                    Ok(()) => {
+                    Ok(true) => {
                         let panel = &mut shell.settings_page.sync;
                         panel.reset();
                         panel.status = note.into();
                     }
+                    // Linked again since; that link stays.
+                    Ok(false) => {}
                     Err(e) => shell.report(format!("Cannot unlink: {e:#}"), cx),
                 }
                 shell.reload_sync(window, cx);

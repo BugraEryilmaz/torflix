@@ -487,6 +487,12 @@ impl Repo<'_> {
         if adopt {
             return self.apply_record(profile, record);
         }
+        self.open_conflict(profile, record)?;
+        Ok(false)
+    }
+
+    /// Keep both sides of a work for the viewer to choose.
+    fn open_conflict(&self, profile: ProfileId, record: &Record) -> Result<()> {
         self.tx.execute(
             &format!(
                 "INSERT INTO sync_conflicts (profile_id, {RECORD}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -506,7 +512,7 @@ impl Repo<'_> {
                 record.activity_ms
             ],
         )?;
-        Ok(false)
+        Ok(())
     }
 
     /// Keep the space's latest record of a work. `applied` when local
@@ -737,23 +743,28 @@ impl Repo<'_> {
         let Some(link) = self.key_link(key)? else {
             return Ok(None);
         };
-        if let Some(work) = self.work_for(&link)? {
-            let p = self.progress(profile, work.id)?;
-            return Ok((p.position_ms > 0 || p.watched).then_some((p.position_ms, p.watched)));
-        }
-        let Some((season, number)) = link.episode else {
-            return Ok(None);
+        // A series-page mark counts as watched, as on the series page.
+        let marked = match link.episode {
+            Some((season, number)) => self
+                .tx
+                .query_row(
+                    "SELECT watched FROM episode_marks
+                     WHERE profile_id = ?1 AND catalog_id = ?2 AND season = ?3 AND number = ?4",
+                    params![profile.0, link.id, season, number],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(false),
+            None => false,
         };
-        let marked: Option<bool> = self
-            .tx
-            .query_row(
-                "SELECT watched FROM episode_marks
-                 WHERE profile_id = ?1 AND catalog_id = ?2 AND season = ?3 AND number = ?4",
-                params![profile.0, link.id, season, number],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(marked.filter(|w| *w).map(|_| (0, true)))
+        let (position, watched) = match self.work_for(&link)? {
+            Some(work) => {
+                let p = self.progress(profile, work.id)?;
+                (p.position_ms, p.watched || marked)
+            }
+            None => (0, marked),
+        };
+        Ok((position > 0 || watched).then_some((position, watched)))
     }
 
     /// The space's latest record of a key.
@@ -828,6 +839,12 @@ impl Repo<'_> {
             },
             None => None,
         };
+        // Changes held during the conflict are older than the choice, and
+        // an answer to one would undo it. The state below includes them.
+        self.tx.execute(
+            "DELETE FROM sync_outbox WHERE profile_id = ?1 AND key = ?2",
+            params![profile.0, remote.key],
+        )?;
         // This device has seen the space's record and overrides it, so its
         // changes are made from that generation.
         self.mark_applied(profile, &remote.key)?;
@@ -888,8 +905,7 @@ impl Repo<'_> {
     }
 
     /// The change that shares each work this profile has progress on, and
-    /// each episode it marked watched from a series page without a library
-    /// title.
+    /// each other episode it marked watched from a series page.
     fn local_changes(&self, profile: ProfileId) -> Result<Vec<(String, Pending)>> {
         let works: Vec<WorkId> = {
             let mut query = self.tx.prepare_cached(
@@ -902,18 +918,20 @@ impl Repo<'_> {
         };
         let mut changes = Vec::new();
         for work in works {
-            if let Some(key) = self.work_key(work)? {
-                let p = self.progress(profile, work)?;
+            if let Some(key) = self.work_key(work)?
+                && let Some((position_ms, watched)) = self.local_state(profile, &key)?
+            {
                 changes.push((
                     key,
                     Pending::Progress {
-                        position_ms: p.position_ms,
-                        duration_ms: p.duration_ms,
-                        completed: p.watched,
+                        position_ms,
+                        duration_ms: self.progress(profile, work)?.duration_ms,
+                        completed: watched,
                     },
                 ));
             }
         }
+        let shared: HashSet<String> = changes.iter().map(|(key, _)| key.clone()).collect();
         let marks: Vec<CatalogLink> = {
             let mut query = self.tx.prepare_cached(
                 "SELECT catalog_id, season, number FROM episode_marks
@@ -929,8 +947,8 @@ impl Repo<'_> {
                 .collect::<rusqlite::Result<_>>()?
         };
         for link in marks {
-            if self.work_for(&link)?.is_none()
-                && let Some(key) = self.link_key(&link)?
+            if let Some(key) = self.link_key(&link)?
+                && !shared.contains(&key)
             {
                 changes.push((key, Pending::Reset { watched: true }));
             }
@@ -994,10 +1012,24 @@ impl Repo<'_> {
                 .collect::<rusqlite::Result<_>>()?
         };
         for profile in profiles {
-            if !self.held(profile, &key)?
-                && let Some(record) = self.latest(profile, &key)?
-            {
-                self.apply_record(profile, &record)?;
+            if self.held(profile, &key)? {
+                continue;
+            }
+            let Some(record) = self.latest(profile, &key)? else {
+                continue;
+            };
+            // A file played before it was matched has history of its own:
+            // the viewer chooses when the two differ.
+            match self.local_state(profile, &key)? {
+                Some((position, watched))
+                    if watched != record.watched
+                        || position.abs_diff(record.position_ms) > CLOSE_MS =>
+                {
+                    self.open_conflict(profile, &record)?
+                }
+                _ => {
+                    self.apply_record(profile, &record)?;
+                }
             }
         }
         Ok(())
