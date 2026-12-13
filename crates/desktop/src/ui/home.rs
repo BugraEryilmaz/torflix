@@ -11,14 +11,14 @@ use gpui::{
     App, Context, FocusHandle, FontWeight, KeyBinding, Orientation, PathPromptOptions, Role,
     ScrollHandle, SharedString, Task, Window, actions, canvas, div, point, prelude::*, px, rgb,
 };
-use torflix_core::{DeviceSettings, Profile, ProfileId, ProfileSettings};
+use torflix_core::{DeviceSettings, Profile, ProfileId, ProfileSettings, WorkId};
 use torflix_store::Store;
 
 use crate::Config;
 use crate::platform::credentials::Credentials;
 use crate::platform::paths::Paths;
-use crate::platform::redact::Sensitive;
 use crate::ui::card::{ACCENT, CARD_HEIGHT, CARD_WIDTH, GAP, MUTED, PosterCard, STRIDE, SURFACE};
+use crate::ui::import::ImportPage;
 use crate::ui::library::{self, Saved, ShelfData, Work};
 use crate::ui::playback::Session;
 use crate::ui::poster::Posters;
@@ -43,6 +43,8 @@ actions!(
         ShowProfiles,
         ShowSettings,
         ToggleWatched,
+        ImportTorrent,
+        CorrectTitle,
     ]
 );
 
@@ -64,6 +66,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("p", ShowProfiles, home),
         KeyBinding::new("s", ShowSettings, home),
         KeyBinding::new("m", ToggleWatched, home),
+        KeyBinding::new("i", ImportTorrent, home),
+        KeyBinding::new("e", CorrectTitle, home),
     ]);
 }
 
@@ -119,6 +123,8 @@ pub enum Page {
     Home,
     Player,
     Settings,
+    /// Adding a torrent, or correcting a saved title.
+    Import,
 }
 
 /// Long-lived services the window uses.
@@ -127,9 +133,6 @@ pub struct Services {
     pub credentials: Credentials,
     pub paths: Paths,
     pub config: Config,
-    /// Torrents and magnets from the command line. They play without saved
-    /// history until torrent import lands.
-    pub transient: Vec<String>,
     /// Generated cards for layout and scroll checks.
     pub samples: usize,
     pub artwork_delay: Duration,
@@ -243,7 +246,6 @@ pub struct Shell {
     pub(crate) credentials: Credentials,
     pub(crate) paths: Paths,
     pub(crate) config: Config,
-    pub(crate) transient: Vec<String>,
     samples: usize,
     pub(crate) profiles: Vec<Profile>,
     pub(crate) profile: Option<Profile>,
@@ -251,6 +253,7 @@ pub struct Shell {
     pub(crate) device: DeviceSettings,
     pub(crate) picker: Picker,
     pub(crate) settings_page: SettingsPage,
+    pub(crate) import: ImportPage,
     pub(crate) after_stop: AfterStop,
     pub(crate) quitting: bool,
     /// Quit when this session ends: the probe's timed runs use it.
@@ -275,7 +278,6 @@ impl Shell {
             credentials,
             paths,
             config,
-            transient,
             samples,
             artwork_delay,
         } = services;
@@ -297,7 +299,6 @@ impl Shell {
             credentials,
             paths,
             config,
-            transient,
             samples,
             profiles: start.profiles,
             profile: None,
@@ -305,6 +306,7 @@ impl Shell {
             device: start.device,
             picker: Picker::new(cx),
             settings_page,
+            import: ImportPage::new(cx),
             after_stop: AfterStop::Return,
             quitting: false,
             quit_after_play: false,
@@ -334,21 +336,14 @@ impl Shell {
         });
     }
 
-    /// Play the card for `input` and quit when it ends, as the earlier
+    /// Play the card for `work` and quit when it ends, as the earlier
     /// probes did. Exits with status 1 if there is no such card.
-    pub fn play_input(&mut self, input: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn play_work(&mut self, work: WorkId, window: &mut Window, cx: &mut Context<Self>) {
         self.quit_after_play = true;
-        let found = self.shelves.iter().enumerate().find_map(|(s, shelf)| {
-            let item = shelf
-                .works
-                .iter()
-                .position(|w| w.input.as_deref() == Some(input))?;
-            Some((s, item))
-        });
-        match found {
+        match self.find(work.0 as u64) {
             Some((shelf, item)) => self.play(shelf, item, window, cx),
             None => {
-                log::error!("--play: no card plays {}", Sensitive(input));
+                log::error!("--play: no card plays work {}", work.0);
                 std::process::exit(1);
             }
         }
@@ -424,7 +419,7 @@ impl Shell {
         self.settings = active.settings;
         self.profile = Some(active.profile);
         self.page = Page::Home;
-        let data = library::shelves(&active.saved, &self.transient, self.samples);
+        let data = library::shelves(&active.saved, self.samples);
         self.set_shelves(data, select, window, cx);
         self.focus_shelf(window, cx);
     }
@@ -445,7 +440,7 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match saved {
                 // The profile may have changed while this was loading.
                 Ok(saved) if shell.profile.as_ref().map(|p| p.id) == Some(profile) => {
-                    let data = library::shelves(&saved, &shell.transient, shell.samples);
+                    let data = library::shelves(&saved, shell.samples);
                     shell.set_shelves(data, card, window, cx);
                 }
                 Ok(_) => {}
@@ -681,6 +676,7 @@ impl Shell {
             Page::Home => self.focus_shelf(window, cx),
             Page::Profiles => self.picker.focus(window, cx),
             Page::Settings => self.settings_page.focus.focus(window, cx),
+            Page::Import => self.import.focus.focus(window, cx),
         }
         cx.notify();
     }
@@ -688,6 +684,10 @@ impl Shell {
     /// Quit once playback has stopped and its progress is saved.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = true;
+        // A resolution in progress stops with its engine.
+        if let Some(cancel) = self.import.cancel.take() {
+            cancel.cancel();
+        }
         if self.session.is_some() {
             self.after_stop = AfterStop::Quit;
             self.send(torflix_player::Action::Quit);
@@ -793,6 +793,15 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.open_file(window, cx))),
             )
             .child(
+                action(
+                    "add-torrent",
+                    "Add a torrent or magnet link".into(),
+                    "I",
+                    "Add torrent".into(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.show_import(window, cx))),
+            )
+            .child(
                 action("settings", "Settings".into(), "S", "Settings".into())
                     .on_click(cx.listener(|this, _, window, cx| this.show_settings(window, cx))),
             )
@@ -885,7 +894,9 @@ impl Shell {
                 .border_1()
                 .border_color(rgb(SURFACE))
                 .text_color(rgb(MUTED))
-                .child("No titles yet. Choose Add files (O) to add a .mkv or .mp4 file.")
+                .child(
+                    "No titles yet. Add files (O) adds a .mkv or .mp4 file. Add torrent (I) takes a magnet link or .torrent file.",
+                )
         });
         div()
             .flex()
@@ -1009,6 +1020,8 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ShowProfiles, w, cx| this.show_profiles(w, cx)))
             .on_action(cx.listener(|this, _: &ShowSettings, w, cx| this.show_settings(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleWatched, w, cx| this.toggle_watched(w, cx)))
+            .on_action(cx.listener(|this, _: &ImportTorrent, w, cx| this.show_import(w, cx)))
+            .on_action(cx.listener(|this, _: &CorrectTitle, w, cx| this.correct_selected(w, cx)))
             .child(header)
             .child(
                 div()
@@ -1089,6 +1102,7 @@ impl Render for Shell {
             Page::Player => self.player(window, cx),
             Page::Profiles => self.profiles_page(window, cx),
             Page::Settings => self.settings_view(window, cx),
+            Page::Import => self.import_view(window, cx),
         };
         if self.page != Page::Player
             && let Ok(host) = &self.video

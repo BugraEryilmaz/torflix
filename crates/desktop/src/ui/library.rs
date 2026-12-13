@@ -1,10 +1,22 @@
-//! The cards shown on Home. Local files come from the database with the
-//! active profile's history. Torrents named on the command line play without
-//! saved history until torrent import lands. With `--samples`, generated
+//! The cards shown on Home. Saved local files and torrents come from the
+//! database with the active profile's history. With `--samples`, generated
 //! cards exercise layout, long titles, delayed artwork and virtualization.
+
+use std::path::PathBuf;
 
 use gpui::SharedString;
 use torflix_core::{Progress, WorkId, WorkKind};
+
+/// What a card plays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    File(PathBuf),
+    /// File `file` of a saved torrent.
+    Torrent {
+        info_hash: String,
+        file: usize,
+    },
+}
 
 /// Card IDs at or above this are not database works.
 const TRANSIENT: u64 = 1 << 40;
@@ -18,8 +30,10 @@ pub struct Work {
     pub work: Option<WorkId>,
     pub title: SharedString,
     pub detail: SharedString,
-    /// A file, torrent or magnet link. Samples have none.
-    pub input: Option<String>,
+    /// Samples have none.
+    pub source: Option<Source>,
+    /// The title came from a file or release name and is not confirmed.
+    pub provisional: bool,
     /// Seconds played and total, updated live while playing.
     pub played: f64,
     pub duration: Option<f64>,
@@ -41,24 +55,39 @@ impl Work {
         if self.watched {
             label += ", watched";
         }
-        if self.input.is_none() {
+        if self.provisional {
+            label += ", title from its file name, press E to correct";
+        }
+        if self.source.is_none() {
             label += ", sample";
         }
         label.into()
     }
 
     fn saved(work: &torflix_core::Work, progress: &Progress) -> Self {
-        let WorkKind::LocalFile { path, .. } = &work.kind;
+        let (kind, source) = match &work.kind {
+            WorkKind::LocalFile { path, .. } => ("Local file", Source::File(path.clone())),
+            WorkKind::Torrent {
+                info_hash, file, ..
+            } => (
+                "Torrent",
+                Source::Torrent {
+                    info_hash: info_hash.clone(),
+                    file: *file,
+                },
+            ),
+        };
         Self {
             id: work.id.0 as u64,
             work: Some(work.id),
             title: work.title.clone().into(),
             detail: if progress.watched {
-                "Local file · Watched".into()
+                format!("{kind} · Watched").into()
             } else {
-                "Local file".into()
+                kind.into()
             },
-            input: Some(path.to_string_lossy().into_owned()),
+            source: Some(source),
+            provisional: work.provisional,
             played: progress.resume_at(),
             duration: progress.duration_ms.map(|d| d as f64 / 1000.),
             watched: progress.watched,
@@ -98,28 +127,16 @@ fn sample(id: u64, title: &str, detail: String) -> Work {
         work: None,
         title: title.to_owned().into(),
         detail: detail.into(),
-        input: None,
+        source: None,
+        provisional: false,
         played: 0.,
         duration: None,
         watched: false,
     }
 }
 
-fn input_title(input: &str) -> String {
-    if let Some(name) = input
-        .strip_prefix("magnet:")
-        .and_then(|m| m.split(['?', '&']).find_map(|p| p.strip_prefix("dn=")))
-    {
-        return name.replace('+', " ");
-    }
-    if input.starts_with("magnet:") {
-        return "Magnet link".into();
-    }
-    torflix_core::model::title_from_path(std::path::Path::new(input))
-}
-
-/// Home's shelves. `transient` inputs play without saved history.
-pub fn shelves(saved: &Saved, transient: &[String], samples: usize) -> Vec<ShelfData> {
+/// Home's shelves.
+pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
     let mut id = TRANSIENT;
     let mut next = || {
         id += 1;
@@ -130,20 +147,6 @@ pub fn shelves(saved: &Saved, transient: &[String], samples: usize) -> Vec<Shelf
         .iter()
         .map(|(work, progress)| Work::saved(work, progress))
         .collect();
-    continuing.extend(transient.iter().map(|input| Work {
-        id: next(),
-        work: None,
-        title: input_title(input).into(),
-        detail: if crate::is_torrent(input) {
-            "Torrent".into()
-        } else {
-            "Not saved".into()
-        },
-        input: Some(input.clone()),
-        played: 0.,
-        duration: None,
-        watched: false,
-    }));
     let library: Vec<Work> = saved
         .library
         .iter()
@@ -250,6 +253,7 @@ mod tests {
                     path: PathBuf::from(format!("/films/{title}.mkv")),
                     size: 1,
                 },
+                provisional: false,
             },
             Progress {
                 position_ms,
@@ -262,28 +266,45 @@ mod tests {
 
     #[test]
     fn saved_works_fill_continue_watching_and_library() {
+        let mut torrent = saved_work(3, "C", 0, true);
+        torrent.0.kind = WorkKind::Torrent {
+            info_hash: "a".repeat(40),
+            file: 2,
+            path: "Pack/C.mkv".into(),
+            size: 1,
+        };
+        torrent.0.provisional = true;
         let saved = Saved {
             continuing: vec![saved_work(2, "B", 25_000, false)],
             library: vec![
                 saved_work(1, "A", 0, true),
                 saved_work(2, "B", 25_000, false),
+                torrent,
             ],
         };
-        let shelves = shelves(&saved, &["x.torrent".into()], 0);
+        let shelves = shelves(&saved, 0);
         let titles: Vec<_> = shelves.iter().map(|s| s.title).collect();
         assert_eq!(titles, ["Continue Watching", "Library"]);
         let first = &shelves[0].works;
         assert_eq!(first[0].work, Some(WorkId(2)));
         assert_eq!(first[0].id, 2);
         assert!(first[0].label().contains("25% watched"));
-        assert_eq!(first[1].detail, "Torrent");
-        assert!(first[1].id > TRANSIENT, "never collides with a work");
         assert!(shelves[1].works[0].label().ends_with(", watched"));
+        let torrent = &shelves[1].works[2];
+        assert_eq!(torrent.detail, "Torrent · Watched");
+        assert_eq!(
+            torrent.source,
+            Some(Source::Torrent {
+                info_hash: "a".repeat(40),
+                file: 2
+            })
+        );
+        assert!(torrent.label().contains("press E to correct"));
     }
 
     #[test]
     fn an_empty_library_still_has_a_shelf() {
-        let shelves = shelves(&Saved::default(), &[], 0);
+        let shelves = shelves(&Saved::default(), 0);
         assert_eq!(shelves.len(), 1);
         assert_eq!(shelves[0].title, "Library");
         assert!(shelves[0].works.is_empty());
@@ -291,15 +312,12 @@ mod tests {
 
     #[test]
     fn samples_keep_the_probe_layout() {
-        let shelves = shelves(&Saved::default(), &["x.torrent".to_owned()], 50);
-        let first = &shelves[0].works;
-        assert_eq!(first[0].detail, "Torrent");
-        assert!(first[0].input.is_some());
+        let shelves = shelves(&Saved::default(), 50);
         assert!(
-            shelves[1..]
+            shelves
                 .iter()
                 .flat_map(|s| &s.works)
-                .all(|w| w.input.is_none())
+                .all(|w| w.source.is_none())
         );
         assert_eq!(shelves[4].works.len(), 50);
         let mut ids: Vec<_> = shelves
@@ -311,15 +329,6 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), count, "ids are unique");
-    }
-
-    #[test]
-    fn magnet_title_uses_display_name() {
-        assert_eq!(
-            input_title("magnet:?xt=urn:btih:abc&dn=Night+Train"),
-            "Night Train"
-        );
-        assert_eq!(input_title("magnet:?xt=urn:btih:abc"), "Magnet link");
     }
 
     #[test]

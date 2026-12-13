@@ -8,6 +8,7 @@ pub enum Edge {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Toggle pause.
     Pause,
     Seek(i32),
     Fullscreen,

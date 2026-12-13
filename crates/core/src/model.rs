@@ -39,6 +39,17 @@ pub enum WorkKind {
     /// A file on a local volume, identified by its path until the catalog
     /// can match it to a movie or episode.
     LocalFile { path: PathBuf, size: u64 },
+    /// One file of an imported torrent. The metainfo is saved with the
+    /// library, so playing it again needs no magnet resolution.
+    Torrent {
+        /// Lowercase hex SHA-1 of the info dictionary.
+        info_hash: String,
+        /// Index of the file in the torrent's file list.
+        file: usize,
+        /// The file's path inside the torrent, joined with `/`.
+        path: String,
+        size: u64,
+    },
 }
 
 /// One movie or episode. Shared by every profile on the installation.
@@ -47,6 +58,27 @@ pub struct Work {
     pub id: WorkId,
     pub title: String,
     pub kind: WorkKind,
+    /// The title was derived from a file or release name and the viewer has
+    /// not confirmed or corrected it.
+    pub provisional: bool,
+}
+
+/// The longest title, in characters.
+pub const TITLE_MAX: usize = 200;
+
+/// Trim a title the viewer typed and check it is usable.
+pub fn work_title(title: &str) -> Result<String, &'static str> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Enter a title");
+    }
+    if title.chars().count() > TITLE_MAX {
+        return Err("Use at most 200 characters");
+    }
+    if title.chars().any(char::is_control) {
+        return Err("Titles cannot contain control characters");
+    }
+    Ok(title.to_owned())
 }
 
 /// One profile's history for one work. Positions are in milliseconds.
@@ -115,6 +147,14 @@ mod tests {
         assert_eq!(title_from_path(path), "Night of the Living Dead");
         assert_eq!(title_from_path(std::path::Path::new("/x/.mkv")), "mkv");
         assert_eq!(title_from_path(std::path::Path::new("/")), "Untitled");
+    }
+
+    #[test]
+    fn typed_titles_are_trimmed_and_bounded() {
+        assert_eq!(work_title("  Night Train "), Ok("Night Train".into()));
+        assert!(work_title(" ").is_err());
+        assert!(work_title(&"x".repeat(201)).is_err());
+        assert!(work_title("a\nb").is_err());
     }
 
     #[test]

@@ -66,12 +66,14 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 ## 2. First torrent playback
 
-- [ ] Import magnets and torrent files, resolve metadata, select one file, map sidecars and support provisional titles. Add a manual correction flow.
-- [ ] Connect the validated engine, disk accounting, free-space checks, seek priorities, cancellation and startup recovery.
-- [ ] Display initial buffering, sustained transfer rate, playable buffer, peer stalls, retry and source replacement. Offer explicit transfer limits and peer-activity disclosure.
-- [ ] Test fast seeks, disk pressure, partial files, unsupported codecs, missing peers, duplicates and stale events after stopping.
+- [x] Import magnets and torrent files, resolve metadata, select one file, map sidecars and support provisional titles. Add a manual correction flow.
+- [x] Connect the validated engine, disk accounting, free-space checks, seek priorities, cancellation and startup recovery.
+- [x] Display initial buffering, sustained transfer rate, playable buffer, peer stalls, retry and source replacement. Offer explicit transfer limits and peer-activity disclosure.
+- [x] Test fast seeks, disk pressure, partial files, unsupported codecs, missing peers, duplicates and stale events after stopping.
 
 **Pass when** a manually imported torrent starts before full download, seeks, stops and resumes after app restart. History survives cache clearing. The app exits with no remaining transfers.
+
+**Status:** Passes headless on Windows, with a live Windows run. The [stage 2 guide](torrent-playback.md) describes importing magnets and `.torrent` files, file choice, sidecar subtitles, provisional titles and the E correction flow, the peer disclosure and transfer limits, the free-space floor, buffering and stall reporting, cancellation and migration 2. A test seeds a file locally, imports it into a database file, reads and seeks before the download completes, deletes the cache, reopens the database and resumes from the saved position using the saved metainfo. In a live run the real binary showed its first frame after 2.1 of 58.8 MB, resumed after a restart with the cache deleted, rejected a corrupt file with a notice and exited with no process or transfer left. Still open: the public swarm from the app, macOS and a hand check of the new pages, season packs, and seek priorities beyond librqbit's read-ahead.
 
 ## 3. Catalog, source comparison and quality switching
 

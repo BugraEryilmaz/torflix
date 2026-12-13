@@ -18,6 +18,10 @@ use crate::ui::home::{Page, Shell, button_style};
 pub const TMDB: &str = "tmdb";
 
 const CACHE_SIZES: &[u64] = &[512, 1024, 2048, 4096, 8192, 16384];
+/// Mbit/s. Zero is unlimited.
+const RATES: &[u32] = &[0, 5, 10, 25, 50, 100];
+/// MiB of free space kept on the cache's volume.
+const FLOORS: &[u64] = &[1024, 2048, 5120, 10240, 20480];
 
 pub struct SettingsPage {
     pub focus: FocusHandle,
@@ -39,12 +43,12 @@ impl SettingsPage {
     }
 }
 
-fn label(text: impl Into<SharedString>) -> gpui::Div {
+pub(crate) fn label(text: impl Into<SharedString>) -> gpui::Div {
     div().text_color(rgb(MUTED)).child(text.into())
 }
 
 /// An explanatory sentence that screen readers also read.
-fn note(id: &'static str, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn note(id: &'static str, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     let text = text.into();
     div()
         .id(id)
@@ -54,7 +58,7 @@ fn note(id: &'static str, text: impl Into<SharedString>) -> gpui::Stateful<gpui:
         .child(text)
 }
 
-fn section(title: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn section(title: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(title)
         .role(Role::Group)
@@ -78,7 +82,7 @@ fn section(title: &'static str) -> gpui::Stateful<gpui::Div> {
 }
 
 /// A named row. Screen readers announce the name with its choices.
-fn setting(name: &'static str, control: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn setting(name: &'static str, control: impl IntoElement) -> gpui::Stateful<gpui::Div> {
     div()
         .id(name)
         .role(Role::Group)
@@ -91,12 +95,12 @@ fn setting(name: &'static str, control: impl IntoElement) -> gpui::Stateful<gpui
         .child(control)
 }
 
-fn choices() -> gpui::Div {
+pub(crate) fn choices() -> gpui::Div {
     div().flex().flex_wrap().gap_2()
 }
 
 /// A radio or check button. `id` must be unique on the page.
-fn chip(id: String, text: String, role: Role, on: bool) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn chip(id: String, text: String, role: Role, on: bool) -> gpui::Stateful<gpui::Div> {
     button_style(on)
         .id(SharedString::from(id))
         .role(role)
@@ -111,7 +115,7 @@ fn chip(id: String, text: String, role: Role, on: bool) -> gpui::Stateful<gpui::
         })
 }
 
-fn size(mib: u64) -> String {
+pub(crate) fn size(mib: u64) -> String {
     if mib >= 1024 {
         format!("{} GiB", mib / 1024)
     } else {
@@ -184,6 +188,20 @@ impl Shell {
             return;
         }
         let previous = std::mem::replace(&mut self.device, next.clone());
+        // Withdrawing the allowance ends public transfers now, not at the
+        // next title. Named peers never needed it.
+        let torrent_playing = self.session.as_ref().is_some_and(|s| s.space.is_some());
+        if previous.torrents_allowed
+            && !next.torrents_allowed
+            && self.config.peers.is_empty()
+            && torrent_playing
+        {
+            self.send(torflix_player::Action::Quit);
+            self.notice = "Stopped playback: torrent transfers are no longer allowed".into();
+        }
+        if previous.torrents_allowed && !next.torrents_allowed && self.config.peers.is_empty() {
+            self.stop_resolving("Stopped: torrent transfers are no longer allowed");
+        }
         let reply = self.store.run(move |r| r.save_device_settings(&next));
         cx.spawn_in(window, async move |this, cx| {
             if let Err(e) = reply.await {
@@ -470,6 +488,92 @@ impl Shell {
             .child(setting("Hardware decoding", hwdec))
     }
 
+    fn torrents_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let d = self.device.clone();
+        let rate = |mbps: u32| {
+            if mbps == 0 {
+                "Unlimited".to_owned()
+            } else {
+                format!("{mbps} Mbit/s")
+            }
+        };
+        let mut download = choices();
+        let mut upload = choices();
+        for mbps in RATES {
+            download = download.child(
+                chip(
+                    format!("download-{mbps}"),
+                    rate(*mbps),
+                    Role::RadioButton,
+                    d.download_limit_mbps == *mbps,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_device(|d| d.download_limit_mbps = *mbps, w, cx)
+                })),
+            );
+            upload = upload.child(
+                chip(
+                    format!("upload-{mbps}"),
+                    rate(*mbps),
+                    Role::RadioButton,
+                    d.upload_limit_mbps == *mbps,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_device(|d| d.upload_limit_mbps = *mbps, w, cx)
+                })),
+            );
+        }
+        if !RATES.contains(&d.download_limit_mbps) {
+            download = download.child(label(rate(d.download_limit_mbps)));
+        }
+        if !RATES.contains(&d.upload_limit_mbps) {
+            upload = upload.child(label(rate(d.upload_limit_mbps)));
+        }
+        let mut floor = choices();
+        for mib in FLOORS {
+            floor = floor.child(
+                chip(
+                    format!("floor-{mib}"),
+                    size(*mib),
+                    Role::RadioButton,
+                    d.free_space_floor_mib == *mib,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_device(|d| d.free_space_floor_mib = *mib, w, cx)
+                })),
+            );
+        }
+        if !FLOORS.contains(&d.free_space_floor_mib) {
+            floor = floor.child(label(size(d.free_space_floor_mib)));
+        }
+        let allow = chip(
+            "torrents-allowed".into(),
+            "Allow torrent transfers".into(),
+            Role::CheckBox,
+            d.torrents_allowed,
+        )
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.change_device(|d| d.torrents_allowed = !d.torrents_allowed, w, cx)
+        }));
+        section("Torrents")
+            .child(note(
+                "torrents-note",
+                "Torrent playback connects to other people's computers. They and the trackers see \
+                 this computer's IP address and what it plays, and it uploads the pieces it has \
+                 while a title plays. Nothing connects until you allow it, and transfers stop \
+                 when playback stops and when Torflix quits.",
+            ))
+            .child(setting("Peers", allow))
+            .child(setting("Download limit", download))
+            .child(setting("Upload limit", upload))
+            .child(setting("Keep free on the cache drive", floor))
+            .child(note(
+                "floor-note",
+                "Torrent playback will not start, and stops, saving its position, when the cache \
+                 drive has less free space than this.",
+            ))
+    }
+
     fn keys_section(
         &mut self,
         window: &mut Window,
@@ -566,6 +670,7 @@ impl Shell {
     ) -> AnyElement {
         let playback = self.playback_section(cx);
         let device = self.device_section(cx);
+        let torrents = self.torrents_section(cx);
         let keys = self.keys_section(window, cx);
         let storage = self.storage_section();
         div()
@@ -630,6 +735,7 @@ impl Shell {
                     .gap_6()
                     .child(playback)
                     .child(device)
+                    .child(torrents)
                     .child(keys)
                     .child(storage),
             )

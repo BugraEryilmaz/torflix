@@ -4,7 +4,7 @@ mod ffi;
 mod framing;
 mod stream;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,12 @@ pub struct Options {
     /// Preferred spoken language tags, best first. Empty keeps the default.
     pub audio_languages: Vec<String>,
     pub hardware_decoding: bool,
+    /// Subtitle files loaded beside the video. A `name.lang.ext` file name
+    /// gives the track its language.
+    pub subtitle_files: Vec<PathBuf>,
+    /// Read ahead into memory, for sources whose reads can wait on the
+    /// network. It smooths short stalls and keeps the next pieces requested.
+    pub read_ahead: bool,
 }
 
 impl Default for Options {
@@ -39,6 +45,8 @@ impl Default for Options {
             subtitle_lift: 0,
             audio_languages: Vec::new(),
             hardware_decoding: true,
+            subtitle_files: Vec::new(),
+            read_ahead: false,
         }
     }
 }
@@ -119,7 +127,8 @@ fn tracks(mpv: &Mpv) -> Vec<Track> {
             Some(Track {
                 id: get("id").parse().ok()?,
                 kind,
-                language: text("lang"),
+                // libmpv leaves files added through sub-files untagged.
+                language: text("lang").or_else(|| file_language(&text("external-filename")?)),
                 title: text("title"),
                 forced: get("forced") == "yes",
                 default: get("default") == "yes",
@@ -129,7 +138,22 @@ fn tracks(mpv: &Mpv) -> Vec<Track> {
         .collect()
 }
 
-fn sample(mpv: &Mpv, clock: f64, framing: Framing, notice: &str, transfer: String) -> Snapshot {
+/// The `lang` of a `name.lang.ext` subtitle file.
+fn file_language(path: &str) -> Option<String> {
+    let stem = Path::new(path).file_stem()?;
+    let lang = Path::new(stem).extension()?.to_str()?;
+    ((2..=3).contains(&lang.len()) && lang.chars().all(|c| c.is_ascii_alphabetic()))
+        .then(|| lang.to_ascii_lowercase())
+}
+
+fn sample(
+    mpv: &Mpv,
+    clock: f64,
+    framing: Framing,
+    notice: &str,
+    transfer: String,
+    starving: bool,
+) -> Snapshot {
     let get = |key| mpv.get(key);
     let number = |key, precision| {
         let value = get(key);
@@ -174,10 +198,15 @@ fn sample(mpv: &Mpv, clock: f64, framing: Framing, notice: &str, transfer: Strin
         position: format!("{} / {} s", number("time-pos", 1), number("duration", 1)),
         time: get("time-pos").parse().ok(),
         duration: get("duration").parse().ok(),
-        transfer: if get("paused-for-cache") == "yes" {
-            format!("{transfer}   ·   Buffering")
-        } else {
-            transfer
+        transfer: {
+            let mut line = transfer;
+            if let Ok(ahead) = get("demuxer-cache-duration").parse::<f64>() {
+                line += &format!("   ·   {ahead:.1} s buffered");
+            }
+            if starving {
+                line += "   ·   Buffering";
+            }
+            line
         },
         paused: get("pause") == "yes",
         framing,
@@ -262,6 +291,7 @@ pub unsafe fn play(
     let volume = options.volume.min(100).to_string();
     let sub_pos = (100 - options.subtitle_lift.min(90)).to_string();
     let alang = options.audio_languages.join(",");
+    let cache = if options.read_ahead { "yes" } else { "auto" };
     let hwdec = |native| {
         if options.hardware_decoding {
             native
@@ -292,6 +322,11 @@ pub unsafe fn play(
             ("demuxer", "lavf"),
             ("demuxer-lavf-format", format),
             ("cache-on-disk", "no"),
+            ("cache", cache),
+            // Bounded RAM for the read-ahead cache. The torrent engine keeps
+            // its own window of verified pieces on disk.
+            ("demuxer-max-bytes", "64MiB"),
+            ("demuxer-max-back-bytes", "16MiB"),
             ("volume", &volume),
             ("panscan", if options.fill { "1" } else { "0" }),
             ("sub-pos", &sub_pos),
@@ -323,6 +358,14 @@ pub unsafe fn play(
         ],
     )?;
     mpv.command(&["set", "start", &format!("{:.3}", options.start.max(0.))])?;
+    for file in &options.subtitle_files {
+        mpv.command(&[
+            "change-list",
+            "sub-files",
+            "append",
+            &file.to_string_lossy(),
+        ])?;
+    }
     mpv.command(&["loadfile", stream::URI])?;
 
     let began = Instant::now();
@@ -362,12 +405,18 @@ pub unsafe fn play(
             deadline = Instant::now();
         }
         if Instant::now() >= deadline {
+            // Opening, seeking or buffering: playback waits for data.
+            let starving = mpv.get("paused-for-cache") == "yes"
+                || (mpv.get("core-idle") == "yes" && mpv.get("pause") != "yes")
+                || mpv.get("time-pos").parse::<f64>().is_err();
+            let transfer = status(starving);
             last = sample(
                 &mpv,
                 began.elapsed().as_secs_f64(),
                 framing,
                 &notice,
-                status(),
+                transfer,
+                starving,
             );
             emit(last.clone());
             deadline = Instant::now() + Duration::from_millis(500);
@@ -378,6 +427,17 @@ pub unsafe fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_file_names_give_the_language() {
+        assert_eq!(
+            file_language(r"C:\cache\.torflix-sidecars\2-Film 1968.en.srt").as_deref(),
+            Some("en")
+        );
+        assert_eq!(file_language("/c/3-Film.fre.ass").as_deref(), Some("fre"));
+        assert_eq!(file_language("/c/4-Film.srt"), None);
+        assert_eq!(file_language("/c/5-Film.forced.srt"), None);
+    }
 
     #[test]
     fn renderer_target_does_not_establish_display_output() {

@@ -7326,6 +7326,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "futures",
+ "libc",
  "librqbit",
  "percent-encoding",
  "reqwest",
@@ -7333,6 +7334,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "torflix-core",
  "windows 0.61.3",
 ]
 

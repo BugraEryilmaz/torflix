@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 
 pub use migrate::SCHEMA_VERSION;
-pub use repo::{Applied, Repo, now_ms};
+pub use repo::{Applied, Imported, NewTorrent, Repo, now_ms};
 
 pub struct Db {
     conn: Connection,

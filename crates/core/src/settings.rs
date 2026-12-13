@@ -233,6 +233,8 @@ impl ProfileSettings {
 
 pub const CACHE_LIMIT_MIN_MIB: u64 = 256;
 pub const CACHE_LIMIT_MAX_MIB: u64 = 1 << 20;
+/// Transfer limits in Mbit/s. Zero means unlimited.
+pub const TRANSFER_LIMIT_MAX_MBPS: u32 = 10_000;
 
 /// Settings for this installation, shared by every profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +245,16 @@ pub struct DeviceSettings {
     /// Closing the window hides it to the tray when a tray is available.
     pub close_to_tray: bool,
     pub hardware_decoding: bool,
+    /// The viewer has read how torrent transfers expose their address and
+    /// upload to peers, and allows them. Nothing connects to a swarm before.
+    pub torrents_allowed: bool,
+    /// Mbit/s. Zero means unlimited.
+    pub download_limit_mbps: u32,
+    /// Mbit/s. Zero means unlimited.
+    pub upload_limit_mbps: u32,
+    /// Torrent playback pauses rather than let free space on the cache's
+    /// volume fall below this many MiB.
+    pub free_space_floor_mib: u64,
 }
 
 impl Default for DeviceSettings {
@@ -251,31 +263,72 @@ impl Default for DeviceSettings {
             cache_limit_mib: 2048,
             close_to_tray: true,
             hardware_decoding: true,
+            torrents_allowed: false,
+            download_limit_mbps: 0,
+            upload_limit_mbps: 10,
+            free_space_floor_mib: 5120,
         }
     }
 }
 
 impl DeviceSettings {
     pub fn validate(&self) -> Result<(), Vec<Invalid>> {
-        if (CACHE_LIMIT_MIN_MIB..=CACHE_LIMIT_MAX_MIB).contains(&self.cache_limit_mib) {
+        let mut invalid = Vec::new();
+        let mut fail = |field, reason: &str| {
+            invalid.push(Invalid {
+                field,
+                reason: reason.into(),
+            })
+        };
+        if !(CACHE_LIMIT_MIN_MIB..=CACHE_LIMIT_MAX_MIB).contains(&self.cache_limit_mib) {
+            fail("cache_limit_mib", "use 256 MiB to 1 TiB");
+        }
+        if self.download_limit_mbps > TRANSFER_LIMIT_MAX_MBPS {
+            fail("download_limit_mbps", "use 0 to 10000 Mbit/s");
+        }
+        if self.upload_limit_mbps > TRANSFER_LIMIT_MAX_MBPS {
+            fail("upload_limit_mbps", "use 0 to 10000 Mbit/s");
+        }
+        if self.free_space_floor_mib > CACHE_LIMIT_MAX_MIB {
+            fail("free_space_floor_mib", "use at most 1 TiB");
+        }
+        if invalid.is_empty() {
             Ok(())
         } else {
-            Err(vec![Invalid {
-                field: "cache_limit_mib",
-                reason: "use 256 MiB to 1 TiB".into(),
-            }])
+            Err(invalid)
         }
     }
 
+    /// Replace each invalid field with its default.
     pub fn sanitized(mut self) -> (Self, Vec<Invalid>) {
-        match self.validate() {
-            Ok(()) => (self, Vec::new()),
-            Err(invalid) => {
-                self.cache_limit_mib = Self::default().cache_limit_mib;
-                (self, invalid)
+        let Err(invalid) = self.validate() else {
+            return (self, Vec::new());
+        };
+        let default = Self::default();
+        for field in &invalid {
+            match field.field {
+                "cache_limit_mib" => self.cache_limit_mib = default.cache_limit_mib,
+                "download_limit_mbps" => self.download_limit_mbps = default.download_limit_mbps,
+                "upload_limit_mbps" => self.upload_limit_mbps = default.upload_limit_mbps,
+                "free_space_floor_mib" => self.free_space_floor_mib = default.free_space_floor_mib,
+                _ => unreachable!("every validated field has a default"),
             }
         }
+        (self, invalid)
     }
+
+    /// Bytes per second for the engine, or `None` for unlimited.
+    pub fn download_bps(&self) -> Option<u32> {
+        mbps_to_bytes(self.download_limit_mbps)
+    }
+
+    pub fn upload_bps(&self) -> Option<u32> {
+        mbps_to_bytes(self.upload_limit_mbps)
+    }
+}
+
+fn mbps_to_bytes(mbps: u32) -> Option<u32> {
+    (mbps > 0).then(|| mbps.saturating_mul(125_000))
 }
 
 #[cfg(test)]
@@ -342,5 +395,22 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(fixed.cache_limit_mib, 2048);
         assert!(!fixed.close_to_tray);
+    }
+
+    #[test]
+    fn transfer_limits_are_bounded_and_convert_to_bytes() {
+        let device = DeviceSettings {
+            download_limit_mbps: 20_000,
+            upload_limit_mbps: 8,
+            free_space_floor_mib: u64::MAX,
+            ..Default::default()
+        };
+        let (fixed, errors) = device.sanitized();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(fixed.download_limit_mbps, 0);
+        assert_eq!(fixed.free_space_floor_mib, 5120);
+        assert_eq!(fixed.download_bps(), None, "zero is unlimited");
+        assert_eq!(fixed.upload_bps(), Some(1_000_000));
+        assert!(!fixed.torrents_allowed, "transfers start disallowed");
     }
 }

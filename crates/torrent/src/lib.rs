@@ -1,33 +1,37 @@
-//! Phase 0B torrent byte source. A librqbit session streams one file to a
-//! synchronous reader for libmpv's stream callbacks. Reads wait for verified
-//! pieces and a cancellation token releases them from any thread. Only the
-//! pieces around active reads are fetched; nothing downloads in the background.
-//! Torrents served by HTTP web seeds are read from those instead when no
-//! peer is named.
+//! The torrent byte source. A librqbit session resolves a torrent's metadata
+//! and streams one of its files to a synchronous reader for libmpv's stream
+//! callbacks. Reads wait for verified pieces and a cancellation token
+//! releases them from any thread. Only the pieces around active reads are
+//! fetched; nothing downloads in the background. Torrents served by HTTP web
+//! seeds are read from those instead when no peer is named.
 mod cache;
+mod space;
 mod webseed;
 
 pub use cache::{Cache, Entry};
+pub use space::free_space;
+pub use torflix_core::policy::torrent::TorrentFile;
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, ConnectionOptions,
-    CreateTorrentOptions, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session,
-    SessionOptions, ValidatedTorrentMetaV1Info, create_torrent, spawn_utils::BlockingSpawner,
+    CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerOptions, ManagedTorrent,
+    PeerConnectionOptions, Session, SessionOptions, ValidatedTorrentMetaV1Info, create_torrent,
+    spawn_utils::BlockingSpawner,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::runtime::{Handle, Runtime};
 use tokio_util::sync::CancellationToken;
-
-const VIDEO: &[&str] = &["mkv", "mp4"];
+use torflix_core::policy::torrent::{SIDECAR_MAX_BYTES, default_video};
 
 /// Sent to web seeds. The Internet Archive requires a descriptive agent.
 const USER_AGENT: &str = concat!("Torflix v", env!("CARGO_PKG_VERSION"));
@@ -37,42 +41,148 @@ const USER_AGENT: &str = concat!("Torflix v", env!("CARGO_PKG_VERSION"));
 /// read-ahead window is idle, so wait longer than one keep-alive interval.
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
 
-/// A session that only talks to peers it is given. DHT, trackers, local
-/// service discovery, UPnP, persistence and the HTTP API stay off.
+/// Resolving a magnet link gives up after this long.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A `.torrent` file larger than this is refused before it is parsed.
+pub const METAINFO_MAX_BYTES: u64 = 16 << 20;
+
+/// A read waiting this long is reported as a stall.
+pub const STALL: Duration = Duration::from_secs(20);
+
+/// The transfer rate is averaged over this window.
+const RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Ends a resolve, an open or a sidecar read early. It never blocks and may
+/// be used from any thread. Clones share the token.
+#[derive(Clone, Default)]
+pub struct Cancel(CancellationToken);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancel()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
+/// The error of an operation stopped by its [`Cancel`].
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Transfer limits in bytes per second. `None` is unlimited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub download_bps: Option<NonZeroU32>,
+    pub upload_bps: Option<NonZeroU32>,
+}
+
+/// How a session finds peers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    /// Only peers named to each call.
+    Named,
+    /// Named peers and the torrent's trackers. Never web seeds.
+    Trackers,
+    /// Named peers, trackers and the DHT. Web seeds when no peer is named.
+    Public,
+}
+
+/// A torrent's metadata, resolved from a magnet link or read from a file.
+#[derive(Clone, Debug)]
+pub struct Metainfo {
+    /// Lowercase hex SHA-1 of the info dictionary.
+    pub info_hash: String,
+    pub name: String,
+    pub files: Vec<TorrentFile>,
+    /// The complete .torrent, including any trackers from a magnet link.
+    /// Opening it again needs no network.
+    pub bytes: Vec<u8>,
+}
+
+impl Metainfo {
+    fn from_listing(listing: &ListOnlyResponse) -> Self {
+        Self {
+            info_hash: listing.info_hash.as_string(),
+            name: listing
+                .info
+                .name()
+                .map(|n| n.into_owned())
+                .unwrap_or_default(),
+            files: files(&listing.info),
+            bytes: listing.torrent_bytes.to_vec(),
+        }
+    }
+}
+
+fn files(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> Vec<TorrentFile> {
+    info.iter_file_details()
+        .map(|f| TorrentFile::new(f.filename.to_vec().join("/"), f.len))
+        .collect()
+}
+
+/// A librqbit session. DHT persistence, local service discovery, UPnP,
+/// session persistence and the HTTP API stay off, and it accepts no incoming
+/// peers unless it is a test seeder.
 pub struct Engine {
     session: Arc<Session>,
     runtime: Runtime,
-    /// Announces to trackers, so a torrent's swarm is reachable without
-    /// named peers.
-    trackers: bool,
+    discovery: Discovery,
     /// Cache folders in use. Declared last so they are released only after
     /// the runtime has dropped every task and file the session held.
     entries: Mutex<Vec<Entry>>,
 }
 
 impl Engine {
-    /// `listen` accepts incoming peers, which only a seeder needs.
-    /// `upload_bps` throttles this session's uploads.
+    /// A session that only talks to peers it is given. `listen` accepts
+    /// incoming peers, which only a seeder needs. `upload_bps` throttles this
+    /// session's uploads.
     pub fn new(
         folder: &Path,
         listen: Option<SocketAddr>,
         upload_bps: Option<NonZeroU32>,
     ) -> anyhow::Result<Self> {
-        Self::build(folder, listen, upload_bps, false)
+        let limits = Limits {
+            upload_bps,
+            ..Limits::default()
+        };
+        Self::build(folder, listen, limits, Discovery::Named)
     }
 
     /// A session that also announces to the torrent's trackers, to measure
-    /// whether a public swarm can serve a provider's torrent. DHT and the
-    /// rest stay off.
+    /// whether a public swarm can serve a provider's torrent. DHT and web
+    /// seeds stay off.
     pub fn with_trackers(folder: &Path) -> anyhow::Result<Self> {
-        Self::build(folder, None, None, true)
+        Self::build(folder, None, Limits::default(), Discovery::Trackers)
+    }
+
+    /// A session for the viewer's own torrents. Trackers and the DHT find
+    /// peers, which see this computer's address and receive uploads up to
+    /// `limits`. The DHT keeps nothing between runs. Torrents with web seeds
+    /// are read from those when no peer is named.
+    pub fn public(folder: &Path, limits: Limits) -> anyhow::Result<Self> {
+        Self::build(folder, None, limits, Discovery::Public)
     }
 
     fn build(
         folder: &Path,
         listen: Option<SocketAddr>,
-        upload_bps: Option<NonZeroU32>,
-        trackers: bool,
+        limits: Limits,
+        discovery: Discovery,
     ) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -81,8 +191,11 @@ impl Engine {
         let session = runtime.block_on(Session::new_with_opts(
             folder.to_owned(),
             SessionOptions {
-                dht: None,
-                disable_trackers: !trackers,
+                dht: (discovery == Discovery::Public).then(|| DhtSessionConfig {
+                    persistence: None,
+                    ..Default::default()
+                }),
+                disable_trackers: discovery == Discovery::Named,
                 disable_local_service_discovery: true,
                 persistence: None,
                 fastresume: false,
@@ -91,8 +204,8 @@ impl Engine {
                     ..Default::default()
                 }),
                 ratelimits: LimitsConfig {
-                    upload_bps,
-                    download_bps: None,
+                    upload_bps: limits.upload_bps,
+                    download_bps: limits.download_bps,
                 },
                 connect: Some(ConnectionOptions {
                     peer_opts: Some(PeerConnectionOptions {
@@ -108,7 +221,7 @@ impl Engine {
             session,
             entries: Mutex::default(),
             runtime,
-            trackers,
+            discovery,
         })
     }
 
@@ -151,107 +264,187 @@ impl Engine {
         })
     }
 
+    /// List a torrent without adding it. Parsing saved bytes needs no
+    /// network. A magnet link resolves through the named peers and, for a
+    /// public session, trackers and the DHT.
+    async fn list(
+        &self,
+        add: AddTorrent<'_>,
+        peers: &[SocketAddr],
+        cancel: &Cancel,
+    ) -> anyhow::Result<ListOnlyResponse> {
+        let resolve = self.session.add_torrent(
+            add,
+            Some(AddTorrentOptions {
+                list_only: true,
+                initial_peers: Some(peers.to_vec()),
+                ..Default::default()
+            }),
+        );
+        let response = tokio::select! {
+            biased;
+            _ = cancel.0.cancelled() => return Err(Cancelled.into()),
+            response = tokio::time::timeout(RESOLVE_TIMEOUT, resolve) => {
+                response.context("timed out resolving the torrent's metadata")??
+            }
+        };
+        let AddTorrentResponse::ListOnly(listing) = response else {
+            bail!("torrent is already open");
+        };
+        Ok(listing)
+    }
+
+    /// Resolve a magnet link or read a `.torrent` file.
+    pub fn resolve(
+        &self,
+        input: &str,
+        peers: Vec<SocketAddr>,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Metainfo> {
+        let add = if input.starts_with("magnet:") {
+            AddTorrent::from_url(input)
+        } else {
+            let len = std::fs::metadata(input)
+                .context("cannot read the torrent file")?
+                .len();
+            if len > METAINFO_MAX_BYTES {
+                bail!("the torrent file is larger than 16 MiB");
+            }
+            AddTorrent::from_bytes(std::fs::read(input).context("cannot read the torrent file")?)
+        };
+        let listing = self.runtime.block_on(self.list(add, &peers, cancel))?;
+        Ok(Metainfo::from_listing(&listing))
+    }
+
+    /// Parse saved metainfo. Needs no network.
+    pub fn read(&self, metainfo: &[u8]) -> anyhow::Result<Metainfo> {
+        let listing = self.runtime.block_on(self.list(
+            AddTorrent::from_bytes(metainfo.to_vec()),
+            &[],
+            &Cancel::new(),
+        ))?;
+        Ok(Metainfo::from_listing(&listing))
+    }
+
     /// Add a `.torrent` file or magnet link and stream its largest MKV or MP4
-    /// file from a cache folder named after the info hash. No file is
-    /// selected for download, so librqbit fetches only the pieces in each
-    /// stream's read-ahead window. Verified pieces already cached are reused.
-    ///
-    /// A torrent with BEP 19 web seeds is read from them when the session has
-    /// no way to reach a swarm: no named peers and no tracker announces.
-    /// librqbit cannot fetch from web seeds, and the Internet Archive and
-    /// PeerTube rarely have peers.
+    /// file. Probes and tests use it. The app resolves once, saves the
+    /// metainfo and opens files with [`Engine::open_file`].
     pub fn open(
         &self,
         torrent: &str,
         peers: Vec<SocketAddr>,
         cache: &Cache,
     ) -> anyhow::Result<Stream> {
-        let add = || -> anyhow::Result<AddTorrent<'_>> {
-            if torrent.starts_with("magnet:") {
-                Ok(AddTorrent::from_url(torrent))
-            } else {
-                AddTorrent::from_local_filename(torrent)
-            }
-        };
-        let options = |only_files, list_only, output_folder| AddTorrentOptions {
-            list_only,
-            only_files,
-            output_folder,
-            overwrite: true,
-            initial_peers: Some(peers.clone()),
-            ..Default::default()
-        };
+        let cancel = Cancel::new();
+        let metainfo = self.resolve(torrent, peers.clone(), &cancel)?;
+        let index = default_video(&metainfo.files).context("torrent has no MKV or MP4 file")?;
+        self.open_file(&metainfo.bytes, index, peers, cache, &cancel)
+    }
+
+    /// Stream file `index` of the torrent in `metainfo` from a cache folder
+    /// named after the info hash. No file is selected for download, so
+    /// librqbit fetches only the pieces in each stream's read-ahead window.
+    /// Verified pieces already cached are reused after librqbit checks them.
+    ///
+    /// A torrent with BEP 19 web seeds is read from them when no peer is
+    /// named and the session does not insist on its swarm. librqbit cannot
+    /// fetch from web seeds, and the Internet Archive and PeerTube rarely
+    /// have peers.
+    pub fn open_file(
+        &self,
+        metainfo: &[u8],
+        index: usize,
+        peers: Vec<SocketAddr>,
+        cache: &Cache,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Stream> {
         self.runtime.block_on(async {
-            let resolve = self
-                .session
-                .add_torrent(add()?, Some(options(None, true, None)));
-            let AddTorrentResponse::ListOnly(listing) =
-                tokio::time::timeout(Duration::from_secs(60), resolve)
-                    .await
-                    .context("timed out resolving torrent metadata")??
-            else {
-                bail!("torrent is already open");
-            };
-            let (index, name, size) = select(
-                listing
-                    .info
-                    .iter_file_details()
-                    .map(|f| (f.filename.to_vec().join("/"), f.len)),
-            )
-            .context("torrent has no MKV or MP4 file")?;
+            let listing = self
+                .list(AddTorrent::from_bytes(metainfo.to_vec()), &[], cancel)
+                .await?;
+            let file = files(&listing.info)
+                .into_iter()
+                .nth(index)
+                .context("the torrent has no such file")?;
             let entry = cache.entry(&listing.info_hash.as_string())?;
-            let folder = entry.path().to_string_lossy().into_owned();
-            // A magnet resolves only through peers, so only a torrent file
-            // gets here with a `url-list`.
-            let seeds = if !peers.is_empty() || self.trackers {
-                Vec::new()
-            } else {
+            let folder = entry.path().to_owned();
+            let state = Arc::new(ReadState::default());
+            let seeds = if peers.is_empty() && self.discovery != Discovery::Trackers {
                 webseed::web_seeds(&listing.torrent_bytes)
+            } else {
+                Vec::new()
             };
             if !seeds.is_empty() {
+                let layout = layout(&listing.info);
                 let seed = webseed::WebSeed::new(
-                    layout(&listing.info),
-                    seeds,
+                    layout.clone(),
+                    seeds.clone(),
                     index,
-                    entry.path(),
+                    &folder,
                     self.runtime.handle().clone(),
                     USER_AGENT,
                 )?;
                 self.entries.lock().unwrap().push(entry);
                 return Ok(Stream {
-                    name,
-                    size,
+                    name: file.path,
+                    size: file.size,
+                    folder,
                     cache: cache.clone(),
-                    source: Source::Web(seed.clone()),
+                    source: Source::Web {
+                        seed: seed.clone(),
+                        layout,
+                        seeds,
+                    },
+                    runtime: self.runtime.handle().clone(),
                     reader: Reader {
                         cancel: seed.stop(),
                         stream: Box::new(webseed::WebSeedFile::new(seed)),
                         runtime: self.runtime.handle().clone(),
+                        state: state.clone(),
                     },
+                    state,
                 });
             }
             self.entries.lock().unwrap().push(entry);
-            let handle = self
-                .session
-                // Reuse the fetched metainfo so a magnet is not resolved twice.
-                .add_torrent(
-                    AddTorrent::from_bytes(listing.torrent_bytes),
-                    Some(options(Some(Vec::new()), false, Some(folder))),
-                )
-                .await?
-                .into_handle()
-                .context("torrent was not added")?;
-            let stream = handle.clone().stream(index).await?;
+            let add = async {
+                let handle = self
+                    .session
+                    .add_torrent(
+                        AddTorrent::from_bytes(listing.torrent_bytes.clone()),
+                        Some(AddTorrentOptions {
+                            only_files: Some(Vec::new()),
+                            output_folder: Some(folder.to_string_lossy().into_owned()),
+                            overwrite: true,
+                            initial_peers: Some(peers.clone()),
+                            ..Default::default()
+                        }),
+                    )
+                    .await?
+                    .into_handle()
+                    .context("torrent was not added")?;
+                let stream = handle.clone().stream(index).await?;
+                anyhow::Ok((handle, stream))
+            };
+            // Checking cached pieces can take a while. Quitting must not wait.
+            let (handle, stream) = tokio::select! {
+                biased;
+                _ = cancel.0.cancelled() => return Err(Cancelled.into()),
+                added = add => added?,
+            };
             Ok(Stream {
-                name,
-                size,
+                name: file.path,
+                size: file.size,
+                folder,
                 cache: cache.clone(),
                 source: Source::Swarm { handle, index },
+                runtime: self.runtime.handle().clone(),
                 reader: Reader {
                     stream: Box::new(stream),
                     runtime: self.runtime.handle().clone(),
                     cancel: CancellationToken::new(),
+                    state: state.clone(),
                 },
+                state,
             })
         })
     }
@@ -284,27 +477,17 @@ fn layout(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> webseed::Layout {
     }
 }
 
-/// The largest supported video file, by index.
-fn select(files: impl Iterator<Item = (String, u64)>) -> Option<(usize, String, u64)> {
-    files
-        .enumerate()
-        .filter(|(_, (name, _))| {
-            Path::new(name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| VIDEO.contains(&e.to_ascii_lowercase().as_str()))
-        })
-        .max_by_key(|(_, (_, len))| *len)
-        .map(|(i, (name, len))| (i, name, len))
-}
-
 pub struct Stream {
     /// Path of the selected file inside the torrent.
     pub name: String,
     pub size: u64,
+    /// The torrent's cache folder.
+    folder: PathBuf,
     cache: Cache,
     source: Source,
+    runtime: Handle,
     reader: Reader,
+    state: Arc<ReadState>,
 }
 
 /// Where the stream's verified bytes come from.
@@ -313,10 +496,23 @@ enum Source {
         handle: Arc<ManagedTorrent>,
         index: usize,
     },
-    Web(Arc<webseed::WebSeed>),
+    Web {
+        seed: Arc<webseed::WebSeed>,
+        /// For reading sidecars from the same seeds.
+        layout: webseed::Layout,
+        seeds: Vec<String>,
+    },
+}
+
+/// What the reader is doing, for the status line.
+#[derive(Default)]
+struct ReadState {
+    /// When the read in progress began.
+    waiting: Mutex<Option<Instant>>,
 }
 
 /// Verified bytes of one file, including pieces reused from the cache.
+#[cfg(test)]
 fn verified(handle: &ManagedTorrent, index: usize) -> u64 {
     handle
         .stats()
@@ -326,58 +522,230 @@ fn verified(handle: &ManagedTorrent, index: usize) -> u64 {
         .unwrap_or_default()
 }
 
+/// One sample of a stream's transfer, described for the controls panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transfer {
+    /// `Torrent` or `Web seed`.
+    pub source: &'static str,
+    /// Web seed host.
+    pub host: Option<String>,
+    /// Verified bytes of the playing file.
+    pub verified: u64,
+    pub size: u64,
+    /// Mbit/s over the last few seconds.
+    pub rate: f64,
+    /// Connected peers. A web seed has none.
+    pub peers: Option<usize>,
+    /// How long the current read has waited for data.
+    pub waiting: Option<Duration>,
+    pub cache: String,
+    /// The player is short of data, so a waiting read holds up playback.
+    /// Otherwise it is only reading ahead.
+    pub starving: bool,
+}
+
+impl Transfer {
+    pub fn stalled(&self) -> bool {
+        self.starving && self.waiting.is_some_and(|w| w >= STALL)
+    }
+
+    pub fn describe(&self) -> String {
+        let mb = |bytes: u64| bytes as f64 / 1e6;
+        let mut line = format!(
+            "{}   {:.1} of {:.1} MB verified   {:.1} Mbit/s",
+            self.source,
+            mb(self.verified),
+            mb(self.size),
+            self.rate
+        );
+        if let Some(peers) = self.peers {
+            line += &format!("   {peers} {}", if peers == 1 { "peer" } else { "peers" });
+        }
+        if let Some(host) = &self.host {
+            line += &format!("   {host}");
+        }
+        line += &format!("   ·   {}", self.cache);
+        let seconds = if self.starving {
+            self.waiting.map_or(0, |w| w.as_secs())
+        } else {
+            0
+        };
+        if self.stalled() {
+            line += &match self.peers {
+                Some(0) => format!(
+                    "   ·   Stalled {seconds} s: no peers. Keep waiting, or stop and replace the source"
+                ),
+                Some(_) => format!(
+                    "   ·   Stalled {seconds} s: peers are not sending this part. Keep waiting, or stop and replace the source"
+                ),
+                None => format!("   ·   Stalled {seconds} s: the web seed is not answering"),
+            };
+        } else if seconds >= 2 {
+            line += &format!("   ·   Waiting {seconds} s for data");
+        } else if self.verified == 0 && self.peers == Some(0) {
+            line += "   ·   Looking for peers";
+        }
+        line
+    }
+}
+
+/// Mbit/s between the oldest sample in the window and now.
+fn sustained(history: &mut VecDeque<(Instant, u64)>, now: Instant, bytes: u64) -> f64 {
+    history.push_back((now, bytes));
+    while history.len() > 2 && now.duration_since(history[1].0) >= RATE_WINDOW {
+        history.pop_front();
+    }
+    let (then, before) = history[0];
+    let seconds = now.duration_since(then).as_secs_f64();
+    if seconds < 0.001 {
+        return 0.;
+    }
+    bytes.saturating_sub(before) as f64 * 8. / 1e6 / seconds
+}
+
 impl Stream {
-    /// One line for the controls panel. Counts only the streamed file.
-    pub fn status(&self) -> impl Fn() -> String + Send + 'static {
+    /// The transfer now. Counts only the streamed file's verified bytes,
+    /// with the rate averaged over the last ten seconds. `starving` says
+    /// whether the reader is short of data, as [`Transfer::starving`].
+    pub fn transfer(&self) -> impl Fn(bool) -> Transfer + Send + 'static {
         let size = self.size;
         let cache = self.cache.clone();
+        let state = self.state.clone();
         let source = match &self.source {
             Source::Swarm { handle, index } => Ok((handle.clone(), *index)),
-            Source::Web(seed) => Err(seed.clone()),
+            Source::Web { seed, .. } => Err(seed.clone()),
         };
-        // Received bytes at the previous call, for the web seed rate.
-        let last = Mutex::new((std::time::Instant::now(), 0u64));
-        move || {
-            let (handle, index) = match &source {
-                Ok(swarm) => swarm,
-                Err(seed) => {
-                    let verified = seed.verified();
-                    let received = seed.received();
-                    let mut last = last.lock().unwrap();
-                    let seconds = last.0.elapsed().as_secs_f64().max(0.001);
-                    let rate = (received - last.1) as f64 * 8. / 1e6 / seconds;
-                    *last = (std::time::Instant::now(), received);
-                    return format!(
-                        "Web seed   {:.1} of {:.1} MB verified   {rate:.1} Mbit/s   {}   ·   {}",
-                        verified as f64 / 1e6,
-                        size as f64 / 1e6,
-                        seed.host(),
-                        cache.status(verified),
-                    );
+        let history = Mutex::new(VecDeque::new());
+        move |starving| {
+            let now = Instant::now();
+            let waiting = state.waiting.lock().unwrap().map(|since| now - since);
+            let (source, host, verified, counter, peers) = match &source {
+                Ok((handle, index)) => {
+                    let stats = handle.stats();
+                    // Bytes from peers. Nothing is selected for download, so
+                    // librqbit's progress counts none of them.
+                    let (peers, fetched) = stats.live.as_ref().map_or((0, 0), |live| {
+                        (live.snapshot.peer_stats.live, live.snapshot.fetched_bytes)
+                    });
+                    let file = stats.file_progress.get(*index).copied().unwrap_or_default();
+                    ("Torrent", None, file, fetched, Some(peers as usize))
                 }
+                Err(seed) => (
+                    "Web seed",
+                    Some(seed.host()),
+                    seed.verified(),
+                    seed.received(),
+                    None,
+                ),
             };
-            let verified = verified(handle, *index);
-            let stats = handle.stats();
-            let (rate, peers) = stats.live.as_ref().map_or((0., 0), |live| {
-                (
-                    live.download_speed.mbps * 8. * 1.048_576,
-                    live.snapshot.peer_stats.live,
-                )
-            });
-            format!(
-                "Torrent   {:.1} of {:.1} MB verified   {rate:.1} Mbit/s   {peers} {}   ·   {}",
-                verified as f64 / 1e6,
-                size as f64 / 1e6,
-                if peers == 1 { "peer" } else { "peers" },
-                cache.status(verified),
-            )
+            let rate = sustained(&mut history.lock().unwrap(), now, counter);
+            Transfer {
+                source,
+                host,
+                verified,
+                size,
+                rate,
+                peers,
+                waiting,
+                cache: cache.status(verified),
+                starving,
+            }
         }
+    }
+
+    /// One line for the controls panel. See [`Stream::transfer`].
+    pub fn status(&self) -> impl Fn(bool) -> String + Send + 'static {
+        let transfer = self.transfer();
+        move |starving| transfer(starving).describe()
     }
 
     /// Wakes blocked and future reads. It never blocks and may run on any thread.
     pub fn interrupt(&self) -> impl Fn() + Send + Sync + 'static {
         let cancel = self.reader.cancel.clone();
         move || cancel.cancel()
+    }
+
+    /// The torrent's cache folder.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Read a subtitle file of the same torrent into the cache folder, for
+    /// the player to load beside the video. `path` is the file's path in the
+    /// torrent, `language` a tag the player shows. Gives up after `timeout`.
+    /// Returns where it went.
+    pub fn sidecar(
+        &self,
+        index: usize,
+        path: &str,
+        language: Option<&str>,
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> anyhow::Result<PathBuf> {
+        let path = Path::new(path);
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .context("the subtitle file has no extension")?
+            .to_ascii_lowercase();
+        // The player shows the file name as the track's title. Keep it
+        // readable but plain.
+        let stem: String = path
+            .file_stem()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default()
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || " -_".contains(c) {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .take(80)
+            .collect();
+        let language = language.filter(|l| l.chars().all(|c| c.is_ascii_alphabetic()));
+        let bytes = self.runtime.block_on(async {
+            let mut file: Box<dyn File> = match &self.source {
+                Source::Swarm { handle, .. } => Box::new(handle.clone().stream(index).await?),
+                Source::Web { layout, seeds, .. } => {
+                    Box::new(webseed::WebSeedFile::new(webseed::WebSeed::new(
+                        layout.clone(),
+                        seeds.clone(),
+                        index,
+                        &self.folder,
+                        self.runtime.clone(),
+                        USER_AGENT,
+                    )?))
+                }
+            };
+            let mut bytes = Vec::new();
+            let mut limited = (&mut file).take(SIDECAR_MAX_BYTES + 1);
+            let read = limited.read_to_end(&mut bytes);
+            tokio::select! {
+                biased;
+                _ = cancel.0.cancelled() => return Err(Cancelled.into()),
+                read = tokio::time::timeout(timeout, read) => {
+                    read.context("timed out reading a subtitle file")??;
+                }
+            }
+            anyhow::Ok(bytes)
+        })?;
+        if bytes.len() as u64 > SIDECAR_MAX_BYTES {
+            bail!("the subtitle file is too large");
+        }
+        let folder = self.folder.join(".torflix-sidecars");
+        std::fs::create_dir_all(&folder)?;
+        // mpv reads the language from a `name.lang.ext` file name.
+        let stem = stem.trim();
+        let name = match language {
+            Some(language) => format!("{index}-{stem}.{language}.{extension}"),
+            None => format!("{index}-{stem}.{extension}"),
+        };
+        let target = folder.join(name);
+        std::fs::write(&target, bytes)?;
+        Ok(target)
     }
 
     pub fn into_reader(self) -> Reader {
@@ -391,6 +759,7 @@ pub struct Reader {
     stream: Box<dyn File>,
     runtime: Handle,
     cancel: CancellationToken,
+    state: Arc<ReadState>,
 }
 
 // librqbit does not export its stream type.
@@ -408,14 +777,18 @@ impl Read for Reader {
             stream,
             runtime,
             cancel,
+            state,
         } = self;
-        runtime.block_on(async {
+        *state.waiting.lock().unwrap() = Some(Instant::now());
+        let read = runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(interrupted()),
                 read = stream.read(buf) => read,
             }
-        })
+        });
+        *state.waiting.lock().unwrap() = None;
+        read
     }
 }
 
@@ -443,16 +816,54 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn selects_the_largest_video_file() {
-        let files = [
-            ("Show/S01E01.mkv", 700),
-            ("Show/S01E02.MP4", 900),
-            ("Show/sample.avi", 5000),
-            ("Show/S01E02.srt", 1),
-        ];
-        let picked = select(files.iter().map(|(n, l)| (n.to_string(), *l)));
-        assert_eq!(picked, Some((1, "Show/S01E02.MP4".into(), 900)));
-        assert_eq!(select(std::iter::empty()), None);
+    fn rates_are_sustained_over_the_window() {
+        let start = Instant::now();
+        let mut history = VecDeque::new();
+        assert_eq!(sustained(&mut history, start, 0), 0.);
+        // 1 MB a second for 20 s, then nothing for 5 s.
+        for s in 1..=20 {
+            sustained(&mut history, start + Duration::from_secs(s), s * 1_000_000);
+        }
+        let rate = sustained(&mut history, start + Duration::from_secs(25), 20_000_000);
+        assert!((3.0..=6.0).contains(&rate), "{rate}");
+        assert!(history.len() <= 12, "old samples are dropped");
+    }
+
+    #[test]
+    fn stalls_are_described_with_their_cause() {
+        let mut transfer = Transfer {
+            source: "Torrent",
+            host: None,
+            verified: 2_000_000,
+            size: 10_000_000,
+            rate: 1.25,
+            peers: Some(0),
+            waiting: Some(Duration::from_secs(25)),
+            cache: "Cache   1 of 2048 MiB".into(),
+            starving: true,
+        };
+        assert_eq!(
+            transfer.describe(),
+            "Torrent   2.0 of 10.0 MB verified   1.2 Mbit/s   0 peers   ·   Cache   1 of 2048 MiB   ·   Stalled 25 s: no peers. Keep waiting, or stop and replace the source"
+        );
+        transfer.peers = Some(3);
+        assert!(transfer.describe().contains("peers are not sending"));
+        // A read-ahead waiting while the player has data is no stall.
+        transfer.starving = false;
+        assert!(!transfer.stalled());
+        assert!(transfer.describe().ends_with("Cache   1 of 2048 MiB"));
+        transfer.starving = true;
+        transfer.waiting = Some(Duration::from_secs(4));
+        assert!(!transfer.stalled());
+        assert!(transfer.describe().ends_with("Waiting 4 s for data"));
+        transfer.waiting = None;
+        transfer.verified = 0;
+        transfer.peers = Some(0);
+        assert!(transfer.describe().ends_with("Looking for peers"));
+        transfer.peers = None;
+        transfer.host = Some("archive.org".into());
+        transfer.waiting = Some(STALL);
+        assert!(transfer.describe().contains("web seed is not answering"));
     }
 
     fn fixture(dir: &Path, len: usize) -> (PathBuf, Vec<u8>) {
@@ -495,6 +906,77 @@ mod tests {
         reader.seek(SeekFrom::Start(0)).unwrap();
         reader.read_to_end(&mut all).unwrap();
         assert!(all == bytes);
+    }
+
+    #[test]
+    fn resolves_once_then_opens_a_file_from_the_saved_metainfo() {
+        let source = tempfile::tempdir().unwrap();
+        let (path, bytes) = fixture(source.path(), 1 << 20);
+        let seeder =
+            Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        let metainfo = seeder.seed(&path).unwrap();
+        let peer = seeder.listen_addr().unwrap();
+        let torrent = source.path().join("clip.torrent");
+        std::fs::write(&torrent, &metainfo).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let cancel = Cancel::new();
+        let resolved = leecher
+            .resolve(torrent.to_str().unwrap(), vec![peer], &cancel)
+            .unwrap();
+        assert_eq!(resolved.name, "clip.mkv");
+        assert_eq!(resolved.files, [TorrentFile::new("clip.mkv", 1 << 20)]);
+        assert_eq!(resolved.info_hash.len(), 40);
+        assert_eq!(resolved.info_hash, resolved.info_hash.to_lowercase());
+        // The torrent file is gone. The saved bytes are enough.
+        std::fs::remove_file(&torrent).unwrap();
+        let stream = leecher
+            .open_file(&resolved.bytes, 0, vec![peer], &cache, &cancel)
+            .unwrap();
+        assert!(stream.folder().ends_with(&resolved.info_hash));
+        let mut all = Vec::new();
+        stream.into_reader().read_to_end(&mut all).unwrap();
+        assert!(all == bytes);
+        assert!(
+            leecher
+                .open_file(&resolved.bytes, 1, vec![peer], &cache, &cancel)
+                .is_err(),
+            "no such file"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_resolve_or_open_stops_at_once() {
+        let source = tempfile::tempdir().unwrap();
+        let (path, _) = fixture(source.path(), 1 << 16);
+        let seeder = Engine::new(source.path(), None, None).unwrap();
+        let metainfo = seeder.seed(&path).unwrap();
+        drop(seeder);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        let error = engine.resolve(magnet, vec![], &cancel).unwrap_err();
+        assert!(error.is::<Cancelled>(), "{error}");
+        let error = engine
+            .open_file(&metainfo, 0, vec![], &cache, &cancel)
+            .err()
+            .unwrap();
+        assert!(error.is::<Cancelled>(), "{error}");
+        // An oversized torrent file is refused before it is read.
+        let huge = dir.path().join("huge.torrent");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(METAINFO_MAX_BYTES + 1)
+            .unwrap();
+        let error = engine
+            .resolve(huge.to_str().unwrap(), vec![], &Cancel::new())
+            .unwrap_err();
+        assert!(error.to_string().contains("16 MiB"), "{error}");
     }
 
     #[test]
@@ -761,11 +1243,38 @@ mod tests {
         reader.read_to_end(&mut all).unwrap();
         assert!(all == video);
         assert!(
-            status().starts_with("Web seed   3.1 of 3.1 MB verified"),
+            status(false).starts_with("Web seed   3.1 of 3.1 MB verified"),
             "{}",
-            status()
+            status(false)
         );
         drop((reader, status));
+        drop(engine);
+
+        // The subtitle beside it, from the same seeds, named for mpv.
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        let stream = engine
+            .open(torrent.to_str().unwrap(), vec![], &cache)
+            .unwrap();
+        let sidecar = stream
+            .sidecar(
+                0,
+                "a.srt",
+                Some("en"),
+                Duration::from_secs(10),
+                &Cancel::new(),
+            )
+            .unwrap();
+        assert!(sidecar.ends_with(".torflix-sidecars/0-a.en.srt"));
+        assert_eq!(
+            engine
+                .read(&std::fs::read(&torrent).unwrap())
+                .unwrap()
+                .files
+                .len(),
+            3
+        );
+        assert!(std::fs::read(&sidecar).unwrap() == subtitle);
+        drop(stream);
         drop(engine);
 
         // Pieces wholly inside the file come from the cache without the

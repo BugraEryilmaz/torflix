@@ -22,7 +22,7 @@ Copy-Item target/libmpv/libmpv-2.dll target/release/
 ./target/release/torflix-desktop.exe
 ```
 
-Files named on the command line join the library. **Add files** (O) on Home does the same with the system file picker. Only `.mkv` and `.mp4` files are accepted. Torrents and magnets named on the command line still play, without saved history, until torrent import arrives in stage 2.
+Files named on the command line join the library. **Add files** (O) on Home does the same with the system file picker. Only `.mkv` and `.mp4` files are accepted. Torrents and magnets named on the command line, and **Add torrent** (I), import them as described in the [stage 2 guide](torrent-playback.md).
 
 | Option | Effect |
 | --- | --- |
@@ -90,6 +90,8 @@ On Home, in addition to the [GPUI probe keys](gpui-probe.md#keys):
 | P | Switch profile |
 | S | Settings. Escape returns to Home. |
 | M | Mark the selected title watched or unwatched |
+| I | Add a torrent or magnet link |
+| E | Correct the selected title or replace its torrent |
 
 On the player page L and V open the audio and subtitle menus.
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
-use torflix_core::model::{profile_name, title_from_path};
+use torflix_core::model::{profile_name, title_from_path, work_title};
 use torflix_core::policy::watch::{Checkpoint, Reason};
 use torflix_core::{
     DeviceSettings, Profile, ProfileId, ProfileSettings, Progress, Work, WorkId, WorkKind,
@@ -29,19 +29,67 @@ pub struct Repo<'a> {
     tx: &'a Transaction<'a>,
 }
 
-const WORK_COLUMNS: &str = "w.id, w.title, f.path, f.size";
+/// Every work has a row in exactly one of `local_files` and `torrent_files`.
+const WORK_COLUMNS: &str =
+    "w.id, w.title, w.provisional, f.path, f.size, t.info_hash, t.file_index, t.path, t.size";
+const WORKS: &str = "works w LEFT JOIN local_files f ON f.work_id = w.id
+                     LEFT JOIN torrent_files t ON t.work_id = w.id";
+const SOURCES: &str = "LEFT JOIN local_files f ON f.work_id = w.id
+                       LEFT JOIN torrent_files t ON t.work_id = w.id";
+/// Columns after the work's.
+const AFTER_WORK: usize = 9;
 const PROGRESS_COLUMNS: &str =
     "p.position_ms, p.duration_ms, p.watched, p.last_played_ms, p.revision";
 
 fn work(row: &Row, at: usize) -> rusqlite::Result<Work> {
+    let kind = match row.get::<_, Option<String>>(at + 3)? {
+        Some(path) => WorkKind::LocalFile {
+            path: PathBuf::from(path),
+            size: row.get::<_, i64>(at + 4)? as u64,
+        },
+        None => WorkKind::Torrent {
+            info_hash: row.get(at + 5)?,
+            file: row.get::<_, i64>(at + 6)? as usize,
+            path: row.get(at + 7)?,
+            size: row.get::<_, i64>(at + 8)? as u64,
+        },
+    };
     Ok(Work {
         id: WorkId(row.get(at)?),
         title: row.get(at + 1)?,
-        kind: WorkKind::LocalFile {
-            path: PathBuf::from(row.get::<_, String>(at + 2)?),
-            size: row.get::<_, i64>(at + 3)? as u64,
-        },
+        provisional: row.get(at + 2)?,
+        kind,
     })
+}
+
+/// One file of a torrent, chosen for import or as a replacement source.
+#[derive(Clone, Debug)]
+pub struct NewTorrent {
+    /// Lowercase hex.
+    pub info_hash: String,
+    /// The torrent's own name.
+    pub name: String,
+    /// The complete .torrent.
+    pub metainfo: Vec<u8>,
+    pub file: usize,
+    pub path: String,
+    pub size: u64,
+}
+
+/// What an import did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Imported {
+    Added(Work),
+    /// That file of that torrent was already in the library.
+    Existing(Work),
+}
+
+impl Imported {
+    pub fn work(&self) -> &Work {
+        match self {
+            Self::Added(work) | Self::Existing(work) => work,
+        }
+    }
 }
 
 /// Columns may be NULL from a LEFT JOIN, which means no history yet.
@@ -210,10 +258,7 @@ impl<'a> Repo<'a> {
         Ok(self
             .tx
             .query_row(
-                &format!(
-                    "SELECT {WORK_COLUMNS} FROM works w JOIN local_files f ON f.work_id = w.id
-                     WHERE w.id = ?1"
-                ),
+                &format!("SELECT {WORK_COLUMNS} FROM {WORKS} WHERE w.id = ?1"),
                 [id.0],
                 |row| work(row, 0),
             )
@@ -224,12 +269,13 @@ impl<'a> Repo<'a> {
     pub fn library(&self, profile: ProfileId) -> Result<Vec<(Work, Progress)>> {
         let mut statement = self.tx.prepare_cached(&format!(
             "SELECT {WORK_COLUMNS}, {PROGRESS_COLUMNS}
-             FROM works w JOIN local_files f ON f.work_id = w.id
+             FROM {WORKS}
              LEFT JOIN progress p ON p.work_id = w.id AND p.profile_id = ?1
              ORDER BY w.title COLLATE NOCASE, w.id"
         ))?;
-        let rows =
-            statement.query_map([profile.0], |row| Ok((work(row, 0)?, progress(row, 4)?)))?;
+        let rows = statement.query_map([profile.0], |row| {
+            Ok((work(row, 0)?, progress(row, AFTER_WORK)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -241,15 +287,154 @@ impl<'a> Repo<'a> {
     ) -> Result<Vec<(Work, Progress)>> {
         let mut statement = self.tx.prepare_cached(&format!(
             "SELECT {WORK_COLUMNS}, {PROGRESS_COLUMNS}
-             FROM progress p JOIN works w ON w.id = p.work_id
-             JOIN local_files f ON f.work_id = w.id
+             FROM progress p JOIN works w ON w.id = p.work_id {SOURCES}
              WHERE p.profile_id = ?1 AND p.position_ms > 0
              ORDER BY p.last_played_ms DESC, w.id LIMIT ?2"
         ))?;
         let rows = statement.query_map(params![profile.0, limit as i64], |row| {
-            Ok((work(row, 0)?, progress(row, 4)?))
+            Ok((work(row, 0)?, progress(row, AFTER_WORK)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn save_torrent(&self, torrent: &NewTorrent) -> Result<()> {
+        if torrent.info_hash.len() != 40
+            || !torrent.info_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            bail!("Not a torrent info hash");
+        }
+        self.tx.execute(
+            "INSERT INTO torrents (info_hash, name, metainfo, added_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (info_hash) DO NOTHING",
+            params![
+                torrent.info_hash.to_ascii_lowercase(),
+                torrent.name,
+                torrent.metainfo,
+                now_ms()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The work that plays this file of this torrent, if any.
+    fn torrent_work(&self, info_hash: &str, file: usize) -> Result<Option<WorkId>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT work_id FROM torrent_files WHERE info_hash = ?1 AND file_index = ?2",
+                params![info_hash.to_ascii_lowercase(), file as i64],
+                |r| r.get(0),
+            )
+            .optional()?
+            .map(WorkId))
+    }
+
+    /// Add one file of a torrent to the library under `title`, or return the
+    /// work that already plays it. `provisional` marks a title derived from
+    /// the release name rather than typed or confirmed.
+    pub fn add_torrent(
+        &self,
+        torrent: &NewTorrent,
+        title: &str,
+        provisional: bool,
+    ) -> Result<Imported> {
+        if let Some(id) = self.torrent_work(&torrent.info_hash, torrent.file)? {
+            let work = self
+                .work(id)?
+                .ok_or_else(|| anyhow!("The work was not found"))?;
+            return Ok(Imported::Existing(work));
+        }
+        let title = work_title(title).map_err(|e| anyhow!(e))?;
+        self.save_torrent(torrent)?;
+        self.tx.execute(
+            "INSERT INTO works (kind, title, provisional, created_ms) VALUES ('torrent', ?1, ?2, ?3)",
+            params![title, provisional, now_ms()],
+        )?;
+        let id = self.tx.last_insert_rowid();
+        self.tx.execute(
+            "INSERT INTO torrent_files (work_id, info_hash, file_index, path, size)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                id,
+                torrent.info_hash.to_ascii_lowercase(),
+                torrent.file as i64,
+                torrent.path,
+                torrent.size as i64
+            ],
+        )?;
+        let work = self
+            .work(WorkId(id))?
+            .ok_or_else(|| anyhow!("The work was not saved"))?;
+        Ok(Imported::Added(work))
+    }
+
+    /// Play `work` from another torrent file from now on. Its history stays.
+    pub fn replace_source(&self, work: WorkId, torrent: &NewTorrent) -> Result<Work> {
+        let current = self
+            .work(work)?
+            .ok_or_else(|| anyhow!("That title no longer exists"))?;
+        let WorkKind::Torrent { info_hash, .. } = &current.kind else {
+            bail!("Only a torrent title can take another torrent as its source");
+        };
+        match self.torrent_work(&torrent.info_hash, torrent.file)? {
+            Some(id) if id == work => return Ok(current),
+            Some(id) => {
+                let other = self.work(id)?.map(|w| w.title).unwrap_or_default();
+                bail!("That file is already the source of {other}");
+            }
+            None => {}
+        }
+        self.save_torrent(torrent)?;
+        self.tx.execute(
+            "UPDATE torrent_files SET info_hash = ?2, file_index = ?3, path = ?4, size = ?5
+             WHERE work_id = ?1",
+            params![
+                work.0,
+                torrent.info_hash.to_ascii_lowercase(),
+                torrent.file as i64,
+                torrent.path,
+                torrent.size as i64
+            ],
+        )?;
+        self.forget_unused(info_hash)?;
+        self.work(work)?
+            .ok_or_else(|| anyhow!("The work was not saved"))
+    }
+
+    /// Delete a torrent's metainfo once no work plays from it.
+    fn forget_unused(&self, info_hash: &str) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM torrents WHERE info_hash = ?1
+             AND NOT EXISTS (SELECT 1 FROM torrent_files WHERE info_hash = ?1)",
+            [info_hash],
+        )?;
+        Ok(())
+    }
+
+    /// The saved .torrent for an info hash.
+    pub fn metainfo(&self, info_hash: &str) -> Result<Vec<u8>> {
+        self.tx
+            .query_row(
+                "SELECT metainfo FROM torrents WHERE info_hash = ?1",
+                [info_hash.to_ascii_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("The torrent's metadata is missing. Import it again."))
+    }
+
+    /// The viewer's correction of a title. It is no longer provisional.
+    pub fn rename(&self, work: WorkId, title: &str) -> Result<Work> {
+        let title = work_title(title).map_err(|e| anyhow!(e))?;
+        let changed = self.tx.execute(
+            "UPDATE works SET title = ?2, provisional = 0 WHERE id = ?1",
+            params![work.0, title],
+        )?;
+        if changed == 0 {
+            bail!("That title no longer exists");
+        }
+        self.work(work)?
+            .ok_or_else(|| anyhow!("The work was not saved"))
     }
 
     pub fn progress(&self, profile: ProfileId, work: WorkId) -> Result<Progress> {
@@ -508,6 +693,7 @@ mod tests {
             let p = r.create_profile("Ada")?.id;
             let w = r.add_local_file(Path::new("/films/Night_Train.mkv"), 10)?;
             assert_eq!(w.title, "Night Train");
+            assert!(w.provisional);
             assert_eq!(
                 r.add_local_file(Path::new("/films/Night_Train.mkv"), 12)?
                     .id,
@@ -574,6 +760,118 @@ mod tests {
             assert_eq!(library.len(), 1);
             assert_eq!(library[0].1, Progress::default());
             assert_eq!(r.library(a)?[0].1.position_ms, 10_000);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn torrent(hash: char, file: usize) -> NewTorrent {
+        NewTorrent {
+            info_hash: hash.to_string().repeat(40),
+            name: "Pack".into(),
+            metainfo: vec![hash as u8; 64],
+            file,
+            path: format!("Pack/E{file}.mkv"),
+            size: 1000 + file as u64,
+        }
+    }
+
+    #[test]
+    fn torrent_imports_are_deduplicated_and_keep_their_metainfo() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let p = r.create_profile("Ada")?.id;
+            let Imported::Added(first) = r.add_torrent(&torrent('a', 1), "Episode One", true)?
+            else {
+                panic!("a new file is added");
+            };
+            assert!(first.provisional);
+            assert_eq!(
+                first.kind,
+                WorkKind::Torrent {
+                    info_hash: "a".repeat(40),
+                    file: 1,
+                    path: "Pack/E1.mkv".into(),
+                    size: 1001
+                }
+            );
+            // The same file again is a duplicate, whatever its title.
+            assert_eq!(
+                r.add_torrent(&torrent('a', 1), "Other", false)?,
+                Imported::Existing(first.clone())
+            );
+            // Another file of the same torrent is its own work.
+            let second = r.add_torrent(&torrent('a', 2), "Episode Two", false)?;
+            assert!(matches!(second, Imported::Added(ref w) if !w.provisional));
+            assert_eq!(r.metainfo(&"A".repeat(40))?, vec![b'a'; 64]);
+            assert!(r.metainfo(&"b".repeat(40)).is_err());
+            assert!(r.add_torrent(&torrent('z', 0), "Bad hash", true).is_err());
+            assert!(r.add_torrent(&torrent('c', 0), " ", true).is_err());
+            r.checkpoint(p, first.id, 0, &checkpoint(30_000, false, Reason::Stopped))?;
+            let library = r.library(p)?;
+            assert_eq!(library.len(), 2);
+            assert_eq!(r.continue_watching(p, 10)?[0].0.id, first.id);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn replacing_a_source_keeps_history_and_forgets_the_old_torrent() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let p = r.create_profile("Ada")?.id;
+            let work = r
+                .add_torrent(&torrent('a', 0), "Film", true)?
+                .work()
+                .clone();
+            let other = r
+                .add_torrent(&torrent('c', 0), "Other", true)?
+                .work()
+                .clone();
+            r.checkpoint(p, work.id, 0, &checkpoint(40_000, false, Reason::Stopped))?;
+            let replaced = r.replace_source(work.id, &torrent('b', 3))?;
+            assert!(matches!(
+                replaced.kind,
+                WorkKind::Torrent { ref info_hash, file: 3, .. } if *info_hash == "b".repeat(40)
+            ));
+            assert_eq!(r.progress(p, work.id)?.position_ms, 40_000);
+            assert!(
+                r.metainfo(&"a".repeat(40)).is_err(),
+                "unused metainfo is gone"
+            );
+            // Another title's file cannot become this one's source.
+            let error = r.replace_source(work.id, &torrent('c', 0)).unwrap_err();
+            assert!(error.to_string().contains("Other"), "{error}");
+            assert!(r.metainfo(&"c".repeat(40)).is_ok());
+            assert_eq!(r.replace_source(work.id, &torrent('b', 3))?.id, work.id);
+            let local = r.add_local_file(Path::new("/films/a.mkv"), 1)?;
+            assert!(r.replace_source(local.id, &torrent('d', 0)).is_err());
+            assert!(
+                r.metainfo(&"d".repeat(40)).is_err(),
+                "a refusal saves nothing"
+            );
+            assert_eq!(r.work(other.id)?.map(|w| w.title), Some("Other".into()));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn renaming_confirms_a_title() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let work = r
+                .add_torrent(&torrent('a', 0), "Night Train 1080p", true)?
+                .work()
+                .clone();
+            let renamed = r.rename(work.id, "  Night Train ")?;
+            assert_eq!(
+                (renamed.title.as_str(), renamed.provisional),
+                ("Night Train", false)
+            );
+            assert!(r.rename(work.id, "").is_err());
+            assert!(r.rename(WorkId(99), "X").is_err());
             Ok(())
         })
         .unwrap();

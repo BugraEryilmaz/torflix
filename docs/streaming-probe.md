@@ -4,7 +4,7 @@ This is the first slice of the second experiment in the [roadmap](roadmap.md#0b-
 
 ## How reads work
 
-- The `torflix-torrent` crate wraps one librqbit session. It enables no DHT, trackers, local service discovery, UPnP, persistence or HTTP API, and it does not listen for peers. It connects only to the `--peer` addresses it is given.
+- The `torflix-torrent` crate wraps one librqbit session. It enables no DHT, trackers, local service discovery, UPnP, persistence or HTTP API, and it does not listen for peers. It connects only to the `--peer` addresses it is given. Since [stage 2](torrent-playback.md#peers-and-limits) the desktop app also has a public session with trackers and the DHT, used only after the viewer allows transfers.
 - A synchronous reader turns libmpv's read and seek callbacks into librqbit stream calls. librqbit returns only bytes from hash-verified pieces. A read waits for a missing piece.
 - No file is selected for download. librqbit still fetches the pieces in each open stream's read-ahead window, which runs 32 MiB from the read position. Nothing else is acquired, so a paused or idle stream stops transferring once its window is full. A seek moves the window, including to an index at the end of a file.
 - librqbit drops a peer after 10 s without a message but sends keep-alives only every 120 s, and ignores a shorter keep-alive setting for torrents. A stream with a full window is idle, so the probe waits 150 s before dropping a silent peer.

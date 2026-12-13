@@ -27,7 +27,6 @@ fn services(store: Store, samples: usize) -> Services {
             cache: None,
             limit: None,
         },
-        transient: Vec::new(),
         samples,
         artwork_delay: Duration::ZERO,
     }
@@ -624,7 +623,7 @@ fn m_marks_the_selected_title_watched_and_unwatched(cx: &mut TestAppContext) {
             ["Library"],
             "a watched title leaves Continue Watching"
         );
-        assert!(s.shelves[0].works[0].label().ends_with("watched"));
+        assert!(s.shelves[0].works[0].label().contains(", watched"));
     });
     assert_eq!(focused(&shell, cx), Some(0));
     cx.simulate_keystrokes("m");
@@ -838,4 +837,290 @@ fn choosing_the_current_profile_keeps_playing(cx: &mut TestAppContext) {
         assert!(s.session.is_some());
         assert_eq!(s.page, Page::Home);
     });
+}
+
+fn metainfo(hash: char, files: &[(&str, u64)]) -> torflix_torrent::Metainfo {
+    torflix_torrent::Metainfo {
+        info_hash: hash.to_string().repeat(40),
+        name: "Coastline.S01.1080p.WEB".into(),
+        files: files
+            .iter()
+            .map(|(p, s)| torflix_torrent::TorrentFile::new(*p, *s))
+            .collect(),
+        bytes: vec![hash as u8; 32],
+    }
+}
+
+fn pack(hash: char) -> torflix_torrent::Metainfo {
+    metainfo(
+        hash,
+        &[
+            (
+                "Coastline.S01.1080p.WEB/Coastline.S01E01.1080p.WEB.mkv",
+                900_000_000,
+            ),
+            (
+                "Coastline.S01.1080p.WEB/Coastline.S01E02.1080p.WEB.mkv",
+                950_000_000,
+            ),
+            (
+                "Coastline.S01.1080p.WEB/Coastline.S01E01.1080p.WEB.en.srt",
+                40_000,
+            ),
+            ("Coastline.S01.1080p.WEB/notes.nfo", 100),
+        ],
+    )
+}
+
+fn resolved(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    metainfo: torflix_torrent::Metainfo,
+) {
+    shell.update_in(cx, |s, window, cx| s.resolved(Ok(metainfo), window, cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn importing_a_torrent_chooses_a_file_and_keeps_a_provisional_title(cx: &mut TestAppContext) {
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_keystrokes("i");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Import));
+    // Nothing connects to a swarm before the viewer allows it.
+    cx.simulate_keystrokes("m a g n e t : enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.import.status.contains("Allow torrent transfers first"));
+        assert!(matches!(s.import.stage, crate::ui::import::Stage::Idle));
+    });
+    assert!(a11y(cx).contains("I understand. Allow torrent transfers"));
+
+    resolved(&shell, cx, pack('a'));
+    shell.read_with(cx, |s, _| {
+        let crate::ui::import::Stage::Resolved { chosen, videos, .. } = &s.import.stage else {
+            panic!("resolved");
+        };
+        assert_eq!(
+            (*chosen, videos.as_slice()),
+            (1, &[1, 0][..]),
+            "largest first"
+        );
+        assert_eq!(s.import.title.text, "Coastline S01E02");
+    });
+    // The first episode has an English sidecar.
+    shell.update_in(cx, |s, _, cx| s.choose_file(0, cx));
+    assert!(a11y(cx).contains("1 subtitle file load beside it: English."));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.import.title.text, "Coastline S01E01")
+    });
+    shell.update_in(cx, |s, window, cx| s.confirm_import(window, cx));
+    cx.run_until_parked();
+    let profile = shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert_eq!(s.notice, "Added “Coastline S01E01”");
+        let card = &s.shelves[s.current].works[s.shelves[s.current].selected];
+        assert_eq!(card.title, "Coastline S01E01");
+        assert!(card.provisional);
+        assert_eq!(card.detail, "Torrent");
+        s.profile.as_ref().unwrap().id
+    });
+    let library = store.run_blocking(move |r| r.library(profile)).unwrap();
+    assert_eq!(library.len(), 1);
+    assert!(matches!(
+        library[0].0.kind,
+        torflix_core::WorkKind::Torrent { file: 0, .. }
+    ));
+
+    // The same file again is a duplicate. A typed title is not provisional.
+    cx.simulate_keystrokes("i");
+    resolved(&shell, cx, pack('a'));
+    shell.update_in(cx, |s, _, cx| s.choose_file(0, cx));
+    shell.update_in(cx, |s, window, cx| s.confirm_import(window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice, "Already in the library as “Coastline S01E01”")
+    });
+    cx.simulate_keystrokes("i");
+    resolved(&shell, cx, pack('a'));
+    shell.update_in(cx, |s, window, cx| s.import.title.focus.focus(window, cx));
+    cx.simulate_keystrokes("ctrl-backspace P i l o t enter");
+    cx.run_until_parked();
+    let library = store.run_blocking(move |r| r.library(profile)).unwrap();
+    let pilot = library.iter().find(|(w, _)| w.title == "Pilot").unwrap();
+    assert!(!pilot.0.provisional);
+}
+
+#[gpui::test]
+fn e_corrects_a_title_and_replaces_a_torrent_source(cx: &mut TestAppContext) {
+    let store = memory_store();
+    let (profile, work) = store
+        .run_blocking(|r| {
+            let profile = r.create_profile("Ada")?.id;
+            let torrent = crate::torrents::chosen(&pack('a'), 1).unwrap();
+            let work = r.add_torrent(&torrent, "Coastline S01E02", true)?.work().id;
+            r.checkpoint(
+                profile,
+                work,
+                0,
+                &torflix_core::policy::watch::Checkpoint {
+                    position_ms: 42_000,
+                    duration_ms: Some(600_000),
+                    completed: false,
+                    reason: torflix_core::policy::watch::Reason::Stopped,
+                },
+            )?;
+            Ok((profile, work))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_keystrokes("e");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Import);
+        assert_eq!(s.import.title.text, "Coastline S01E02");
+    });
+    cx.simulate_keystrokes("ctrl-backspace H o m e c o m i n g enter");
+    cx.run_until_parked();
+    let saved = store.run_blocking(move |r| r.work(work)).unwrap().unwrap();
+    assert_eq!(
+        (saved.title.as_str(), saved.provisional),
+        ("Homecoming", false)
+    );
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert_eq!(
+            s.shelves[s.current].works[s.shelves[s.current].selected].title,
+            "Homecoming"
+        );
+    });
+
+    // A better release of the same episode keeps its history.
+    cx.simulate_keystrokes("e");
+    resolved(&shell, cx, pack('b'));
+    shell.update_in(cx, |s, window, cx| s.confirm_import(window, cx));
+    cx.run_until_parked();
+    let saved = store.run_blocking(move |r| r.work(work)).unwrap().unwrap();
+    assert!(matches!(
+        saved.kind,
+        torflix_core::WorkKind::Torrent { ref info_hash, file: 1, .. } if *info_hash == "b".repeat(40)
+    ));
+    assert_eq!(
+        saved.title, "Homecoming",
+        "replacing keeps the corrected title"
+    );
+    let progress = store
+        .run_blocking(move |r| r.progress(profile, work))
+        .unwrap();
+    assert_eq!(progress.position_ms, 42_000);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice, "“Homecoming” plays from the new source")
+    });
+}
+
+#[gpui::test]
+fn events_from_a_stopped_session_are_ignored(cx: &mut TestAppContext) {
+    let (store, ada, _, work) = two_profiles(None);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _first = session_on(&shell, cx, 0, 0);
+    let old = shell.read_with(cx, |s, _| s.session.as_ref().unwrap().id);
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
+    });
+    cx.run_until_parked();
+    let _second = session_on(&shell, cx, 0, 0);
+    // A late sample from the first session reaches neither the card nor the store.
+    shell.update_in(cx, |s, window, cx| {
+        s.handle_from(
+            old,
+            Event::Snapshot(Box::new(Snapshot {
+                clock: 1.,
+                time: Some(300.),
+                duration: Some(600.),
+                paused: true,
+                ..Default::default()
+            })),
+            window,
+            cx,
+        );
+        s.handle_from(old, Event::Ended(Ok(End::Natural)), window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.is_some(), "the new session keeps playing");
+        let card = &s.shelves[0].works[0];
+        assert_eq!(card.played, 0.);
+    });
+    let progress = store.run_blocking(move |r| r.progress(ada, work)).unwrap();
+    assert_eq!(progress.position_ms, 0);
+}
+
+#[gpui::test]
+fn withdrawing_the_allowance_stops_torrent_playback(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let sent = fake_session(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.change_device(|d| d.torrents_allowed = true, window, cx);
+        // A local title keeps playing.
+        s.change_device(|d| d.torrents_allowed = false, window, cx);
+        assert!(sent.try_iter().all(|a| a != Action::Quit));
+        s.session.as_mut().unwrap().space = Some(crate::ui::playback::SpaceGuard::new(
+            std::env::temp_dir(),
+            0,
+        ));
+        s.change_device(|d| d.torrents_allowed = true, window, cx);
+        s.change_device(|d| d.torrents_allowed = false, window, cx);
+    });
+    let stops: Vec<_> = sent.try_iter().filter(|a| *a == Action::Quit).collect();
+    assert_eq!(stops.len(), 1);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.notice.as_ref(),
+            "Stopped playback: torrent transfers are no longer allowed"
+        );
+    });
+    // A magnet link still being looked up stops looking too.
+    let looking = torflix_torrent::Cancel::new();
+    shell.update_in(cx, |s, window, cx| {
+        s.change_device(|d| d.torrents_allowed = true, window, cx);
+        s.import.cancel = Some(looking.clone());
+        s.import.stage = crate::ui::import::Stage::Resolving;
+        s.change_device(|d| d.torrents_allowed = false, window, cx);
+        assert!(matches!(s.import.stage, crate::ui::import::Stage::Idle));
+    });
+    assert!(looking.is_cancelled());
+}
+
+#[gpui::test]
+fn low_disk_space_stops_torrent_playback_once(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let sent = fake_session(&shell, cx);
+    shell.update(cx, |s, _| {
+        s.session.as_mut().unwrap().space = Some(crate::ui::playback::SpaceGuard::new(
+            std::env::temp_dir(),
+            u64::MAX,
+        ));
+    });
+    snapshot(&shell, cx, 1., 10., 600.);
+    snapshot(&shell, cx, 1.5, 10.5, 600.);
+    let stops: Vec<_> = sent.try_iter().filter(|a| *a == Action::Quit).collect();
+    assert_eq!(stops.len(), 1, "stopped once, not on every sample");
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.notice
+                .starts_with("Stopped: the cache drive has less than")
+        );
+        assert!(s.session.as_ref().unwrap().space.as_ref().unwrap().low);
+    });
+}
+
+#[gpui::test]
+fn stopping_while_a_torrent_opens_cancels_the_open(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let sent = fake_session(&shell, cx);
+    let cancel = shell.read_with(cx, |s, _| s.session.as_ref().unwrap().cancel.clone());
+    assert!(!cancel.is_cancelled());
+    shell.update(cx, |s, cx| s.quit(cx));
+    assert!(cancel.is_cancelled());
+    assert_eq!(sent.try_recv(), Ok(Action::Quit));
 }
