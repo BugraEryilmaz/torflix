@@ -5,15 +5,24 @@
 //! Both answer RSS 2.0. Torznab adds `torznab:attr` elements for seeders,
 //! peers, the info hash and IMDb ID, and reports failures as
 //! `<error code=".." description=".."/>`.
+use std::time::Duration;
+
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
 use crate::matching::height_in;
+use reqwest::blocking::RequestBuilder;
+
 use crate::{Error, Failure, Http, Result, Source};
 
 const NAME: &str = "torznab";
 const FEED: &str = "feed";
 /// Newznab categories.
+/// How long a Torznab endpoint or feed may take to answer. A local Jackett
+/// or Prowlarr answers only once its slowest indexer has, which can take
+/// well over the usual limit.
+pub const INDEXER_TIMEOUT: Duration = Duration::from_secs(60);
+
 const MOVIES: &str = "2000";
 const TV: &str = "5000";
 
@@ -174,22 +183,31 @@ impl<'a> Torznab<'a> {
     }
 
     fn get(&self, params: &[(&str, String)], category: &str) -> Result<Vec<Item>> {
+        parse(NAME, &self.http.send(NAME, self.request(params, category))?)
+    }
+
+    fn request(&self, params: &[(&str, String)], category: &str) -> RequestBuilder {
         let mut request = self
             .http
             .client()
             .get(&self.url)
+            .timeout(INDEXER_TIMEOUT)
             .query(params)
             .query(&[("cat", category)]);
         if let Some(key) = &self.key {
             request = request.query(&[("apikey", key)]);
         }
-        parse(NAME, &self.http.send(NAME, request)?)
+        request
     }
 }
 
 /// Fetch a plain RSS feed. Matching is the caller's job.
 pub fn feed(http: &Http, url: &str) -> Result<Vec<Item>> {
-    parse(FEED, &http.send(FEED, http.client().get(url))?)
+    parse(FEED, &http.send(FEED, feed_request(http, url))?)
+}
+
+fn feed_request(http: &Http, url: &str) -> RequestBuilder {
+    http.client().get(url).timeout(INDEXER_TIMEOUT)
 }
 
 /// Fetch a feed only if it changed since the given ETag or Last-Modified
@@ -202,7 +220,7 @@ pub fn feed_conditional(
     etag: Option<&str>,
     modified: Option<&str>,
 ) -> Result<Option<(Vec<Item>, Option<String>, Option<String>)>> {
-    let mut request = http.client().get(url);
+    let mut request = feed_request(http, url);
     if let Some(etag) = etag {
         request = request.header("If-None-Match", etag);
     }
@@ -453,6 +471,45 @@ fn error(provider: &'static str, e: &BytesStart) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexers_and_feeds_get_the_longer_limit() {
+        let http = Http::new(None).unwrap();
+        let torznab = Torznab::new(&http, "http://127.0.0.1:9117/x", Some("k".into()));
+        let request = torznab
+            .request(&[("t", "search".into())], MOVIES)
+            .build()
+            .unwrap();
+        assert_eq!(request.timeout(), Some(&INDEXER_TIMEOUT));
+        let request = feed_request(&http, "http://127.0.0.1/feed")
+            .build()
+            .unwrap();
+        assert_eq!(request.timeout(), Some(&INDEXER_TIMEOUT));
+        assert!(INDEXER_TIMEOUT > crate::TIMEOUT);
+    }
+
+    #[test]
+    fn a_silent_endpoint_is_a_timeout_not_a_network_error() {
+        use std::io::Read;
+        // Accept the connection and read the request, but never answer.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 1024];
+            let _ = stream.read(&mut buffer);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let http = Http::new(None).unwrap();
+        let limit = Duration::from_millis(300);
+        let request = http
+            .client()
+            .get(format!("http://{address}/api"))
+            .timeout(limit);
+        let error = http.send(NAME, request).unwrap_err();
+        assert_eq!(error.failure, Failure::Timeout(limit));
+        assert_eq!(error.to_string(), "torznab: no answer within 0 s");
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!(

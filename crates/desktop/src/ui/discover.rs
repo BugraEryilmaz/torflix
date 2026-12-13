@@ -33,7 +33,9 @@ use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::settings::{TMDB, chip, choices, note, section, setting};
 
 /// The source search gives up waiting for providers after this long.
-const SEARCH_DEADLINE: Duration = Duration::from_secs(40);
+/// Long enough for a Torznab endpoint to use its whole
+/// `INDEXER_TIMEOUT`, with time left for a text search after a fast refusal.
+const SEARCH_DEADLINE: Duration = Duration::from_secs(75);
 /// Rows of ranked sources shown before "Show all".
 const SHOWN: usize = 12;
 /// Artwork larger than this is not cached.

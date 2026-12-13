@@ -216,6 +216,7 @@ fn private_message(error: &Error) -> String {
         Failure::NotFound => "Not found".into(),
         Failure::Status(status) => format!("HTTP {status}"),
         Failure::Network(_) => "No answer: a network error".into(),
+        Failure::Timeout(limit) => format!("No answer within {} s", limit.as_secs()),
         Failure::Parse(_) => "Unreadable response".into(),
     }
 }
@@ -922,6 +923,12 @@ mod tests {
             body: "bad request https://idx.example/api?apikey=s3cret".into(),
         };
         assert_eq!(private_message(&echoed), "HTTP 500");
+        let slow = Error {
+            provider: "torznab",
+            failure: Failure::Timeout(Duration::from_secs(60)),
+            body: String::new(),
+        };
+        assert_eq!(private_message(&slow), "No answer within 60 s");
         assert!(private("torznab:Home") && private("feed:Mine") && !private("archive"));
         let items = torznab::parse("torznab", &fixture("torznab-search.xml")).unwrap();
         assert!(items.iter().any(|i| i.page.is_some()));
