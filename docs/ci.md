@@ -35,7 +35,7 @@ Slots grow as toolchains and dependencies change. Check their size now and then,
 
 ## Setting up a runner again
 
-Use the current [actions/runner](https://github.com/actions/runner/releases) release and verify its SHA-256 against the release notes.
+Use the current [actions/runner](https://github.com/actions/runner/releases) release and verify its SHA-256 against the release notes. On Windows, avoid 2.339.0: its package ships a placeholder `System.ServiceProcess.ServiceController.dll` (40 KB instead of about 90 KB), so `--runasservice` fails with "ServiceController … is not applicable for other operating systems". 2.338.2 installs correctly.
 
 - **Windows.** Extract the runner into `C:\torflix-runner`, then from an elevated PowerShell 7 run `pwsh -File C:\torflix-runner\install-service.ps1`. It gets a registration token with `gh`, registers the runner as `%COMPUTERNAME%` with labels `Windows,X64,windows-latest`, and installs the service under the current user, which asks for that account's Windows password. The service needs the user's rustup, Cargo and `gh` on its PATH, which is why it does not run as Network Service.
 - **macOS.** Extract into `~/torflix-runner`, register with `./config.sh --unattended --url https://github.com/BugraEryilmaz/torflix --token <token> --name ic-parsa-lmc41 --labels macOS,ARM64,macos-latest --work _work`, copy `.path` and `.env` from the Thiscord runner so the service sees Homebrew and `~/.cargo/bin`, then `./svc.sh install && ./svc.sh start`. Homebrew `mpv` and `pwsh` must be installed.
