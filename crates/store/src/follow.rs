@@ -1,0 +1,1066 @@
+//! Follows, episode watch state, found sources, the durable job queue,
+//! notifications and prepared starts.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Result, anyhow, bail};
+use rusqlite::{OptionalExtension, Row, params};
+use torflix_core::policy::follow::Number;
+use torflix_core::policy::jobs::Job;
+use torflix_core::policy::prefetch::Plan;
+use torflix_core::{ProfileId, WorkId};
+
+use crate::catalog::{CatalogId, CatalogLink};
+use crate::repo::{Repo, now_ms};
+
+/// A profile following a series.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Follow {
+    pub profile: ProfileId,
+    pub catalog: CatalogId,
+    pub name: String,
+    /// Prepare its next episode. `None` follows the profile's setting.
+    pub prepare: Option<bool>,
+    pub notify: bool,
+    pub added_ms: i64,
+}
+
+/// The best confident source found for an episode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Find {
+    pub release: String,
+    pub quality: String,
+    pub providers: Vec<String>,
+    pub info_hash: Option<String>,
+    pub found_ms: i64,
+}
+
+/// A queued job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedJob {
+    pub job: Job,
+    pub next_ms: i64,
+    pub priority: i64,
+    pub running: bool,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub last_run_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    pub id: i64,
+    pub key: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub created_ms: i64,
+    pub read: bool,
+}
+
+/// Where a prepared start stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanState {
+    /// Not started, or held.
+    Waiting,
+    Running,
+    Ready,
+    Partial,
+    /// It was prepared and its data is gone from the cache.
+    Stale,
+    Failed,
+}
+
+impl PlanState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Running => "running",
+            Self::Ready => "ready",
+            Self::Partial => "partial",
+            Self::Stale => "stale",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "waiting" => Self::Waiting,
+            "running" => Self::Running,
+            "ready" => Self::Ready,
+            "partial" => Self::Partial,
+            "stale" => Self::Stale,
+            "failed" => Self::Failed,
+            _ => return None,
+        })
+    }
+
+    /// Holds or is fetching cache space.
+    pub fn reserves(self) -> bool {
+        matches!(self, Self::Running | Self::Ready | Self::Partial)
+    }
+}
+
+/// A prepared start of one torrent file and the profiles that want it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefetchPlan {
+    pub info_hash: String,
+    pub file: usize,
+    pub work: WorkId,
+    pub plan: Plan,
+    pub state: PlanState,
+    pub done: u64,
+    pub ready_seconds: u32,
+    pub error: Option<String>,
+    pub updated_ms: i64,
+    pub owners: Vec<ProfileId>,
+}
+
+fn follow(row: &Row) -> rusqlite::Result<Follow> {
+    Ok(Follow {
+        profile: ProfileId(row.get(0)?),
+        catalog: row.get(1)?,
+        name: row.get(2)?,
+        prepare: row.get(3)?,
+        notify: row.get(4)?,
+        added_ms: row.get(5)?,
+    })
+}
+
+const FOLLOWS: &str = "SELECT f.profile_id, f.catalog_id, c.name, f.prepare, f.notify, f.added_ms
+                       FROM follows f JOIN catalog_titles c ON c.id = f.catalog_id";
+
+fn queued(row: &Row) -> rusqlite::Result<Option<QueuedJob>> {
+    let key: String = row.get(0)?;
+    let Some(job) = Job::parse(&key) else {
+        return Ok(None);
+    };
+    Ok(Some(QueuedJob {
+        job,
+        next_ms: row.get(1)?,
+        priority: row.get(2)?,
+        running: row.get::<_, Option<i64>>(3)?.is_some(),
+        attempts: row.get::<_, i64>(4)? as u32,
+        last_error: row.get(5)?,
+        last_run_ms: row.get(6)?,
+    }))
+}
+
+const JOB_COLUMNS: &str =
+    "key, next_ms, priority, lease_until_ms, attempts, last_error, last_run_ms";
+
+impl Repo<'_> {
+    // Follows
+
+    pub fn follow(&self, profile: ProfileId, catalog: CatalogId) -> Result<()> {
+        let series: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT kind FROM catalog_titles WHERE id = ?1",
+                [catalog],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match series.as_deref() {
+            Some("series") => {}
+            Some(_) => bail!("Only a series can be followed"),
+            None => bail!("That title is no longer saved"),
+        }
+        self.tx.execute(
+            "INSERT INTO follows (profile_id, catalog_id, added_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT DO NOTHING",
+            params![profile.0, catalog, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Stop following. The profile's marks and history stay.
+    pub fn unfollow(&self, profile: ProfileId, catalog: CatalogId) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM follows WHERE profile_id = ?1 AND catalog_id = ?2",
+            params![profile.0, catalog],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_follow(
+        &self,
+        profile: ProfileId,
+        catalog: CatalogId,
+        prepare: Option<bool>,
+        notify: bool,
+    ) -> Result<()> {
+        let changed = self.tx.execute(
+            "UPDATE follows SET prepare = ?3, notify = ?4 WHERE profile_id = ?1 AND catalog_id = ?2",
+            params![profile.0, catalog, prepare, notify],
+        )?;
+        if changed == 0 {
+            bail!("That series is not followed");
+        }
+        Ok(())
+    }
+
+    /// The series a profile follows, by name.
+    pub fn follows(&self, profile: ProfileId) -> Result<Vec<Follow>> {
+        let mut query = self.tx.prepare_cached(&format!(
+            "{FOLLOWS} WHERE f.profile_id = ?1 ORDER BY c.name COLLATE NOCASE, f.catalog_id"
+        ))?;
+        Ok(query
+            .query_map([profile.0], follow)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn follow_of(&self, profile: ProfileId, catalog: CatalogId) -> Result<Option<Follow>> {
+        Ok(self
+            .tx
+            .query_row(
+                &format!("{FOLLOWS} WHERE f.profile_id = ?1 AND f.catalog_id = ?2"),
+                params![profile.0, catalog],
+                follow,
+            )
+            .optional()?)
+    }
+
+    /// Every follow of every profile, oldest first.
+    pub fn all_follows(&self) -> Result<Vec<Follow>> {
+        let mut query = self
+            .tx
+            .prepare_cached(&format!("{FOLLOWS} ORDER BY f.added_ms, f.profile_id"))?;
+        Ok(query
+            .query_map([], follow)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Episode watch state
+
+    /// The episodes of a series this profile has watched, by playback or a
+    /// mark, less the ones it marked unwatched since.
+    pub fn watched_episodes(
+        &self,
+        profile: ProfileId,
+        catalog: CatalogId,
+    ) -> Result<HashSet<Number>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT w.season, w.episode FROM works w
+                 JOIN progress p ON p.work_id = w.id AND p.profile_id = ?1
+             WHERE w.catalog_id = ?2 AND w.season IS NOT NULL AND w.episode IS NOT NULL
+                 AND p.watched = 1
+             UNION
+             SELECT season, number FROM episode_marks
+             WHERE profile_id = ?1 AND catalog_id = ?2 AND watched = 1",
+        )?;
+        Ok(query
+            .query_map(params![profile.0, catalog], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Mark episodes watched or unwatched for a profile. An episode with a
+    /// library title gets the same explicit mark as Home's, which also
+    /// invalidates checkpoints from playback that began earlier.
+    pub fn mark_episodes(
+        &self,
+        profile: ProfileId,
+        catalog: CatalogId,
+        episodes: &[Number],
+        watched: bool,
+    ) -> Result<()> {
+        let now = now_ms();
+        for &(season, number) in episodes {
+            self.tx.execute(
+                "INSERT INTO episode_marks (profile_id, catalog_id, season, number, watched,
+                                            marked_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT DO UPDATE SET watched = excluded.watched,
+                                           marked_ms = excluded.marked_ms",
+                params![profile.0, catalog, season, number, watched, now],
+            )?;
+            let link = CatalogLink {
+                id: catalog,
+                episode: Some((season, number)),
+            };
+            if let Some(work) = self.work_for(&link)? {
+                let current = self.progress(profile, work.id)?;
+                if current.watched != watched || current.position_ms > 0 {
+                    self.mark(profile, work.id, watched)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// When this profile last played any episode of a series.
+    pub fn last_played(&self, profile: ProfileId, catalog: CatalogId) -> Result<Option<i64>> {
+        Ok(self.tx.query_row(
+            "SELECT max(p.last_played_ms) FROM progress p JOIN works w ON w.id = p.work_id
+             WHERE p.profile_id = ?1 AND w.catalog_id = ?2",
+            params![profile.0, catalog],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Dates episodes were listed with before they moved.
+    pub fn revisions(&self, catalog: CatalogId) -> Result<HashMap<Number, String>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT season, number, revised_from FROM catalog_episodes
+             WHERE title_id = ?1 AND number IS NOT NULL AND revised_from IS NOT NULL",
+        )?;
+        Ok(query
+            .query_map([catalog], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Found sources
+
+    pub fn save_find(&self, catalog: CatalogId, number: Number, find: &Find) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO episode_finds (catalog_id, season, number, release, quality, providers,
+                                        info_hash, found_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT DO UPDATE SET release = excluded.release, quality = excluded.quality,
+                 providers = excluded.providers, info_hash = excluded.info_hash",
+            params![
+                catalog,
+                number.0,
+                number.1,
+                find.release,
+                find.quality,
+                serde_json::to_string(&find.providers)?,
+                find.info_hash,
+                find.found_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finds(&self, catalog: CatalogId) -> Result<HashMap<Number, Find>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT season, number, release, quality, providers, info_hash, found_ms
+             FROM episode_finds WHERE catalog_id = ?1",
+        )?;
+        Ok(query
+            .query_map([catalog], |r| {
+                Ok((
+                    (r.get(0)?, r.get(1)?),
+                    Find {
+                        release: r.get(2)?,
+                        quality: r.get(3)?,
+                        providers: serde_json::from_str(&r.get::<_, String>(4)?)
+                            .unwrap_or_default(),
+                        info_hash: r.get(5)?,
+                        found_ms: r.get(6)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Jobs
+
+    /// Queue `job` at `next_ms`, or sooner if it is already queued later.
+    /// A job asked for while it runs runs again once it finishes.
+    pub fn enqueue(&self, job: &Job, next_ms: i64, priority: i64) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO jobs (key, kind, next_ms, priority, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (key) DO UPDATE SET
+                 next_ms = min(next_ms, excluded.next_ms),
+                 priority = excluded.priority,
+                 again = CASE WHEN lease_until_ms IS NOT NULL THEN 1 ELSE again END",
+            params![job.key(), job.kind(), next_ms, priority, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Queue `job` unless it is queued already, keeping its time.
+    pub fn ensure_job(&self, job: &Job, next_ms: i64, priority: i64) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO jobs (key, kind, next_ms, priority, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (key) DO UPDATE SET priority = excluded.priority",
+            params![job.key(), job.kind(), next_ms, priority, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Claim the most urgent due job of the transfer lane or the other one,
+    /// leasing it until `now + lease`.
+    pub fn claim(&self, transfers: bool, now: i64, lease: i64) -> Result<Option<QueuedJob>> {
+        let lane = if transfers {
+            "kind = 'prepare'"
+        } else {
+            "kind <> 'prepare'"
+        };
+        let found = self
+            .tx
+            .query_row(
+                &format!(
+                    "SELECT {JOB_COLUMNS} FROM jobs
+                     WHERE {lane} AND next_ms <= ?1
+                         AND (lease_until_ms IS NULL OR lease_until_ms < ?1)
+                     ORDER BY priority DESC, next_ms, key LIMIT 1"
+                ),
+                [now],
+                queued,
+            )
+            .optional()?
+            .flatten();
+        if let Some(job) = &found {
+            self.tx.execute(
+                "UPDATE jobs SET lease_until_ms = ?2, again = 0 WHERE key = ?1",
+                params![job.job.key(), now + lease],
+            )?;
+        }
+        Ok(found)
+    }
+
+    /// The job ran. `next` queues it again then, `None` removes it. A job
+    /// asked for while it ran is due at once.
+    pub fn finish_job(&self, job: &Job, next: Option<i64>) -> Result<()> {
+        let now = now_ms();
+        let again: bool = self
+            .tx
+            .query_row("SELECT again FROM jobs WHERE key = ?1", [job.key()], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or(false);
+        match (next, again) {
+            (None, false) => {
+                self.tx
+                    .execute("DELETE FROM jobs WHERE key = ?1", [job.key()])?;
+            }
+            (next, again) => {
+                let next = if again { now } else { next.unwrap_or(now) };
+                self.tx.execute(
+                    "UPDATE jobs SET next_ms = ?2, lease_until_ms = NULL, again = 0,
+                         attempts = 0, last_error = NULL, last_run_ms = ?3
+                     WHERE key = ?1",
+                    params![job.key(), next, now],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The job failed. It runs again after `delay(attempts)`.
+    pub fn fail_job(&self, job: &Job, error: &str, delay: impl Fn(u32) -> i64) -> Result<u32> {
+        let now = now_ms();
+        let attempts: u32 = self
+            .tx
+            .query_row(
+                "SELECT attempts FROM jobs WHERE key = ?1",
+                [job.key()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        self.tx.execute(
+            "UPDATE jobs SET next_ms = ?2, lease_until_ms = NULL, again = 0,
+                 attempts = ?3, last_error = ?4, last_run_ms = ?5
+             WHERE key = ?1",
+            params![job.key(), now + delay(attempts), attempts + 1, error, now],
+        )?;
+        Ok(attempts + 1)
+    }
+
+    /// Give a claimed job back without counting an attempt: playback took
+    /// priority, background work was paused or the app is quitting.
+    pub fn yield_job(&self, job: &Job, next_ms: i64, why: Option<&str>) -> Result<()> {
+        self.tx.execute(
+            "UPDATE jobs SET next_ms = ?2, lease_until_ms = NULL,
+                 last_error = coalesce(?3, last_error)
+             WHERE key = ?1",
+            params![job.key(), next_ms, why],
+        )?;
+        Ok(())
+    }
+
+    pub fn drop_job(&self, job: &Job) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM jobs WHERE key = ?1", [job.key()])?;
+        Ok(())
+    }
+
+    pub fn queued_job(&self, job: &Job) -> Result<Option<QueuedJob>> {
+        Ok(self
+            .tx
+            .query_row(
+                &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE key = ?1"),
+                [job.key()],
+                queued,
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Every queued job, soonest first.
+    pub fn jobs(&self) -> Result<Vec<QueuedJob>> {
+        let mut query = self.tx.prepare_cached(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs ORDER BY next_ms, key"
+        ))?;
+        let rows = query.query_map([], queued)?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            jobs.extend(row?);
+        }
+        Ok(jobs)
+    }
+
+    /// The soonest time an unclaimed job of the lane is due.
+    pub fn next_due(&self, transfers: bool) -> Result<Option<i64>> {
+        let lane = if transfers {
+            "kind = 'prepare'"
+        } else {
+            "kind <> 'prepare'"
+        };
+        Ok(self.tx.query_row(
+            &format!("SELECT min(next_ms) FROM jobs WHERE {lane} AND lease_until_ms IS NULL"),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// At startup or after waking: release leases left by a crash and
+    /// spread overdue jobs over the next moments with `jitter`.
+    pub fn recover_jobs(&self, now: i64, jitter: impl Fn(&str) -> i64) -> Result<usize> {
+        self.tx
+            .execute("UPDATE jobs SET lease_until_ms = NULL, again = 0", [])?;
+        let overdue: Vec<String> = self
+            .tx
+            .prepare("SELECT key FROM jobs WHERE next_ms <= ?1")?
+            .query_map([now], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for key in &overdue {
+            self.tx.execute(
+                "UPDATE jobs SET next_ms = ?2 WHERE key = ?1",
+                params![key, now + jitter(key)],
+            )?;
+        }
+        Ok(overdue.len())
+    }
+
+    // Notifications
+
+    /// Record a notification unless the profile already has one with this
+    /// key. Returns whether it is new.
+    pub fn notify(
+        &self,
+        profile: ProfileId,
+        key: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<bool> {
+        let added = self.tx.execute(
+            "INSERT INTO notifications (profile_id, key, kind, title, body, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+            params![profile.0, key, kind, title, body, now_ms()],
+        )?;
+        Ok(added == 1)
+    }
+
+    pub fn notifications(&self, profile: ProfileId, limit: usize) -> Result<Vec<Notification>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT id, key, kind, title, body, created_ms, read FROM notifications
+             WHERE profile_id = ?1 ORDER BY created_ms DESC, id DESC LIMIT ?2",
+        )?;
+        Ok(query
+            .query_map(params![profile.0, limit as i64], |r| {
+                Ok(Notification {
+                    id: r.get(0)?,
+                    key: r.get(1)?,
+                    kind: r.get(2)?,
+                    title: r.get(3)?,
+                    body: r.get(4)?,
+                    created_ms: r.get(5)?,
+                    read: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn read_notifications(&self, profile: ProfileId) -> Result<()> {
+        self.tx.execute(
+            "UPDATE notifications SET read = 1 WHERE profile_id = ?1",
+            [profile.0],
+        )?;
+        Ok(())
+    }
+
+    // Prepared starts
+
+    /// Create or update the plan for a torrent file, wanted by `owners`. A
+    /// plan whose ranges change starts over. Its job is queued by the
+    /// caller.
+    pub fn save_plan(
+        &self,
+        work: WorkId,
+        info_hash: &str,
+        file: usize,
+        plan: &Plan,
+        owners: &[ProfileId],
+    ) -> Result<()> {
+        let ranges = serde_json::to_string(&plan.ranges)?;
+        let now = now_ms();
+        let existing: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT ranges FROM prefetch_plans WHERE info_hash = ?1 AND file_index = ?2",
+                params![info_hash, file as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            // The same bytes, such as a whole small file, may stand for
+            // another number of minutes.
+            Some(saved) if saved == ranges => {
+                self.tx.execute(
+                    "UPDATE prefetch_plans SET work_id = ?3, seconds = ?4,
+                         ready_seconds = CASE WHEN state = 'ready' THEN ?4 ELSE ready_seconds END
+                     WHERE info_hash = ?1 AND file_index = ?2",
+                    params![info_hash, file as i64, work.0, plan.seconds],
+                )?;
+            }
+            Some(_) => {
+                self.tx.execute(
+                    "UPDATE prefetch_plans SET work_id = ?3, ranges = ?4, bytes = ?5,
+                         seconds = ?6, state = 'waiting', done = 0, ready_seconds = 0,
+                         error = NULL, updated_ms = ?7
+                     WHERE info_hash = ?1 AND file_index = ?2",
+                    params![
+                        info_hash,
+                        file as i64,
+                        work.0,
+                        ranges,
+                        plan.bytes as i64,
+                        plan.seconds,
+                        now
+                    ],
+                )?;
+            }
+            None => {
+                self.tx.execute(
+                    "INSERT INTO prefetch_plans (info_hash, file_index, work_id, ranges, bytes,
+                                                 seconds, state, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7)",
+                    params![
+                        info_hash,
+                        file as i64,
+                        work.0,
+                        ranges,
+                        plan.bytes as i64,
+                        plan.seconds,
+                        now
+                    ],
+                )?;
+            }
+        }
+        self.tx.execute(
+            "DELETE FROM prefetch_owners WHERE info_hash = ?1 AND file_index = ?2",
+            params![info_hash, file as i64],
+        )?;
+        for owner in owners {
+            self.tx.execute(
+                "INSERT INTO prefetch_owners (info_hash, file_index, profile_id)
+                 VALUES (?1, ?2, ?3)",
+                params![info_hash, file as i64, owner.0],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn plan_owners(&self, info_hash: &str, file: usize) -> Result<Vec<ProfileId>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT profile_id FROM prefetch_owners WHERE info_hash = ?1 AND file_index = ?2
+             ORDER BY profile_id",
+        )?;
+        Ok(query
+            .query_map(params![info_hash, file as i64], |r| {
+                Ok(ProfileId(r.get(0)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn read_plans(
+        &self,
+        filter: &str,
+        values: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<PrefetchPlan>> {
+        let rows: Vec<_> = self
+            .tx
+            .prepare(&format!(
+                "SELECT info_hash, file_index, work_id, ranges, bytes, seconds, state, done,
+                        ready_seconds, error, updated_ms
+                 FROM prefetch_plans {filter} ORDER BY updated_ms, info_hash, file_index"
+            ))?
+            .query_map(values, |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as usize,
+                    WorkId(r.get(2)?),
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)? as u64,
+                    r.get::<_, u32>(5)?,
+                    r.get::<_, String>(6)?,
+                    (r.get::<_, i64>(7)? as u64, r.get::<_, u32>(8)?),
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, i64>(10)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut plans = Vec::new();
+        for (info_hash, file, work, ranges, bytes, seconds, state, (done, ready), error, updated) in
+            rows
+        {
+            let state =
+                PlanState::parse(&state).ok_or_else(|| anyhow!("Unknown plan state {state}"))?;
+            plans.push(PrefetchPlan {
+                owners: self.plan_owners(&info_hash, file)?,
+                info_hash,
+                file,
+                work,
+                plan: Plan {
+                    ranges: serde_json::from_str(&ranges)?,
+                    bytes,
+                    seconds,
+                },
+                state,
+                done,
+                ready_seconds: ready,
+                error,
+                updated_ms: updated,
+            });
+        }
+        Ok(plans)
+    }
+
+    pub fn plans(&self) -> Result<Vec<PrefetchPlan>> {
+        self.read_plans("", &[])
+    }
+
+    pub fn plan(&self, info_hash: &str, file: usize) -> Result<Option<PrefetchPlan>> {
+        Ok(self
+            .read_plans(
+                "WHERE info_hash = ?1 AND file_index = ?2",
+                &[&info_hash, &(file as i64)],
+            )?
+            .pop())
+    }
+
+    pub fn plan_for_work(&self, work: WorkId) -> Result<Option<PrefetchPlan>> {
+        Ok(self.read_plans("WHERE work_id = ?1", &[&work.0])?.pop())
+    }
+
+    pub fn set_plan_state(
+        &self,
+        info_hash: &str,
+        file: usize,
+        state: PlanState,
+        done: u64,
+        ready_seconds: u32,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.tx.execute(
+            "UPDATE prefetch_plans SET state = ?3, done = ?4, ready_seconds = ?5, error = ?6,
+                 updated_ms = ?7
+             WHERE info_hash = ?1 AND file_index = ?2",
+            params![
+                info_hash,
+                file as i64,
+                state.as_str(),
+                done as i64,
+                ready_seconds,
+                error,
+                now_ms()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a plan and its job. The cached pieces stay until the cache
+    /// trims them.
+    pub fn drop_plan(&self, info_hash: &str, file: usize) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM prefetch_plans WHERE info_hash = ?1 AND file_index = ?2",
+            params![info_hash, file as i64],
+        )?;
+        self.drop_job(&Job::Prepare {
+            info_hash: info_hash.to_owned(),
+            file,
+        })
+    }
+
+    /// Cache bytes reserved by every other prepared start.
+    pub fn reserved_bytes(&self, info_hash: &str, file: usize) -> Result<u64> {
+        let total: i64 = self.tx.query_row(
+            "SELECT ifnull(sum(bytes), 0) FROM prefetch_plans
+             WHERE state IN ('running', 'ready', 'partial')
+                 AND NOT (info_hash = ?1 AND file_index = ?2)",
+            params![info_hash, file as i64],
+            |r| r.get(0),
+        )?;
+        Ok(total as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use torflix_core::catalog::{CatalogEpisode, CatalogTitle, ExternalId, TitleKind, ids};
+    use torflix_core::policy::jobs::jitter;
+
+    use super::*;
+    use crate::{Db, NewSource, NewTorrent};
+
+    fn series(db: &mut Db, dates: [&str; 3]) -> CatalogId {
+        let title = CatalogTitle {
+            kind: TitleKind::Series,
+            name: "Harbour".into(),
+            original_name: None,
+            year: Some(2024),
+            original_language: Some("en".into()),
+            overview: String::new(),
+            runtime: Some(45),
+            status: String::new(),
+            genres: Vec::new(),
+            poster: None,
+            ids: vec![ExternalId::new(ids::TMDB_TV, "9")],
+            releases: Vec::new(),
+            credits: Vec::new(),
+            seasons: vec![1],
+            network: None,
+            timezone: None,
+        };
+        let episodes: Vec<CatalogEpisode> = dates
+            .iter()
+            .enumerate()
+            .map(|(i, date)| CatalogEpisode {
+                season: 1,
+                number: Some(i as u32 + 1),
+                name: String::new(),
+                date: Some((*date).into()),
+                stamp_ms: None,
+                special: false,
+                providers: Vec::new(),
+                conflict: None,
+            })
+            .collect();
+        db.transaction(|r| r.save_catalog(&title, &episodes))
+            .unwrap()
+    }
+
+    fn source(hash: char, file: usize) -> NewSource {
+        NewSource {
+            torrent: NewTorrent {
+                info_hash: hash.to_string().repeat(40),
+                name: "Harbour".into(),
+                metainfo: vec![1],
+                file,
+                path: format!("e{file}.mkv"),
+                size: 1000,
+            },
+            quality: String::new(),
+            height: None,
+            hdr: None,
+            edition: None,
+            provenance: "[]".into(),
+            verified: None,
+        }
+    }
+
+    #[test]
+    fn follows_belong_to_a_profile_and_only_series_are_followed() {
+        let mut db = Db::open_in_memory().unwrap();
+        let show = series(&mut db, ["2024-01-01", "2024-01-08", "2024-01-15"]);
+        db.transaction(|r| {
+            let (a, b) = (r.create_profile("A")?.id, r.create_profile("B")?.id);
+            r.follow(a, show)?;
+            r.follow(a, show)?;
+            assert_eq!(r.follows(a)?.len(), 1);
+            assert!(r.follows(b)?.is_empty());
+            r.set_follow(a, show, Some(true), false)?;
+            let saved = r.follow_of(a, show)?.unwrap();
+            assert_eq!(
+                (saved.prepare, saved.notify, saved.name.as_str()),
+                (Some(true), false, "Harbour")
+            );
+            assert!(r.set_follow(b, show, None, true).is_err());
+            r.unfollow(a, show)?;
+            assert!(r.all_follows()?.is_empty());
+            assert!(r.follow(a, 999).is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn marks_and_playback_both_count_as_watched() {
+        let mut db = Db::open_in_memory().unwrap();
+        let show = series(&mut db, ["2024-01-01", "2024-01-08", "2024-01-15"]);
+        db.transaction(|r| {
+            let a = r.create_profile("A")?.id;
+            let link = CatalogLink {
+                id: show,
+                episode: Some((1, 2)),
+            };
+            let work = r
+                .add_catalog_torrent(&link, "E2", &source('a', 0))?
+                .work()
+                .id;
+            r.mark(a, work, true)?;
+            r.mark_episodes(a, show, &[(1, 1)], true)?;
+            let watched = r.watched_episodes(a, show)?;
+            assert_eq!(watched, HashSet::from([(1, 1), (1, 2)]));
+            // Unmarking an episode with a library title unmarks the title.
+            r.mark_episodes(a, show, &[(1, 2)], false)?;
+            assert!(!r.progress(a, work)?.watched);
+            assert_eq!(r.watched_episodes(a, show)?, HashSet::from([(1, 1)]));
+            // And Home's mark on the title moves the episode's mark with it.
+            r.mark_episodes(a, show, &[(1, 2)], true)?;
+            r.mark(a, work, false)?;
+            assert_eq!(r.watched_episodes(a, show)?, HashSet::from([(1, 1)]));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_moved_episode_remembers_its_first_date() {
+        let mut db = Db::open_in_memory().unwrap();
+        let show = series(&mut db, ["2024-01-01", "2024-01-08", "2024-01-15"]);
+        assert_eq!(
+            series(&mut db, ["2024-01-01", "2024-01-08", "2024-01-22"]),
+            show
+        );
+        let moved = db.transaction(|r| r.revisions(show)).unwrap();
+        assert_eq!(moved, HashMap::from([((1, 3), "2024-01-15".to_owned())]));
+        series(&mut db, ["2024-01-01", "2024-01-08", "2024-01-29"]);
+        let again = db.transaction(|r| r.revisions(show)).unwrap();
+        assert_eq!(again[&(1, 3)], "2024-01-15", "the first date is kept");
+        series(&mut db, ["2024-01-01", "2024-01-08", "2024-01-15"]);
+        assert!(db.transaction(|r| r.revisions(show)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn jobs_are_unique_leased_retried_and_recovered() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let job = Job::Schedule(1);
+            let transfer = Job::Prepare {
+                info_hash: "a".repeat(40),
+                file: 0,
+            };
+            r.enqueue(&job, 500, 0)?;
+            r.enqueue(&job, 100, 0)?;
+            r.enqueue(&transfer, 50, 0)?;
+            assert_eq!(r.jobs()?.len(), 2);
+            assert_eq!(r.next_due(false)?, Some(100));
+            assert!(r.claim(false, 99, 1000)?.is_none(), "not due yet");
+            let claimed = r.claim(false, 100, 1000)?.unwrap();
+            assert_eq!(claimed.job, job);
+            assert!(r.claim(false, 200, 1000)?.is_none(), "leased");
+            assert_eq!(r.claim(true, 200, 1000)?.unwrap().job, transfer);
+            // Asked for again while it runs: due once it finishes.
+            r.enqueue(&job, 10_000_000, 0)?;
+            r.finish_job(&job, Some(now_ms() + 3_600_000))?;
+            assert!(r.queued_job(&job)?.unwrap().next_ms <= now_ms());
+            assert_eq!(r.fail_job(&job, "offline", |n| 1000 * (n as i64 + 1))?, 1);
+            assert_eq!(r.fail_job(&job, "offline", |n| 1000 * (n as i64 + 1))?, 2);
+            let failed = r.queued_job(&job)?.unwrap();
+            assert_eq!(
+                (failed.attempts, failed.last_error.as_deref()),
+                (2, Some("offline"))
+            );
+            // A crash leaves a lease. Recovery releases it and spreads
+            // overdue work.
+            let now = now_ms() + 10_000_000;
+            r.claim(false, now, 1000)?.unwrap();
+            assert_eq!(r.recover_jobs(now, |k| jitter(k, 30_000))?, 2);
+            assert!(r.jobs()?.iter().all(|j| !j.running && j.next_ms >= now));
+            r.finish_job(&job, None)?;
+            assert!(r.queued_job(&job)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn notifications_are_unique_per_profile_and_key() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let (a, b) = (r.create_profile("A")?.id, r.create_profile("B")?.id);
+            assert!(r.notify(a, "release:1:1:1", "release", "New", "E1")?);
+            assert!(!r.notify(a, "release:1:1:1", "release", "New", "E1 again")?);
+            assert!(r.notify(b, "release:1:1:1", "release", "New", "E1")?);
+            assert_eq!(r.notifications(a, 10)?.len(), 1);
+            r.read_notifications(a)?;
+            assert!(r.notifications(a, 10)?[0].read);
+            assert!(!r.notifications(b, 10)?[0].read);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn plans_are_shared_and_reserve_cache_space() {
+        let mut db = Db::open_in_memory().unwrap();
+        let show = series(&mut db, ["2024-01-01", "2024-01-08", "2024-01-15"]);
+        db.transaction(|r| {
+            let (a, b) = (r.create_profile("A")?.id, r.create_profile("B")?.id);
+            let link = CatalogLink {
+                id: show,
+                episode: Some((1, 1)),
+            };
+            let work = r
+                .add_catalog_torrent(&link, "E1", &source('b', 0))?
+                .work()
+                .id;
+            let hash = "b".repeat(40);
+            let plan = Plan {
+                ranges: vec![(0, 100), (900, 1000)],
+                bytes: 200,
+                seconds: 180,
+            };
+            r.save_plan(work, &hash, 0, &plan, &[a, b])?;
+            r.enqueue(
+                &Job::Prepare {
+                    info_hash: hash.clone(),
+                    file: 0,
+                },
+                0,
+                0,
+            )?;
+            r.set_plan_state(&hash, 0, PlanState::Ready, 200, 180, None)?;
+            // The same ranges keep their state. New owners replace the old.
+            r.save_plan(work, &hash, 0, &plan, &[b])?;
+            let saved = r.plan(&hash, 0)?.unwrap();
+            assert_eq!(
+                (saved.state, saved.owners.clone()),
+                (PlanState::Ready, vec![b])
+            );
+            assert_eq!(r.plan_for_work(work)?.unwrap(), saved);
+            assert_eq!(r.reserved_bytes("x", 0)?, 200);
+            assert_eq!(r.reserved_bytes(&hash, 0)?, 0);
+            // The same bytes for more minutes, as a small file whole.
+            let minutes = Plan {
+                seconds: 600,
+                ..plan.clone()
+            };
+            r.save_plan(work, &hash, 0, &minutes, &[b])?;
+            let saved = r.plan(&hash, 0)?.unwrap();
+            assert_eq!((saved.plan.seconds, saved.ready_seconds), (600, 600));
+            // Other ranges start over.
+            let longer = Plan {
+                ranges: vec![(0, 300), (900, 1000)],
+                bytes: 400,
+                seconds: 300,
+            };
+            r.save_plan(work, &hash, 0, &longer, &[b])?;
+            assert_eq!(r.plan(&hash, 0)?.unwrap().state, PlanState::Waiting);
+            r.drop_plan(&hash, 0)?;
+            assert!(r.plans()?.is_empty());
+            assert!(r.jobs()?.is_empty(), "its job goes with it");
+            Ok(())
+        })
+        .unwrap();
+    }
+}

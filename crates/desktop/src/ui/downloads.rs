@@ -208,7 +208,10 @@ impl Shell {
                 }
             })
             .detach();
+        let background = self.background.clone();
         std::thread::spawn(move || {
+            // Background preparations wait while a download runs.
+            let _foreground = background.as_ref().map(|b| b.foreground());
             let (mut reported, mut saved) = (Instant::now() - REPORT, Instant::now());
             let result = downloads::run(&store, &config, &device, &next, &cancel, |progress| {
                 if reported.elapsed() >= REPORT {
@@ -249,16 +252,21 @@ impl Shell {
                     .take()
                     .map_or(After::Pause, |job| job.after);
                 self.downloads.live = None;
-                let title = self
+                let (title, owners) = self
                     .downloads
                     .list
                     .iter()
                     .find(|d| d.id == id)
-                    .map(|d| d.title.clone())
+                    .map(|d| (d.title.clone(), d.owners.clone()))
                     .unwrap_or_default();
                 let (state, error) = match *result {
                     Ok(_) => {
                         self.notice = format!("Downloaded “{title}”").into();
+                        self.background(crate::background::Command::Downloaded {
+                            id,
+                            owners,
+                            title: title.clone(),
+                        });
                         (State::Complete, None)
                     }
                     Err(Stopped::Cancelled) => match after {

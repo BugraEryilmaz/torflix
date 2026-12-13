@@ -445,6 +445,14 @@ impl<'a> Repo<'a> {
     /// Delete a torrent's metainfo once no work plays from it or keeps it
     /// as another source, and no download needs it.
     pub(crate) fn forget_unused(&self, info_hash: &str) -> Result<()> {
+        // A prepared start of a torrent nothing uses goes with it.
+        self.tx.execute(
+            "DELETE FROM prefetch_plans WHERE info_hash = ?1
+             AND NOT EXISTS (SELECT 1 FROM torrent_files WHERE info_hash = ?1)
+             AND NOT EXISTS (SELECT 1 FROM work_sources WHERE info_hash = ?1)
+             AND NOT EXISTS (SELECT 1 FROM downloads WHERE info_hash = ?1)",
+            [info_hash],
+        )?;
         self.tx.execute(
             "DELETE FROM torrents WHERE info_hash = ?1
              AND NOT EXISTS (SELECT 1 FROM torrent_files WHERE info_hash = ?1)
@@ -583,6 +591,16 @@ impl<'a> Repo<'a> {
                  revision = revision + 1",
             params![profile.0, work.0, watched, now],
         )?;
+        // An episode marked from its series page follows this mark.
+        if let Some(link) = self.work_link(work)?
+            && let Some((season, number)) = link.episode
+        {
+            self.tx.execute(
+                "UPDATE episode_marks SET watched = ?5, marked_ms = ?6
+                 WHERE profile_id = ?1 AND catalog_id = ?2 AND season = ?3 AND number = ?4",
+                params![profile.0, link.id, season, number, watched, now],
+            )?;
+        }
         let kind = if watched {
             "marked_watched"
         } else {

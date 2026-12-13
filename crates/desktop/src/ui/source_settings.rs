@@ -100,6 +100,7 @@ impl Shell {
             }
         };
         self.settings_page.sources.saved = saved;
+        self.providers_changed();
     }
 
     pub(crate) fn reload_sources(&mut self) {

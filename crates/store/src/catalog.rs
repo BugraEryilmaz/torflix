@@ -169,6 +169,22 @@ impl Repo<'_> {
             json(&title.seasons)?,
             now_ms(),
         ];
+        // Remember the date each listed episode had, to note a moved one.
+        let mut before: std::collections::HashMap<(u32, u32), (Option<String>, Option<String>)> =
+            std::collections::HashMap::new();
+        if let Some(&id) = known.first() {
+            let mut query = self.tx.prepare_cached(
+                "SELECT season, number, date, revised_from FROM catalog_episodes
+                 WHERE title_id = ?1 AND number IS NOT NULL",
+            )?;
+            let rows = query.query_map([id], |r| {
+                Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?)))
+            })?;
+            for row in rows {
+                let (key, value) = row?;
+                before.insert(key, value);
+            }
+        }
         let id = match known.first() {
             Some(&id) => {
                 self.tx.execute(
@@ -224,10 +240,17 @@ impl Repo<'_> {
             )?;
         }
         for episode in episodes {
+            // A date that changed keeps the first date it was listed with,
+            // until it moves back.
+            let revised_from = episode
+                .number
+                .and_then(|n| before.get(&(episode.season, n)))
+                .and_then(|(date, revised)| revised.clone().or_else(|| date.clone()))
+                .filter(|first| Some(first) != episode.date.as_ref());
             self.tx.execute(
                 "INSERT INTO catalog_episodes (title_id, season, number, name, date, stamp_ms,
-                                               special, providers, conflict)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                               special, providers, conflict, revised_from)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id,
                     episode.season,
@@ -237,7 +260,8 @@ impl Repo<'_> {
                     episode.stamp_ms,
                     episode.special,
                     json(&episode.providers)?,
-                    episode.conflict
+                    episode.conflict,
+                    revised_from
                 ],
             )?;
         }

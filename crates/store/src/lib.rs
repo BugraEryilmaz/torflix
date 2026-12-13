@@ -3,6 +3,7 @@
 //! there is exactly one writer.
 
 mod catalog;
+mod follow;
 mod migrate;
 mod offline;
 mod repo;
@@ -15,6 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 
 pub use catalog::{CatalogId, CatalogImported, CatalogLink, NewSource, SavedCatalog, SavedSource};
+pub use follow::{Find, Follow, Notification, PlanState, PrefetchPlan, QueuedJob};
 pub use migrate::SCHEMA_VERSION;
 pub use offline::{Download, DownloadFile, PARTIAL, Released, SubtitleMatch, WorkContext};
 pub use repo::{Applied, Imported, NewTorrent, Repo, now_ms};

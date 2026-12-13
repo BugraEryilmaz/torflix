@@ -201,7 +201,11 @@ impl Shell {
         let opening = cancel.clone();
         let settings = self.settings.clone();
         let subtitle_cache = self.paths.cache.join("subtitles");
+        let background = self.background.clone();
         thread::spawn(move || {
+            // A background preparation gives way first, so two engines
+            // never fill the same cache entry.
+            let foreground = background.as_ref().map(|b| b.foreground());
             if let Some((profile, work)) = saving {
                 match store.run_blocking(move |r| r.start_playback(profile, work)) {
                     Ok(progress) => {
@@ -285,6 +289,7 @@ impl Shell {
             // Stop every transfer, release the cache entries, then return
             // idle usage to the target.
             sources::release(&keep);
+            drop(foreground);
             // Stopping while it opened is a stop, not a failure.
             let result = match result {
                 Err(_) if opening.is_cancelled() => Ok(End::Stopped),
@@ -557,6 +562,10 @@ impl Shell {
                     if let Some(saved) = last {
                         saved.await;
                     }
+                    // The next episode may have moved on.
+                    let _ = this.update(cx, |shell, _| {
+                        shell.background(crate::background::Command::Reconcile)
+                    });
                     let _ = this.update_in(cx, |shell, window, cx| match after {
                         AfterStop::Quit => shell.shutdown(cx),
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),

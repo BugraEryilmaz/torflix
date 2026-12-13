@@ -19,6 +19,7 @@ use torflix_providers::Http;
 use torflix_store::Store;
 
 use crate::Config;
+use crate::background::{Background, Command as BackgroundCommand, Event as BackgroundEvent, Live};
 use crate::platform::credentials::Credentials;
 use crate::platform::paths::Paths;
 use crate::ui::card::{ACCENT, CARD_HEIGHT, CARD_WIDTH, GAP, MUTED, PosterCard, STRIDE, SURFACE};
@@ -54,6 +55,7 @@ actions!(
         ShowDiscover,
         DownloadSelected,
         ShowDownloads,
+        ShowActivity,
     ]
 );
 
@@ -80,6 +82,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("d", ShowDiscover, home),
         KeyBinding::new("w", DownloadSelected, home),
         KeyBinding::new("g", ShowDownloads, home),
+        KeyBinding::new("a", ShowActivity, home),
     ]);
 }
 
@@ -141,6 +144,8 @@ pub enum Page {
     Discover,
     /// Offline downloads.
     Downloads,
+    /// Followed series, background work and disk space.
+    Activity,
 }
 
 /// Long-lived services the window uses.
@@ -154,6 +159,11 @@ pub struct Services {
     /// Generated cards for layout and scroll checks.
     pub samples: usize,
     pub artwork_delay: Duration,
+    /// Following, notifications and preparation. None in timed runs and
+    /// window tests.
+    pub background: Option<Background>,
+    /// The providers background work uses, updated when Settings change.
+    pub live: Option<Arc<Live>>,
 }
 
 /// The active profile and what Home shows for it.
@@ -286,6 +296,11 @@ pub struct Shell {
     pub(crate) quit_after_play: bool,
     pub(crate) started: Instant,
     bench: Option<Bench>,
+    pub(crate) background: Option<Background>,
+    pub(crate) live: Option<Arc<Live>>,
+    pub(crate) activity: crate::ui::activity::ActivityPage,
+    /// The tray icon, whose menu shows whether background work is paused.
+    pub tray: Option<Rc<crate::platform::tray::Tray>>,
 }
 
 impl Shell {
@@ -307,6 +322,8 @@ impl Shell {
             http,
             samples,
             artwork_delay,
+            background,
+            live,
         } = services;
         let settings_page = SettingsPage::new(&credentials, cx);
         let mut shell = Self {
@@ -347,6 +364,10 @@ impl Shell {
             quit_after_play: false,
             started: Instant::now(),
             bench: None,
+            background,
+            live,
+            activity: crate::ui::activity::ActivityPage::new(cx),
+            tray: None,
         };
         match start.active {
             Some(active) => shell.apply_active(active, None, window, cx),
@@ -354,7 +375,51 @@ impl Shell {
         }
         // Interrupted downloads continue, and missing drives are noticed.
         shell.check_downloads(true, cx);
+        shell.listen_background(window, cx);
         shell
+    }
+
+    /// Apply what background work reports.
+    fn listen_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(events) = self.background.as_ref().map(Background::events) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let applied = this.update_in(cx, |shell, window, cx| match event {
+                    BackgroundEvent::Changed => shell.background_changed(window, cx),
+                    BackgroundEvent::Library(_) => {
+                        shell.refresh(None, window, cx);
+                        shell.background_changed(window, cx);
+                    }
+                    BackgroundEvent::Progress {
+                        info_hash,
+                        file,
+                        done,
+                        total,
+                        rate_bps,
+                    } => {
+                        shell
+                            .activity
+                            .progress(info_hash, file, done, total, rate_bps);
+                        if shell.page == Page::Activity {
+                            cx.notify();
+                        }
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Tell background work something changed.
+    pub(crate) fn background(&self, command: BackgroundCommand) {
+        if let Some(background) = &self.background {
+            background.send(command);
+        }
     }
 
     pub fn bench(&mut self, seconds: f64) {
@@ -454,6 +519,9 @@ impl Shell {
             self.profiles.push(active.profile.clone());
         }
         self.settings = active.settings;
+        if let Some(background) = &self.background {
+            background.set_profile(Some(active.profile.id));
+        }
         self.profile = Some(active.profile);
         self.page = Page::Home;
         let data = library::shelves(&active.saved, self.samples);
@@ -618,7 +686,10 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let marked = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match marked {
-                Ok(_) => shell.refresh(Some(card), window, cx),
+                Ok(_) => {
+                    shell.background(BackgroundCommand::Reconcile);
+                    shell.refresh(Some(card), window, cx)
+                }
                 Err(e) => shell.report(format!("Cannot save the watched state: {e:#}"), cx),
             });
         })
@@ -716,6 +787,7 @@ impl Shell {
             Page::Import => self.import.focus.focus(window, cx),
             Page::Discover => self.discover.focus.focus(window, cx),
             Page::Downloads => self.downloads.focus.focus(window, cx),
+            Page::Activity => self.activity.focus.focus(window, cx),
         }
         cx.notify();
     }
@@ -737,11 +809,16 @@ impl Shell {
         }
     }
 
-    /// Close the database after its queued writes, then end the app.
+    /// Stop background work, close the database after its queued writes,
+    /// then end the app.
     pub(crate) fn shutdown(&mut self, cx: &mut Context<Self>) {
-        let closed = self.store.close();
+        let stopped = self.background.as_ref().map(Background::stop);
+        let store = self.store.clone();
         cx.spawn(async move |_, cx| {
-            closed.await;
+            if let Some(stopped) = stopped {
+                stopped.await;
+            }
+            store.close().await;
             log::info!("Closed cleanly");
             log::logger().flush();
             cx.update(|cx| cx.quit());
@@ -854,6 +931,10 @@ impl Shell {
             .child(
                 action("downloads", "Downloads".into(), "G", "Downloads".into())
                     .on_click(cx.listener(|this, _, window, cx| this.show_downloads(window, cx))),
+            )
+            .child(
+                action("activity", "Activity".into(), "A", "Activity".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.show_activity(window, cx))),
             )
             .child(
                 action("settings", "Settings".into(), "S", "Settings".into())
@@ -1079,6 +1160,7 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ShowDiscover, w, cx| this.show_discover(w, cx)))
             .on_action(cx.listener(|this, _: &DownloadSelected, _, cx| this.download_selected(cx)))
             .on_action(cx.listener(|this, _: &ShowDownloads, w, cx| this.show_downloads(w, cx)))
+            .on_action(cx.listener(|this, _: &ShowActivity, w, cx| this.show_activity(w, cx)))
             .child(header)
             .child(
                 div()
@@ -1162,6 +1244,7 @@ impl Render for Shell {
             Page::Import => self.import_view(window, cx),
             Page::Discover => self.discover_view(window, cx),
             Page::Downloads => self.downloads_view(window, cx),
+            Page::Activity => self.activity_view(window, cx),
         };
         if self.page != Page::Player
             && let Ok(host) = &self.video

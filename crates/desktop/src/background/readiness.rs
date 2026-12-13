@@ -1,0 +1,169 @@
+//! What the Activity page and the title page show for followed series: each
+//! one's next episode for a profile and how ready it is, from the stored
+//! follows, finds, jobs and prepared starts.
+
+use torflix_core::policy::download::State as DownloadState;
+use torflix_core::policy::follow::{Number, Readiness, available_from, find, next_episode};
+use torflix_core::policy::jobs::Job;
+use torflix_core::{DeviceSettings, ProfileId, WorkId};
+use torflix_store::{CatalogLink, Follow, PlanState, Repo};
+
+/// One followed series for a profile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Show {
+    pub follow: Follow,
+    /// The episode to watch next.
+    pub next: Option<Number>,
+    pub episode: String,
+    pub readiness: Readiness,
+    /// The library title of the next episode, which Play opens.
+    pub work: Option<WorkId>,
+    /// The date the next episode was listed with before it moved.
+    pub moved_from: Option<String>,
+    /// Preparation is on for this series.
+    pub prepare: bool,
+}
+
+/// Every series `profile` follows and its next episode's readiness.
+pub fn shows(
+    r: &Repo,
+    profile: ProfileId,
+    device: &DeviceSettings,
+    transfers_allowed: bool,
+    now: i64,
+) -> anyhow::Result<Vec<Show>> {
+    let settings = r.profile_settings(profile)?;
+    let mut shows = Vec::new();
+    for follow in r.follows(profile)? {
+        let Some(catalog) = r.catalog(follow.catalog)? else {
+            continue;
+        };
+        let prepare = follow.prepare.unwrap_or(settings.prepare);
+        let watched = r.watched_episodes(profile, catalog.id)?;
+        let next = next_episode(&catalog.episodes, &watched);
+        let episode = next.and_then(|n| find(&catalog.episodes, n));
+        let mut show = Show {
+            next,
+            episode: episode.map(|e| e.name.clone()).unwrap_or_default(),
+            readiness: Readiness::CaughtUp,
+            work: None,
+            moved_from: next.and_then(|n| r.revisions(catalog.id).ok()?.remove(&n)),
+            prepare,
+            follow,
+        };
+        let (Some(number), Some(episode)) = (next, episode) else {
+            shows.push(show);
+            continue;
+        };
+        show.readiness = match available_from(episode) {
+            None => Readiness::Unannounced,
+            Some(at) if at > now => Readiness::Scheduled {
+                at_ms: at,
+                date_only: episode.stamp_ms.is_none(),
+            },
+            Some(_) => {
+                let link = CatalogLink {
+                    id: catalog.id,
+                    episode: Some(number),
+                };
+                let work = r.work_for(&link)?;
+                show.work = work.as_ref().map(|w| w.id);
+                aired(
+                    r,
+                    &show,
+                    work.map(|w| w.id),
+                    number,
+                    device,
+                    transfers_allowed,
+                )?
+            }
+        };
+        shows.push(show);
+    }
+    Ok(shows)
+}
+
+fn aired(
+    r: &Repo,
+    show: &Show,
+    work: Option<WorkId>,
+    number: Number,
+    device: &DeviceSettings,
+    transfers_allowed: bool,
+) -> anyhow::Result<Readiness> {
+    let catalog = show.follow.catalog;
+    if let Some(work) = work {
+        if r.download_for_work(work)?
+            .is_some_and(|d| d.state == DownloadState::Complete)
+        {
+            return Ok(Readiness::Downloaded);
+        }
+        // Prepared bytes serve every profile, whoever asked for them.
+        if let Some(plan) = r.plan_for_work(work)? {
+            let waiting = || {
+                Readiness::Waiting(
+                    plan.error
+                        .clone()
+                        .unwrap_or_else(|| hold(device, transfers_allowed).into()),
+                )
+            };
+            return Ok(match plan.state {
+                PlanState::Ready => Readiness::Ready {
+                    seconds: plan.ready_seconds,
+                },
+                PlanState::Partial => Readiness::Partial {
+                    seconds: plan.ready_seconds,
+                },
+                PlanState::Running => Readiness::Preparing {
+                    done: plan.done,
+                    total: plan.plan.ranges.iter().map(|(a, b)| b - a).sum(),
+                },
+                PlanState::Stale => Readiness::Stale,
+                PlanState::Failed => {
+                    Readiness::Unavailable(plan.error.unwrap_or_else(|| "it failed".into()))
+                }
+                PlanState::Waiting => waiting(),
+            });
+        }
+    }
+    let lookup = r.queued_job(&Job::Lookup {
+        catalog,
+        season: number.0,
+        number: number.1,
+    })?;
+    let found = r.finds(catalog)?.remove(&number);
+    Ok(match found {
+        None => Readiness::Searching {
+            checked_ms: lookup.and_then(|j| j.last_run_ms),
+        },
+        Some(find) if show.prepare && work.is_none() => {
+            match lookup.filter(|j| j.attempts > 0).and_then(|j| j.last_error) {
+                Some(error) => Readiness::Waiting(format!("retrying: {error}")),
+                None if !transfers_allowed => {
+                    Readiness::Waiting("allow torrent transfers to prepare it".into())
+                }
+                None if device.background_paused => {
+                    Readiness::Waiting("background work is paused".into())
+                }
+                None => Readiness::Found {
+                    release: find.release,
+                },
+            }
+        }
+        Some(_) if show.prepare => Readiness::Waiting(hold(device, transfers_allowed).into()),
+        Some(find) => Readiness::Found {
+            release: find.release,
+        },
+    })
+}
+
+/// Why a wanted preparation has not started.
+fn hold(device: &DeviceSettings, transfers_allowed: bool) -> &'static str {
+    if !transfers_allowed {
+        "allow torrent transfers to prepare it"
+    } else if device.background_paused {
+        "background work is paused"
+    } else {
+        "queued"
+    }
+}

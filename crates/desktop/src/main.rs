@@ -10,6 +10,7 @@ use torflix_torrent::Cancel;
 #[cfg(not(any(windows, target_os = "macos")))]
 compile_error!("Torflix supports Windows and macOS only.");
 
+mod background;
 mod downloads;
 mod platform;
 mod sources;
@@ -235,29 +236,55 @@ fn main() {
     let play = play.filter(|_| args.play);
     let http = torflix_providers::Http::new(None)
         .unwrap_or_else(|e| fail(format!("Cannot start the HTTP client: {e:#}"), 1));
+    let http = std::sync::Arc::new(http);
+    let credentials = Credentials::os();
+    // Following and preparation run while the app does, but not in timed
+    // probe runs, which measure playback alone.
+    let (background, live) = if play.is_none() && args.bench.is_none() {
+        let live = std::sync::Arc::new(background::Live::new(http.clone(), &credentials, &device));
+        let background = background::Background::start(background::Setup {
+            store: store.clone(),
+            providers: live.clone(),
+            notifier: std::sync::Arc::new(platform::notify::Os),
+            http: http.clone(),
+            config: config.clone(),
+            device: device.clone(),
+            profile: start.active.as_ref().map(|a| a.profile.id),
+            battery: platform::power::on_battery,
+        });
+        (Some(background), Some(live))
+    } else {
+        (None, None)
+    };
     let services = Services {
         store,
-        credentials: Credentials::os(),
+        credentials,
         paths,
         config,
-        http: std::sync::Arc::new(http),
+        http,
         samples: args.samples,
         artwork_delay: args.artwork_delay,
+        background,
+        live,
     };
     let (bench, background, want_tray) = (args.bench, args.background, args.tray);
 
+    let has_background = services.background.is_some();
     gpui_platform::application().run(move |cx: &mut App| {
         ui::home::bind_keys(cx);
         let (send, commands) = async_channel::unbounded();
         // A timed --play run has nothing to return to, so it skips the tray.
         let tray = if want_tray && play.is_none() {
-            tray::install(send)
+            let paused = has_background.then_some(device.background_paused);
+            tray::install(send, paused)
                 .inspect_err(|e| log::warn!("Tray unavailable, closing quits: {e}"))
                 .ok()
+                .map(std::rc::Rc::new)
         } else {
             None
         };
         let has_tray = tray.is_some();
+        let shell_tray = tray.clone();
         let bounds = Bounds::centered(None, size(px(1280.), px(860.)), cx);
         let window = cx.open_window(
             WindowOptions {
@@ -268,7 +295,11 @@ fn main() {
             },
             move |window, cx| {
                 window.set_window_title("Torflix");
-                let shell = cx.new(|cx| Shell::new(services, start, window, cx));
+                let shell = cx.new(|cx| {
+                    let mut shell = Shell::new(services, start, window, cx);
+                    shell.tray = shell_tray;
+                    shell
+                });
                 let weak = shell.downgrade();
                 // Closing hides to the tray if the viewer wants that. Otherwise
                 // it quits, after libmpv has torn down its native window and
@@ -306,6 +337,10 @@ fn main() {
                     tray::Command::Show => {
                         tray::show(window, cx);
                         shell.restore_focus(window, cx);
+                    }
+                    tray::Command::TogglePause => {
+                        let paused = !shell.device.background_paused;
+                        shell.change_device(|d| d.background_paused = paused, window, cx);
                     }
                     tray::Command::Quit => shell.quit(cx),
                 })?;

@@ -1,0 +1,476 @@
+//! Preparing the start of an episode: fetching its head, its index at the
+//! end and the first minutes into the media cache, then checking what the
+//! cache really holds. Readiness counts only pieces that verify, and is
+//! checked again whenever the cache may have changed.
+
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use torflix_core::policy::follow::ready_key;
+use torflix_core::policy::jobs::retry_delay;
+use torflix_core::policy::prefetch::{Assessment, assess, fits};
+use torflix_store::{PlanState, PrefetchPlan, now_ms};
+use torflix_torrent::{Cancel, cached_bytes, piece_length};
+
+use super::{Env, Event, Outcome};
+use crate::{sources, torrents};
+
+/// A preparation that brings no data for this long stops, keeping what it
+/// has.
+const STALL: Duration = Duration::from_secs(90);
+/// A preparation never runs longer than this.
+const BUDGET: Duration = Duration::from_secs(30 * 60);
+/// Progress is saved and reported this often.
+const REPORT: Duration = Duration::from_secs(1);
+/// A plan with no room in the cache waits this long before trying again.
+const ROOM_WAIT_MS: i64 = 3_600_000;
+
+fn megabytes(bytes: u64) -> u64 {
+    bytes / 1_000_000
+}
+
+/// The cache target in bytes.
+fn target(env: &Env) -> u64 {
+    env.config
+        .limit
+        .unwrap_or(env.device.cache_limit_mib)
+        .saturating_mul(1 << 20)
+}
+
+/// What the cache holds of a plan's ranges.
+fn measure(env: &Env, plan: &PrefetchPlan, metainfo: &[u8]) -> (u64, Assessment) {
+    let entry = env.config.folder().join(&plan.info_hash);
+    let piece = piece_length(metainfo).unwrap_or(1);
+    let counts = if entry.is_dir() {
+        cached_bytes(&entry, metainfo, plan.file, &plan.plan.ranges).unwrap_or_else(|e| {
+            log::warn!("Cannot check a prepared start: {e:#}");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    (counts.iter().sum(), assess(&plan.plan, &counts, piece))
+}
+
+/// Save what the cache holds of a plan, and announce it once it is ready.
+fn settle(env: &Env, plan: &PrefetchPlan, done: u64, assessment: &Assessment, was: PlanState) {
+    let (state, seconds) = match assessment {
+        Assessment::Ready => (PlanState::Ready, plan.plan.seconds),
+        Assessment::Partial { seconds } => (PlanState::Partial, *seconds),
+        Assessment::Missing => match was {
+            PlanState::Ready | PlanState::Partial | PlanState::Stale => (PlanState::Stale, 0),
+            other => (other, 0),
+        },
+    };
+    let (hash, file, work) = (plan.info_hash.clone(), plan.file, plan.work);
+    let claimed = plan.clone();
+    let fresh = env.store.run_blocking(move |r| {
+        let mut fresh = Vec::new();
+        if !same(r, &claimed)? {
+            return Ok(fresh);
+        }
+        r.set_plan_state(&hash, file, state, done, seconds, None)?;
+        if state != PlanState::Ready {
+            return Ok(fresh);
+        }
+        // Whoever wants it now, including a profile that joined meanwhile.
+        let owners = r.plan(&hash, file)?.map(|p| p.owners).unwrap_or_default();
+        let Some(link) = r.work_link(work)? else {
+            return Ok(fresh);
+        };
+        let (Some(number), Some(title)) = (link.episode, r.work(work)?.map(|w| w.title)) else {
+            return Ok(fresh);
+        };
+        let key = ready_key(link.id, number);
+        for owner in owners {
+            let wants = r.profile_settings(owner)?.notify_ready
+                && r.follow_of(owner, link.id)?.is_some_and(|f| f.notify);
+            if wants
+                && r.notify(
+                    owner,
+                    &key,
+                    "ready",
+                    &format!("Ready to play: {title}"),
+                    "Its start is prepared",
+                )?
+            {
+                fresh.push((owner, title.clone()));
+            }
+        }
+        Ok(fresh)
+    });
+    match fresh {
+        Ok(fresh) => {
+            for (owner, title) in fresh {
+                env.notify(
+                    owner,
+                    &format!("Ready to play: {title}"),
+                    "Its start is prepared",
+                );
+            }
+        }
+        Err(e) => log::warn!("Cannot save a prepared start: {e:#}"),
+    }
+}
+
+/// Check every prepared start against the cache. A start whose pieces are
+/// gone becomes stale, and is prepared again at the next schedule check.
+pub fn recheck(env: &Env) {
+    let plans = env.store.run_blocking(|r| {
+        let mut plans = Vec::new();
+        for plan in r.plans()? {
+            if matches!(
+                plan.state,
+                PlanState::Ready | PlanState::Partial | PlanState::Running | PlanState::Stale
+            ) {
+                let metainfo = r.metainfo(&plan.info_hash)?;
+                plans.push((plan, metainfo));
+            }
+        }
+        Ok(plans)
+    });
+    let plans = match plans {
+        Ok(plans) => plans,
+        Err(e) => {
+            log::warn!("Cannot read prepared starts: {e:#}");
+            return;
+        }
+    };
+    for (plan, metainfo) in plans {
+        let (done, assessment) = measure(env, &plan, &metainfo);
+        // A start still marked as running was interrupted by a quit or a
+        // crash. It waits for a run that checks its header too. A run that
+        // finished meanwhile keeps what it saved.
+        let was = match plan.state {
+            PlanState::Running => {
+                let (hash, file) = (plan.info_hash.clone(), plan.file);
+                let _ = env.store.run_blocking(move |r| {
+                    if r.plan(&hash, file)?
+                        .is_some_and(|p| p.state == PlanState::Running)
+                    {
+                        r.set_plan_state(&hash, file, PlanState::Waiting, done, 0, None)?;
+                    }
+                    Ok(())
+                });
+                continue;
+            }
+            state => state,
+        };
+        if was == PlanState::Ready && assessment == Assessment::Ready {
+            continue;
+        }
+        if assessment == Assessment::Missing && was == PlanState::Stale {
+            continue;
+        }
+        if assessment == Assessment::Missing {
+            log::info!("A prepared start is gone from the cache");
+        }
+        settle(env, &plan, done, &assessment, was);
+    }
+}
+
+/// Fetch a plan's ranges through a background engine and record what the
+/// cache holds afterwards.
+pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) -> Outcome {
+    let hash = info_hash.to_owned();
+    let loaded = env.store.run_blocking(move |r| {
+        let Some(plan) = r.plan(&hash, file)? else {
+            return Ok(None);
+        };
+        let reserved = r.reserved_bytes(&hash, file)?;
+        Ok(Some((plan, r.metainfo(&hash)?, reserved)))
+    });
+    let (plan, metainfo, reserved) = match loaded {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => return Outcome::Done(None),
+        Err(e) => return Outcome::Retry(format!("{e:#}"), retry_delay),
+    };
+    if plan.owners.is_empty() {
+        return Outcome::Done(None);
+    }
+    let set = |state: PlanState, done: u64, error: Option<String>| {
+        let (hash, claimed) = (plan.info_hash.clone(), plan.clone());
+        let saved = env.store.run_blocking(move |r| {
+            if same(r, &claimed)? {
+                r.set_plan_state(&hash, file, state, done, 0, error.as_deref())?;
+            }
+            Ok(())
+        });
+        if let Err(e) = saved {
+            log::warn!("Cannot save a prepared start: {e:#}");
+        }
+        env.changed();
+    };
+    if !fits(reserved, plan.plan.bytes, target(env)) {
+        let why = "Waiting for room: prepared starts use at most half of the media cache";
+        set(PlanState::Waiting, 0, Some(why.into()));
+        return Outcome::Yield(now_ms() + ROOM_WAIT_MS, Some(why.into()));
+    }
+    // Even a start already in the cache is read through, so its header is
+    // checked before it counts as ready.
+    let (done, _) = measure(env, &plan, &metainfo);
+    set(PlanState::Running, done, None);
+    log::info!(
+        "Preparing {} MB of a start",
+        megabytes(plan.plan.ranges.iter().map(|(a, b)| b - a).sum())
+    );
+    let (fetched, header_ok) = fetch(env, &plan, &metainfo, cancel);
+    if !current(env, &plan) {
+        // Nobody wants it any more, or it wants other ranges now. A new
+        // plan has its own job.
+        return Outcome::Yield(now_ms(), None);
+    }
+    let (done, assessment) = measure(env, &plan, &metainfo);
+    let fetched = match fetched {
+        Err(Stop::Rejected(why)) => {
+            // Not the video it claims to be: no amount of retrying helps.
+            set(PlanState::Failed, done, Some(why));
+            return finished(env, &plan, Outcome::Done(None));
+        }
+        Err(Stop::Failed(e)) => Err(e),
+        Ok(()) => Ok(()),
+    };
+    // Cached bytes alone never make it ready: this run must have read and
+    // checked the header.
+    if assessment == Assessment::Ready && !header_ok {
+        set(PlanState::Waiting, done, None);
+        let outcome = match fetched {
+            Err(_) if cancel.is_cancelled() => Outcome::Yield(now_ms(), None),
+            Err(e) => Outcome::Retry(e, retry_delay),
+            Ok(()) => Outcome::Retry("Its header was not read".into(), retry_delay),
+        };
+        return finished(env, &plan, outcome);
+    }
+    let outcome = match fetched {
+        Err(_) if cancel.is_cancelled() => {
+            // Playback, a pause or quitting took over. What arrived stays
+            // in the cache, and the rest follows later.
+            if assessment == Assessment::Ready {
+                settle(env, &plan, done, &assessment, PlanState::Running);
+                return finished(env, &plan, Outcome::Done(None));
+            }
+            set(PlanState::Waiting, done, None);
+            Outcome::Yield(now_ms(), None)
+        }
+        Err(e) if assessment == Assessment::Missing => {
+            set(PlanState::Failed, done, Some(e.clone()));
+            Outcome::Retry(e, retry_delay)
+        }
+        _ => {
+            settle(env, &plan, done, &assessment, PlanState::Running);
+            match assessment {
+                Assessment::Ready => Outcome::Done(None),
+                Assessment::Partial { .. } => {
+                    Outcome::Retry("Only part of the start arrived".into(), retry_delay)
+                }
+                Assessment::Missing => {
+                    set(
+                        PlanState::Failed,
+                        done,
+                        Some("Its data did not verify".into()),
+                    );
+                    Outcome::Retry("Its data did not verify".into(), retry_delay)
+                }
+            }
+        }
+    };
+    finished(env, &plan, outcome)
+}
+
+/// A job whose plan was replaced while it ran gives the job back rather
+/// than ending it, so the new plan keeps its turn.
+fn finished(env: &Env, plan: &PrefetchPlan, outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Done(_) if !current(env, plan) => Outcome::Yield(now_ms(), None),
+        outcome => outcome,
+    }
+}
+
+/// Whether the stored plan is still the one a worker claimed: the same
+/// ranges for the same minutes.
+fn same(r: &torflix_store::Repo, claimed: &PrefetchPlan) -> anyhow::Result<bool> {
+    Ok(r.plan(&claimed.info_hash, claimed.file)?
+        .is_some_and(|p| p.plan == claimed.plan))
+}
+
+/// Whether `plan` is still wanted as it was claimed.
+fn current(env: &Env, plan: &PrefetchPlan) -> bool {
+    let claimed = plan.clone();
+    env.store
+        .run_blocking(move |r| same(r, &claimed))
+        .unwrap_or(true)
+}
+
+/// After a trim, prepared starts whose entries were deleted are stale.
+fn evicted(env: &Env) {
+    let folder = env.config.folder();
+    let marked = env.store.run_blocking(move |r| {
+        for plan in r.plans()? {
+            if matches!(plan.state, PlanState::Ready | PlanState::Partial)
+                && !folder.join(&plan.info_hash).is_dir()
+            {
+                r.set_plan_state(&plan.info_hash, plan.file, PlanState::Stale, 0, 0, None)?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = marked {
+        log::warn!("Cannot check prepared starts: {e:#}");
+    }
+}
+
+/// Why a fetch stopped early.
+enum Stop {
+    Failed(String),
+    /// The file is not the container its name promises.
+    Rejected(String),
+}
+
+/// Read a plan's ranges through an engine limited to the background rate.
+/// Stops at the end, on cancellation, when nobody wants the plan any more,
+/// after [`STALL`] without data or at [`BUDGET`].
+/// Also says whether the header was read and checked.
+fn fetch(
+    env: &Env,
+    plan: &PrefetchPlan,
+    metainfo: &[u8],
+    cancel: &Cancel,
+) -> (Result<(), Stop>, bool) {
+    let mut device = env.device.clone();
+    if let Some(bps) = device.background_bps() {
+        device.download_limit_mbps = (bps / 125_000).max(1);
+    }
+    let limit = env.config.limit.unwrap_or(env.device.cache_limit_mib);
+    let torrents::Streaming {
+        stream,
+        engine,
+        cache,
+        ..
+    } = match torrents::open_stream(metainfo, plan.file, &env.config, &device, limit, cancel) {
+        Ok(streaming) => streaming,
+        Err(e) => return (Err(Stop::Failed(e)), false),
+    };
+    let name = stream.name.clone();
+    let interrupt = stream.interrupt();
+    let total: u64 = plan.plan.ranges.iter().map(|(a, b)| b - a).sum();
+    let read = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let stalled = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let (read, finished, stalled, cancel) = (
+            read.clone(),
+            finished.clone(),
+            stalled.clone(),
+            cancel.clone(),
+        );
+        let (env, claimed) = (env.clone(), plan.clone());
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let (mut last, mut since, mut checked) = (0, Instant::now(), Instant::now());
+            while !finished.load(Ordering::Acquire) {
+                let now = read.load(Ordering::Relaxed);
+                if now != last {
+                    (last, since) = (now, Instant::now());
+                }
+                // Stops within a second, even mid-read, once nobody wants
+                // it as claimed.
+                let wanted = checked.elapsed() < REPORT || {
+                    checked = Instant::now();
+                    current(&env, &claimed)
+                };
+                if !wanted
+                    || cancel.is_cancelled()
+                    || since.elapsed() >= STALL
+                    || started.elapsed() >= BUDGET
+                {
+                    stalled.store(wanted && !cancel.is_cancelled(), Ordering::Release);
+                    interrupt();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let mut reader = stream.into_reader();
+    let mut buffer = vec![0; 256 << 10];
+    let mut head = Vec::new();
+    let mut checked = false;
+    let started = Instant::now();
+    let mut reported = Instant::now();
+    let result = (|| {
+        let failed = |e: std::io::Error| Stop::Failed(e.to_string());
+        for &(start, end) in &plan.plan.ranges {
+            reader.seek(SeekFrom::Start(start)).map_err(failed)?;
+            let mut at = start;
+            while at < end {
+                let want = ((end - at) as usize).min(buffer.len());
+                let n = reader.read(&mut buffer[..want]).map_err(failed)?;
+                if n == 0 {
+                    break;
+                }
+                if start == 0 && head.len() < 4096 {
+                    head.extend_from_slice(&buffer[..n.min(4096 - head.len())]);
+                    if head.len() >= 8 {
+                        sources::container_ok(&name, &head).map_err(Stop::Rejected)?;
+                        checked = true;
+                    }
+                }
+                at += n as u64;
+                let done = read.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                if reported.elapsed() >= REPORT {
+                    reported = Instant::now();
+                    let seconds = started.elapsed().as_secs_f64().max(0.001);
+                    let _ = env.events.try_send(Event::Progress {
+                        info_hash: plan.info_hash.clone(),
+                        file: plan.file,
+                        done,
+                        total,
+                        rate_bps: (done as f64 * 8. / seconds) as u64,
+                    });
+                    let claimed = plan.clone();
+                    let _ = env.store.run(move |r| {
+                        if same(r, &claimed)? {
+                            r.set_plan_state(
+                                &claimed.info_hash,
+                                claimed.file,
+                                PlanState::Running,
+                                done,
+                                0,
+                                None,
+                            )?;
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
+        // A file shorter than a header is checked as it is.
+        let head_end = plan.plan.ranges.first().map_or(0, |r| r.1);
+        if !checked && head_end < 8 && head.len() as u64 == head_end {
+            sources::container_ok(&name, &head).map_err(Stop::Rejected)?;
+            checked = true;
+        }
+        Ok(())
+    })();
+    finished.store(true, Ordering::Release);
+    let _ = watchdog.join();
+    // Stop the transfer and give idle space back to the target. The
+    // prepared entry is the newest, so it stays.
+    drop(reader);
+    drop(engine);
+    if let Err(e) = cache.trim() {
+        log::warn!("Cache trim failed: {e}");
+    }
+    // The trim may have taken older prepared starts.
+    evicted(env);
+    let result = match result {
+        Err(Stop::Failed(_)) if stalled.load(Ordering::Acquire) => Err(Stop::Failed(format!(
+            "No data for {} s: peers or the web seed did not send it",
+            STALL.as_secs()
+        ))),
+        other => other,
+    };
+    (result, checked)
+}

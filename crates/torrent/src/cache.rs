@@ -122,6 +122,31 @@ impl Cache {
         Ok(idle)
     }
 
+    /// Disk space of the entries under `root`: those not in use, then those
+    /// in use, which may exceed the target until playback stops. Reads only.
+    pub fn usage_at(root: &Path) -> io::Result<(u64, u64)> {
+        let active = ACTIVE.lock().unwrap().clone();
+        let (mut idle, mut used) = (0, 0);
+        let items = match fs::read_dir(root) {
+            Ok(items) => items,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => return Err(e),
+        };
+        for item in items {
+            let path = item?.path();
+            if !path.join(MARKER).is_file() {
+                continue;
+            }
+            let size = allocated(&path, false).unwrap_or_default();
+            if active.contains_key(&path) {
+                used += size;
+            } else {
+                idle += size;
+            }
+        }
+        Ok((idle, used))
+    }
+
     /// Disk space allocated by entries not in use. NTFS reports written data
     /// only once it reaches the disk, so this can lag by seconds after a file
     /// closes and much longer while it is open. Callers count the playing

@@ -30,6 +30,8 @@ fn services(store: Store, samples: usize) -> Services {
         http: Arc::new(torflix_providers::Http::new(None).unwrap()),
         samples,
         artwork_delay: Duration::ZERO,
+        background: None,
+        live: None,
     }
 }
 
@@ -1441,6 +1443,99 @@ fn a_series_needs_an_episode_and_lists_seasons(cx: &mut TestAppContext) {
         assert_eq!(view.link().episode, Some((2, 1)));
     });
     assert!(a11y(cx).contains("Find sources"));
+}
+
+/// Following from a series' page: Follow, per-series preparation, watched
+/// corrections that move the next episode, then the Activity page.
+#[gpui::test]
+fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
+    use torflix_core::catalog::*;
+    let series = CatalogTitle {
+        kind: TitleKind::Series,
+        name: "Coastline".into(),
+        runtime: Some(50),
+        ..film()
+    };
+    let episode = |season, number: Option<u32>, name: &str, date: Option<&str>| CatalogEpisode {
+        season,
+        number,
+        name: name.into(),
+        date: date.map(str::to_owned),
+        stamp_ms: None,
+        special: season == 0,
+        providers: vec!["tmdb".into()],
+        conflict: None,
+    };
+    let episodes = vec![
+        episode(0, None, "Behind the scenes", None),
+        episode(1, Some(1), "Pilot", Some("2020-01-01")),
+        episode(1, Some(2), "Lies", Some("2020-01-08")),
+        episode(2, Some(1), "Return", None),
+    ];
+    let (store, saved) = catalog_store(series, episodes, None);
+    let catalog = saved.id;
+    let lies = saved
+        .episodes
+        .iter()
+        .position(|e| e.name == "Lies")
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| s.show_title(saved, None, window, cx));
+    let tree = a11y(cx);
+    assert!(tree.contains("Follow “Coastline” to hear"), "{tree}");
+
+    click(cx, "follow");
+    let follows = |store: &Store| {
+        let ada = store.run_blocking(|r| Ok(r.profiles()?[0].id)).unwrap();
+        store.run_blocking(move |r| r.follows(ada)).unwrap()
+    };
+    assert_eq!(follows(&store).len(), 1);
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next: S01E01 · Aired · looking for a source"),
+        "{tree}"
+    );
+    assert!(tree.contains("Profile default (off)"));
+
+    // Watched up to the second episode: the next one has no date yet.
+    shell.update_in(cx, |s, window, cx| s.select_episode(lies, window, cx));
+    click(cx, "mark-up-to");
+    let tree = a11y(cx);
+    assert!(tree.contains("✓ E1 · Pilot"), "{tree}");
+    assert!(tree.contains("✓ E2 · Lies"));
+    assert!(tree.contains("Next: S02E01 · No date announced"), "{tree}");
+    click(cx, "mark-episode");
+    assert!(a11y(cx).contains("Next: S01E02 · Aired · looking for a source"));
+
+    click(cx, "prepare-on");
+    assert_eq!(follows(&store)[0].prepare, Some(true));
+    click(cx, "follow-notify");
+    assert!(!follows(&store)[0].notify);
+
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Coastline · S01E02 · Lies. Aired · looking for a source"),
+        "{tree}"
+    );
+    assert!(tree.contains("Media cache:"));
+    assert!(tree.contains("Downloads: 0 MB, kept apart from the cache"));
+    assert!(tree.contains("Nothing queued"));
+    assert!(tree.contains("Pause background work"));
+    click(cx, "activity-pause");
+    shell.read_with(cx, |s, _| assert!(s.device.background_paused));
+    assert!(a11y(cx).contains("Resume background work"));
+
+    // Unfollowing from the title page keeps the marks.
+    shell.update_in(cx, |s, window, cx| s.show_discover(window, cx));
+    click(cx, "follow");
+    assert!(follows(&store).is_empty());
+    let ada = store.run_blocking(|r| Ok(r.profiles()?[0].id)).unwrap();
+    let watched = store
+        .run_blocking(move |r| r.watched_episodes(ada, catalog))
+        .unwrap();
+    assert!(watched.contains(&(1, 1)));
 }
 
 /// A torrent work with two sources: `a` plays, `b` is another release.

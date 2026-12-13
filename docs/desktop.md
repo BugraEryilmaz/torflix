@@ -60,7 +60,7 @@ Titles are wrapped as sensitive where they are logged and appear as `<redacted>`
 
 The profile picker opens at launch when there is more than one profile, and asks for a name when there are none. P on Home returns to it. Arrows choose and Enter opens. Names are 1 to 40 characters and unique regardless of case. Switching profile stops playback, saves its position and then loads the other profile's Home and settings. Profiles keep histories and preferences apart. They are not access control.
 
-Each profile has its own playback settings: ordered spoken languages, languages it understands, subtitle mode and ordered subtitle languages, accessibility and online subtitle preferences ([stage 4](languages-downloads.md#language-preferences)), subtitle position, Fit or Fill and volume. The device has a media cache target, a download folder, closing to the tray and hardware decoding. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played.
+Each profile has its own playback settings: ordered spoken languages, languages it understands, subtitle mode and ordered subtitle languages, accessibility and online subtitle preferences ([stage 4](languages-downloads.md#language-preferences)), subtitle position, Fit or Fill and volume. The device has a media cache target, a download folder, closing to the tray and hardware decoding. [Stage 5](following-preparation.md#settings) adds preparation and notification choices for the profile, and pausing and limiting background work for the device. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played.
 
 ## Playback history
 
@@ -95,12 +95,13 @@ On Home, in addition to the [GPUI probe keys](gpui-probe.md#keys):
 | D | Discover movies and series, and their sources ([stage 3](catalog-sources.md)) |
 | W | Download the selected torrent title for offline viewing ([stage 4](languages-downloads.md#downloads)) |
 | G | Downloads |
+| A | Activity: followed series, background work and disk space ([stage 5](following-preparation.md#activity)) |
 
 On the player page L and V open the audio and subtitle menus, O the title's other sources, and Z and X move the subtitle delay.
 
 ## Shutdown
 
-Quitting from the tray, or closing the window when it does not hide to the tray, stops playback, waits for libmpv to leave the native surface, saves the final position, finishes queued database writes, checkpoints the WAL and closes the database, then exits.
+Quitting from the tray, or closing the window when it does not hide to the tray, stops [background work](following-preparation.md), stops playback, waits for libmpv to leave the native surface, saves the final position, finishes queued database writes, checkpoints the WAL and closes the database, then exits.
 
 ## Evidence and limits
 
