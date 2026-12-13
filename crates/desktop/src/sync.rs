@@ -22,9 +22,10 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// The longest wait after repeated failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
-/// The credential store name of a profile's sync credential.
-pub fn credential_name(profile: ProfileId) -> String {
-    format!("sync-{}", profile.0)
+/// The credential store name of a device's credential in a space. Spaces
+/// have random IDs, so profiles in other data folders never share one.
+pub fn credential_name(space: &str, device: u64) -> String {
+    format!("sync-{space}-{device}")
 }
 
 pub enum Command {

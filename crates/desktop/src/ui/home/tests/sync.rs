@@ -71,20 +71,17 @@ fn library(store: &Store, first: u64, second: u64) -> (WorkId, WorkId) {
 /// window as the thread would.
 fn pass(shell: &Entity<Shell>, store: &Store, cx: &mut VisualTestContext) {
     cx.run_until_parked();
-    let (profile, credential) = shell.read_with(cx, |s, _| {
-        let profile = s.profile.as_ref().unwrap().id;
-        (
-            profile,
-            s.credentials
-                .get(&crate::sync::credential_name(profile))
-                .unwrap(),
-        )
-    });
-    let server = store
+    let profile = shell.read_with(cx, |s, _| s.profile.as_ref().unwrap().id);
+    let link = store
         .run_blocking(move |r| r.sync_link(profile))
         .unwrap()
-        .unwrap()
-        .server;
+        .unwrap();
+    let credential = shell.read_with(cx, |s, _| {
+        s.credentials
+            .get(&crate::sync::credential_name(&link.space, link.device))
+            .unwrap()
+    });
+    let server = link.server;
     let client = Client::new(&server, Some(credential)).unwrap();
     let changed = sync_once(store, profile, &client).unwrap();
     shell.update_in(cx, |s, window, cx| {
@@ -235,6 +232,10 @@ fn linking_reviews_the_first_merge_then_keeps_devices_in_step(cx: &mut TestAppCo
     assert_eq!(played, Some(3000.0));
 
     // Unlinking removes this device from the space and keeps history here.
+    let link = store
+        .run_blocking(move |r| r.sync_link(ours))
+        .unwrap()
+        .unwrap();
     shell.update_in(cx, |s, window, cx| s.unlink_sync(window, cx));
     cx.run_until_parked();
     assert!(shell.read_with(cx, |s, _| s.settings_page.sync.link.is_none()));
@@ -248,7 +249,7 @@ fn linking_reviews_the_first_merge_then_keeps_devices_in_step(cx: &mut TestAppCo
     assert_eq!(names, ["Desktop"]);
     assert!(shell.read_with(cx, |s, _| {
         s.credentials
-            .get(&crate::sync::credential_name(ours))
+            .get(&crate::sync::credential_name(&link.space, link.device))
             .is_none()
     }));
     assert_eq!(

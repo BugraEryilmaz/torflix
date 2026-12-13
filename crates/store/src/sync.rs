@@ -347,11 +347,12 @@ impl Repo<'_> {
         Ok(())
     }
 
-    /// The newest generation this device knows for a key: the space's, or
-    /// a reset it has queued since.
+    /// The generation local progress is in: the space's last one applied
+    /// here, or a reset queued since. A newer one received but not yet
+    /// applied does not count, so playback from before it stays stale.
     fn local_generation(&self, profile: ProfileId, key: &str) -> Result<u64> {
         let generation: i64 = self.tx.query_row(
-            "SELECT max(ifnull((SELECT generation FROM sync_versions
+            "SELECT max(ifnull((SELECT applied_generation FROM sync_versions
                                 WHERE profile_id = ?1 AND key = ?2), 0),
                         ifnull((SELECT max(generation) FROM sync_outbox
                                 WHERE profile_id = ?1 AND key = ?2), 0))",
@@ -380,6 +381,9 @@ impl Repo<'_> {
              WHERE o.profile_id = ?1
                AND o.id = (SELECT min(id) FROM sync_outbox f
                            WHERE f.profile_id = o.profile_id AND f.key = o.key)
+               -- A work in conflict waits for the viewer's choice.
+               AND NOT EXISTS (SELECT 1 FROM sync_conflicts c
+                               WHERE c.profile_id = o.profile_id AND c.key = o.key)
              ORDER BY o.id LIMIT ?2",
         )?;
         let rows = query.query_map(params![profile.0, limit as i64], |r| {
@@ -459,8 +463,23 @@ impl Repo<'_> {
             // Both reset it the same way.
             Action::Reset { watched } => watched == record.watched && record.position_ms == 0,
         };
-        // Later changes of this work were made from the state just
-        // replaced; this device's side is its progress now.
+        // A mark made since stands: it is sent next and answered on its
+        // own. Checkpoints before it were made from the replaced state.
+        let mark: Option<i64> = self.tx.query_row(
+            "SELECT min(id) FROM sync_outbox WHERE profile_id = ?1 AND key = ?2 AND kind = 'reset'",
+            params![profile.0, change.key],
+            |r| r.get(0),
+        )?;
+        if let Some(mark) = mark {
+            self.tx.execute(
+                "DELETE FROM sync_outbox WHERE profile_id = ?1 AND key = ?2 AND kind = 'progress'
+                   AND id < ?3",
+                params![profile.0, change.key, mark],
+            )?;
+            return Ok(false);
+        }
+        // Later checkpoints were made from the state just replaced; this
+        // device's side is its progress now.
         self.tx.execute(
             "DELETE FROM sync_outbox WHERE profile_id = ?1 AND key = ?2",
             params![profile.0, change.key],
@@ -712,20 +731,44 @@ impl Repo<'_> {
         }))
     }
 
-    /// This device's progress for a key: position and watched.
+    /// This device's progress for a key: position and watched. An episode
+    /// with no library title has its series-page mark.
     fn local_state(&self, profile: ProfileId, key: &str) -> Result<Option<(u64, bool)>> {
         let Some(link) = self.key_link(key)? else {
             return Ok(None);
         };
-        match self.work_for(&link)? {
-            Some(work) => {
-                let p = self.progress(profile, work.id)?;
-                Ok((p.position_ms > 0 || p.watched).then_some((p.position_ms, p.watched)))
-            }
-            None => Ok(None),
+        if let Some(work) = self.work_for(&link)? {
+            let p = self.progress(profile, work.id)?;
+            return Ok((p.position_ms > 0 || p.watched).then_some((p.position_ms, p.watched)));
         }
+        let Some((season, number)) = link.episode else {
+            return Ok(None);
+        };
+        let marked: Option<bool> = self
+            .tx
+            .query_row(
+                "SELECT watched FROM episode_marks
+                 WHERE profile_id = ?1 AND catalog_id = ?2 AND season = ?3 AND number = ?4",
+                params![profile.0, link.id, season, number],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(marked.filter(|w| *w).map(|_| (0, true)))
     }
 
+    /// The space's latest record of a key.
+    fn latest(&self, profile: ProfileId, key: &str) -> Result<Option<Record>> {
+        Ok(self
+            .tx
+            .query_row(
+                &format!("SELECT {RECORD} FROM sync_versions WHERE profile_id = ?1 AND key = ?2"),
+                params![profile.0, key],
+                |r| record_from(r, 0),
+            )
+            .optional()?)
+    }
+
+    /// Works in conflict, each with the space's latest record.
     pub fn sync_conflicts(&self, profile: ProfileId) -> Result<Vec<Conflict>> {
         let records: Vec<Record> = {
             let mut query = self.tx.prepare_cached(&format!(
@@ -736,7 +779,8 @@ impl Repo<'_> {
                 .collect::<rusqlite::Result<_>>()?
         };
         let mut conflicts = Vec::new();
-        for remote in records {
+        for opened in records {
+            let remote = self.latest(profile, &opened.key)?.unwrap_or(opened);
             conflicts.push(Conflict {
                 title: self.key_title(&remote.key)?,
                 local: self
@@ -750,24 +794,23 @@ impl Repo<'_> {
     }
 
     /// Settle a conflict: keep this device's state, sending it on top of
-    /// the space's, or take the space's.
+    /// the space's latest, or take the space's latest.
     pub fn resolve_conflict(&self, profile: ProfileId, key: &str, keep_local: bool) -> Result<()> {
-        let remote = self
-            .tx
-            .query_row(
-                &format!("SELECT {RECORD} FROM sync_conflicts WHERE profile_id = ?1 AND key = ?2"),
-                params![profile.0, key],
-                |r| record_from(r, 0),
-            )
-            .optional()?
-            .ok_or_else(|| anyhow!("No such conflict"))?;
-        self.tx.execute(
+        let removed = self.tx.execute(
             "DELETE FROM sync_conflicts WHERE profile_id = ?1 AND key = ?2",
             params![profile.0, key],
         )?;
+        let Some(remote) = self.latest(profile, key)?.filter(|_| removed > 0) else {
+            return Err(anyhow!("No such conflict"));
+        };
         if keep_local {
             self.keep_local(profile, &remote)
         } else {
+            // Checkpoints held during the conflict lose to the choice.
+            self.tx.execute(
+                "DELETE FROM sync_outbox WHERE profile_id = ?1 AND key = ?2",
+                params![profile.0, key],
+            )?;
             self.apply_record(profile, &remote).map(|_| ())
         }
     }
@@ -785,16 +828,25 @@ impl Repo<'_> {
             },
             None => None,
         };
-        let change = if position_ms == 0 {
-            Pending::Reset { watched }
-        } else {
-            Pending::Progress {
-                position_ms,
-                duration_ms,
-                completed: watched && !remote.watched,
-            }
-        };
-        self.queue(profile, &remote.key, change)
+        // This device has seen the space's record and overrides it, so its
+        // changes are made from that generation.
+        self.mark_applied(profile, &remote.key)?;
+        // A watched flag in the space is cleared only by a reset.
+        if position_ms == 0 || (remote.watched && !watched) {
+            self.queue(profile, &remote.key, Pending::Reset { watched })?;
+        }
+        if position_ms > 0 {
+            self.queue(
+                profile,
+                &remote.key,
+                Pending::Progress {
+                    position_ms,
+                    duration_ms,
+                    completed: watched && !remote.watched,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// What the first merge would do with the records the space returned.
@@ -827,7 +879,7 @@ impl Repo<'_> {
                 Some(_) => {}
             }
         }
-        for (key, _) in self.local_keys(profile)? {
+        for (key, _) in self.local_changes(profile)? {
             if !seen.contains(&key) {
                 preview.upload += 1;
             }
@@ -835,8 +887,10 @@ impl Repo<'_> {
         Ok(preview)
     }
 
-    /// Every work this profile has progress on that has a key.
-    fn local_keys(&self, profile: ProfileId) -> Result<Vec<(String, WorkId)>> {
+    /// The change that shares each work this profile has progress on, and
+    /// each episode it marked watched from a series page without a library
+    /// title.
+    fn local_changes(&self, profile: ProfileId) -> Result<Vec<(String, Pending)>> {
         let works: Vec<WorkId> = {
             let mut query = self.tx.prepare_cached(
                 "SELECT work_id FROM progress WHERE profile_id = ?1
@@ -846,13 +900,42 @@ impl Repo<'_> {
                 .query_map([profile.0], |r| Ok(WorkId(r.get(0)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        let mut keys = Vec::new();
+        let mut changes = Vec::new();
         for work in works {
             if let Some(key) = self.work_key(work)? {
-                keys.push((key, work));
+                let p = self.progress(profile, work)?;
+                changes.push((
+                    key,
+                    Pending::Progress {
+                        position_ms: p.position_ms,
+                        duration_ms: p.duration_ms,
+                        completed: p.watched,
+                    },
+                ));
             }
         }
-        Ok(keys)
+        let marks: Vec<CatalogLink> = {
+            let mut query = self.tx.prepare_cached(
+                "SELECT catalog_id, season, number FROM episode_marks
+                 WHERE profile_id = ?1 AND watched = 1 ORDER BY catalog_id, season, number",
+            )?;
+            query
+                .query_map([profile.0], |r| {
+                    Ok(CatalogLink {
+                        id: r.get(0)?,
+                        episode: Some((r.get(1)?, r.get(2)?)),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for link in marks {
+            if self.work_for(&link)?.is_none()
+                && let Some(key) = self.link_key(&link)?
+            {
+                changes.push((key, Pending::Reset { watched: true }));
+            }
+        }
+        Ok(changes)
     }
 
     /// Finish the first merge: works only here are uploaded, works only in
@@ -864,7 +947,6 @@ impl Repo<'_> {
         for conflict in &preview.conflicts {
             if keep_local.contains(&conflict.key) {
                 self.keep_local(profile, &conflict.remote)?;
-                self.mark_applied(profile, &conflict.key)?;
             } else {
                 // Playback during the review loses to the viewer's choice.
                 self.tx.execute(
@@ -881,20 +963,10 @@ impl Repo<'_> {
                 .query_map([profile.0], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        for (key, work) in self.local_keys(profile)? {
-            if known.contains(&key) {
-                continue;
+        for (key, change) in self.local_changes(profile)? {
+            if !known.contains(&key) {
+                self.queue(profile, &key, change)?;
             }
-            let p = self.progress(profile, work)?;
-            self.queue(
-                profile,
-                &key,
-                Pending::Progress {
-                    position_ms: p.position_ms,
-                    duration_ms: p.duration_ms,
-                    completed: p.watched,
-                },
-            )?;
         }
         self.tx.execute(
             "UPDATE sync_links SET reviewing = 0 WHERE profile_id = ?1",
@@ -902,6 +974,32 @@ impl Repo<'_> {
         )?;
         // Everything else the space has applies here now.
         self.apply_waiting(profile)?;
+        Ok(())
+    }
+
+    /// Apply records received for a work's key before the work was saved
+    /// here, for every linked profile not reviewing or holding it.
+    pub(crate) fn apply_synced_work(&self, work: WorkId) -> Result<()> {
+        let Some(key) = self.work_key(work)? else {
+            return Ok(());
+        };
+        let profiles: Vec<ProfileId> = {
+            let mut query = self.tx.prepare_cached(
+                "SELECT v.profile_id FROM sync_versions v
+                 JOIN sync_links l ON l.profile_id = v.profile_id
+                 WHERE v.key = ?1 AND l.reviewing = 0",
+            )?;
+            query
+                .query_map([&key], |r| Ok(ProfileId(r.get(0)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for profile in profiles {
+            if !self.held(profile, &key)?
+                && let Some(record) = self.latest(profile, &key)?
+            {
+                self.apply_record(profile, &record)?;
+            }
+        }
         Ok(())
     }
 }

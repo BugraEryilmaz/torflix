@@ -289,9 +289,9 @@ fn pass_criterion() {
     let (_, revision) = laptop.start(laptop.film);
     laptop.checkpoint(laptop.film, revision, 12 * MINUTE, Reason::Pause);
     let error = laptop.sync().unwrap_err();
-    assert!(error.retry(), "{error}");
+    assert!(matches!(error, Error::Offline(_)), "{error}");
     desktop.mark(desktop.episode, false);
-    assert!(desktop.sync().unwrap_err().retry());
+    assert!(matches!(desktop.sync(), Err(Error::Offline(_))));
     let link = laptop.link();
     assert_eq!((link.pending, link.failures), (1, 1));
     assert!(link.last_error.is_some());

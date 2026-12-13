@@ -380,11 +380,11 @@ fn series_page_marks_share_episodes_outside_the_library() {
         .unwrap();
     a.sync(&mut space);
     assert!(space.records[&protocol::episode_key(SERIES, 1, 3)].watched);
-    // B gets the mark; adding the episode later keeps it.
+    // B gets the mark; the episode added later arrives watched.
     assert!(b.sync(&mut space));
     let b3 = b.episode(3);
     b.sync(&mut space);
-    assert_eq!(b.progress(b3), (0, false));
+    assert_eq!(b.progress(b3), (0, true));
     let profile = b.profile;
     let marked: bool =
         b.db.transaction(|r| {
@@ -419,4 +419,128 @@ fn unlinking_drops_the_queue_and_keeps_history() {
     );
     assert!(device.outbox().is_empty());
     assert_eq!(device.progress(device.movie), (10_000, false));
+}
+
+#[test]
+fn a_work_in_conflict_sends_nothing_and_a_later_reset_still_wins() {
+    let mut space = Space::default();
+    let (mut a, mut b) = (Device::new(true), Device::new(true));
+    a.play(a.movie, 600_000, false);
+    a.sync(&mut space);
+    b.sync(&mut space);
+    a.play(a.movie, 900_000, false);
+    b.play(b.movie, 3_600_000, false);
+    a.sync(&mut space);
+    b.sync(&mut space);
+    assert_eq!(b.conflicts().len(), 1);
+    // A marks it watched while B's player keeps saving.
+    a.mark(a.movie, true);
+    a.sync(&mut space);
+    b.sync(&mut space);
+    b.play(b.movie, 3_660_000, false);
+    b.sync(&mut space);
+    let record = &space.records[MOVIE];
+    assert_eq!(
+        (record.generation, record.watched),
+        (1, true),
+        "B sent nothing"
+    );
+    // The conflict shows, and resolves to, the space's latest record.
+    assert!(b.conflicts()[0].remote.watched);
+    let profile = b.profile;
+    b.db.transaction(|r| r.resolve_conflict(profile, MOVIE, false))
+        .unwrap();
+    assert_eq!(b.progress(b.movie), (0, true));
+    assert!(b.outbox().is_empty());
+    b.sync(&mut space);
+    assert!(space.records[MOVIE].watched);
+}
+
+#[test]
+fn a_mark_made_while_a_checkpoint_is_answered_stale_is_kept() {
+    let mut space = Space::default();
+    let (mut a, mut b) = (Device::new(true), Device::new(true));
+    a.play(a.movie, 600_000, false);
+    let sent = a.outbox();
+    b.play(b.movie, 4_000_000, false);
+    b.sync(&mut space);
+    a.mark(a.movie, true);
+    // The checkpoint's answer arrives after the mark: stale.
+    let answers = space.send(sent);
+    assert!(matches!(answers[0].1, Outcome::Stale { .. }));
+    let profile = a.profile;
+    a.db.transaction(|r| r.sync_answered(profile, &answers))
+        .unwrap();
+    a.sync(&mut space);
+    assert_eq!(a.progress(a.movie), (0, true));
+    let record = &space.records[MOVIE];
+    assert_eq!((record.position_ms, record.watched), (0, true));
+    assert!(a.conflicts().is_empty());
+}
+
+#[test]
+fn an_episode_received_before_its_title_resumes_once_added() {
+    let mut space = Space::default();
+    let (mut a, mut b) = (Device::new(true), Device::new(true));
+    let a1 = a.episode(1);
+    a.play(a1, 1_200_000, false);
+    a.sync(&mut space);
+    b.sync(&mut space);
+    let b1 = b.episode(1);
+    assert_eq!(b.progress(b1), (1_200_000, false));
+}
+
+#[test]
+fn keeping_this_device_over_a_watched_record_clears_it() {
+    let mut space = Space::default();
+    let mut a = Device::new(true);
+    a.play(a.movie, 7_000_000, true);
+    a.sync(&mut space);
+    assert!(space.records[MOVIE].watched);
+    let mut b = Device::new(false);
+    b.play(b.movie, 1_800_000, false);
+    let profile = b.profile;
+    b.db.transaction(|r| r.link_sync(profile, "https://sync.example", "Home", 2))
+        .unwrap();
+    b.sync(&mut space);
+    let keep: HashSet<String> = [MOVIE.to_string()].into();
+    b.db.transaction(|r| r.finish_review(profile, &keep))
+        .unwrap();
+    b.sync(&mut space);
+    b.sync(&mut space);
+    let record = &space.records[MOVIE];
+    assert_eq!((record.position_ms, record.watched), (1_800_000, false));
+    assert_eq!(b.progress(b.movie), (1_800_000, false));
+    assert!(a.sync(&mut space));
+    assert_eq!(a.progress(a.movie), (1_800_000, false));
+}
+
+#[test]
+fn the_first_merge_includes_series_page_marks() {
+    let mut space = Space::default();
+    let mut a = Device::new(true);
+    let a2 = a.episode(2);
+    a.play(a2, 300_000, false);
+    a.sync(&mut space);
+    // B marked episodes 2 and 3 watched from the series page, with no
+    // library titles, before linking.
+    let mut b = Device::new(false);
+    let (profile, series) = (b.profile, b.series);
+    b.db.transaction(|r| {
+        r.mark_episodes(profile, series, &[(1, 2), (1, 3)], true)?;
+        r.link_sync(profile, "https://sync.example", "Home", 2)
+    })
+    .unwrap();
+    b.sync(&mut space);
+    let preview = b.db.transaction(|r| r.sync_preview(profile)).unwrap();
+    assert_eq!(preview.upload, 1, "episode 3");
+    assert_eq!(preview.conflicts.len(), 1);
+    assert_eq!(preview.conflicts[0].local, (0, true));
+    let keep: HashSet<String> = [protocol::episode_key(SERIES, 1, 2)].into();
+    b.db.transaction(|r| r.finish_review(profile, &keep))
+        .unwrap();
+    b.sync(&mut space);
+    b.sync(&mut space);
+    assert!(space.records[&protocol::episode_key(SERIES, 1, 2)].watched);
+    assert!(space.records[&protocol::episode_key(SERIES, 1, 3)].watched);
 }

@@ -34,17 +34,6 @@ pub enum Error {
     Local(String),
 }
 
-impl Error {
-    /// Worth trying again later without the viewer doing anything.
-    pub fn retry(&self) -> bool {
-        match self {
-            Error::Offline(_) => true,
-            Error::Refused { status, .. } => *status == 429,
-            _ => false,
-        }
-    }
-}
-
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

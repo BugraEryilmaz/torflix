@@ -232,16 +232,18 @@ impl Shell {
             .ok_or("This profile is not linked")?;
         let credential = self
             .credentials
-            .get(&credential_name(link.profile))
+            .get(&credential_name(&link.space, link.device))
             .ok_or("This device's sync credential is missing. Unlink and link again.")?;
         Client::new(&link.server, Some(credential)).map_err(|e| e.to_string())
     }
 
-    /// Run `request` on its own thread, then `done` with its answer unless
-    /// the profile changed meanwhile.
+    /// Run `request` on its own thread, then `done` with its answer. If the
+    /// profile changed meanwhile, `done` runs only when `always` is set:
+    /// for work that must finish, such as storing a new credential.
     fn sync_request<T: Send + 'static>(
         &mut self,
         busy: &str,
+        always: bool,
         request: impl FnOnce() -> Result<T, Error> + Send + 'static,
         done: impl FnOnce(&mut Shell, Result<T, Error>, &mut Window, &mut Context<Shell>) + 'static,
         window: &mut Window,
@@ -268,11 +270,14 @@ impl Shell {
                 return;
             };
             let _ = this.update_in(cx, |shell, window, cx| {
-                if shell.settings_page.sync.generation != generation {
+                let current = shell.settings_page.sync.generation == generation;
+                if !current && !always {
                     return;
                 }
-                shell.settings_page.sync.busy = false;
-                shell.settings_page.sync.status = SharedString::default();
+                if current {
+                    shell.settings_page.sync.busy = false;
+                    shell.settings_page.sync.status = SharedString::default();
+                }
                 done(shell, answer, window, cx);
                 cx.notify();
             });
@@ -305,6 +310,7 @@ impl Shell {
         let store = self.store.clone();
         self.sync_request(
             "Linking…",
+            true,
             move || {
                 let paired = client.pair(&invitation, &name)?;
                 let (space, device) = (paired.space.clone(), paired.device);
@@ -314,16 +320,27 @@ impl Shell {
                 Ok(paired)
             },
             move |shell, paired, window, cx| {
+                let active = shell.active_profile() == Some(profile);
                 let paired = match paired {
                     Ok(paired) => paired,
                     Err(e) => {
-                        shell.settings_page.sync.status = e.to_string().into();
+                        if active {
+                            shell.settings_page.sync.status = e.to_string().into();
+                        }
                         return;
                     }
                 };
-                let storage = shell
-                    .credentials
-                    .set(&credential_name(profile), &paired.credential);
+                // The link is saved: its credential is kept even if the
+                // viewer switched profiles meanwhile.
+                let storage = shell.credentials.set(
+                    &credential_name(&paired.space, paired.device),
+                    &paired.credential,
+                );
+                shell.sync_command(Command::Credential(profile, Some(paired.credential)));
+                shell.sync_command(Command::Now(profile));
+                if !active {
+                    return;
+                }
                 shell.settings_page.sync.invitation.text.clear();
                 shell.settings_page.sync.status = match storage {
                     Storage::Os => "Linked. Reading the space…".into(),
@@ -332,8 +349,6 @@ impl Shell {
                     )
                     .into(),
                 };
-                shell.sync_command(Command::Credential(profile, Some(paired.credential)));
-                shell.sync_command(Command::Now(profile));
                 shell.reload_sync(window, cx);
             },
             window,
@@ -428,6 +443,7 @@ impl Shell {
         };
         self.sync_request(
             "Asking for an invitation…",
+            false,
             move || client.invite(),
             |shell, invitation, _, _| match invitation {
                 Ok(invitation) => {
@@ -454,6 +470,7 @@ impl Shell {
         };
         self.sync_request(
             "Listing devices…",
+            false,
             move || client.devices(),
             |shell, devices, _, _| match devices {
                 Ok(devices) => shell.settings_page.sync.devices = Some(devices),
@@ -471,6 +488,7 @@ impl Shell {
         };
         self.sync_request(
             "Removing the device…",
+            false,
             move || client.revoke(id).and_then(|()| client.devices()),
             |shell, devices, _, _| match devices {
                 Ok(devices) => {
@@ -494,6 +512,7 @@ impl Shell {
         let name = self.settings_page.sync.name.text.clone();
         self.sync_request(
             "Unlinking…",
+            true,
             move || match client {
                 Ok(client) => client.revoke(link.device),
                 Err(e) => Err(Error::Local(e)),
@@ -506,7 +525,7 @@ impl Shell {
                          so remove “{name}” from another linked device's list."
                     ),
                 };
-                shell.forget_sync_link(link.profile, note, window, cx);
+                shell.forget_sync_link(&link, note, window, cx);
             },
             window,
             cx,
@@ -530,16 +549,21 @@ impl Shell {
         let space = link.space.clone();
         self.sync_request(
             "Deleting the space…",
+            true,
             move || client.delete_space(&space),
             move |shell, deleted, window, cx| match deleted {
                 Ok(()) => shell.forget_sync_link(
-                    link.profile,
+                    &link,
                     "The space and its devices' access are deleted. Your history here is kept."
                         .into(),
                     window,
                     cx,
                 ),
-                Err(e) => shell.settings_page.sync.status = e.to_string().into(),
+                Err(e) => {
+                    if shell.active_profile() == Some(link.profile) {
+                        shell.settings_page.sync.status = e.to_string().into();
+                    }
+                }
             },
             window,
             cx,
@@ -549,17 +573,26 @@ impl Shell {
     /// Remove the link, its queue and its credential from this device.
     fn forget_sync_link(
         &mut self,
-        profile: ProfileId,
+        link: &SyncLink,
         note: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.credentials.delete(&credential_name(profile));
+        let profile = link.profile;
+        let _ = self
+            .credentials
+            .delete(&credential_name(&link.space, link.device));
         self.sync_command(Command::Credential(profile, None));
         let reply = self.store.run(move |r| r.unlink_sync(profile));
         cx.spawn_in(window, async move |this, cx| {
             let unlinked = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.active_profile() != Some(profile) {
+                    if let Err(e) = unlinked {
+                        shell.report(format!("Cannot unlink: {e:#}"), cx);
+                    }
+                    return;
+                }
                 match unlinked {
                     Ok(()) => {
                         let panel = &mut shell.settings_page.sync;

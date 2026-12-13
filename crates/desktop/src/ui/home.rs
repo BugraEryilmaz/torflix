@@ -453,14 +453,24 @@ impl Shell {
         let Some(events) = self.syncer.as_ref().map(crate::sync::Syncer::events) else {
             return;
         };
-        let profiles: Vec<ProfileId> = self.profiles.iter().map(|p| p.id).collect();
-        for profile in profiles {
-            let credential = self.credentials.get(&crate::sync::credential_name(profile));
-            if credential.is_some() {
-                self.sync_command(crate::sync::Command::Credential(profile, credential));
-            }
-        }
+        let links = self.store.run(|r| r.sync_links());
         cx.spawn_in(window, async move |this, cx| {
+            match links.await {
+                Ok(links) => {
+                    let _ = this.update(cx, |shell, _| {
+                        for link in links {
+                            let name = crate::sync::credential_name(&link.space, link.device);
+                            if let Some(credential) = shell.credentials.get(&name) {
+                                shell.sync_command(crate::sync::Command::Credential(
+                                    link.profile,
+                                    Some(credential),
+                                ));
+                            }
+                        }
+                    });
+                }
+                Err(e) => log::warn!("Cannot read sync links: {e:#}"),
+            }
             while let Ok(synced) = events.recv().await {
                 let applied =
                     this.update_in(cx, |shell, window, cx| shell.synced(synced, window, cx));
