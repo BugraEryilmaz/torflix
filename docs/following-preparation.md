@@ -1,0 +1,83 @@
+# Stage 5 following, notifications and preparation
+
+This is stage 5 of the [roadmap](roadmap.md#5-following-notifications-and-preparation). A profile can now follow a series. While Torflix runs, with its window open, minimized or hidden in the tray, it keeps followed schedules fresh, looks for each next episode once it airs, says when one has a source, and can fetch the first minutes of it into the media cache so it starts at once. The Activity page shows where each series stands and where the disk space goes. It builds on the [stage 3 catalog and sources](catalog-sources.md) and the [stage 4 downloads](languages-downloads.md#downloads).
+
+Nothing runs while Torflix is closed. There is no service, launch agent or scheduled task.
+
+## Following a series
+
+A series' page in Discover has a **Following** section:
+
+- **Follow** adds the series to the profile's follows. Pressing it again stops following. The profile's watched marks and history stay.
+- **Prepare the next episode**: Profile default, On or Off. The default comes from Settings › Following › Preparation, which is off for a new profile.
+- **Notify me** turns this series' notifications on or off.
+- The next episode and its readiness, and the date it was listed with before, if a provider moved it.
+- **Watched** corrects history for the selected episode: **Mark watched** or **Mark unwatched**, **Watched up to here**, which marks every regular episode up to it, and **Mark season watched**. Watched episodes show ✓ in the list.
+
+Marks are kept in `episode_marks` by catalog title and episode, so an episode can be marked before Torflix has any source for it. An episode with a library title is also marked like **M** on Home, so its resume position clears. An episode counts as watched if either its history or its mark says so.
+
+The next episode is the first regular episode after the last one watched, crossing into the next season. Specials and unnumbered episodes are never next. A profile that has watched nothing starts at the first episode. Each profile has its own next episode.
+
+## Schedules, feeds and searches
+
+Background work runs as jobs in the `jobs` table, one per key, so the same check never runs twice at once and a restart picks up where the last run stopped.
+
+- **Schedule.** Each followed series is looked up again from TMDB every 6 hours, and every hour within 2 days of an episode's air time. It needs the TMDB token from Settings. When a provider moves an episode, the date it was first listed with is kept and shown as "moved from" until the date moves back.
+- **Search.** Once an episode airs, by its broadcast instant or, with only a date, from midnight UTC, the enabled source providers are searched for it, as **Find sources** does. Nothing is searched before. A confident match is recorded in `episode_finds` with its release name, quality and the providers that listed it, but no address, since a feed or endpoint address can carry a key. Without a confident match the search tries again after 30 minutes, then less often, up to every 6 hours. The newest aired episode is searched too, for profiles further behind.
+- **Feeds.** Each feed from Settings › Source providers is checked every 30 minutes with its ETag and Last-Modified cursor, so an unchanged feed is not fetched again. A new item naming a followed series brings its waiting searches forward.
+- **Backoff.** A failed check retries after 1 minute, then twice as long each time, up to 6 hours, and the Activity page shows the last error. Providers that are cooling down after failures are skipped, as in stage 3.
+- **Startup and waking.** At start, jobs left running by a quit or crash are released, and overdue ones start within 30 seconds, spread so they do not all start at once. A gap of more than 3 minutes between the coordinator's ticks means the computer slept. Then every followed schedule is refreshed and prepared starts are checked again.
+
+## Notifications
+
+A confident match notifies each profile that follows the series and wants new-episode notifications, once per profile and episode, however many providers list it and however often it is found again. A prepared start notifies its owners once it is ready, and a finished download notifies the profiles that keep it. Each profile chooses which of the three it wants in Settings › Following, and each series can be silenced with **Notify me**.
+
+Notifications are recorded in `notifications` with a key per profile, which is what keeps them from repeating. The OS shows them through `notify-rust`: a toast on Windows and the notification center on macOS. A profile that is not on screen gets a generic "There is something new for another profile", since others may be looking at the screen. The Activity page lists the profile's own, newest first, and opening it marks them read.
+
+## Preparation
+
+When a profile that prepares a series has an aired next episode, Torflix fetches its start before it is played:
+
+1. **The torrent.** The confident match's torrent is fetched and saved as the episode's library title with its source, as adding it from Find sources would. An ambiguous season pack is never prepared on a guess. This needs torrent transfers to be allowed, as playback does.
+2. **The plan.** The first minutes of the file, 3 by default and 1 to 20 in Settings, are worked out from its size and runtime, or 8 Mbit/s when the runtime is unknown, plus 4 MiB for the header and the last 4 MiB, where Matroska and MP4 keep their index. A small file is planned whole. Plans are stored in `prefetch_plans` by torrent and file, with the profiles that want it in `prefetch_owners`.
+3. **The transfer.** One preparation runs at a time, through its own engine into the same cache entry playback uses, so playback reuses every piece. It reads the planned ranges at the background limit, checks that the header is the container the name promises, and stops after 90 seconds without data or 30 minutes in all.
+4. **Readiness.** Only pieces that verify against the torrent's hashes in the cache count. A start is **ready** when every range is there, apart from at most one piece at each end of a range that spans several pieces, **partly prepared** when the header and some minutes are, and otherwise not prepared.
+
+Identical bytes are fetched once. Two profiles whose next episode is the same file of the same torrent share one plan and one transfer, and both are told when it is ready. The ranking uses the first preparing profile's quality preferences, so they agree on one release.
+
+Preparation gives way:
+
+- **Quota.** Prepared starts together use at most half of the media cache target. A plan that does not fit waits an hour and says why.
+- **Foreground.** Playback and downloads hold a guard. Taking it stops a running preparation, which keeps what arrived, within 10 seconds, and no new one starts until they finish.
+- **Bandwidth.** Settings › Following › Background transfers limits preparations to 5, 10, 20 or 50 Mbit/s, 20 by default, and never above the download limit.
+- **Battery.** By default nothing is prepared on battery. Schedule, feed and source checks still run.
+- **Pause.** **Pause background work**, in the tray menu, on the Activity page or in Settings, stops all of it until resumed, and a running preparation stops at once.
+
+Prepared starts are checked again against the cache when playback or a download ends, at start, on waking and after **Clear media cache**. One whose pieces were evicted becomes **cleared from the cache** and is prepared again at the next schedule check, about 6 hours later. A plan nobody wants any more, because its profiles watched the episode, stopped following, turned preparation off or the episode was downloaded, is dropped, and its pieces become ordinary cache entries. Quitting stops the running preparation, and the next start continues it.
+
+## Activity
+
+**A** on Home, or **Activity** in the header, opens the Activity page:
+
+- **Following**: each followed series, its next episode and its readiness: caught up, no date announced, airs on a date in local time, aired and looking for a source with when it last looked, source found, waiting and why, preparing with its percentage, ready with how many minutes, partly prepared, cleared from the cache, unavailable and why, or downloaded. A ready, partly prepared or downloaded episode has **Play**.
+- **Preparing**: the running preparation with its bytes and rate, or why none runs, and every prepared start with its state and size.
+- **Pause background work** and **Clear media cache**. Clearing deletes every cache entry not in use, prepared starts included, and never touches downloads.
+- **Disk space**: the media cache against its target with what prepared starts hold, how far a playing or preparing title is over the target, which it shrinks back from when it stops, and the downloads, counted apart.
+- **Queue**: every background job, when it runs next and its last error.
+- **Notifications**.
+
+## Tray and closing
+
+The tray menu has **Show Torflix**, **Pause background work**, which shows a check while paused, and **Quit Torflix**. Closing the window hides it to the tray when Settings › This device asks for that, and background work continues. Without a tray, or with hiding turned off, closing quits and background work stops with it, as before. Minimizing never stops it.
+
+## Settings
+
+Settings › Following holds, for the profile: preparation on or off, minutes to prepare, and notifications for new episodes, prepared starts and finished downloads. For the device: pause background work, not on battery, and the background transfer limit.
+
+## Evidence and limits
+
+- The stage's pass criterion runs headless: `crates/desktop/src/background/tests.rs` starts the background runner with no window on a database file. A series has an episode announced 3 seconds ahead, two profiles follow it with preparation on, and two fake providers list the same release as a `.torrent` seeded by a local engine. Nothing is searched before it airs. It is then found by one search, saved as one library title and prepared by one transfer into one cache entry, owned by both profiles, and both read "3 min ready". Each profile gets one new-episode and one ready notification, the one not on screen in generic words. Unfollowing removes a profile from the plan, deleting the cache entry turns it stale, turning preparation off drops it, turning it on prepares it again without new notifications, and quitting leaves nothing marked running. A restart prepares it again from the queue.
+- Window tests follow a series from its page, mark episodes and see the next one move, set per-series preparation and notifications, read the Activity page and pause background work.
+- Core tests cover the next-episode order, readiness labels, plans, the quota, the readiness slack, job keys and backoff. Store tests cover follows, marks, finds, job claiming, leases, recovery, notification de-duplication and plans. The test of the pass criterion found that a file smaller than two pieces counted as prepared with nothing cached. That is fixed.
+- Not yet checked: the new pages and real notifications on a display, macOS at all, including battery detection and notification center permissions, a public swarm, and a real sleep and wake.
+- Windows shows toasts from an unpackaged build under a generic application identity, and metered connections are not detected. Home's Up Next shelf is stage 6.

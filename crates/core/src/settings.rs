@@ -239,6 +239,9 @@ pub const SUBTITLE_LIFT_STEP: u8 = 5;
 
 /// At most this many languages in each ordered list.
 pub const LANGUAGE_LIST_MAX: usize = 16;
+/// Bounds of the prepared start, in minutes.
+pub const PREPARE_MINUTES_MIN: u8 = 1;
+pub const PREPARE_MINUTES_MAX: u8 = 20;
 
 /// Playback defaults owned by one profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +274,17 @@ pub struct ProfileSettings {
     pub hdr: HdrChoice,
     /// ISO 3166-1 alpha-2 country for release dates. `None` shows all.
     pub region: Option<String>,
+    /// Prepare the start of the next episode of followed series in the
+    /// background. Off until the viewer opts in. A series can override it.
+    pub prepare: bool,
+    /// How much of an episode's start to prepare, in minutes.
+    pub prepare_minutes: u8,
+    /// Notify when a source for a new episode of a followed series is found.
+    pub notify_releases: bool,
+    /// Notify when a prepared start is ready to play.
+    pub notify_ready: bool,
+    /// Notify when an offline download completes.
+    pub notify_downloads: bool,
 }
 
 impl Default for ProfileSettings {
@@ -290,6 +304,11 @@ impl Default for ProfileSettings {
             insist_quality: false,
             hdr: HdrChoice::Auto,
             region: None,
+            prepare: false,
+            prepare_minutes: 3,
+            notify_releases: true,
+            notify_ready: true,
+            notify_downloads: true,
         }
     }
 }
@@ -329,6 +348,9 @@ impl ProfileSettings {
         {
             fail("region", "use a two-letter country code such as US");
         }
+        if !(PREPARE_MINUTES_MIN..=PREPARE_MINUTES_MAX).contains(&self.prepare_minutes) {
+            fail("prepare_minutes", "use 1 to 20 minutes");
+        }
         if invalid.is_empty() {
             Ok(())
         } else {
@@ -352,6 +374,7 @@ impl ProfileSettings {
                 "subtitle_lift" => self.subtitle_lift = default.subtitle_lift,
                 "volume" => self.volume = default.volume,
                 "region" => self.region = default.region.clone(),
+                "prepare_minutes" => self.prepare_minutes = default.prepare_minutes,
                 _ => unreachable!("every validated field has a default"),
             }
         }
@@ -499,6 +522,15 @@ pub struct DeviceSettings {
     pub peertube_hosts: Vec<String>,
     /// Where offline downloads go. `None` uses the platform's video folder.
     pub download_folder: Option<std::path::PathBuf>,
+    /// Background work (schedule checks, source lookups and preparation)
+    /// is paused, from the tray or Settings.
+    pub background_paused: bool,
+    /// Mbit/s for background preparation, within the download limit. Zero
+    /// leaves only the download limit.
+    pub background_limit_mbps: u32,
+    /// Hold preparation while the computer runs on battery, when that can
+    /// be detected.
+    pub pause_on_battery: bool,
 }
 
 impl Default for DeviceSettings {
@@ -518,6 +550,9 @@ impl Default for DeviceSettings {
                 "fedi.video".into(),
             ],
             download_folder: None,
+            background_paused: false,
+            background_limit_mbps: 20,
+            pause_on_battery: true,
         }
     }
 }
@@ -539,6 +574,9 @@ impl DeviceSettings {
         }
         if self.upload_limit_mbps > TRANSFER_LIMIT_MAX_MBPS {
             fail("upload_limit_mbps", "use 0 to 10000 Mbit/s");
+        }
+        if self.background_limit_mbps > TRANSFER_LIMIT_MAX_MBPS {
+            fail("background_limit_mbps", "use 0 to 10000 Mbit/s");
         }
         if self.free_space_floor_mib > CACHE_LIMIT_MAX_MIB {
             fail("free_space_floor_mib", "use at most 1 TiB");
@@ -577,6 +615,9 @@ impl DeviceSettings {
                 "cache_limit_mib" => self.cache_limit_mib = default.cache_limit_mib,
                 "download_limit_mbps" => self.download_limit_mbps = default.download_limit_mbps,
                 "upload_limit_mbps" => self.upload_limit_mbps = default.upload_limit_mbps,
+                "background_limit_mbps" => {
+                    self.background_limit_mbps = default.background_limit_mbps
+                }
                 "free_space_floor_mib" => self.free_space_floor_mib = default.free_space_floor_mib,
                 "peertube_hosts" => self.peertube_hosts = default.peertube_hosts.clone(),
                 _ => unreachable!("every validated field has a default"),
@@ -592,6 +633,18 @@ impl DeviceSettings {
 
     pub fn upload_bps(&self) -> Option<u32> {
         mbps_to_bytes(self.upload_limit_mbps)
+    }
+
+    /// Bytes per second for background preparation: the lower of the
+    /// download limit and the background limit, `None` for unlimited.
+    pub fn background_bps(&self) -> Option<u32> {
+        match (
+            self.download_bps(),
+            mbps_to_bytes(self.background_limit_mbps),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -762,5 +815,33 @@ mod tests {
         assert_eq!(fixed.download_bps(), None, "zero is unlimited");
         assert_eq!(fixed.upload_bps(), Some(1_000_000));
         assert!(!fixed.torrents_allowed, "transfers start disallowed");
+    }
+
+    #[test]
+    fn preparation_is_opt_in_and_bounded() {
+        let profile = ProfileSettings::default();
+        assert!(!profile.prepare, "preparation starts off");
+        assert_eq!(profile.prepare_minutes, 3);
+        assert!(profile.notify_releases && profile.notify_ready && profile.notify_downloads);
+        let (fixed, errors) = ProfileSettings {
+            prepare_minutes: 0,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(errors[0].field, "prepare_minutes");
+        assert_eq!(fixed.prepare_minutes, 3);
+        let device = DeviceSettings::default();
+        assert!(!device.background_paused && device.pause_on_battery);
+        assert_eq!(device.background_bps(), Some(2_500_000));
+        let limited = DeviceSettings {
+            download_limit_mbps: 8,
+            ..Default::default()
+        };
+        assert_eq!(limited.background_bps(), Some(1_000_000));
+        let open = DeviceSettings {
+            background_limit_mbps: 0,
+            ..Default::default()
+        };
+        assert_eq!(open.background_bps(), None);
     }
 }

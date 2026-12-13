@@ -116,6 +116,8 @@ pub struct TitleView {
     /// The library title for the selected movie or episode.
     pub work: Option<torflix_core::Work>,
     pub search: Option<SourceSearch>,
+    /// The active profile's follow and watched episodes, for a series.
+    pub following: crate::ui::following::Following,
 }
 
 impl TitleView {
@@ -416,10 +418,12 @@ impl Shell {
             episode: None,
             work: None,
             search: None,
+            following: Default::default(),
         });
         self.page = Page::Discover;
         self.discover.focus.focus(window, cx);
         self.load_work(window, cx);
+        self.load_following(cx);
         cx.notify();
     }
 
@@ -1270,7 +1274,9 @@ impl Shell {
             .gap_6()
             .child(div().flex().flex_wrap().gap_6().child(poster).child(about));
         if t.kind == TitleKind::Series {
-            body = body.child(self.episodes_view(window, cx));
+            body = body
+                .child(self.following_view(cx))
+                .child(self.episodes_view(window, cx));
         }
         body.child(self.sources_view(window, cx))
     }
@@ -1312,7 +1318,11 @@ impl Shell {
             if Some(e.season) != view.season {
                 continue;
             }
+            let seen = e
+                .number
+                .is_some_and(|n| view.following.watched.contains(&(e.season, n)));
             let number = match e.number {
+                Some(n) if seen => format!("✓ E{n}"),
                 Some(n) => format!("E{n}"),
                 None => "Special".into(),
             };

@@ -1,0 +1,563 @@
+//! Background work while Torflix runs, with the window open, minimized or
+//! hidden in the tray: refreshing followed series' schedules, checking
+//! feeds, searching for newly aired episodes and preparing the start of the
+//! next one. Quitting stops it all. Nothing runs between launches.
+//!
+//! Jobs live in the database, one per key, so a restart picks up where the
+//! last run left off and nothing is checked twice at once. A coordinator
+//! thread claims due jobs into two lanes: one for schedule, feed and source
+//! checks, and one for transfers, which runs one preparation at a time. The
+//! transfer lane gives way to playback and downloads: they hold a
+//! [`Foreground`] guard, which stops a running preparation and keeps new
+//! ones from starting.
+//!
+//! This module has no interface. The window sends [`Command`]s and applies
+//! [`Event`]s, and tests drive it without a window.
+
+mod follow;
+mod live;
+mod prepare;
+pub mod readiness;
+
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use torflix_core::catalog::{CatalogEpisode, CatalogTitle};
+use torflix_core::policy::jobs::{Job, LEASE_MS, TRANSFER_LEASE_MS, jitter};
+use torflix_core::{DeviceSettings, ProfileId, WorkId};
+use torflix_providers::Http;
+use torflix_providers::search::{Event as SearchEvent, Request};
+use torflix_store::{SavedCatalog, Store, now_ms};
+use torflix_torrent::Cancel;
+
+use crate::Config;
+use crate::platform::notify::Notifier;
+
+pub use live::Live;
+
+/// The coordinator looks at the queue at least this often.
+const TICK: Duration = Duration::from_secs(30);
+/// A wall clock gap this long between ticks means the computer slept.
+const WAKE_GAP_MS: i64 = 3 * 60_000;
+/// Overdue jobs found at startup or on waking start within this long.
+const STARTUP_SPREAD_MS: i64 = 30_000;
+/// Playback waits at most this long for a preparation to let go.
+const YIELD_WAIT: Duration = Duration::from_secs(10);
+
+/// Where catalog details and sources come from. The app uses TMDB, TVmaze
+/// and the enabled source providers. Tests substitute their own.
+pub trait Providers: Send + Sync {
+    /// Look a saved title up again.
+    fn lookup(&self, saved: &SavedCatalog) -> Result<(CatalogTitle, Vec<CatalogEpisode>), String>;
+    /// Ask every enabled source provider, except those in `skip`, and
+    /// return what each reported.
+    fn search(&self, request: &Request, skip: &[String]) -> Vec<SearchEvent>;
+    /// The labels of the viewer's feeds.
+    fn feeds(&self) -> Vec<String>;
+    /// The item titles of a feed if it changed since `etag` or `modified`,
+    /// with the values to send next time. `Ok(None)` when unchanged.
+    #[allow(clippy::type_complexity)]
+    fn feed(
+        &self,
+        label: &str,
+        etag: Option<&str>,
+        modified: Option<&str>,
+    ) -> Result<Option<(Vec<String>, Option<String>, Option<String>)>, String>;
+}
+
+/// What background work tells the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Follows, finds, plans or jobs changed: readiness may have.
+    Changed,
+    /// A library title was added for an episode.
+    Library(WorkId),
+    /// A preparation fetched `done` of `total` bytes.
+    Progress {
+        info_hash: String,
+        file: usize,
+        done: u64,
+        total: u64,
+        rate_bps: u64,
+    },
+}
+
+pub enum Command {
+    /// Follows, marks, history or preferences changed.
+    Reconcile,
+    /// The cache may have lost prepared data.
+    Recheck,
+    /// The profile on screen. Notifications for others stay generic.
+    Profile(Option<ProfileId>),
+    /// Device settings changed: pause, limits, transfers allowed.
+    Device(DeviceSettings),
+    /// A lane finished its job.
+    Done {
+        transfers: bool,
+    },
+    /// A download finished. Its owners hear of it if they want to.
+    Downloaded {
+        id: i64,
+        owners: Vec<ProfileId>,
+        title: String,
+    },
+    Quit(async_channel::Sender<()>),
+}
+
+/// What every job may use.
+#[derive(Clone)]
+pub struct Env {
+    pub store: Store,
+    pub providers: Arc<dyn Providers>,
+    pub notifier: Arc<dyn Notifier>,
+    pub http: Arc<Http>,
+    pub config: Config,
+    pub device: DeviceSettings,
+    /// The profile on screen.
+    pub active: Option<ProfileId>,
+    pub events: async_channel::Sender<Event>,
+}
+
+impl Env {
+    fn changed(&self) {
+        let _ = self.events.try_send(Event::Changed);
+    }
+
+    /// Torrent transfers may run: the viewer allowed them, or the command
+    /// line named peers.
+    pub fn transfers_allowed(&self) -> bool {
+        self.device.torrents_allowed || !self.config.peers.is_empty()
+    }
+
+    /// Show a notification. A profile not on screen gets a generic text,
+    /// since others may share the screen.
+    fn notify(&self, profile: ProfileId, title: &str, body: &str) {
+        if self.active == Some(profile) {
+            self.notifier.show(title, body);
+        } else {
+            self.notifier
+                .show("Torflix", "There is something new for another profile");
+        }
+    }
+}
+
+/// How a job ended.
+pub(crate) enum Outcome {
+    /// Run again at this time, or never.
+    Done(Option<i64>),
+    /// Failed. Run again after `delay(attempts)`.
+    Retry(String, fn(u32) -> i64),
+    /// Given back without counting an attempt.
+    Yield(i64, Option<String>),
+}
+
+#[derive(Default)]
+struct Gate {
+    /// Playback and downloads holding a [`Foreground`] guard.
+    foreground: u32,
+    /// The running preparation.
+    transfer: Option<Cancel>,
+}
+
+#[derive(Default)]
+struct Shared {
+    gate: Mutex<Gate>,
+    changed: Condvar,
+}
+
+impl Shared {
+    /// Stop the running preparation, if any.
+    fn cancel_transfer(&self) {
+        if let Some(cancel) = &self.gate.lock().unwrap().transfer {
+            cancel.cancel();
+        }
+    }
+}
+
+/// Held by playback and downloads. While any is held no preparation runs.
+pub struct Foreground {
+    shared: Arc<Shared>,
+    commands: mpsc::Sender<Command>,
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let mut gate = self.shared.gate.lock().unwrap();
+        gate.foreground = gate.foreground.saturating_sub(1);
+        drop(gate);
+        // Playback may have evicted or filled the cache.
+        let _ = self.commands.send(Command::Recheck);
+        let _ = self.commands.send(Command::Reconcile);
+    }
+}
+
+/// A handle to the running background work. Clones share it.
+#[derive(Clone)]
+pub struct Background {
+    commands: mpsc::Sender<Command>,
+    shared: Arc<Shared>,
+    events: async_channel::Receiver<Event>,
+}
+
+/// Maintenance the checks lane runs before any job.
+#[derive(Default)]
+struct Pending {
+    recover: bool,
+    refresh: bool,
+    recheck: bool,
+    reconcile: bool,
+}
+
+impl Pending {
+    fn any(&self) -> bool {
+        self.recover || self.refresh || self.recheck || self.reconcile
+    }
+}
+
+pub struct Setup {
+    pub store: Store,
+    pub providers: Arc<dyn Providers>,
+    pub notifier: Arc<dyn Notifier>,
+    pub http: Arc<Http>,
+    pub config: Config,
+    pub device: DeviceSettings,
+    pub profile: Option<ProfileId>,
+    /// Whether the computer runs on battery.
+    pub battery: fn() -> Option<bool>,
+}
+
+impl Background {
+    /// Recover what the last run left, then run due work until [`stop`].
+    ///
+    /// [`stop`]: Background::stop
+    pub fn start(setup: Setup) -> Self {
+        let (commands, receive) = mpsc::channel();
+        let (send, events) = async_channel::unbounded();
+        let shared = Arc::new(Shared::default());
+        let env = Env {
+            store: setup.store,
+            providers: setup.providers,
+            notifier: setup.notifier,
+            http: setup.http,
+            config: setup.config,
+            device: setup.device,
+            active: setup.profile,
+            events: send,
+        };
+        let coordinator = Coordinator {
+            env,
+            shared: shared.clone(),
+            commands: commands.clone(),
+            battery: setup.battery,
+        };
+        std::thread::Builder::new()
+            .name("torflix-background".into())
+            .spawn(move || coordinator.run(receive))
+            .expect("spawn the background coordinator");
+        Self {
+            commands,
+            shared,
+            events,
+        }
+    }
+
+    pub fn events(&self) -> async_channel::Receiver<Event> {
+        self.events.clone()
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    /// Hold background transfers for playback or a download. A running
+    /// preparation stops first, for at most a few seconds, so two engines
+    /// never write the same cache entry. Blocks: call it on a worker.
+    pub fn foreground(&self) -> Foreground {
+        let mut gate = self.shared.gate.lock().unwrap();
+        gate.foreground += 1;
+        if let Some(cancel) = &gate.transfer {
+            cancel.cancel();
+        }
+        let until = Instant::now() + YIELD_WAIT;
+        while gate.transfer.is_some() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                log::warn!("A preparation did not stop in time for playback");
+                break;
+            }
+            gate = self.shared.changed.wait_timeout(gate, left).unwrap().0;
+        }
+        Foreground {
+            shared: self.shared.clone(),
+            commands: self.commands.clone(),
+        }
+    }
+
+    /// Stop polling and transfers. Resolves once no job runs.
+    pub fn stop(&self) -> impl Future<Output = ()> + use<> {
+        let (done, wait) = async_channel::bounded(1);
+        self.shared.cancel_transfer();
+        let _ = self.commands.send(Command::Quit(done));
+        async move {
+            let _ = wait.recv().await;
+        }
+    }
+}
+
+struct Coordinator {
+    env: Env,
+    shared: Arc<Shared>,
+    commands: mpsc::Sender<Command>,
+    battery: fn() -> Option<bool>,
+}
+
+impl Coordinator {
+    fn run(mut self, receive: mpsc::Receiver<Command>) {
+        let mut checking = false;
+        let mut transferring = false;
+        let mut quit: Option<async_channel::Sender<()>> = None;
+        let checks_cancel = Cancel::new();
+        let mut pending = Pending {
+            recover: true,
+            recheck: true,
+            reconcile: true,
+            refresh: false,
+        };
+        let mut last_tick = now_ms();
+        loop {
+            let wait = self.wait(checking, transferring, &pending);
+            let command = match receive.recv_timeout(wait) {
+                Ok(command) => Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match command {
+                None => {}
+                Some(Command::Reconcile) => pending.reconcile = true,
+                Some(Command::Recheck) => pending.recheck = true,
+                Some(Command::Profile(profile)) => self.env.active = profile,
+                Some(Command::Device(device)) => {
+                    self.env.device = device;
+                    if !self.transfers_ok() {
+                        self.shared.cancel_transfer();
+                    }
+                    pending.reconcile = true;
+                }
+                Some(Command::Done { transfers }) => {
+                    if transfers {
+                        transferring = false;
+                    } else {
+                        checking = false;
+                    }
+                }
+                Some(Command::Downloaded { id, owners, title }) => {
+                    let env = self.env.clone();
+                    std::thread::spawn(move || downloaded(&env, id, &owners, &title));
+                }
+                Some(Command::Quit(done)) => {
+                    checks_cancel.cancel();
+                    self.shared.cancel_transfer();
+                    quit = Some(done);
+                }
+            }
+            if let Some(done) = &quit {
+                if !checking && !transferring {
+                    log::info!("Background work stopped");
+                    let _ = done.try_send(());
+                    return;
+                }
+                continue;
+            }
+            let now = now_ms();
+            if now - last_tick > WAKE_GAP_MS {
+                log::info!("Woke after {} min", (now - last_tick) / 60_000);
+                pending.recover = true;
+                pending.refresh = true;
+                pending.recheck = true;
+                pending.reconcile = true;
+            }
+            last_tick = now;
+            if self.env.device.background_paused {
+                continue;
+            }
+            if !checking {
+                checking = if pending.any() {
+                    self.maintain(std::mem::take(&mut pending));
+                    true
+                } else {
+                    self.claim(false, &checks_cancel)
+                };
+            }
+            if !transferring && self.transfers_ok() {
+                transferring = self.claim(true, &Cancel::new());
+            }
+        }
+    }
+
+    /// How long to sleep before looking at the queue again.
+    fn wait(&self, checking: bool, transferring: bool, pending: &Pending) -> Duration {
+        if self.env.device.background_paused {
+            return TICK;
+        }
+        if !checking && pending.any() {
+            return Duration::ZERO;
+        }
+        let mut soonest: Option<i64> = None;
+        for (transfers, busy) in [(false, checking), (true, transferring)] {
+            if busy || (transfers && !self.transfers_ok()) {
+                continue;
+            }
+            if let Ok(Some(due)) = self.env.store.run_blocking(move |r| r.next_due(transfers)) {
+                soonest = Some(soonest.map_or(due, |s| s.min(due)));
+            }
+        }
+        match soonest {
+            Some(due) => {
+                Duration::from_millis((due - now_ms()).clamp(0, TICK.as_millis() as i64) as u64)
+            }
+            None => TICK,
+        }
+    }
+
+    fn transfers_ok(&self) -> bool {
+        let device = &self.env.device;
+        !device.background_paused
+            && self.env.transfers_allowed()
+            && self.shared.gate.lock().unwrap().foreground == 0
+            && !(device.pause_on_battery && (self.battery)() == Some(true))
+    }
+
+    /// Run maintenance on the checks lane.
+    fn maintain(&self, pending: Pending) {
+        let env = self.env.clone();
+        let commands = self.commands.clone();
+        std::thread::spawn(move || {
+            let now = now_ms();
+            if pending.recover {
+                match env
+                    .store
+                    .run_blocking(move |r| r.recover_jobs(now, |k| jitter(k, STARTUP_SPREAD_MS)))
+                {
+                    Ok(0) => {}
+                    Ok(n) => log::info!("{n} background jobs were due"),
+                    Err(e) => log::warn!("Cannot recover background jobs: {e:#}"),
+                }
+            }
+            if pending.refresh {
+                follow::refresh_all(&env);
+            }
+            if pending.recheck {
+                prepare::recheck(&env);
+            }
+            if pending.reconcile
+                && let Err(e) = follow::reconcile(&env)
+            {
+                log::warn!("Cannot plan background work: {e:#}");
+            }
+            env.changed();
+            let _ = commands.send(Command::Done { transfers: false });
+        });
+    }
+
+    /// Claim the most urgent due job of a lane and run it on a worker.
+    fn claim(&self, transfers: bool, cancel: &Cancel) -> bool {
+        let lease = if transfers {
+            TRANSFER_LEASE_MS
+        } else {
+            LEASE_MS
+        };
+        let claimed = self
+            .env
+            .store
+            .run_blocking(move |r| r.claim(transfers, now_ms(), lease));
+        let job = match claimed {
+            Ok(Some(job)) => job.job,
+            Ok(None) => return false,
+            Err(e) => {
+                log::warn!("Cannot read the background queue: {e:#}");
+                return false;
+            }
+        };
+        let cancel = if transfers {
+            let cancel = Cancel::new();
+            self.shared.gate.lock().unwrap().transfer = Some(cancel.clone());
+            cancel
+        } else {
+            cancel.clone()
+        };
+        let env = self.env.clone();
+        let commands = self.commands.clone();
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let outcome = run(&env, &job, &cancel);
+            let saved = env.store.run_blocking({
+                let job = job.clone();
+                move |r| {
+                    match outcome {
+                        Outcome::Done(next) => r.finish_job(&job, next)?,
+                        Outcome::Retry(error, delay) => {
+                            log::info!("{} will retry: {error}", job.kind());
+                            r.fail_job(&job, &error, delay)?;
+                        }
+                        Outcome::Yield(next, why) => r.yield_job(&job, next, why.as_deref())?,
+                    }
+                    Ok(())
+                }
+            });
+            if let Err(e) = saved {
+                log::warn!("Cannot save a background job: {e:#}");
+            }
+            if transfers {
+                shared.gate.lock().unwrap().transfer = None;
+                shared.changed.notify_all();
+            }
+            env.changed();
+            let _ = commands.send(Command::Done { transfers });
+        });
+        true
+    }
+}
+
+/// Notify the owners of a finished download that want it, once each.
+fn downloaded(env: &Env, id: i64, owners: &[ProfileId], title: &str) {
+    let key = format!("download:{id}");
+    let headline = format!("Downloaded: {title}");
+    let body = "It plays without the network";
+    let (owners, saved) = (owners.to_vec(), headline.clone());
+    let fresh = env.store.run_blocking(move |r| {
+        let mut fresh = Vec::new();
+        for owner in owners {
+            if r.profile_settings(owner)?.notify_downloads
+                && r.notify(owner, &key, "download", &saved, body)?
+            {
+                fresh.push(owner);
+            }
+        }
+        Ok(fresh)
+    });
+    match fresh {
+        Ok(fresh) => {
+            for owner in fresh {
+                env.notify(owner, &headline, body);
+            }
+            env.changed();
+        }
+        Err(e) => log::warn!("Cannot record a finished download: {e:#}"),
+    }
+}
+
+fn run(env: &Env, job: &Job, cancel: &Cancel) -> Outcome {
+    match job {
+        Job::Schedule(catalog) => follow::schedule(env, *catalog),
+        Job::Lookup {
+            catalog,
+            season,
+            number,
+        } => follow::lookup(env, *catalog, (*season, *number), cancel),
+        Job::Feed(label) => follow::feed(env, label),
+        Job::Prepare { info_hash, file } => prepare::prepare(env, info_hash, *file, cancel),
+    }
+}
+
+#[cfg(test)]
+mod tests;

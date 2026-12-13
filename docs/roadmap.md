@@ -99,12 +99,14 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 ## 5. Following, notifications and preparation
 
-- [ ] Implement Follow, next episode ordering, per-show settings, manual watch corrections, schedule refresh and feed cursors.
-- [ ] Add persistent jobs, backoff, deduplication, tray actions, notifications, no-tray behavior and startup or wake recovery.
-- [ ] Add time-based prefetch with header and index fetches, quota reservations, foreground priority, per-profile policies and bandwidth controls.
-- [ ] Build the activity view with readiness, stale states, active overage, separate download usage and clear-cache controls.
+- [x] Implement Follow, next episode ordering, per-show settings, manual watch corrections, schedule refresh and feed cursors.
+- [x] Add persistent jobs, backoff, deduplication, tray actions, notifications, no-tray behavior and startup or wake recovery.
+- [x] Add time-based prefetch with header and index fetches, quota reservations, foreground priority, per-profile policies and bandwidth controls.
+- [x] Build the activity view with readiness, stale states, active overage, separate download usage and clear-cache controls.
 
 **Pass when** a simulated episode moves from announced to matched to prepared while minimized. Two providers reporting it cause one notification per interested profile and one shared transfer for identical bytes. Changing preferences, unfollowing, eviction and quit all update readiness correctly.
+
+**Status:** Passes headless on Windows. The [stage 5 guide](following-preparation.md) describes Follow on a series' page with per-series preparation and notifications, the next episode across seasons, watched corrections for episodes with or without a library title, moved air dates, schedule refreshes, feed checks with ETag and Last-Modified cursors, searches from the air time with backoff, a durable job queue with one job per key, leases and recovery after a quit, crash or sleep, notifications recorded once per profile, prepared starts of the head, the first minutes and the index with readiness counted only from verified cached pieces, a quota of half the cache, one shared transfer per file, giving way to playback and downloads, a background rate limit, pausing on battery or from the tray, the Activity page and migration 5. A test runs the background work with no window: an episode announced 3 seconds ahead is found once it airs from two providers listing the same seeded torrent, saved once and prepared by one transfer that both following profiles own, and each profile is notified once of the release and once that it is ready. Unfollowing, eviction, turning preparation off and on, quitting and restarting then each leave the right readiness. Window tests follow a series, correct its history and read the Activity page. The test also fixed a small file counting as prepared with nothing cached. Still open: the new pages and real notifications on a display, macOS, a public swarm and a real sleep and wake.
 
 ## 6. Home, recommendations and usability
 

@@ -11,7 +11,9 @@ mod space;
 mod webseed;
 
 pub use cache::{Cache, Entry};
-pub use download::{Downloaded, Verification, file_path_in, promote, verify_file};
+pub use download::{
+    Downloaded, Verification, cached_bytes, file_path_in, piece_length, promote, verify_file,
+};
 pub use space::free_space;
 pub use torflix_core::policy::torrent::TorrentFile;
 

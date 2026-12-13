@@ -267,6 +267,59 @@ pub fn verify_file(folder: &Path, metainfo: &[u8], index: usize) -> anyhow::Resu
     })
 }
 
+/// The torrent's piece length in bytes.
+pub fn piece_length(metainfo: &[u8]) -> anyhow::Result<u64> {
+    Ok(parse(metainfo)?.piece_length)
+}
+
+/// For each of `ranges` of file `index` (byte offsets in the file), how
+/// many of its bytes a cache entry folder holds in pieces that pass their
+/// hash. This is what a prepared start can rely on: pieces the cache lost,
+/// never finished or holds corrupt do not count, and neither does a
+/// boundary piece whose neighbouring file's part is missing. Never modifies
+/// the cache. Needs no engine and no network.
+pub fn cached_bytes(
+    cache_entry: &Path,
+    metainfo: &[u8],
+    index: usize,
+    ranges: &[(u64, u64)],
+) -> anyhow::Result<Vec<u64>> {
+    let layout = parse(metainfo)?;
+    layout.path_in(cache_entry, index)?;
+    let file = &layout.files[index];
+    let mut tree = Tree::new(cache_entry, false);
+    let mut checked: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    let mut counts = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        let (start, end) = (start.min(file.len), end.min(file.len));
+        if start >= end {
+            counts.push(0);
+            continue;
+        }
+        let (a, b) = (file.offset + start, file.offset + end);
+        let pieces = (a / layout.piece_length) as u32..((b - 1) / layout.piece_length) as u32 + 1;
+        let mut count = 0;
+        for piece in pieces {
+            let intact = match checked.get(&piece) {
+                Some(intact) => *intact,
+                None => {
+                    let intact = tree
+                        .read_piece(&layout, piece)?
+                        .is_some_and(|data| matches_hash(&layout, piece, &data));
+                    checked.insert(piece, intact);
+                    intact
+                }
+            };
+            if intact {
+                let (p, q) = layout.piece_range(piece);
+                count += q.min(b).saturating_sub(p.max(a));
+            }
+        }
+        counts.push(count);
+    }
+    Ok(counts)
+}
+
 fn matches_hash(layout: &Layout, piece: u32, data: &[u8]) -> bool {
     sha1_smol::Sha1::from(data).digest().bytes() == layout.hashes[piece as usize]
 }
@@ -549,6 +602,46 @@ mod tests {
             .unwrap();
         assert_eq!(requests.lock().unwrap().len(), before + 2);
         assert!(verify_file(&partial, &metainfo, 2).unwrap().ok());
+    }
+
+    #[test]
+    fn counts_verified_cached_bytes_of_ranges() {
+        let source = tempfile::tempdir().unwrap();
+        let (_requests, metainfo, video) = web_pack(source.path());
+        let piece: u64 = 256 << 10;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(&dir.path().join("cache"), u64::MAX).unwrap();
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        let stream: Stream = engine
+            .open_file(&metainfo, 2, vec![], &cache, &Cancel::new())
+            .unwrap();
+        let entry = stream.folder().to_owned();
+        let mut all = Vec::new();
+        stream.into_reader().read_to_end(&mut all).unwrap();
+        drop(engine);
+        assert_eq!(piece_length(&metainfo).unwrap(), piece);
+
+        let len = video.len() as u64;
+        let ranges = [(0, 1 << 20), (len - 300_000, len), (len, len + 5)];
+        // The first piece holds the subtitle's end, which playback did not
+        // keep, so it cannot verify.
+        let first_part = piece - 101_000;
+        let counts = cached_bytes(&entry, &metainfo, 2, &ranges).unwrap();
+        assert_eq!(counts, [(1 << 20) - first_part, 300_000, 0]);
+
+        let cached = entry.join("Season 1").join("clip.mkv");
+        let mut corrupt = std::fs::read(&cached).unwrap();
+        corrupt[2 * piece as usize - 101_000 + 7] ^= 1;
+        std::fs::write(&cached, &corrupt).unwrap();
+        let counts = cached_bytes(&entry, &metainfo, 2, &ranges[..1]).unwrap();
+        assert_eq!(counts, [(1 << 20) - first_part - piece]);
+
+        std::fs::remove_file(&cached).unwrap();
+        assert_eq!(
+            cached_bytes(&entry, &metainfo, 2, &ranges).unwrap(),
+            [0, 0, 0],
+            "an evicted entry holds nothing"
+        );
     }
 
     #[test]

@@ -4,10 +4,11 @@ use gpui::{App, Window};
 
 pub enum Command {
     Show,
+    /// Pause or resume background work.
+    TogglePause,
     Quit,
 }
 
-#[allow(unused_imports)]
 pub use imp::Tray;
 
 pub use imp::install;
@@ -16,16 +17,33 @@ mod imp {
     use std::sync::Arc;
 
     use image::imageops::FilterType;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     use super::Command;
 
-    pub type Tray = tray_icon::TrayIcon;
+    /// The icon, kept alive while the app runs, and its pause item.
+    pub struct Tray {
+        _icon: tray_icon::TrayIcon,
+        pause: Option<CheckMenuItem>,
+    }
+
+    impl Tray {
+        /// Show whether background work is paused.
+        pub fn set_paused(&self, paused: bool) {
+            if let Some(pause) = &self.pause {
+                pause.set_checked(paused);
+            }
+        }
+    }
 
     /// Call on the main thread once the app is running. Tray and menu
     /// events arrive on the main thread and are forwarded without polling.
-    pub fn install(send: async_channel::Sender<Command>) -> Result<Tray, String> {
+    /// `paused` is None when no background work runs.
+    pub fn install(
+        send: async_channel::Sender<Command>,
+        paused: Option<bool>,
+    ) -> Result<Tray, String> {
         let error = |e: &dyn std::fmt::Display| e.to_string();
         let master = image::load_from_memory_with_format(
             include_bytes!("../../../../assets/torflix.png"),
@@ -37,14 +55,22 @@ mod imp {
         let icon = Icon::from_rgba(icon.into_raw(), 64, 64).map_err(|e| error(&e))?;
         let show = MenuItem::with_id("show", "Show Torflix", true, None);
         let quit = MenuItem::with_id("quit", "Quit Torflix", true, None);
-        let menu = Menu::with_items(&[&show, &PredefinedMenuItem::separator(), &quit])
-            .map_err(|e| error(&e))?;
+        let menu =
+            Menu::with_items(&[&show, &PredefinedMenuItem::separator()]).map_err(|e| error(&e))?;
+        let pause = paused.map(|paused| {
+            CheckMenuItem::with_id("pause", "Pause background work", true, paused, None)
+        });
+        if let Some(pause) = &pause {
+            menu.append_items(&[pause, &PredefinedMenuItem::separator()])
+                .map_err(|e| error(&e))?;
+        }
+        menu.append(&quit).map_err(|e| error(&e))?;
         let menu_send = send.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-            let command = if event.id == "quit" {
-                Command::Quit
-            } else {
-                Command::Show
+            let command = match event.id.as_ref() {
+                "quit" => Command::Quit,
+                "pause" => Command::TogglePause,
+                _ => Command::Show,
             };
             let _ = menu_send.try_send(command);
         })));
@@ -58,13 +84,14 @@ mod imp {
                 let _ = send.try_send(Command::Show);
             }
         }));
-        TrayIconBuilder::new()
+        let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_tooltip("Torflix")
             .with_icon(icon)
             .build()
-            .map_err(|e| error(&e))
+            .map_err(|e| error(&e))?;
+        Ok(Tray { _icon: icon, pause })
     }
 }
 

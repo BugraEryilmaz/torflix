@@ -11,6 +11,7 @@ use torflix_core::settings::{
 };
 use torflix_core::{DeviceSettings, Framing, ProfileSettings, SubtitleMode};
 
+use crate::background::Command as BackgroundCommand;
 use crate::platform::credentials::{Credentials, Storage};
 use crate::subtitles::{OPENSUBTITLES_LOGIN, SUBDL, opensubtitles_app_key};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
@@ -24,6 +25,11 @@ pub const TMDB: &str = "tmdb";
 const CACHE_SIZES: &[u64] = &[512, 1024, 2048, 4096, 8192, 16384];
 /// Mbit/s. Zero is unlimited.
 const RATES: &[u32] = &[0, 5, 10, 25, 50, 100];
+/// Minutes of each next episode to prepare.
+const PREPARE_MINUTES: &[u8] = &[1, 3, 5, 10, 20];
+/// Background transfer limits in Mbit/s, 0 for none beyond the download
+/// limit.
+const BACKGROUND_RATES: &[u32] = &[0, 5, 10, 20, 50];
 /// MiB of free space kept on the cache's volume.
 const FLOORS: &[u64] = &[1024, 2048, 5120, 10240, 20480];
 
@@ -220,17 +226,28 @@ impl Shell {
             .store
             .run(move |r| r.save_profile_settings(profile, &next));
         cx.spawn_in(window, async move |this, cx| {
-            if let Err(e) = reply.await {
-                let _ = this.update(cx, |shell, cx| {
+            let saved = reply.await;
+            let _ = this.update(cx, |shell, cx| match saved {
+                // Preparation and quality choices change background work.
+                Ok(()) => shell.background(BackgroundCommand::Reconcile),
+                Err(e) => {
                     if shell.profile.as_ref().map(|p| p.id) == Some(profile) {
                         shell.settings = previous;
                     }
                     shell.report(format!("Cannot save settings: {e:#}"), cx);
-                });
-            }
+                }
+            });
         })
         .detach();
         cx.notify();
+    }
+
+    /// Give background work the current keys, sources and device settings.
+    pub(crate) fn providers_changed(&self) {
+        if let Some(live) = &self.live {
+            live.update(&self.credentials, &self.device);
+        }
+        self.background(BackgroundCommand::Device(self.device.clone()));
     }
 
     pub(crate) fn change_device(
@@ -250,6 +267,9 @@ impl Shell {
             return;
         }
         let previous = std::mem::replace(&mut self.device, next.clone());
+        if let Some(tray) = &self.tray {
+            tray.set_paused(next.background_paused);
+        }
         // Withdrawing the allowance ends public transfers now, not at the
         // next title. Named peers never needed it.
         let torrent_playing = self
@@ -273,11 +293,13 @@ impl Shell {
         if !previous.torrents_allowed && next.torrents_allowed {
             self.reload_downloads(cx);
         }
+        self.providers_changed();
         let reply = self.store.run(move |r| r.save_device_settings(&next));
         cx.spawn_in(window, async move |this, cx| {
             if let Err(e) = reply.await {
                 let _ = this.update(cx, |shell, cx| {
                     shell.device = previous;
+                    shell.providers_changed();
                     shell.report(format!("Cannot save settings: {e:#}"), cx);
                 });
             }
@@ -302,6 +324,7 @@ impl Shell {
         };
         self.settings_page.tmdb.text.clear();
         self.settings_page.tmdb_saved = true;
+        self.providers_changed();
         cx.notify();
     }
 
@@ -311,6 +334,7 @@ impl Shell {
             Err(e) => format!("Cannot remove the key: {e}").into(),
         };
         self.settings_page.tmdb_saved = self.credentials.get(TMDB).is_some();
+        self.providers_changed();
         cx.notify();
     }
 
@@ -786,6 +810,114 @@ impl Shell {
             .child(setting("Hardware decoding", hwdec))
     }
 
+    fn following_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let s = self.settings.clone();
+        let d = self.device.clone();
+        let check =
+            |id: &str, text: &str, on: bool| chip(id.into(), text.into(), Role::CheckBox, on);
+        let prepare = check(
+            "prepare",
+            "Prepare the next episode of followed series",
+            s.prepare,
+        )
+        .on_click(
+            cx.listener(|this, _, w, cx| this.change_profile(|s| s.prepare = !s.prepare, w, cx)),
+        );
+        let mut minutes = choices();
+        for m in PREPARE_MINUTES {
+            minutes = minutes.child(
+                chip(
+                    format!("prepare-minutes-{m}"),
+                    format!("{m} min"),
+                    Role::RadioButton,
+                    s.prepare_minutes == *m,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_profile(|s| s.prepare_minutes = *m, w, cx)
+                })),
+            );
+        }
+        let notify = choices()
+            .child(
+                check("notify-releases", "New episodes", s.notify_releases).on_click(cx.listener(
+                    |this, _, w, cx| {
+                        this.change_profile(|s| s.notify_releases = !s.notify_releases, w, cx)
+                    },
+                )),
+            )
+            .child(
+                check("notify-ready", "Prepared starts", s.notify_ready).on_click(cx.listener(
+                    |this, _, w, cx| {
+                        this.change_profile(|s| s.notify_ready = !s.notify_ready, w, cx)
+                    },
+                )),
+            )
+            .child(
+                check("notify-downloads", "Finished downloads", s.notify_downloads).on_click(
+                    cx.listener(|this, _, w, cx| {
+                        this.change_profile(|s| s.notify_downloads = !s.notify_downloads, w, cx)
+                    }),
+                ),
+            );
+        let rate = |mbps: u32| {
+            if mbps == 0 {
+                "Download limit only".to_owned()
+            } else {
+                format!("{mbps} Mbit/s")
+            }
+        };
+        let mut limit = choices();
+        for mbps in BACKGROUND_RATES {
+            limit = limit.child(
+                chip(
+                    format!("background-{mbps}"),
+                    rate(*mbps),
+                    Role::RadioButton,
+                    d.background_limit_mbps == *mbps,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_device(|d| d.background_limit_mbps = *mbps, w, cx)
+                })),
+            );
+        }
+        let background = choices()
+            .child(
+                check(
+                    "background-paused",
+                    "Pause background work",
+                    d.background_paused,
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.change_device(|d| d.background_paused = !d.background_paused, w, cx)
+                })),
+            )
+            .child(
+                check("pause-on-battery", "Not on battery", d.pause_on_battery).on_click(
+                    cx.listener(|this, _, w, cx| {
+                        this.change_device(|d| d.pause_on_battery = !d.pause_on_battery, w, cx)
+                    }),
+                ),
+            );
+        section("Following")
+            .child(note(
+                "following-note",
+                "Follow a series from its page in Discover. While Torflix runs, even hidden in \
+                 the tray, it checks schedules and feeds, looks for aired episodes and can fetch \
+                 the first minutes of the next one into the media cache. Nothing runs while it \
+                 is closed.",
+            ))
+            .child(setting("Preparation", prepare))
+            .child(setting("Minutes to prepare", minutes))
+            .child(setting("Notify me of", notify))
+            .child(setting("Background work", background))
+            .child(setting("Background transfers", limit))
+            .child(note(
+                "background-note",
+                "Preparations use at most half of the media cache, run one at a time, and give \
+                 way to playback and downloads. Shared by every profile on this computer.",
+            ))
+    }
+
     fn torrents_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let d = self.device.clone();
         let rate = |mbps: u32| {
@@ -1124,6 +1256,7 @@ impl Shell {
         let playback = self.playback_section(cx);
         let device = self.device_section(cx);
         let torrents = self.torrents_section(cx);
+        let following = self.following_section(cx);
         let quality = self.quality_section(cx);
         let providers = self.providers_section(window, cx);
         let keys = self.keys_section(window, cx);
@@ -1192,6 +1325,7 @@ impl Shell {
                     .child(device)
                     .child(quality)
                     .child(torrents)
+                    .child(following)
                     .child(providers)
                     .child(keys)
                     .child(storage),
