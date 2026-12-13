@@ -65,19 +65,18 @@ fn settle(env: &Env, plan: &PrefetchPlan, done: u64, assessment: &Assessment, wa
         },
     };
     let (hash, file, work) = (plan.info_hash.clone(), plan.file, plan.work);
-    let owners = plan.owners.clone();
     let claimed = plan.clone();
-    // Paused, nothing is announced. Playback may have filled it.
-    let announce = !env.device.background_paused;
     let fresh = env.store.run_blocking(move |r| {
         let mut fresh = Vec::new();
         if !same(r, &claimed)? {
             return Ok(fresh);
         }
         r.set_plan_state(&hash, file, state, done, seconds, None)?;
-        if state != PlanState::Ready || !announce {
+        if state != PlanState::Ready {
             return Ok(fresh);
         }
+        // Whoever wants it now, including a profile that joined meanwhile.
+        let owners = r.plan(&hash, file)?.map(|p| p.owners).unwrap_or_default();
         let Some(link) = r.work_link(work)? else {
             return Ok(fresh);
         };
@@ -142,9 +141,9 @@ pub fn recheck(env: &Env) {
     for (plan, metainfo) in plans {
         let (done, assessment) = measure(env, &plan, &metainfo);
         // A start still marked as running was interrupted by a quit or a
-        // crash. It is waiting again unless the cache holds it.
+        // crash. It waits for a run that checks its header too.
         let was = match plan.state {
-            PlanState::Running if assessment == Assessment::Missing => {
+            PlanState::Running => {
                 let (hash, file) = (plan.info_hash.clone(), plan.file);
                 let _ = env.store.run_blocking(move |r| {
                     r.set_plan_state(&hash, file, PlanState::Waiting, done, 0, None)
@@ -211,7 +210,7 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
         "Preparing {} MB of a start",
         megabytes(plan.plan.ranges.iter().map(|(a, b)| b - a).sum())
     );
-    let fetched = fetch(env, &plan, &metainfo, cancel);
+    let (fetched, header_ok) = fetch(env, &plan, &metainfo, cancel);
     if !current(env, &plan) {
         // Nobody wants it any more, or it wants other ranges now. A new
         // plan has its own job.
@@ -227,13 +226,24 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
         Err(Stop::Failed(e)) => Err(e),
         Ok(()) => Ok(()),
     };
+    // Cached bytes alone never make it ready: this run must have read and
+    // checked the header.
+    if assessment == Assessment::Ready && !header_ok {
+        set(PlanState::Waiting, done, None);
+        let outcome = match fetched {
+            Err(_) if cancel.is_cancelled() => Outcome::Yield(now_ms(), None),
+            Err(e) => Outcome::Retry(e, retry_delay),
+            Ok(()) => Outcome::Retry("Its header was not read".into(), retry_delay),
+        };
+        return finished(env, &plan, outcome);
+    }
     let outcome = match fetched {
         Err(_) if cancel.is_cancelled() => {
             // Playback, a pause or quitting took over. What arrived stays
             // in the cache, and the rest follows later.
             if assessment == Assessment::Ready {
                 settle(env, &plan, done, &assessment, PlanState::Running);
-                return Outcome::Done(None);
+                return finished(env, &plan, Outcome::Done(None));
             }
             set(PlanState::Waiting, done, None);
             Outcome::Yield(now_ms(), None)
@@ -315,7 +325,13 @@ enum Stop {
 /// Read a plan's ranges through an engine limited to the background rate.
 /// Stops at the end, on cancellation, when nobody wants the plan any more,
 /// after [`STALL`] without data or at [`BUDGET`].
-fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Result<(), Stop> {
+/// Also says whether the header was read and checked.
+fn fetch(
+    env: &Env,
+    plan: &PrefetchPlan,
+    metainfo: &[u8],
+    cancel: &Cancel,
+) -> (Result<(), Stop>, bool) {
     let mut device = env.device.clone();
     if let Some(bps) = device.background_bps() {
         device.download_limit_mbps = (bps / 125_000).max(1);
@@ -326,8 +342,10 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
         engine,
         cache,
         ..
-    } = torrents::open_stream(metainfo, plan.file, &env.config, &device, limit, cancel)
-        .map_err(Stop::Failed)?;
+    } = match torrents::open_stream(metainfo, plan.file, &env.config, &device, limit, cancel) {
+        Ok(streaming) => streaming,
+        Err(e) => return (Err(Stop::Failed(e)), false),
+    };
     let name = stream.name.clone();
     let interrupt = stream.interrupt();
     let total: u64 = plan.plan.ranges.iter().map(|(a, b)| b - a).sum();
@@ -372,6 +390,7 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
     let mut reader = stream.into_reader();
     let mut buffer = vec![0; 256 << 10];
     let mut head = Vec::new();
+    let mut checked = false;
     let started = Instant::now();
     let mut reported = Instant::now();
     let result = (|| {
@@ -389,6 +408,7 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
                     head.extend_from_slice(&buffer[..n.min(4096 - head.len())]);
                     if head.len() >= 8 {
                         sources::container_ok(&name, &head).map_err(Stop::Rejected)?;
+                        checked = true;
                     }
                 }
                 at += n as u64;
@@ -403,9 +423,19 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
                         total,
                         rate_bps: (done as f64 * 8. / seconds) as u64,
                     });
-                    let (hash, file) = (plan.info_hash.clone(), plan.file);
+                    let claimed = plan.clone();
                     let _ = env.store.run(move |r| {
-                        r.set_plan_state(&hash, file, PlanState::Running, done, 0, None)
+                        if same(r, &claimed)? {
+                            r.set_plan_state(
+                                &claimed.info_hash,
+                                claimed.file,
+                                PlanState::Running,
+                                done,
+                                0,
+                                None,
+                            )?;
+                        }
+                        Ok(())
                     });
                 }
             }
@@ -423,11 +453,12 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
     }
     // The trim may have taken older prepared starts.
     evicted(env);
-    match result {
+    let result = match result {
         Err(Stop::Failed(_)) if stalled.load(Ordering::Acquire) => Err(Stop::Failed(format!(
             "No data for {} s: peers or the web seed did not send it",
             STALL.as_secs()
         ))),
         other => other,
-    }
+    };
+    (result, checked)
 }
