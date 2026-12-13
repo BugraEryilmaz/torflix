@@ -13,36 +13,12 @@
 //!   it beneath GPUI content. Upstream libmpv ignores `wid` on macOS and opens
 //!   its own window, so this needs libmpv built with
 //!   `tools/mpv-macos/wid-embedding.patch`.
-//! - Linux: not implemented yet.
 
 #[cfg(windows)]
 pub use windows_host::Host;
 
 #[cfg(target_os = "macos")]
 pub use mac_host::Host;
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub use other::Host;
-
-#[cfg(not(any(windows, target_os = "macos")))]
-mod other {
-    use gpui::{AnyElement, App, IntoElement, Window};
-
-    pub struct Host;
-
-    impl Host {
-        pub fn new(_: &mut Window, _: &mut App) -> Result<Self, String> {
-            Err("Embedded video is not implemented on this platform yet".into())
-        }
-        pub fn id(&self) -> i64 {
-            0
-        }
-        pub fn element(self: &std::rc::Rc<Self>) -> AnyElement {
-            gpui::Empty.into_any_element()
-        }
-        pub fn hide(&self) {}
-    }
-}
 
 #[cfg(windows)]
 mod windows_host {

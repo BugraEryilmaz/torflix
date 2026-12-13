@@ -2,21 +2,21 @@
 
 [Product plan](plan.md) · [Architecture and folder layout](architecture.md)
 
-The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteria on the Windows and macOS reference systems. Linux and the display-change checks remain open. The first milestone is a playable local file on all three operating systems. The first end-to-end torrent milestone is one manually imported movie that resumes after restart. The full first release includes all stages.
+The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteria on the Windows and macOS reference systems. The display-change checks remain open. The first milestone is a playable local file on Windows and macOS. The first end-to-end torrent milestone is one manually imported movie that resumes after restart. The full first release includes all stages.
 
 ## 0. Prove the risky integrations
 
 ### 0A. 4K HDR playback and framing
 
-- [ ] Build a minimal GPUI window and linked libmpv host for Windows, macOS and Linux. Record native build flags, runtime dependencies and packaging paths.
+- [ ] Build a minimal GPUI window and linked libmpv host for Windows and macOS. Record native build flags, runtime dependencies and packaging paths.
 - [ ] Play a licensed 3840×2160 HEVC Main 10 HDR10 test clip from local storage. Check hardware decode, output color signaling, dropped frames, black levels, highlights, audio sync and readable subtitles. Repeat with an SDR reference.
 - [ ] Compare native presentation options on each OS. Test fullscreen, controls, moving between SDR and HDR displays, monitor disconnect and sleep. Document exactly which OS, GPU, driver, compositor and display configurations pass.
 - [x] Implement manual crop, Fit, Fill, zoom, pan and Reset in the experiment. Verify the [double-letterboxing example](architecture.md#removing-double-letterboxing) and a genuine 16:9 scene. Ensure subtitles can be moved into view.
-- [ ] Exercise the RTX 4070 Ti ultrawide and M2 Air reference cases. Test a Linux HDR system and one SDR fallback. Never infer output from a filename, decoder flag or screenshot alone.
+- [ ] Exercise the RTX 4070 Ti ultrawide and M2 Air reference cases. Test one SDR fallback. Never infer output from a filename, decoder flag or screenshot alone.
 
 **Pass when** a ten-minute local 4K test plays at source cadence without sustained drops or growing audio drift on each reference system. Verify actual HDR output on at least one supported configuration per OS using display or OS diagnostics and a known HDR pattern. If a platform fails, investigate its native output adapter before accepting the stack. SDR fallback alone cannot pass this milestone.
 
-**Status:** Passed on the RTX 4070 Ti ultrawide with Windows 11 and on the M2 Air with macOS 27.3. Both ran ten-minute 4K HDR and SDR patterns at source cadence with stable A/V offset. HDR output was confirmed by DXGI PQ output with FP16 compositor captures on Windows, and by a PQ `CAMetalLayer` with EDR at 2.00× headroom on macOS. The [probe guide](playback-probe.md#evidence-and-limits) has the evidence. Still open: Linux, moving between displays, disconnect, sleep and wake, an SDR-only display and measured panel luminance.
+**Status:** Passed on the RTX 4070 Ti ultrawide with Windows 11 and on the M2 Air with macOS 27.3. Both ran ten-minute 4K HDR and SDR patterns at source cadence with stable A/V offset. HDR output was confirmed by DXGI PQ output with FP16 compositor captures on Windows, and by a PQ `CAMetalLayer` with EDR at 2.00× headroom on macOS. The [probe guide](playback-probe.md#evidence-and-limits) has the evidence. Still open: moving between displays, disconnect, sleep and wake, an SDR-only display and measured panel luminance.
 
 ### 0B. Seekable streaming and cache control
 
@@ -29,7 +29,7 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 **Pass when** the player receives only verified bytes, seeks do not wait for the intervening file, cancellation releases blocked readers and inactive cache use recovers. No speculative job may expand into a full unattended download.
 
-**Status:** The [streaming probe](streaming-probe.md) plays a torrent through librqbit and the libmpv stream callbacks on the Windows reference system. It reads only verified pieces, seeks without waiting for the intervening file, survives losing its only peer and quits promptly while a read is blocked. librqbit fetches only the read-ahead window of the open stream. The cache keeps one folder per torrent, lets the playing one exceed its target and trims inactive ones back to it, including after a crash mid-write. Still open: halting a prefetch job, season packs, corrupt pieces, multiple peers, macOS and Linux.
+**Status:** The [streaming probe](streaming-probe.md) plays a torrent through librqbit and the libmpv stream callbacks on the Windows reference system. It reads only verified pieces, seeks without waiting for the intervening file, survives losing its only peer and quits promptly while a read is blocked. librqbit fetches only the read-ahead window of the open stream. The cache keeps one folder per torrent, lets the playing one exceed its target and trims inactive ones back to it, including after a crash mid-write. Still open: halting a prefetch job, season packs, corrupt pieces, multiple peers and macOS.
 
 ### 0C. Provider coverage and free access
 
@@ -46,23 +46,23 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 ### 0D. Validate GPUI and the player together
 
 - [x] Build a GPUI Home view with reusable cards, virtualized poster shelves, delayed artwork, long titles, keyboard actions and live progress.
-- [ ] Test resize behavior, accessibility, focus after fullscreen, tray restoration, scroll smoothness, idle CPU and memory on Windows, macOS and Linux.
+- [ ] Test resize behavior, accessibility, focus after fullscreen, tray restoration, scroll smoothness, idle CPU and memory on Windows and macOS.
 - [ ] Connect the GPUI controls to the HDR experiment. Pin the tested GPUI revision and document the native window handoff for each platform.
 
-**Pass when** GPUI supports the catalog and player flow across all three systems without losing input focus, accessibility or HDR output.
+**Pass when** GPUI supports the catalog and player flow on Windows and macOS without losing input focus, accessibility or HDR output.
 
-**Status:** In progress. The [GPUI probe](gpui-probe.md) has a Home view on GPUI 0.3.0 with virtualized shelves of 2000 cards, delayed artwork, AccessKit labels and live progress, and plays titles in the same window with GPUI controls beside the video. Headless GPUI tests cover keyboard navigation, resizing, the accessibility tree, fullscreen and focus return. On Windows, scrolling holds 120 Hz, idle Home uses about 1.4% of one core, and HDR from the embedded surface reaches the compositor at up to 975 cd/m², as it did from a separate window. Hand checks of mouse input over the video, fullscreen, focus and tray restoration passed. On macOS, libmpv built with Torflix's `wid` patch plays HDR inside the app window with zero drops, and scrolling holds 60 Hz at the median. macOS hand checks and Linux remain. Linux has no embedded video surface yet.
+**Status:** In progress. The [GPUI probe](gpui-probe.md) has a Home view on GPUI 0.3.0 with virtualized shelves of 2000 cards, delayed artwork, AccessKit labels and live progress, and plays titles in the same window with GPUI controls beside the video. Headless GPUI tests cover keyboard navigation, resizing, the accessibility tree, fullscreen and focus return. On Windows, scrolling holds 120 Hz, idle Home uses about 1.4% of one core, and HDR from the embedded surface reaches the compositor at up to 975 cd/m², as it did from a separate window. Hand checks of mouse input over the video, fullscreen, focus and tray restoration passed. On macOS, libmpv built with Torflix's `wid` patch plays HDR inside the app window with zero drops, and scrolling holds 60 Hz at the median. macOS hand checks remain.
 
 ## 1. Desktop foundation and local playback
 
-- [x] Establish the [Cargo workspace](architecture.md#proposed-repository-layout), platform directories, single-instance behavior, logging redaction and CI builds on all three OSes.
+- [x] Establish the [Cargo workspace](architecture.md#proposed-repository-layout), platform directories, single-instance behavior, logging redaction and CI builds on Windows and macOS.
 - [x] Add SQLite migrations, transactional repositories, settings validation, a profile picker and OS credential storage with session-only fallback.
 - [x] Wire the native UI, async coordinator, playback controls, output diagnostics, track menus, framing and tested HDR adapters.
 - [x] Implement local file playback, progress checkpoints, explicit watched state, Continue Watching, profile switching and clean shutdown.
 
 **Pass when** two profiles play the same file independently, restart, resume within one checkpoint interval and retain different settings. A seek to the credits alone never marks the title complete.
 
-**Status:** Passes headless on Windows. The [stage 1 guide](desktop.md) describes the new `torflix-core` and `torflix-store` crates, platform directories, the single-instance lock, redacted logs, the profile picker, validated per-profile settings, credential storage, track menus, checkpoints and clean shutdown. A store test plays one file as two profiles, restarts from the database file and resumes each within one checkpoint interval with its own settings, and window tests drive the same flow through GPUI's test platform. A seek into the credits never completes a title. A live Windows run of the real binary resumed two profiles on one data folder where each had stopped, completed a full playthrough for one of them, and refused a second launch. Still open: a hand check of the new pages, keyring access on macOS and Linux, and Linux video embedding, which stage 0D left open.
+**Status:** Passes headless on Windows. The [stage 1 guide](desktop.md) describes the new `torflix-core` and `torflix-store` crates, platform directories, the single-instance lock, redacted logs, the profile picker, validated per-profile settings, credential storage, track menus, checkpoints and clean shutdown. A store test plays one file as two profiles, restarts from the database file and resumes each within one checkpoint interval with its own settings, and window tests drive the same flow through GPUI's test platform. A seek into the credits never completes a title. A live Windows run of the real binary resumed two profiles on one data folder where each had stopped, completed a full playthrough for one of them, and refused a second launch. Still open: a hand check of the new pages, and keyring access on macOS.
 
 ## 2. First torrent playback
 
@@ -124,7 +124,7 @@ Plan the local data boundary in stage 1 and the stable catalog IDs in stage 3. T
 
 Follow the [release and update design](updates.md). This stage is independent of the optional sync service.
 
-- [ ] Decide the release repository, visibility, supported architectures and signing identities. Generate Windows, macOS and Linux icons from the [SVG master](../assets/torflix.svg).
+- [ ] Decide the release repository, visibility, supported architectures and signing identities. Generate Windows and macOS icons from the [SVG master](../assets/torflix.svg).
 - [ ] Add the protected tag workflow, native build matrix, clean package smoke tests, platform signing, signed manifest and draft-to-stable GitHub Release publication.
 - [ ] Implement the Rust updater and GPUI Settings controls for scheduled checks, manual checks, release notes, download status, restart, deferral and error recovery.
 - [ ] Implement platform installers, shutdown coordination, staging cleanup, database backup and recovery from a failed first launch.
@@ -136,7 +136,7 @@ Follow the [release and update design](updates.md). This stage is independent of
 
 - [ ] Run formatting, lints, unit and integration tests in CI. Keep CI deterministic with local fixtures, a fake clock and controlled peers. Keep real service and hardware checks separate.
 - [ ] Exercise malformed torrent paths, huge metadata, invalid subtitle archives, unsafe URLs, partial migrations, locked credentials and interrupted updates. Verify sensitive data stays out of logs.
-- [ ] Package a Windows application, macOS app bundle and Linux distribution with tested native libraries. Confirm launch on clean machines with no preinstalled player. Check signing and distribution requirements for the intended sharing method.
+- [ ] Package a Windows application and macOS app bundle with tested native libraries. Confirm launch on clean machines with no preinstalled player. Check signing and distribution requirements for the intended sharing method.
 - [ ] Record dependency versions, build flags, credits and redistribution requirements before sharing binaries. Review the [mpv build license details](https://github.com/mpv-player/mpv/blob/master/Copyright) and included codec libraries.
 - [ ] Rerun the HDR, zoom, long-playback, switching, cache, offline and profile tests on packaged builds. Document supported output configurations and recovery instructions.
 

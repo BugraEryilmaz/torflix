@@ -6,7 +6,7 @@ Torflix should let you open the app, pick up a movie where you stopped or play t
 
 ## Agreed scope
 
-- A native desktop application for Windows, macOS and Linux from the first release. Use GPUI for the interface and Rust for application code. Linked native libraries are allowed. No Tauri, webview or separate player installation. Every desktop feature works without a Torflix server except cross-device sync.
+- A native desktop application for Windows and macOS. Linux is out of scope for now. Use GPUI for the interface and Rust for application code. Linked native libraries are allowed. No Tauri, webview or separate player installation. Every desktop feature works without a Torflix server except cross-device sync.
 - Automatic desktop updates from signed GitHub Releases published by GitHub Actions. Updates work independently of profile sync.
 - Personal use with a few friends. Allow multiple local profiles on each installation. Each profile can optionally link its watch state to the same viewer's other devices. Friends get separate private sync spaces.
 - Built-in search and comparison across multiple torrent providers, plus magnets, torrent files and feeds. Compare multiple online subtitle sources when a suitable track is missing.
@@ -85,6 +85,6 @@ Metadata coverage is broader than the proposed torrent catalogs. Check a represe
 
 - The 3440×1440 HDR10 desktop with RTX 4070 Ti should play a 2160p HDR10 source, downscale it and remove bars baked into a 16:9 encode without stretching the image.
 - The [15-inch M2 MacBook Air](https://support.apple.com/en-ie/111346) has a 2880×1864 built-in display. Apple lists HDR10, HLG and Dolby Vision playback. Verify what Torflix actually outputs on that screen and an external display. Dolby Vision is optional and must be detected per source and playback path.
-- Include a Linux HDR-capable Wayland system and an SDR-only display. Recheck on display changes. A missing HDR path must leave the viewer with a usable picture and an accurate status.
+- Include an SDR-only display. Recheck on display changes. A missing HDR path must leave the viewer with a usable picture and an accurate status.
 
 These are test configurations. No monitor, GPU, screen resolution or paid account is a prerequisite for launching Torflix.

@@ -465,11 +465,7 @@ impl Shell {
                     .items_center()
                     .gap_3()
                     .child(tray)
-                    .child(label(if cfg!(any(windows, target_os = "macos")) {
-                        "Otherwise closing quits"
-                    } else {
-                        "No tray on this system: closing quits"
-                    })),
+                    .child(label("Otherwise closing quits")),
             ))
             .child(setting("Hardware decoding", hwdec))
     }

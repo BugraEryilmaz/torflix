@@ -14,7 +14,7 @@ The simplest setup for friends is a GitHub repository with publicly readable rel
 
 ## GitHub Actions pipeline
 
-1. **Check changes.** On pull requests and branch pushes, run formatting, clippy, locked workspace tests and desktop builds on Windows, macOS and Linux. Use read-only permissions and keep release credentials out of these jobs.
+1. **Check changes.** On pull requests and branch pushes, run formatting, clippy, locked workspace tests and desktop builds on Windows and macOS. Use read-only permissions and keep release credentials out of these jobs.
 2. **Prepare a version.** A protected desktop tag such as `v1.2.3` triggers the release workflow. Validate that the tag, package version and approved source commit agree. Serialize stable publication so an older build cannot supersede a newer one. Keep prereleases outside the stable feed.
 3. **Package each target.** Bundle the matching Rust application, libmpv and other native dependencies, icons and notices. Use pinned build inputs. Sign platform packages as appropriate, finish notarization where required and smoke-test the final packages on clean systems.
 4. **Sign an inventory.** After every required target succeeds, compute SHA-256 and size for the final files. Produce a versioned `torflix-update.json` and a detached Ed25519 signature over its exact bytes. Include app ID, release version, channel, source commit, signing key ID and one entry per OS, architecture and package type with minimum supported OS, asset name, size and hash.
@@ -36,6 +36,5 @@ Keep the signing key in a [protected release environment](https://docs.github.co
 | --- | --- | --- |
 | Windows | Per-user installation with a short-lived helper that waits for process exit and switches versioned directories | Check the expected publisher for [Authenticode-signed packages](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool). Keep the previous version on locked files or permission failure. |
 | macOS | Replace the complete app bundle using a separate installer helper after quit | Check bundle identity, signing team and [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). If authorization is needed, offer an interactive installation. |
-| Linux | Stage a replacement AppImage beside the current user-owned AppImage and switch by same-filesystem rename | Preserve executable permissions. For package-manager installations, expose available versions and use the owning package manager for installation. |
 
 The manifest signature is mandatory on all targets. Confirm signing identities, supported CPU targets and installer permissions during packaging. Show a manual installation option when the installation method cannot safely update itself. Never bypass verification.
