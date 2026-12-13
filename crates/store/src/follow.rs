@@ -278,10 +278,16 @@ impl Repo<'_> {
                 id: catalog,
                 episode: Some((season, number)),
             };
-            if let Some(work) = self.work_for(&link)? {
-                let current = self.progress(profile, work.id)?;
-                if current.watched != watched || current.position_ms > 0 {
-                    self.mark(profile, work.id, watched)?;
+            match self.work_for(&link)? {
+                Some(work) => {
+                    let current = self.progress(profile, work.id)?;
+                    if current.watched != watched || current.position_ms > 0 {
+                        self.mark(profile, work.id, watched)?;
+                    }
+                }
+                // No library title: the mark itself is shared.
+                None => {
+                    self.queue_episode(profile, &link, crate::sync::Pending::Reset { watched })?
                 }
             }
         }

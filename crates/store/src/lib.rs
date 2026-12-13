@@ -8,6 +8,7 @@ mod home;
 mod migrate;
 mod offline;
 mod repo;
+mod sync;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
@@ -22,6 +23,7 @@ pub use home::{Feedback, POPULAR, Suggested, TitleRef, seed_key, seed_name};
 pub use migrate::SCHEMA_VERSION;
 pub use offline::{Download, DownloadFile, PARTIAL, Released, SubtitleMatch, WorkContext};
 pub use repo::{Applied, Imported, NewTorrent, Repo, now_ms};
+pub use sync::{Conflict, Pending, Preview, SyncLink};
 
 pub struct Db {
     conn: Connection,

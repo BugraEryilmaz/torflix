@@ -567,6 +567,15 @@ impl<'a> Repo<'a> {
                 revision,
             ],
         )?;
+        self.queue_work(
+            profile,
+            work,
+            crate::sync::Pending::Progress {
+                position_ms: checkpoint.position_ms,
+                duration_ms: checkpoint.duration_ms.filter(|d| *d > 0),
+                completed: checkpoint.completed,
+            },
+        )?;
         match checkpoint.reason {
             Reason::Completed => self.event(profile, work, "completed", None)?,
             Reason::Stopped | Reason::Ended => {
@@ -601,6 +610,7 @@ impl<'a> Repo<'a> {
                 params![profile.0, link.id, season, number, watched, now],
             )?;
         }
+        self.queue_work(profile, work, crate::sync::Pending::Reset { watched })?;
         let kind = if watched {
             "marked_watched"
         } else {

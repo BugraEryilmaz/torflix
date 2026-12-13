@@ -13,6 +13,8 @@ torflix-core = { path = "../core" }
 torflix-player = { path = "../player" }
 torflix-providers = { path = "../providers" }
 torflix-store = { path = "../store" }
+torflix-sync-client = { path = "../sync-client" }
+torflix-sync-protocol = { path = "../sync-protocol" }
 torflix-torrent = { path = "../torrent" }
 async-channel = "2"
 anyhow = "1"
@@ -52,3 +54,4 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 # Headless windows, simulated input and the AccessKit tree for tests.
 gpui = { version = "=0.3.0", features = ["test-support"] }
 tempfile = "3"
+torflix-sync-server = { path = "../sync-server" }

@@ -524,6 +524,8 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
  "sync_wrapper",
  "tokio",
  "tower",
@@ -7282,6 +7284,9 @@ dependencies = [
  "torflix-player",
  "torflix-providers",
  "torflix-store",
+ "torflix-sync-client",
+ "torflix-sync-protocol",
+ "torflix-sync-server",
  "torflix-torrent",
  "tray-icon",
  "windows 0.61.3",
@@ -7320,12 +7325,55 @@ dependencies = [
  "anyhow",
  "async-channel",
  "futures-lite",
+ "getrandom 0.3.4",
  "log",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "torflix-core",
+ "torflix-sync-protocol",
+]
+
+[[package]]
+name = "torflix-sync-client"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "reqwest",
+ "serde",
+ "tempfile",
+ "torflix-core",
+ "torflix-store",
+ "torflix-sync-protocol",
+ "torflix-sync-server",
+ "url",
+]
+
+[[package]]
+name = "torflix-sync-protocol"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "torflix-sync-server"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "getrandom 0.3.4",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "torflix-sync-protocol",
 ]
 
 [[package]]

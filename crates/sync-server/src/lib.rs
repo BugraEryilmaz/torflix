@@ -1,0 +1,724 @@
+//! The optional watch-sync service: one small process with its own SQLite
+//! database. Each viewer profile has a private space. Devices join a space
+//! by redeeming a single-use invitation and then send their watch changes
+//! and read the space's records. The service never sees titles, files,
+//! sources or settings.
+//!
+//! Every request names the protocol version. The caller's space comes from
+//! its credential, never from the request. Credentials and invitation codes
+//! are stored only as SHA-256 digests. Logs name the route and status, never
+//! headers, bodies or work keys.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path as UrlPath, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
+use torflix_sync_protocol as protocol;
+use torflix_sync_protocol::{
+    Change, Changes, DeleteSpace, Device, Invitation, OpResult, Outcome, Pair, Paired, Record,
+    Results, State as SpaceState,
+};
+
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+
+/// How long an invitation from another device stays valid.
+pub const INVITATION_MS: i64 = 60 * 60 * 1000;
+/// How long an invitation from the operator stays valid.
+pub const OPERATOR_INVITATION_MS: i64 = 24 * 60 * 60 * 1000;
+/// How long a receipt answers a repeated operation.
+pub const RECEIPT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Open or create the service database.
+pub fn open(path: &Path) -> Result<Connection> {
+    let mut conn =
+        Connection::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let version: usize = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > MIGRATIONS.len() {
+        return Err(anyhow!(
+            "The database is from a newer torflix-sync (schema {version})"
+        ));
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", i + 1)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).expect("the system's random source");
+    bytes
+}
+
+fn digest(secret: &str) -> Vec<u8> {
+    Sha256::digest(secret.as_bytes()).to_vec()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A code people can read aloud: no 0, O, 1, I or L.
+fn invitation_code() -> String {
+    const LETTERS: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let bytes = random_bytes::<12>();
+    let mut code = String::new();
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            code.push('-');
+        }
+        code.push(LETTERS[*b as usize % LETTERS.len()] as char);
+    }
+    code
+}
+
+/// Codes are compared without dashes, spaces or case.
+fn normalize_code(code: &str) -> String {
+    code.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn invite_in(tx: &Transaction, space: i64, valid_ms: i64) -> Result<Invitation> {
+    let code = invitation_code();
+    let expires_ms = now_ms() + valid_ms;
+    tx.execute(
+        "INSERT INTO invitations (code_hash, space_id, expires_ms) VALUES (?1, ?2, ?3)",
+        params![digest(&normalize_code(&code)), space, expires_ms],
+    )?;
+    Ok(Invitation { code, expires_ms })
+}
+
+/// Operator: make a space and its first invitation.
+pub fn create_space(conn: &mut Connection, name: &str) -> Result<(String, Invitation)> {
+    let tx = conn.transaction()?;
+    let public = hex(&random_bytes::<8>());
+    tx.execute(
+        "INSERT INTO spaces (public_id, name, created_ms) VALUES (?1, ?2, ?3)",
+        params![public, name, now_ms()],
+    )?;
+    let invitation = invite_in(&tx, tx.last_insert_rowid(), OPERATOR_INVITATION_MS)?;
+    tx.commit()?;
+    Ok((public, invitation))
+}
+
+/// Operator: another invitation to an existing space.
+pub fn invite(conn: &mut Connection, space: &str) -> Result<Invitation> {
+    let tx = conn.transaction()?;
+    let id: i64 = tx
+        .query_row("SELECT id FROM spaces WHERE public_id = ?1", [space], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .ok_or_else(|| anyhow!("No space {space}"))?;
+    let invitation = invite_in(&tx, id, OPERATOR_INVITATION_MS)?;
+    tx.commit()?;
+    Ok(invitation)
+}
+
+/// Operator: each space's ID, name, device count and record count.
+pub fn spaces(conn: &Connection) -> Result<Vec<(String, String, u64, u64)>> {
+    let mut query = conn.prepare(
+        "SELECT s.public_id, s.name,
+                (SELECT count(*) FROM devices d WHERE d.space_id = s.id),
+                (SELECT count(*) FROM records r WHERE r.space_id = s.id)
+         FROM spaces s ORDER BY s.id",
+    )?;
+    let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Operator: a consistent copy of the database, taken while it runs.
+pub fn backup(conn: &Connection, to: &Path) -> Result<()> {
+    if to.exists() {
+        return Err(anyhow!("{} already exists", to.display()));
+    }
+    let mut copy = Connection::open(to)?;
+    let backup = rusqlite::backup::Backup::new(conn, &mut copy)?;
+    backup.run_to_completion(256, Duration::from_millis(10), None)?;
+    Ok(())
+}
+
+/// Request limits per minute.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Pairing attempts, across all callers.
+    pub pairs: u32,
+    /// Requests per device.
+    pub requests: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            pairs: 20,
+            requests: 120,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Window {
+    started: Option<Instant>,
+    count: u32,
+}
+
+impl Window {
+    /// Count one request. False once the minute's allowance is spent.
+    fn admit(&mut self, limit: u32) -> bool {
+        let now = Instant::now();
+        if self
+            .started
+            .is_none_or(|s| now.duration_since(s) >= Duration::from_secs(60))
+        {
+            self.started = Some(now);
+            self.count = 0;
+        }
+        self.count += 1;
+        self.count <= limit
+    }
+}
+
+pub struct Service {
+    db: Mutex<Connection>,
+    limits: Limits,
+    pairs: Mutex<Window>,
+    requests: Mutex<HashMap<i64, Window>>,
+}
+
+impl Service {
+    pub fn new(conn: Connection, limits: Limits) -> Arc<Self> {
+        Arc::new(Self {
+            db: Mutex::new(conn),
+            limits,
+            pairs: Mutex::new(Window::default()),
+            requests: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// An error answer: a status and a short message.
+struct Failure(StatusCode, &'static str);
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            Json(protocol::Error {
+                error: self.1.into(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+impl From<anyhow::Error> for Failure {
+    fn from(error: anyhow::Error) -> Self {
+        eprintln!("internal error: {error:#}");
+        Failure(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    }
+}
+
+impl From<rusqlite::Error> for Failure {
+    fn from(error: rusqlite::Error) -> Self {
+        anyhow::Error::from(error).into()
+    }
+}
+
+/// The authenticated caller.
+struct Caller {
+    device: i64,
+    space: i64,
+}
+
+fn authenticate(service: &Service, headers: &HeaderMap) -> Result<Caller, Failure> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(Failure(StatusCode::UNAUTHORIZED, "credential required"))?;
+    let db = service.db();
+    let caller = db
+        .query_row(
+            "SELECT id, space_id FROM devices WHERE token_hash = ?1",
+            [digest(token)],
+            |r| {
+                Ok(Caller {
+                    device: r.get(0)?,
+                    space: r.get(1)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(Failure(
+            StatusCode::UNAUTHORIZED,
+            "credential revoked or unknown",
+        ))?;
+    db.execute(
+        "UPDATE devices SET last_seen_ms = ?2 WHERE id = ?1",
+        params![caller.device, now_ms()],
+    )?;
+    drop(db);
+    let admitted = service
+        .requests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(caller.device)
+        .or_default()
+        .admit(service.limits.requests);
+    if !admitted {
+        return Err(Failure(StatusCode::TOO_MANY_REQUESTS, "too many requests"));
+    }
+    Ok(caller)
+}
+
+async fn pair(
+    State(service): State<Arc<Service>>,
+    Json(pair): Json<Pair>,
+) -> Result<Json<Paired>, Failure> {
+    let admitted = service
+        .pairs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .admit(service.limits.pairs);
+    if !admitted {
+        return Err(Failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many pairing attempts",
+        ));
+    }
+    let name = pair.device.trim();
+    if name.is_empty() || name.chars().count() > protocol::MAX_NAME {
+        return Err(Failure(
+            StatusCode::BAD_REQUEST,
+            "device name must be 1 to 40 characters",
+        ));
+    }
+    let mut db = service.db();
+    let tx = db.transaction()?;
+    let now = now_ms();
+    let space: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT i.space_id, s.public_id FROM invitations i JOIN spaces s ON s.id = i.space_id
+             WHERE i.code_hash = ?1 AND i.used_ms IS NULL AND i.expires_ms > ?2",
+            params![digest(&normalize_code(&pair.invitation)), now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((space, public)) = space else {
+        return Err(Failure(
+            StatusCode::FORBIDDEN,
+            "invitation invalid, used or expired",
+        ));
+    };
+    tx.execute(
+        "UPDATE invitations SET used_ms = ?2 WHERE code_hash = ?1",
+        params![digest(&normalize_code(&pair.invitation)), now],
+    )?;
+    let credential = hex(&random_bytes::<32>());
+    tx.execute(
+        "INSERT INTO devices (space_id, name, token_hash, paired_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![space, name, digest(&credential), now],
+    )?;
+    let device = tx.last_insert_rowid() as u64;
+    tx.commit()?;
+    Ok(Json(Paired {
+        space: public,
+        device,
+        credential,
+    }))
+}
+
+fn record_from(r: &rusqlite::Row) -> rusqlite::Result<Record> {
+    Ok(Record {
+        key: r.get(0)?,
+        revision: r.get::<_, i64>(1)? as u64,
+        generation: r.get::<_, i64>(2)? as u64,
+        position_ms: r.get::<_, i64>(3)? as u64,
+        duration_ms: r.get::<_, Option<i64>>(4)?.map(|d| d as u64),
+        watched: r.get(5)?,
+        activity_ms: r.get(6)?,
+    })
+}
+
+const RECORD: &str =
+    "SELECT key, revision, generation, position_ms, duration_ms, watched, activity_ms
+                      FROM records";
+
+fn etag(revision: u64) -> String {
+    format!("\"{revision}\"")
+}
+
+async fn state(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    let caller = authenticate(&service, &headers)?;
+    let db = service.db();
+    let revision: i64 = db.query_row(
+        "SELECT revision FROM spaces WHERE id = ?1",
+        [caller.space],
+        |r| r.get(0),
+    )?;
+    let tag = etag(revision as u64);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|v| v.as_bytes() == tag.as_bytes())
+    {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, tag)]).into_response());
+    }
+    let mut query = db.prepare_cached(&format!("{RECORD} WHERE space_id = ?1 ORDER BY key"))?;
+    let records = query
+        .query_map([caller.space], record_from)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let state = SpaceState {
+        revision: revision as u64,
+        records,
+    };
+    Ok(([(header::ETAG, tag)], Json(state)).into_response())
+}
+
+fn apply_one(tx: &Transaction, space: i64, change: &Change) -> Result<Outcome> {
+    if let Some(saved) = tx
+        .query_row(
+            "SELECT result FROM receipts WHERE space_id = ?1 AND op = ?2",
+            params![space, change.op],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(serde_json::from_str(&saved)?);
+    }
+    let outcome = match change.invalid() {
+        Some(reason) => Outcome::Invalid {
+            reason: reason.into(),
+        },
+        None => {
+            let current = tx
+                .query_row(
+                    &format!("{RECORD} WHERE space_id = ?1 AND key = ?2"),
+                    params![space, change.key],
+                    record_from,
+                )
+                .optional()?;
+            let revision: i64 =
+                tx.query_row("SELECT revision FROM spaces WHERE id = ?1", [space], |r| {
+                    r.get(0)
+                })?;
+            match protocol::apply(current.as_ref(), change, revision as u64 + 1) {
+                Some(record) => {
+                    tx.execute(
+                        "UPDATE spaces SET revision = ?2 WHERE id = ?1",
+                        params![space, record.revision as i64],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO records (space_id, key, revision, generation, position_ms,
+                                              duration_ms, watched, activity_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                         ON CONFLICT (space_id, key) DO UPDATE SET
+                             revision = excluded.revision, generation = excluded.generation,
+                             position_ms = excluded.position_ms,
+                             duration_ms = excluded.duration_ms, watched = excluded.watched,
+                             activity_ms = excluded.activity_ms",
+                        params![
+                            space,
+                            record.key,
+                            record.revision as i64,
+                            record.generation as i64,
+                            record.position_ms as i64,
+                            record.duration_ms.map(|d| d as i64),
+                            record.watched,
+                            record.activity_ms
+                        ],
+                    )?;
+                    Outcome::Applied { record }
+                }
+                None => match current {
+                    Some(record) => Outcome::Stale { record },
+                    None => Outcome::Invalid {
+                        reason: "nothing to apply it to".into(),
+                    },
+                },
+            }
+        }
+    };
+    tx.execute(
+        "INSERT INTO receipts (space_id, op, result, at_ms) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT DO NOTHING",
+        params![space, change.op, serde_json::to_string(&outcome)?, now_ms()],
+    )?;
+    Ok(outcome)
+}
+
+async fn changes(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(batch): Json<Changes>,
+) -> Result<Json<Results>, Failure> {
+    let caller = authenticate(&service, &headers)?;
+    if batch.changes.len() > protocol::MAX_CHANGES {
+        return Err(Failure(StatusCode::PAYLOAD_TOO_LARGE, "too many changes"));
+    }
+    let mut db = service.db();
+    let tx = db.transaction()?;
+    tx.execute(
+        "DELETE FROM receipts WHERE at_ms < ?1",
+        [now_ms() - RECEIPT_MS],
+    )?;
+    let mut results = Vec::with_capacity(batch.changes.len());
+    for change in &batch.changes {
+        results.push(OpResult {
+            op: change.op.clone(),
+            outcome: apply_one(&tx, caller.space, change)?,
+        });
+    }
+    let revision: i64 = tx.query_row(
+        "SELECT revision FROM spaces WHERE id = ?1",
+        [caller.space],
+        |r| r.get(0),
+    )?;
+    tx.commit()?;
+    Ok(Json(Results {
+        results,
+        revision: revision as u64,
+    }))
+}
+
+async fn invitations(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+) -> Result<Json<Invitation>, Failure> {
+    let caller = authenticate(&service, &headers)?;
+    let mut db = service.db();
+    let tx = db.transaction()?;
+    let invitation = invite_in(&tx, caller.space, INVITATION_MS)?;
+    tx.commit()?;
+    Ok(Json(invitation))
+}
+
+async fn devices(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Device>>, Failure> {
+    let caller = authenticate(&service, &headers)?;
+    let db = service.db();
+    let mut query = db.prepare_cached(
+        "SELECT id, name, paired_ms, last_seen_ms FROM devices WHERE space_id = ?1 ORDER BY id",
+    )?;
+    let devices = query
+        .query_map([caller.space], |r| {
+            let id: i64 = r.get(0)?;
+            Ok(Device {
+                id: id as u64,
+                name: r.get(1)?,
+                paired_ms: r.get(2)?,
+                last_seen_ms: r.get(3)?,
+                current: id == caller.device,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Json(devices))
+}
+
+async fn revoke(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    UrlPath(device): UrlPath<u64>,
+) -> Result<StatusCode, Failure> {
+    let caller = authenticate(&service, &headers)?;
+    let removed = service.db().execute(
+        "DELETE FROM devices WHERE id = ?1 AND space_id = ?2",
+        params![device as i64, caller.space],
+    )?;
+    match removed {
+        0 => Err(Failure(
+            StatusCode::NOT_FOUND,
+            "no such device in this space",
+        )),
+        _ => Ok(StatusCode::NO_CONTENT),
+    }
+}
+
+async fn delete_space(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(confirm): Json<DeleteSpace>,
+) -> Result<StatusCode, Failure> {
+    let caller = authenticate(&service, &headers)?;
+    let removed = service.db().execute(
+        "DELETE FROM spaces WHERE id = ?1 AND public_id = ?2",
+        params![caller.space, confirm.space],
+    )?;
+    match removed {
+        0 => Err(Failure(
+            StatusCode::BAD_REQUEST,
+            "name this space to delete it",
+        )),
+        _ => Ok(StatusCode::NO_CONTENT),
+    }
+}
+
+/// Every request names a protocol version this service speaks.
+async fn version(request: Request, next: Next) -> Response {
+    let speaks = request
+        .headers()
+        .get(protocol::HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == protocol::VERSION.to_string());
+    if !speaks {
+        return Failure(StatusCode::BAD_REQUEST, "unsupported protocol version").into_response();
+    }
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(protocol::HEADER, HeaderValue::from(protocol::VERSION));
+    response
+}
+
+/// One line per request: method, route, status and time. Never headers,
+/// bodies, IDs or work keys.
+async fn log(request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = request.method().clone();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", |p| p.as_str())
+        .to_owned();
+    let response = next.run(request).await;
+    eprintln!(
+        "{method} {route} {} {} ms",
+        response.status().as_u16(),
+        started.elapsed().as_millis()
+    );
+    response
+}
+
+pub fn router(service: Arc<Service>) -> Router {
+    Router::new()
+        .route("/v1/pair", post(pair))
+        .route("/v1/state", get(state))
+        .route("/v1/changes", post(changes))
+        .route("/v1/invitations", post(invitations))
+        .route("/v1/devices", get(devices))
+        .route("/v1/devices/{id}", delete(revoke))
+        .route("/v1/space", delete(delete_space))
+        .layer(middleware::from_fn(version))
+        .route_layer(middleware::from_fn(log))
+        .layer(DefaultBodyLimit::max(protocol::MAX_BODY))
+        .with_state(service)
+}
+
+/// Serve until `shutdown` completes.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    service: Arc<Service>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    axum::serve(listener, router(service))
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
+}
+
+/// A service on its own thread, for tests and tools.
+pub struct Running {
+    pub address: SocketAddr,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Running {
+    /// Serve `conn` on a free loopback port.
+    pub fn start(conn: Connection, limits: Limits) -> Result<Self> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        Self::on(listener, conn, limits)
+    }
+
+    pub fn on(listener: std::net::TcpListener, conn: Connection, limits: Limits) -> Result<Self> {
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let service = Service::new(conn, limits);
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("a listener");
+                let _ = serve(listener, service, async {
+                    let _ = stopped.await;
+                })
+                .await;
+            });
+        });
+        Ok(Self {
+            address,
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    /// Stop serving and wait until the listener is closed.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests;

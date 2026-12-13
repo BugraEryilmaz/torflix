@@ -182,6 +182,8 @@ pub struct Services {
     pub background: Option<Background>,
     /// The providers background work uses, updated when Settings change.
     pub live: Option<Arc<Live>>,
+    /// Watch sync. None in timed runs and window tests.
+    pub syncer: Option<crate::sync::Syncer>,
 }
 
 /// The active profile and what Home shows for it.
@@ -321,6 +323,7 @@ pub struct Shell {
     bench: Option<Bench>,
     pub(crate) background: Option<Background>,
     pub(crate) live: Option<Arc<Live>>,
+    pub(crate) syncer: Option<crate::sync::Syncer>,
     pub(crate) activity: crate::ui::activity::ActivityPage,
     /// The tray icon, whose menu shows whether background work is paused.
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
@@ -367,6 +370,7 @@ impl Shell {
             artwork_delay,
             background,
             live,
+            syncer,
         } = services;
         let settings_page = SettingsPage::new(&credentials, cx);
         let mut shell = Self {
@@ -416,6 +420,7 @@ impl Shell {
             bench: None,
             background,
             live,
+            syncer,
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
             suggesting: false,
@@ -437,7 +442,52 @@ impl Shell {
         // Interrupted downloads continue, and missing drives are noticed.
         shell.check_downloads(true, cx);
         shell.listen_background(window, cx);
+        shell.listen_sync(window, cx);
         shell
+    }
+
+    /// Hand linked profiles' credentials to watch sync, then apply what it
+    /// reports: Home reloads when a sync changed the active profile's
+    /// progress, and Settings shows the latest status.
+    fn listen_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(events) = self.syncer.as_ref().map(crate::sync::Syncer::events) else {
+            return;
+        };
+        let profiles: Vec<ProfileId> = self.profiles.iter().map(|p| p.id).collect();
+        for profile in profiles {
+            let credential = self.credentials.get(&crate::sync::credential_name(profile));
+            if credential.is_some() {
+                self.sync_command(crate::sync::Command::Credential(profile, credential));
+            }
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(synced) = events.recv().await {
+                let applied =
+                    this.update_in(cx, |shell, window, cx| shell.synced(synced, window, cx));
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A sync pass finished.
+    pub(crate) fn synced(
+        &mut self,
+        synced: crate::sync::Synced,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.profile.as_ref().map(|p| p.id) != Some(synced.profile) {
+            return;
+        }
+        if synced.changed {
+            self.refresh(None, window, cx);
+        }
+        if self.page == Page::Settings {
+            self.reload_sync(window, cx);
+        }
     }
 
     /// Apply what background work reports.
@@ -608,6 +658,7 @@ impl Shell {
             self.discover.search_generation += 1;
             self.discover.searching = false;
             self.discover.status = SharedString::default();
+            self.settings_page.sync.reset();
         }
         self.apply_saved(&active.saved, select, window, cx);
         self.focus_shelf(window, cx);
@@ -825,6 +876,7 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match marked {
                 Ok(_) => {
                     shell.background(BackgroundCommand::Reconcile);
+                    shell.sync_command(crate::sync::Command::Nudge);
                     shell.refresh(Some(card), window, cx);
                     // A finished title seeds suggestions.
                     shell.refresh_suggestions(window, cx);
@@ -959,6 +1011,11 @@ impl Shell {
     /// then end the app.
     pub(crate) fn shutdown(&mut self, cx: &mut Context<Self>) {
         let stopped = self.background.as_ref().map(Background::stop);
+        // Unsent changes stay queued for the next launch; a request in
+        // flight is not waited for.
+        if let Some(syncer) = &self.syncer {
+            drop(syncer.stop());
+        }
         let store = self.store.clone();
         cx.spawn(async move |_, cx| {
             if let Some(stopped) = stopped {
