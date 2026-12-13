@@ -8,7 +8,7 @@ This is stage 2 of the [roadmap](roadmap.md#2-first-torrent-playback). A magnet 
 
 - **Title.** The page suggests a title from the release name: the extension, bracketed text and release tags go, dots and underscores become spaces, a year becomes "(1968)" and an `S01E02` tag is kept. When the torrent has more than one video, the chosen file's name is used instead. An untouched suggestion is saved as provisional, and Library says so. A title typed on the page is not.
 - **Duplicates.** The same file of the same torrent is never added twice. Adding it again selects the saved title and says so.
-- **Sidecars.** Subtitle files (`.srt`, `.ass`, `.ssa`, `.vtt`, at most 4 MiB, at most 16) load beside the video when their name starts with the video's name, when they sit in a folder named after it, or when the torrent has only one video. A language code or English language name in the file name tags the track. The page lists them before adding.
+- **Sidecars.** Subtitle files (`.srt`, `.ass`, `.ssa`, `.vtt`, at most 4 MiB, at most 16) load beside the video when their name starts with the video's name, when they sit in a folder named after it, or when the torrent has only one video. A language code or English language name in the file name tags the track. The page lists them before adding. Until stage 4 these files were passed to libmpv but never loaded. They now load once the video is open.
 - **Saved metainfo.** The complete `.torrent`, including trackers from a magnet link, goes to the database with the title, so later plays never resolve the magnet again and clearing the cache keeps history and the source.
 - Files named on the command line are imported the same way. With `--play` the imported title plays at once.
 

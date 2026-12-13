@@ -6,10 +6,13 @@ use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
     SharedString, Toggled, Window, div, prelude::*, px, rgb,
 };
-use torflix_core::settings::{LANGUAGES, SUBTITLE_LIFT_MAX, SUBTITLE_LIFT_STEP};
+use torflix_core::settings::{
+    LANGUAGES, ORIGINAL, SUBTITLE_LIFT_MAX, SUBTITLE_LIFT_STEP, language_name,
+};
 use torflix_core::{DeviceSettings, Framing, ProfileSettings, SubtitleMode};
 
 use crate::platform::credentials::{Credentials, Storage};
+use crate::subtitles::{OPENSUBTITLES_LOGIN, SUBDL, opensubtitles_app_key};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Shell, button_style};
@@ -30,6 +33,12 @@ pub struct SettingsPage {
     pub tmdb: Field,
     pub tmdb_saved: bool,
     pub key_status: SharedString,
+    pub subdl: Field,
+    pub subdl_saved: bool,
+    pub os_user: Field,
+    pub os_password: Field,
+    pub os_saved: bool,
+    pub subtitle_status: SharedString,
     pub sources: SourceFields,
 }
 
@@ -41,7 +50,54 @@ impl SettingsPage {
             tmdb: Field::new(cx.focus_handle(), 1024, true),
             tmdb_saved: credentials.get(TMDB).is_some(),
             key_status: SharedString::default(),
+            subdl: Field::new(cx.focus_handle(), 256, true),
+            subdl_saved: credentials.get(SUBDL).is_some(),
+            os_user: Field::new(cx.focus_handle(), 128, false),
+            os_password: Field::new(cx.focus_handle(), 256, true),
+            os_saved: credentials.get(OPENSUBTITLES_LOGIN).is_some(),
+            subtitle_status: SharedString::default(),
             sources: SourceFields::new(cx),
+        }
+    }
+
+    fn field(&mut self, which: KeyField) -> &mut Field {
+        match which {
+            KeyField::Tmdb => &mut self.tmdb,
+            KeyField::Subdl => &mut self.subdl,
+            KeyField::OsUser => &mut self.os_user,
+            KeyField::OsPassword => &mut self.os_password,
+        }
+    }
+}
+
+/// The text fields on the keys section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyField {
+    Tmdb,
+    Subdl,
+    OsUser,
+    OsPassword,
+}
+
+/// An ordered language list on the playback section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum List {
+    Audio,
+    Subtitles,
+}
+
+impl List {
+    fn get(self, s: &mut ProfileSettings) -> &mut Vec<String> {
+        match self {
+            List::Audio => &mut s.audio_languages,
+            List::Subtitles => &mut s.subtitle_languages,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            List::Audio => "audio",
+            List::Subtitles => "subtitle",
         }
     }
 }
@@ -104,7 +160,9 @@ pub(crate) fn choices() -> gpui::Div {
 
 /// A radio or check button. `id` must be unique on the page.
 pub(crate) fn chip(id: String, text: String, role: Role, on: bool) -> gpui::Stateful<gpui::Div> {
+    let selector = id.clone();
     button_style(on)
+        .debug_selector(move || selector)
         .id(SharedString::from(id))
         .role(role)
         .aria_label(SharedString::from(text.clone()))
@@ -194,7 +252,10 @@ impl Shell {
         let previous = std::mem::replace(&mut self.device, next.clone());
         // Withdrawing the allowance ends public transfers now, not at the
         // next title. Named peers never needed it.
-        let torrent_playing = self.session.as_ref().is_some_and(|s| s.space.is_some());
+        let torrent_playing = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.space.is_some() || s.switcher.pending.is_some());
         if previous.torrents_allowed
             && !next.torrents_allowed
             && self.config.peers.is_empty()
@@ -206,6 +267,11 @@ impl Shell {
         if previous.torrents_allowed && !next.torrents_allowed && self.config.peers.is_empty() {
             self.stop_resolving("Stopped: torrent transfers are no longer allowed");
             self.discover.cancel_adding();
+            // Queued again, to continue once transfers are allowed.
+            self.downloads.stop_for_quit();
+        }
+        if !previous.torrents_allowed && next.torrents_allowed {
+            self.reload_downloads(cx);
         }
         let reply = self.store.run(move |r| r.save_device_settings(&next));
         cx.spawn_in(window, async move |this, cx| {
@@ -255,46 +321,208 @@ impl Shell {
     }
 
     fn key_field(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.typed(KeyField::Tmdb, event, window, cx);
+    }
+
+    fn typed(
+        &mut self,
+        which: KeyField,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.stop_propagation();
-        match self.settings_page.tmdb.key(event, cx) {
-            Outcome::Submit => self.save_key(cx),
+        match self.settings_page.field(which).key(event, cx) {
+            Outcome::Submit => match which {
+                KeyField::Tmdb => self.save_key(cx),
+                KeyField::Subdl => self.save_subdl(cx),
+                KeyField::OsUser => self.settings_page.os_password.focus.focus(window, cx),
+                KeyField::OsPassword => self.save_login(cx),
+            },
             Outcome::Cancel => {
-                self.settings_page.tmdb.text.clear();
+                self.settings_page.field(which).text.clear();
                 self.settings_page.focus.focus(window, cx);
             }
-            Outcome::Changed => self.settings_page.key_status = SharedString::default(),
+            Outcome::Changed if which == KeyField::Tmdb => {
+                self.settings_page.key_status = SharedString::default()
+            }
+            Outcome::Changed => self.settings_page.subtitle_status = SharedString::default(),
             Outcome::Ignored => {}
         }
         cx.notify();
     }
 
+    fn stored(&self, what: &str, storage: Storage) -> SharedString {
+        match storage {
+            Storage::Os => format!("{what} saved in the system credential store").into(),
+            Storage::Session { reason } => format!(
+                "{what} kept until Torflix quits. The credential store refused it: {reason}"
+            )
+            .into(),
+        }
+    }
+
+    fn save_subdl(&mut self, cx: &mut Context<Self>) {
+        let key = self.settings_page.subdl.text.trim().to_owned();
+        if key.is_empty() {
+            self.settings_page.subtitle_status = "Paste a SubDL key first".into();
+        } else {
+            let storage = self.credentials.set(SUBDL, &key);
+            self.settings_page.subtitle_status = self.stored("SubDL key", storage);
+            self.settings_page.subdl.text.clear();
+            self.settings_page.subdl_saved = true;
+        }
+        cx.notify();
+    }
+
+    fn save_login(&mut self, cx: &mut Context<Self>) {
+        let user = self.settings_page.os_user.text.trim().to_owned();
+        let password = self.settings_page.os_password.text.clone();
+        if user.is_empty() || password.is_empty() || user.contains('\n') {
+            self.settings_page.subtitle_status =
+                "Enter your OpenSubtitles user name and password".into();
+        } else {
+            let storage = self
+                .credentials
+                .set(OPENSUBTITLES_LOGIN, &format!("{user}\n{password}"));
+            self.settings_page.subtitle_status = self.stored("OpenSubtitles login", storage);
+            self.settings_page.os_user.text.clear();
+            self.settings_page.os_password.text.clear();
+            self.settings_page.os_saved = true;
+        }
+        cx.notify();
+    }
+
+    fn forget_credential(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        self.settings_page.subtitle_status = match self.credentials.delete(name) {
+            Ok(()) => "Removed".into(),
+            Err(e) => format!("Cannot remove it: {e}").into(),
+        };
+        self.settings_page.subdl_saved = self.credentials.get(SUBDL).is_some();
+        self.settings_page.os_saved = self.credentials.get(OPENSUBTITLES_LOGIN).is_some();
+        cx.notify();
+    }
+
+    /// An ordered list of languages: each with a button to move it up and
+    /// one to remove it, then the languages that can be added.
+    fn language_list(&mut self, list: List, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let mut settings = self.settings.clone();
+        let current = list.get(&mut settings).clone();
+        let prefix = list.id();
+        let mut chosen = choices().items_center();
+        for (i, code) in current.iter().enumerate() {
+            let name = language_name(code).to_owned();
+            let code_up = code.clone();
+            let code_remove = code.clone();
+            let mut item = div()
+                .id(SharedString::from(format!("{prefix}-chosen-{code}")))
+                .role(Role::ListItem)
+                .aria_label(SharedString::from(format!("{}. {name}", i + 1)))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x24233a))
+                .child(format!("{}. {name}", i + 1));
+            if i > 0 {
+                item = item.child(
+                    button_style(false)
+                        .debug_selector({
+                            let selector = format!("{prefix}-up-{code}");
+                            move || selector
+                        })
+                        .id(SharedString::from(format!("{prefix}-up-{code}")))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!("Prefer {name} earlier")))
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .text_sm()
+                        .child("↑")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            let code = code_up.clone();
+                            this.change_profile(
+                                move |s| {
+                                    let l = list.get(s);
+                                    if let Some(i) = l.iter().position(|c| *c == code)
+                                        && i > 0
+                                    {
+                                        l.swap(i, i - 1);
+                                    }
+                                },
+                                w,
+                                cx,
+                            )
+                        })),
+                );
+            }
+            item = item.child(
+                button_style(false)
+                    .debug_selector({
+                        let selector = format!("{prefix}-remove-{code}");
+                        move || selector
+                    })
+                    .id(SharedString::from(format!("{prefix}-remove-{code}")))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("Remove {name}")))
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .text_sm()
+                    .child("✕")
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        let code = code_remove.clone();
+                        this.change_profile(move |s| list.get(s).retain(|c| *c != code), w, cx)
+                    })),
+            );
+            chosen = chosen.child(item);
+        }
+        if current.is_empty() {
+            chosen = chosen.child(label("None: the file's default"));
+        }
+        let mut add = choices().items_center().child(label("Add"));
+        let mut addable: Vec<&str> = Vec::new();
+        if list == List::Audio {
+            addable.push(ORIGINAL);
+        }
+        addable.extend(LANGUAGES.iter().map(|(code, _, _)| *code));
+        for code in addable
+            .into_iter()
+            .filter(|c| !current.iter().any(|l| l == c))
+        {
+            let name = language_name(code).to_owned();
+            add = add.child(
+                chip(
+                    format!("{prefix}-add-{code}"),
+                    format!("+ {name}"),
+                    Role::Button,
+                    false,
+                )
+                .aria_label(SharedString::from(format!("Add {name}")))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_profile(move |s| list.get(s).push(code.to_owned()), w, cx)
+                })),
+            );
+        }
+        div()
+            .id(SharedString::from(format!("{prefix}-languages")))
+            .role(Role::List)
+            .aria_label(match list {
+                List::Audio => "Spoken languages, best first",
+                List::Subtitles => "Subtitle languages, best first",
+            })
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(chosen)
+            .child(add)
+    }
+
     fn playback_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let s = self.settings.clone();
         let radio = |id: String, text: String, on: bool| chip(id, text, Role::RadioButton, on);
-        let mut spoken =
-            choices().child(
-                radio(
-                    "audio-original".into(),
-                    "Original".into(),
-                    s.audio_language.is_none(),
-                )
-                .on_click(cx.listener(|this, _, w, cx| {
-                    this.change_profile(|s| s.audio_language = None, w, cx)
-                })),
-            );
+        let spoken = self.language_list(List::Audio, cx);
+        let subtitle_language = self.language_list(List::Subtitles, cx);
         let mut understood = choices();
-        let mut subtitle_language = choices();
         for (code, _, name) in LANGUAGES {
-            spoken = spoken.child(
-                radio(
-                    format!("audio-{code}"),
-                    (*name).into(),
-                    s.audio_language.as_deref() == Some(code),
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.change_profile(|s| s.audio_language = Some((*code).into()), w, cx)
-                })),
-            );
             understood = understood.child(
                 chip(
                     format!("understood-{code}"),
@@ -316,17 +544,34 @@ impl Shell {
                     )
                 })),
             );
-            subtitle_language = subtitle_language.child(
-                radio(
-                    format!("subtitle-{code}"),
-                    (*name).into(),
-                    s.subtitle_language == *code,
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.change_profile(|s| s.subtitle_language = (*code).into(), w, cx)
-                })),
-            );
         }
+        let toggle = |id: &'static str, text: &'static str, on: bool| {
+            chip(id.into(), text.into(), Role::CheckBox, on)
+        };
+        let description = toggle(
+            "audio-description",
+            "Prefer audio description",
+            s.audio_description,
+        )
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.change_profile(|s| s.audio_description = !s.audio_description, w, cx)
+        }));
+        let accessibility = toggle(
+            "accessibility",
+            "Prefer subtitles for the deaf and hard of hearing (SDH)",
+            s.accessibility,
+        )
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.change_profile(|s| s.accessibility = !s.accessibility, w, cx)
+        }));
+        let online = toggle(
+            "online-subtitles",
+            "Look online when a title has none",
+            s.online_subtitles,
+        )
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.change_profile(|s| s.online_subtitles = !s.online_subtitles, w, cx)
+        }));
         let mut mode = choices();
         for m in SubtitleMode::ALL {
             mode = mode.child(
@@ -428,10 +673,20 @@ impl Shell {
                     "For {name}. Other profiles keep their own. Changes apply from the next title you play."
                 ),
             ))
-            .child(setting("Spoken language", spoken))
+            .child(setting("Spoken languages", spoken))
+            .child(setting("Accessible audio", description))
             .child(setting("Languages I understand", understood))
             .child(setting("Subtitles", mode))
-            .child(setting("Subtitle language", subtitle_language))
+            .child(setting("Subtitle languages", subtitle_language))
+            .child(setting("Accessible subtitles", accessibility))
+            .child(setting("Online subtitles", online))
+            .child(note(
+                "languages-note",
+                "Torflix plays the first spoken language a file has, and Original is the language \
+                 the title was made in. Auto shows subtitles when the audio is in a language you \
+                 do not understand. A series can keep its own choice: use the Audio or Subtitles \
+                 panel while an episode plays.",
+            ))
             .child(setting("Subtitle position", lift))
             .child(setting("Framing", framing))
             .child(setting("Volume", volume))
@@ -474,12 +729,50 @@ impl Shell {
         .on_click(cx.listener(|this, _, w, cx| {
             this.change_device(|d| d.hardware_decoding = !d.hardware_decoding, w, cx)
         }));
+        let folder = d
+            .download_folder
+            .clone()
+            .unwrap_or_else(crate::downloads::default_root);
+        let downloads = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(div().text_sm().child(folder.display().to_string()))
+            .child(
+                button_style(false)
+                    .id("choose-download-folder")
+                    .role(Role::Button)
+                    .aria_label("Choose the download folder")
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_click(cx.listener(|this, _, w, cx| this.choose_download_folder(w, cx)))
+                    .child("Choose…"),
+            )
+            .when(d.download_folder.is_some(), |row| {
+                row.child(
+                    button_style(false)
+                        .id("default-download-folder")
+                        .role(Role::Button)
+                        .aria_label("Use the default download folder")
+                        .hover(|s| s.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.change_device(|d| d.download_folder = None, w, cx)
+                        }))
+                        .child("Use default"),
+                )
+            });
         section("This device")
             .child(note(
                 "device-note",
                 "Shared by every profile on this computer.",
             ))
             .child(setting("Media cache", cache))
+            .child(setting("Downloads", downloads))
+            .child(note(
+                "downloads-note",
+                "Downloads are kept until you remove them and never count toward the media cache. \
+                 New downloads go here; earlier ones stay where they are.",
+            ))
             .child(setting(
                 "Closing the window",
                 div()
@@ -604,6 +897,8 @@ impl Shell {
                 this.settings_page.tmdb.focus.focus(window, cx);
                 cx.notify();
             }));
+        let subtitles = self.subtitle_keys(window, cx);
+        let page = &self.settings_page;
         section("Provider keys")
             .child(note("storage-note", storage))
             .child(setting(
@@ -654,6 +949,157 @@ impl Shell {
                         page.key_status.clone()
                     }),
             )
+            .child(subtitles)
+    }
+
+    /// SubDL's key and the viewer's OpenSubtitles login.
+    fn subtitle_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let page = &self.settings_page;
+        let field =
+            |which: KeyField, id: &'static str, name: &'static str, hint: &'static str| {
+                let field = match which {
+                    KeyField::Tmdb => &page.tmdb,
+                    KeyField::Subdl => &page.subdl,
+                    KeyField::OsUser => &page.os_user,
+                    KeyField::OsPassword => &page.os_password,
+                };
+                field
+                    .render(id, name, hint, window)
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.typed(which, event, window, cx)
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.settings_page.field(which).focus.focus(window, cx);
+                        cx.notify();
+                    }))
+            };
+        let button = |id: &'static str, text: &'static str, description: &'static str, main| {
+            button_style(main)
+                .id(id)
+                .role(Role::Button)
+                .aria_label(description)
+                .child(text)
+        };
+        let subdl = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(field(
+                KeyField::Subdl,
+                "subdl-key",
+                "SubDL API key",
+                "Paste a key",
+            ))
+            .child(
+                button("save-subdl", "Save", "Save SubDL key", true)
+                    .on_click(cx.listener(|this, _, _, cx| this.save_subdl(cx))),
+            )
+            .when(page.subdl_saved, |row| {
+                row.child(
+                    button("remove-subdl", "Remove", "Remove SubDL key", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.forget_credential(SUBDL, cx))),
+                )
+            });
+        let login =
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(field(
+                    KeyField::OsUser,
+                    "opensubtitles-user",
+                    "OpenSubtitles user name",
+                    "User name",
+                ))
+                .child(field(
+                    KeyField::OsPassword,
+                    "opensubtitles-password",
+                    "OpenSubtitles password",
+                    "Password",
+                ))
+                .child(
+                    button("save-login", "Save", "Save OpenSubtitles login", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_login(cx))),
+                )
+                .when(page.os_saved, |row| {
+                    row.child(
+                        button(
+                            "remove-login",
+                            "Remove",
+                            "Remove OpenSubtitles login",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.forget_credential(OPENSUBTITLES_LOGIN, cx)
+                        })),
+                    )
+                });
+        let status = if !page.subtitle_status.is_empty() {
+            page.subtitle_status.clone()
+        } else {
+            let mut parts = Vec::new();
+            if page.subdl_saved {
+                parts.push("A SubDL key is saved.");
+            }
+            if page.os_saved {
+                parts.push("An OpenSubtitles login is saved.");
+            }
+            if opensubtitles_app_key().is_none() {
+                parts.push(
+                    "This build has no OpenSubtitles application key, so only SubDL is searched.",
+                );
+            }
+            if parts.is_empty() {
+                "Subtitles are searched with SubDL and OpenSubtitles when you add an account."
+                    .into()
+            } else {
+                parts.join(" ").into()
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(note(
+                "subtitle-keys-note",
+                "Online subtitles: a free SubDL account gives an API key, and a free OpenSubtitles \
+                 account allows 20 downloads a day. Torflix sends providers the title's IMDb ID, \
+                 the episode, the wanted languages and the file name.",
+            ))
+            .child(setting("SubDL key", subdl))
+            .child(setting("OpenSubtitles login", login))
+            .child(
+                div()
+                    .id("subtitle-key-status")
+                    .role(Role::Status)
+                    .aria_label(status.clone())
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(status),
+            )
+    }
+
+    fn choose_download_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Download here".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.change_device(|d| d.download_folder = Some(path), window, cx)
+            });
+        })
+        .detach();
     }
 
     fn storage_section(&self) -> impl IntoElement + use<> {

@@ -14,7 +14,7 @@ use std::time::Duration;
 use gpui::{Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, px, rgb};
 use torflix_core::WorkId;
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
-use torflix_player::{Switch, SwitchStatus};
+use torflix_player::{Request, Switch, SwitchStatus};
 use torflix_store::SavedSource;
 use torflix_torrent::Cancel;
 
@@ -46,7 +46,7 @@ pub struct Pending {
 
 /// A session's sources and switch state.
 pub struct Switcher {
-    pub sender: mpsc::Sender<Switch>,
+    pub sender: mpsc::Sender<Request>,
     pub keep: Keep,
     /// What plays now. Known once the session has opened it.
     pub origin: Option<Origin>,
@@ -64,7 +64,7 @@ pub struct Switcher {
 }
 
 impl Switcher {
-    pub fn new(sender: mpsc::Sender<Switch>) -> Self {
+    pub fn new(sender: mpsc::Sender<Request>) -> Self {
         Self {
             sender,
             keep: Keep::default(),
@@ -289,7 +289,7 @@ impl Shell {
                 label: worker_token,
                 timeout: SWITCH_TIMEOUT,
             };
-            if sender.send(switch).is_err() {
+            if sender.send(switch.into()).is_err() {
                 // The session ended while the target opened.
                 sources::release(&keep);
             }
@@ -354,6 +354,13 @@ impl Shell {
                 let pending = switcher.pending.take().expect("checked above");
                 log::info!("Switched at {from:.2} s to {to:.2} s in {seconds:.2} s");
                 switcher.origin = pending.origin;
+                // Streaming now, maybe after a download: guard the cache drive.
+                if session.space.is_none() {
+                    session.space = Some(crate::ui::playback::SpaceGuard::new(
+                        self.config.folder(),
+                        self.device.free_space_floor_mib.saturating_mul(1 << 20),
+                    ));
+                }
                 switcher.status = format!("Now playing {}", pending.label).into();
                 self.notice = format!("Switched to {}", pending.label).into();
                 if let Some(work) = work {

@@ -11,17 +11,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, SharedString, Window};
-use torflix_core::policy::tracks::{TrackKind, choose_audio, choose_subtitle};
+use torflix_core::policy::download::State;
+use torflix_core::policy::tracks::{TrackKind, audio_tags, choose_audio, choose_subtitle};
 use torflix_core::policy::watch::{Checkpoint, End, Sample, Watch};
-use torflix_core::settings::language_tags;
 use torflix_core::{ProfileId, WorkId};
 use torflix_player::{Action, Options, Snapshot};
-use torflix_store::Applied;
+use torflix_store::{Applied, Store};
 use torflix_torrent::Cancel;
 
 use crate::platform::redact::Sensitive;
 use crate::sources::{self, Origin};
+use crate::subtitles;
 use crate::torrents;
+use crate::ui::captions::{Captions, Prepared};
 use crate::ui::home::{AfterStop, Page, Shell};
 use crate::ui::library::Source;
 use crate::ui::switching::Switcher;
@@ -90,12 +92,15 @@ pub struct Session {
     pub space: Option<SpaceGuard>,
     /// Other sources of this title, and a switch in progress.
     pub switcher: Switcher,
+    pub captions: Captions,
 }
 
 impl Session {
     /// A session with no player or history behind it, for tests.
     #[cfg(test)]
     pub fn fake(card: u64, title: &str, actions: mpsc::Sender<Action>) -> Self {
+        let mut captions = Captions::new(&torflix_core::ProfileSettings::default());
+        captions.prepared = Some(Prepared::default());
         Self {
             id: SESSIONS.fetch_add(1, Ordering::Relaxed),
             actions,
@@ -108,6 +113,7 @@ impl Session {
             cancel: Cancel::new(),
             space: None,
             switcher: Switcher::new(mpsc::channel().0),
+            captions,
         }
     }
 }
@@ -117,6 +123,8 @@ pub enum Event {
     Started {
         revision: i64,
     },
+    /// What the library knows for subtitles and tracks.
+    Prepared(Box<Prepared>),
     /// The source is open. A switch can reopen it from here.
     Opened(Origin),
     Snapshot(Box<Snapshot>),
@@ -131,12 +139,7 @@ impl Shell {
             volume: self.settings.volume,
             fill: self.settings.framing == torflix_core::Framing::Fill,
             subtitle_lift: self.settings.subtitle_lift,
-            audio_languages: self
-                .settings
-                .audio_language
-                .as_deref()
-                .map(language_tags)
-                .unwrap_or_default(),
+            audio_languages: audio_tags(&self.settings, None),
             hardware_decoding: self.device.hardware_decoding,
             subtitle_files: Vec::new(),
             read_ahead: false,
@@ -196,6 +199,8 @@ impl Shell {
             )
         });
         let opening = cancel.clone();
+        let settings = self.settings.clone();
+        let subtitle_cache = self.paths.cache.join("subtitles");
         thread::spawn(move || {
             if let Some((profile, work)) = saving {
                 match store.run_blocking(move |r| r.start_playback(profile, work)) {
@@ -217,6 +222,13 @@ impl Shell {
                     ..Default::default()
                 })));
             };
+            // A completed download plays from disk, without the network.
+            let (prepared, source, mut subtitle_files) =
+                prepare(&store, saving, source, &subtitle_cache, &notice);
+            let rules = settings.with_rule(&prepared.rule.clone().unwrap_or_default());
+            options.audio_languages =
+                audio_tags(&rules, prepared.context.original_language.as_deref());
+            let mut prepared = Some(prepared);
             let opened = match source {
                 Source::File(path) => {
                     let origin = Origin::File(path);
@@ -230,9 +242,12 @@ impl Shell {
                         .run_blocking(move |r| r.metainfo(&hash))
                         .map_err(|e| format!("{e:#}"))
                         .and_then(|metainfo| {
+                            if let Some(prepared) = prepared.as_mut() {
+                                prepared.release = release(&metainfo, file);
+                            }
                             let opened =
                                 torrents::open(&metainfo, file, &config, &device, limit, &opening)?;
-                            options.subtitle_files = opened.subtitles;
+                            subtitle_files.extend(opened.subtitles);
                             options.read_ahead = true;
                             // Switch targets and rollbacks share this engine.
                             *keep.lock().unwrap() = Some((Arc::new(opened.engine), opened.cache));
@@ -246,6 +261,11 @@ impl Shell {
                 }
             };
             let result = opened.and_then(|(source, origin)| {
+                if let Some(mut prepared) = prepared.take() {
+                    prepared.externals = subtitle_files.len();
+                    let _ = send.send_blocking(Event::Prepared(Box::new(prepared)));
+                }
+                options.subtitle_files = subtitle_files;
                 let _ = send.send_blocking(Event::Opened(origin));
                 // SAFETY: The host surface belongs to `Shell`, which lives as long
                 // as the window. Quitting waits for this session to end first.
@@ -301,6 +321,7 @@ impl Shell {
             cancel,
             space,
             switcher,
+            captions: Captions::new(&self.settings),
         });
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
@@ -332,12 +353,17 @@ impl Shell {
         let Some(session) = &mut self.session else {
             return;
         };
-        if session.tracks_chosen || !state.tracks.iter().any(|t| t.kind == TrackKind::Audio) {
+        if session.tracks_chosen
+            || session.captions.prepared.is_none()
+            || !state.tracks.iter().any(|t| t.kind == TrackKind::Audio)
+            || !session.captions.externals_listed(state)
+        {
             return;
         }
         session.tracks_chosen = true;
         let tracks = &state.tracks;
-        let audio = choose_audio(tracks, &self.settings);
+        let prefs = &session.captions.prefs;
+        let audio = choose_audio(tracks, prefs, session.captions.original());
         let current = tracks
             .iter()
             .find(|t| t.kind == TrackKind::Audio && t.selected)
@@ -345,9 +371,12 @@ impl Shell {
         if let Some(id) = audio.filter(|id| Some(*id) != current) {
             let _ = session.actions.send(Action::Audio(id as i32));
         }
-        if let Some(id) = choose_subtitle(tracks, audio.or(current), &self.settings) {
-            let _ = session.actions.send(Action::Subtitles(id as i32));
-        }
+        // Auto subtitles follow audio changes from here on.
+        session.captions.awaiting = audio.or(current);
+        let subtitle = choose_subtitle(tracks, audio.or(current), prefs);
+        let _ = session
+            .actions
+            .send(Action::Subtitles(subtitle.unwrap_or(0) as i32));
     }
 
     /// Apply an event from session `id`. Events from a session that has
@@ -391,6 +420,18 @@ impl Shell {
                 if let Some(saving) = self.session.as_mut().and_then(|s| s.saving.as_mut()) {
                     saving.revision = Some(revision);
                 }
+            }
+            Event::Prepared(prepared) => {
+                if let Some(notice) = prepared.notice.clone() {
+                    self.notice = notice.into();
+                }
+                // A download plays from its own drive, not the cache's.
+                if prepared.offline
+                    && let Some(session) = self.session.as_mut()
+                {
+                    session.space = None;
+                }
+                self.prepared(*prepared);
             }
             Event::Opened(origin) => {
                 if let Some(session) = self.session.as_mut() {
@@ -447,6 +488,7 @@ impl Shell {
                     }
                 }
                 self.choose_tracks(&state);
+                self.follow_captions(&state, cx);
                 self.follow_switch(&state, window, cx);
                 self.guard_space();
                 let session = self.session.as_mut().expect("checked above");
@@ -536,4 +578,113 @@ impl Shell {
             let _ = session.actions.send(action);
         }
     }
+}
+
+/// The torrent file's name, to match subtitles made for this release.
+fn release(metainfo: &[u8], file: usize) -> Option<String> {
+    let parsed = torflix_providers::metainfo::Metainfo::parse(metainfo).ok()?;
+    let (path, _) = parsed.files.get(file)?;
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    Some(name.to_owned())
+}
+
+/// Read what the library knows about the work: its catalog entry, this
+/// series' rule, subtitles kept for it and a completed download, which
+/// then plays instead of the torrent. Returns the source to open and the
+/// subtitle files to hand the player.
+pub(crate) fn prepare(
+    store: &Store,
+    saving: Option<(ProfileId, WorkId)>,
+    source: Source,
+    subtitle_cache: &std::path::Path,
+    notice: &dyn Fn(&str),
+) -> (Prepared, Source, Vec<PathBuf>) {
+    let mut prepared = Prepared {
+        media: match &source {
+            Source::File(path) => subtitles::media_key(None, 0, Some(path)),
+            Source::Torrent { info_hash, file } => {
+                subtitles::media_key(Some(info_hash), *file, None)
+            }
+        },
+        release: match &source {
+            Source::File(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            Source::Torrent { .. } => None,
+        },
+        ..Default::default()
+    };
+    let Some((profile, work)) = saving else {
+        return (prepared, source, Vec::new());
+    };
+    let media = prepared.media.clone();
+    let library = store.run_blocking(move |r| {
+        let context = r.work_context(work)?;
+        let rule = match (context.series, context.catalog_id) {
+            (true, Some(series)) => r.track_rule(profile, series)?,
+            _ => None,
+        };
+        let delays = r.subtitle_delays(&media)?;
+        let matches = r.subtitle_matches(work)?;
+        let download = r.download_for_work(work)?;
+        Ok((context, rule, delays, matches, download))
+    });
+    let (context, rule, delays, matches, download) = match library {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("Cannot read subtitles and downloads for this title: {e:#}");
+            return (prepared, source, Vec::new());
+        }
+    };
+    prepared.context = context;
+    prepared.rule = rule;
+    prepared.delays = delays;
+    let mut files = Vec::new();
+    let mut source = source;
+    let mut kept_names = Vec::new();
+    if let Some(download) = download.filter(|d| d.state == State::Complete) {
+        let video = download.video();
+        let intact =
+            std::fs::metadata(&video).is_ok_and(|m| m.is_file() && m.len() == download.size);
+        if intact {
+            log::info!("Playing the downloaded copy");
+            prepared.offline = true;
+            prepared.release = Some(download.file_name.clone());
+            // The file that plays, even if the card's source is stale.
+            let media = subtitles::media_key(Some(&download.info_hash), download.file, None);
+            if media != prepared.media {
+                let key = media.clone();
+                prepared.delays = store
+                    .run_blocking(move |r| r.subtitle_delays(&key))
+                    .unwrap_or_default();
+                prepared.media = media;
+            }
+            for file in download.files.iter().filter(|f| f.kind == "subtitle") {
+                let path = download.dir().join(&file.name);
+                if path.is_file() {
+                    files.push(path);
+                    kept_names.push(file.name.clone());
+                }
+            }
+            source = Source::File(video);
+        } else {
+            log::warn!("A completed download is missing its files");
+            let id = download.id;
+            let _ = store.run_blocking(move |r| {
+                r.set_download_state(
+                    id,
+                    State::Missing,
+                    Some("Its drive or folder is missing. Reconnect it or choose where it moved."),
+                )
+            });
+            prepared.notice =
+                Some("The downloaded copy is missing, so this streams. Check Downloads.".into());
+            notice("The downloaded copy is missing: streaming instead");
+        }
+    }
+    // Subtitles kept for the work that the download does not already hold.
+    let fresh: Vec<_> = matches
+        .into_iter()
+        .filter(|m| !kept_names.contains(&subtitles::tagged_name(&m.name, &m.language)))
+        .collect();
+    files.extend(subtitles::write_matches(subtitle_cache, work.0, &fresh));
+    (prepared, source, files)
 }

@@ -60,7 +60,7 @@ Titles are wrapped as sensitive where they are logged and appear as `<redacted>`
 
 The profile picker opens at launch when there is more than one profile, and asks for a name when there are none. P on Home returns to it. Arrows choose and Enter opens. Names are 1 to 40 characters and unique regardless of case. Switching profile stops playback, saves its position and then loads the other profile's Home and settings. Profiles keep histories and preferences apart. They are not access control.
 
-Each profile has its own playback settings: spoken language, languages it understands, subtitle mode and language, subtitle position, Fit or Fill and volume. The device has a media cache target, closing to the tray and hardware decoding. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played.
+Each profile has its own playback settings: ordered spoken languages, languages it understands, subtitle mode and ordered subtitle languages, accessibility and online subtitle preferences ([stage 4](languages-downloads.md#language-preferences)), subtitle position, Fit or Fill and volume. The device has a media cache target, a download folder, closing to the tray and hardware decoding. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played.
 
 ## Playback history
 
@@ -74,11 +74,11 @@ Every start, stop, completion and mark is recorded in `watch_events`.
 
 ## Tracks
 
-When the player first lists the tracks, the profile's preferences choose them. Audio prefers the chosen spoken language, then main dialogue over commentary or description, then the default track. Subtitles start off. In Auto, audio the profile understands gets only forced subtitles, and other audio gets full subtitles in the subtitle language. Untagged audio counts as understood. Forced only never falls back to full dialogue. Always prefers full subtitles. L and V open the audio and subtitle menus beside the video, and a choice there replaces the preference for that session.
+When the player first lists the tracks, the profile's preferences choose them. Audio prefers the first spoken language the file has, then main dialogue over commentary or description, then the default track. In Auto, audio the profile understands gets only forced subtitles, and other audio gets full subtitles in the first subtitle language the file has. Untagged audio counts as understood. Forced only never falls back to full dialogue. Always prefers full subtitles. L and V open the audio and subtitle menus beside the video. Changing the audio there moves Auto subtitles with it, and a subtitle choice, Off included, holds for the rest of the session. [Stage 4](languages-downloads.md#while-a-title-plays) adds series choices, delays, subtitle files and online subtitles.
 
 ## Credentials
 
-Provider keys go to the system credential store: Credential Manager on Windows and the login Keychain on macOS. Torflix checks the store at startup. If it is missing or locked, or refuses a write, the key is kept in memory until Torflix quits, and Settings says so. Keys never go to the database or the logs, and the field never exposes its value to screen readers. Settings accepts a TMDB read access token, which [Discover](catalog-sources.md#discover) uses.
+Provider keys go to the system credential store: Credential Manager on Windows and the login Keychain on macOS. Torflix checks the store at startup. If it is missing or locked, or refuses a write, the key is kept in memory until Torflix quits, and Settings says so. Keys never go to the database or the logs, and the field never exposes its value to screen readers. Settings accepts a TMDB read access token, which [Discover](catalog-sources.md#discover) uses, and a SubDL key and OpenSubtitles login for [online subtitles](languages-downloads.md#online-subtitles).
 
 ## Keys
 
@@ -93,8 +93,10 @@ On Home, in addition to the [GPUI probe keys](gpui-probe.md#keys):
 | I | Add a torrent or magnet link |
 | E | Correct the selected title or replace its torrent |
 | D | Discover movies and series, and their sources ([stage 3](catalog-sources.md)) |
+| W | Download the selected torrent title for offline viewing ([stage 4](languages-downloads.md#downloads)) |
+| G | Downloads |
 
-On the player page L and V open the audio and subtitle menus, and O the title's other sources.
+On the player page L and V open the audio and subtitle menus, O the title's other sources, and Z and X move the subtitle delay.
 
 ## Shutdown
 

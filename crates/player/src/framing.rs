@@ -24,6 +24,10 @@ pub enum Action {
     Audio(i32),
     /// Select a subtitle track by player ID, or 0 for none.
     Subtitles(i32),
+    /// Show subtitles this many milliseconds later (negative: earlier).
+    SubtitleDelay(i32),
+    /// Set the subtitle delay to this many milliseconds.
+    SubtitleDelayTo(i32),
     Reset,
     Quit,
 }

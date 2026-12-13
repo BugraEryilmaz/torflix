@@ -7290,6 +7290,7 @@ dependencies = [
 name = "torflix-player"
 version = "0.0.0"
 dependencies = [
+ "tempfile",
  "torflix-core",
  "windows 0.61.3",
 ]
@@ -7301,6 +7302,7 @@ dependencies = [
  "anyhow",
  "jiff 0.2.46",
  "log",
+ "miniz_oxide 0.9.1",
  "quick-xml",
  "reqwest",
  "serde",

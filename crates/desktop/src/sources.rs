@@ -161,7 +161,7 @@ pub fn preferences(settings: &ProfileSettings) -> Preferences {
         quality: settings.quality,
         insist: settings.insist_quality,
         hdr: settings.hdr,
-        audio: settings.audio_language.clone(),
+        audio: settings.first_audio(),
         understood: settings.understood.clone(),
     }
 }

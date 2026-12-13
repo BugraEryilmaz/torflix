@@ -23,6 +23,7 @@ use crate::platform::credentials::Credentials;
 use crate::platform::paths::Paths;
 use crate::ui::card::{ACCENT, CARD_HEIGHT, CARD_WIDTH, GAP, MUTED, PosterCard, STRIDE, SURFACE};
 use crate::ui::discover::DiscoverPage;
+use crate::ui::downloads::DownloadsPage;
 use crate::ui::import::ImportPage;
 use crate::ui::library::{self, Saved, ShelfData, Work};
 use crate::ui::playback::Session;
@@ -51,6 +52,8 @@ actions!(
         ImportTorrent,
         CorrectTitle,
         ShowDiscover,
+        DownloadSelected,
+        ShowDownloads,
     ]
 );
 
@@ -75,6 +78,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("i", ImportTorrent, home),
         KeyBinding::new("e", CorrectTitle, home),
         KeyBinding::new("d", ShowDiscover, home),
+        KeyBinding::new("w", DownloadSelected, home),
+        KeyBinding::new("g", ShowDownloads, home),
     ]);
 }
 
@@ -134,6 +139,8 @@ pub enum Page {
     Import,
     /// Catalog search, a title's details and its sources.
     Discover,
+    /// Offline downloads.
+    Downloads,
 }
 
 /// Long-lived services the window uses.
@@ -272,6 +279,7 @@ pub struct Shell {
     pub(crate) picker: Picker,
     pub(crate) settings_page: SettingsPage,
     pub(crate) import: ImportPage,
+    pub(crate) downloads: DownloadsPage,
     pub(crate) after_stop: AfterStop,
     pub(crate) quitting: bool,
     /// Quit when this session ends: the probe's timed runs use it.
@@ -333,6 +341,7 @@ impl Shell {
             picker: Picker::new(cx),
             settings_page,
             import: ImportPage::new(cx),
+            downloads: DownloadsPage::new(cx),
             after_stop: AfterStop::Return,
             quitting: false,
             quit_after_play: false,
@@ -343,6 +352,8 @@ impl Shell {
             Some(active) => shell.apply_active(active, None, window, cx),
             None => shell.show_profiles(window, cx),
         }
+        // Interrupted downloads continue, and missing drives are noticed.
+        shell.check_downloads(true, cx);
         shell
     }
 
@@ -576,7 +587,7 @@ impl Shell {
         self.play(shelf, item, window, cx);
     }
 
-    fn selected_work(&self) -> Option<&Work> {
+    pub(crate) fn selected_work(&self) -> Option<&Work> {
         let shelf = self.shelves.get(self.current)?;
         shelf.works.get(shelf.selected)
     }
@@ -704,6 +715,7 @@ impl Shell {
             Page::Settings => self.settings_page.focus.focus(window, cx),
             Page::Import => self.import.focus.focus(window, cx),
             Page::Discover => self.discover.focus.focus(window, cx),
+            Page::Downloads => self.downloads.focus.focus(window, cx),
         }
         cx.notify();
     }
@@ -716,6 +728,7 @@ impl Shell {
             cancel.cancel();
         }
         self.discover.cancel_adding();
+        self.downloads.stop_for_quit();
         if self.session.is_some() {
             self.after_stop = AfterStop::Quit;
             self.send(torflix_player::Action::Quit);
@@ -837,6 +850,10 @@ impl Shell {
                     "Add torrent".into(),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.show_import(window, cx))),
+            )
+            .child(
+                action("downloads", "Downloads".into(), "G", "Downloads".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.show_downloads(window, cx))),
             )
             .child(
                 action("settings", "Settings".into(), "S", "Settings".into())
@@ -1060,6 +1077,8 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ImportTorrent, w, cx| this.show_import(w, cx)))
             .on_action(cx.listener(|this, _: &CorrectTitle, w, cx| this.correct_selected(w, cx)))
             .on_action(cx.listener(|this, _: &ShowDiscover, w, cx| this.show_discover(w, cx)))
+            .on_action(cx.listener(|this, _: &DownloadSelected, _, cx| this.download_selected(cx)))
+            .on_action(cx.listener(|this, _: &ShowDownloads, w, cx| this.show_downloads(w, cx)))
             .child(header)
             .child(
                 div()
@@ -1142,6 +1161,7 @@ impl Render for Shell {
             Page::Settings => self.settings_view(window, cx),
             Page::Import => self.import_view(window, cx),
             Page::Discover => self.discover_view(window, cx),
+            Page::Downloads => self.downloads_view(window, cx),
         };
         if self.page != Page::Player
             && let Ok(host) = &self.video

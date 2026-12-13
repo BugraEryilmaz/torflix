@@ -3,12 +3,15 @@
 //! callbacks. Reads wait for verified pieces and a cancellation token
 //! releases them from any thread. Only the pieces around active reads are
 //! fetched; nothing downloads in the background. Torrents served by HTTP web
-//! seeds are read from those instead when no peer is named.
+//! seeds are read from those instead when no peer is named. A deliberate
+//! download fetches one whole file into a folder of its own instead.
 mod cache;
+mod download;
 mod space;
 mod webseed;
 
 pub use cache::{Cache, Entry};
+pub use download::{Downloaded, Verification, file_path_in, promote, verify_file};
 pub use space::free_space;
 pub use torflix_core::policy::torrent::TorrentFile;
 
@@ -362,90 +365,105 @@ impl Engine {
             let listing = self
                 .list(AddTorrent::from_bytes(metainfo.to_vec()), &[], cancel)
                 .await?;
-            let file = files(&listing.info)
-                .into_iter()
-                .nth(index)
-                .context("the torrent has no such file")?;
+            let file = file_of(&listing, index)?;
             let entry = cache.entry(&listing.info_hash.as_string())?;
             let folder = entry.path().to_owned();
-            let state = Arc::new(ReadState::default());
-            let seeds = if peers.is_empty() && self.discovery != Discovery::Trackers {
-                webseed::web_seeds(&listing.torrent_bytes)
-            } else {
-                Vec::new()
-            };
-            if !seeds.is_empty() {
-                let layout = layout(&listing.info);
-                let seed = webseed::WebSeed::new(
-                    layout.clone(),
-                    seeds.clone(),
-                    index,
-                    &folder,
-                    self.runtime.handle().clone(),
-                    USER_AGENT,
-                )?;
-                self.entries.lock().unwrap().push(entry);
-                return Ok(Stream {
-                    name: file.path,
-                    size: file.size,
-                    folder,
-                    cache: cache.clone(),
-                    source: Source::Web {
-                        seed: seed.clone(),
-                        layout,
-                        seeds,
-                    },
-                    runtime: self.runtime.handle().clone(),
-                    reader: Reader {
-                        cancel: seed.stop(),
-                        stream: Box::new(webseed::WebSeedFile::new(seed)),
-                        runtime: self.runtime.handle().clone(),
-                        state: state.clone(),
-                    },
-                    state,
-                });
-            }
             self.entries.lock().unwrap().push(entry);
-            let add = async {
-                let handle = self
-                    .session
-                    .add_torrent(
-                        AddTorrent::from_bytes(listing.torrent_bytes.clone()),
-                        Some(AddTorrentOptions {
-                            only_files: Some(Vec::new()),
-                            output_folder: Some(folder.to_string_lossy().into_owned()),
-                            overwrite: true,
-                            initial_peers: Some(peers.clone()),
-                            ..Default::default()
-                        }),
-                    )
-                    .await?
-                    .into_handle()
-                    .context("torrent was not added")?;
-                let stream = handle.clone().stream(index).await?;
-                anyhow::Ok((handle, stream))
-            };
-            // Checking cached pieces can take a while. Quitting must not wait.
-            let (handle, stream) = tokio::select! {
-                biased;
-                _ = cancel.0.cancelled() => return Err(Cancelled.into()),
-                added = add => added?,
-            };
+            let opened = self
+                .open_in(&listing, index, peers, &folder, false, cancel)
+                .await?;
             Ok(Stream {
                 name: file.path,
                 size: file.size,
                 folder,
                 cache: cache.clone(),
-                source: Source::Swarm { handle, index },
+                source: opened.source,
                 runtime: self.runtime.handle().clone(),
+                reader: opened.reader,
+                state: opened.state,
+            })
+        })
+    }
+
+    /// Open a stream of file `index` with the torrent's files below
+    /// `folder`, at the paths librqbit uses. A `download` selects the file,
+    /// so librqbit fetches all of it, and makes a web seed store whole
+    /// pieces. Otherwise only the pieces around the read position come.
+    async fn open_in(
+        &self,
+        listing: &ListOnlyResponse,
+        index: usize,
+        peers: Vec<SocketAddr>,
+        folder: &Path,
+        download: bool,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Opened> {
+        let state = Arc::new(ReadState::default());
+        let seeds = if peers.is_empty() && self.discovery != Discovery::Trackers {
+            webseed::web_seeds(&listing.torrent_bytes)
+        } else {
+            Vec::new()
+        };
+        if !seeds.is_empty() {
+            let layout = layout(&listing.info);
+            let seed = webseed::WebSeed::new(
+                layout.clone(),
+                seeds.clone(),
+                index,
+                download,
+                folder,
+                self.runtime.handle().clone(),
+                USER_AGENT,
+            )?;
+            return Ok(Opened {
+                source: Source::Web {
+                    seed: seed.clone(),
+                    layout,
+                    seeds,
+                },
                 reader: Reader {
-                    stream: Box::new(stream),
+                    cancel: seed.stop(),
+                    stream: Box::new(webseed::WebSeedFile::new(seed)),
                     runtime: self.runtime.handle().clone(),
-                    cancel: CancellationToken::new(),
                     state: state.clone(),
                 },
                 state,
-            })
+            });
+        }
+        let add = async {
+            let handle = self
+                .session
+                .add_torrent(
+                    AddTorrent::from_bytes(listing.torrent_bytes.clone()),
+                    Some(AddTorrentOptions {
+                        only_files: Some(if download { vec![index] } else { Vec::new() }),
+                        output_folder: Some(folder.to_string_lossy().into_owned()),
+                        overwrite: true,
+                        initial_peers: Some(peers.clone()),
+                        ..Default::default()
+                    }),
+                )
+                .await?
+                .into_handle()
+                .context("torrent was not added")?;
+            let stream = handle.clone().stream(index).await?;
+            anyhow::Ok((handle, stream))
+        };
+        // Checking cached pieces can take a while. Quitting must not wait.
+        let (handle, stream) = tokio::select! {
+            biased;
+            _ = cancel.0.cancelled() => return Err(Cancelled.into()),
+            added = add => added?,
+        };
+        Ok(Opened {
+            source: Source::Swarm { handle, index },
+            reader: Reader {
+                stream: Box::new(stream),
+                runtime: self.runtime.handle().clone(),
+                cancel: CancellationToken::new(),
+                state: state.clone(),
+            },
+            state,
         })
     }
 }
@@ -457,8 +475,23 @@ impl Drop for Engine {
     }
 }
 
+/// File `index` of a listed torrent.
+fn file_of(listing: &ListOnlyResponse, index: usize) -> anyhow::Result<TorrentFile> {
+    files(&listing.info)
+        .into_iter()
+        .nth(index)
+        .context("the torrent has no such file")
+}
+
+/// A stream opened by [`Engine::open_in`].
+struct Opened {
+    source: Source,
+    reader: Reader,
+    state: Arc<ReadState>,
+}
+
 /// File offsets, piece hashes and padding, for reading from web seeds.
-fn layout(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> webseed::Layout {
+fn layout<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>) -> webseed::Layout {
     let raw = info.info();
     webseed::Layout {
         name: info.name().map(|n| n.into_owned()).unwrap_or_default(),
@@ -475,6 +508,21 @@ fn layout(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> webseed::Layout {
         piece_length: raw.piece_length as u64,
         hashes: raw.pieces.as_ref().as_chunks::<20>().0.to_vec(),
     }
+}
+
+/// The layout of saved metainfo, without a session. Refuses piece hashes
+/// that do not cover the files.
+fn parse(metainfo: &[u8]) -> anyhow::Result<webseed::Layout> {
+    let torrent =
+        librqbit::torrent_from_bytes(metainfo).context("cannot read the torrent's metainfo")?;
+    let info = torrent
+        .info
+        .data
+        .validate()
+        .context("the torrent's metainfo is invalid")?;
+    let layout = layout(&info);
+    layout.check()?;
+    Ok(layout)
 }
 
 pub struct Stream {
@@ -538,6 +586,7 @@ pub struct Transfer {
     pub peers: Option<usize>,
     /// How long the current read has waited for data.
     pub waiting: Option<Duration>,
+    /// Cache use, or empty when the stream is not cached.
     pub cache: String,
     /// The player is short of data, so a waiting read holds up playback.
     /// Otherwise it is only reading ahead.
@@ -564,7 +613,9 @@ impl Transfer {
         if let Some(host) = &self.host {
             line += &format!("   {host}");
         }
-        line += &format!("   ·   {}", self.cache);
+        if !self.cache.is_empty() {
+            line += &format!("   ·   {}", self.cache);
+        }
         let seconds = if self.starving {
             self.waiting.map_or(0, |w| w.as_secs())
         } else {
@@ -714,6 +765,7 @@ impl Stream {
                         layout.clone(),
                         seeds.clone(),
                         index,
+                        false,
                         &self.folder,
                         self.runtime.clone(),
                         USER_AGENT,
@@ -866,7 +918,7 @@ mod tests {
         assert!(transfer.describe().contains("web seed is not answering"));
     }
 
-    fn fixture(dir: &Path, len: usize) -> (PathBuf, Vec<u8>) {
+    pub(crate) fn fixture(dir: &Path, len: usize) -> (PathBuf, Vec<u8>) {
         let bytes: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
         let path = dir.join("clip.mkv");
         std::fs::write(&path, &bytes).unwrap();
@@ -1078,12 +1130,12 @@ mod tests {
     }
 
     /// Requests a test web server received: the path and the range start.
-    type Requests = Arc<Mutex<Vec<(String, usize)>>>;
+    pub(crate) type Requests = Arc<Mutex<Vec<(String, usize)>>>;
 
     /// A web server for a fixed set of files that honours Range requests. It
     /// answers one connection at a time, in the order they arrive. `stall`
     /// makes it accept connections and never answer.
-    fn web_server(files: Vec<(String, Vec<u8>)>, stall: bool) -> (String, Requests) {
+    pub(crate) fn web_server(files: Vec<(String, Vec<u8>)>, stall: bool) -> (String, Requests) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let base = format!("http://{}/seed/", listener.local_addr().unwrap());
@@ -1151,7 +1203,7 @@ mod tests {
 
     /// A multi-file torrent named `pack` with a web seed. Files are given in
     /// order. A `None` payload is a BEP 47 padding file of that many zeros.
-    fn web_torrent(
+    pub(crate) fn web_torrent(
         dir: &Path,
         seed: &str,
         files: &[(&str, usize, Option<&[u8]>)],

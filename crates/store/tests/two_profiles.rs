@@ -90,7 +90,7 @@ fn two_profiles_resume_independently_after_restart() {
                 grace,
                 &ProfileSettings {
                     volume: 90,
-                    audio_language: Some("fr".into()),
+                    audio_languages: vec!["fr".into()],
                     subtitle_lift: 15,
                     ..Default::default()
                 },
@@ -141,7 +141,7 @@ fn two_profiles_resume_independently_after_restart() {
     assert_eq!((a_settings.volume, a_settings.framing), (40, Framing::Fill));
     assert_eq!(a_settings.subtitles, SubtitleMode::Always);
     assert_eq!(g_settings.volume, 90);
-    assert_eq!(g_settings.audio_language.as_deref(), Some("fr"));
+    assert_eq!(g_settings.audio_languages, ["fr"]);
     assert_eq!(g_settings.subtitle_lift, 15);
 
     // Both appear in their own Continue Watching, most recent first.

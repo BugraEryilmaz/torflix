@@ -10,8 +10,10 @@ use torflix_torrent::Cancel;
 #[cfg(not(any(windows, target_os = "macos")))]
 compile_error!("Torflix supports Windows and macOS only.");
 
+mod downloads;
 mod platform;
 mod sources;
+mod subtitles;
 mod torrents;
 mod ui;
 

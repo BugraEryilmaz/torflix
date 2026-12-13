@@ -14,6 +14,7 @@ pub mod opensubtitles;
 pub mod peertube;
 pub mod search;
 pub mod subdl;
+pub mod subtitles;
 pub mod tmdb;
 pub mod torznab;
 pub mod tvmaze;
@@ -110,6 +111,9 @@ pub struct Http {
     calls: Mutex<(std::collections::VecDeque<Call>, usize)>,
     /// Write each response body here, numbered, for picking test fixtures.
     save: Option<PathBuf>,
+    /// OpenSubtitles session tokens and API hosts by user name, so a login
+    /// is reused for as long as this client lives.
+    pub(crate) sessions: Mutex<std::collections::HashMap<String, (String, String)>>,
 }
 
 impl Http {
@@ -124,6 +128,7 @@ impl Http {
                 .build()?,
             calls: Mutex::default(),
             save,
+            sessions: Mutex::default(),
         })
     }
 
@@ -151,27 +156,32 @@ impl Http {
     /// limited request is retried twice after the wait the provider asks for,
     /// capped at 10 s.
     pub fn send(&self, provider: &'static str, request: RequestBuilder) -> Result<Vec<u8>> {
+        classify(provider, self.send_reply(provider, request, u64::MAX)?)
+    }
+
+    /// Send a request, retrying a 429 like `send`, and return any HTTP
+    /// response unjudged, for adapters that read error bodies themselves.
+    pub(crate) fn send_reply(
+        &self,
+        provider: &'static str,
+        request: RequestBuilder,
+        max: u64,
+    ) -> Result<Reply> {
         let mut request = request;
         let mut attempt = 0;
         loop {
             let retry = request.try_clone();
-            match self.send_once(provider, request) {
-                Err(Error {
-                    failure: Failure::RateLimited(wait),
-                    ..
-                }) if attempt < 2 && retry.is_some() => {
+            let reply = self.exchange(provider, request, max)?;
+            match retry {
+                Some(retry) if reply.status == 429 && attempt < 2 => {
                     attempt += 1;
-                    std::thread::sleep(Duration::from_secs(wait.unwrap_or(2).clamp(1, 10)));
-                    request = retry.unwrap();
+                    let wait = reply.retry_after.unwrap_or(2).clamp(1, 10);
+                    std::thread::sleep(Duration::from_secs(wait));
+                    request = retry;
                 }
-                result => return result,
+                _ => return Ok(reply),
             }
         }
-    }
-
-    fn send_once(&self, provider: &'static str, request: RequestBuilder) -> Result<Vec<u8>> {
-        let reply = self.exchange(provider, request, u64::MAX)?;
-        classify(provider, reply)
     }
 
     /// Send a request whose body may not exceed `max` bytes, and return the
@@ -313,10 +323,10 @@ impl Http {
 }
 
 /// A response as received, before its status is judged.
-struct Reply {
-    status: u16,
-    body: Vec<u8>,
-    retry_after: Option<u64>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
+    pub(crate) retry_after: Option<u64>,
     etag: Option<String>,
     modified: Option<String>,
 }
@@ -364,7 +374,7 @@ fn quota(response: &Response) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-fn excerpt(body: &[u8]) -> String {
+pub(crate) fn excerpt(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
     let text = text.trim();
     match text.char_indices().nth(160) {
@@ -428,4 +438,8 @@ pub struct Subtitle {
     pub downloads: Option<u64>,
     /// file_id for OpenSubtitles, a download path for SubDL.
     pub id: String,
+    /// Frames per second of the video it was timed for, when listed.
+    pub fps: Option<f64>,
+    /// The subtitle file's name (OpenSubtitles) or archive name (SubDL).
+    pub file_name: Option<String>,
 }

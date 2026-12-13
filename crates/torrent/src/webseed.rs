@@ -3,7 +3,9 @@
 //! whole pieces from a web seed with range requests, checks each against the
 //! torrent's SHA-1 hash and only then hands bytes to the player, as a peer's
 //! pieces would be. Verified pieces are written into the cache entry at the
-//! same path librqbit uses, so a later session can reuse them.
+//! same path librqbit uses, so a later session can reuse them. A download
+//! writes whole pieces, including the parts of neighbouring files that a
+//! boundary piece spans, as librqbit does.
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -62,9 +64,56 @@ impl Layout {
         self.files.last().map_or(0, |f| f.offset + f.len)
     }
 
-    fn piece_range(&self, piece: u32) -> (u64, u64) {
+    pub fn piece_range(&self, piece: u32) -> (u64, u64) {
         let start = piece as u64 * self.piece_length;
         (start, (start + self.piece_length).min(self.total()))
+    }
+
+    /// The pieces that hold bytes of file `index`.
+    pub fn file_pieces(&self, index: usize) -> std::ops::Range<u32> {
+        let f = &self.files[index];
+        let pl = self.piece_length;
+        let first = (f.offset / pl) as u32;
+        if f.len == 0 {
+            return first..first;
+        }
+        first..((f.offset + f.len - 1) / pl) as u32 + 1
+    }
+
+    /// librqbit checks neither of these, and reads below index by piece.
+    /// Extra hashes are ignored: librqbit's own torrents end with one when
+    /// the length is a multiple of the piece length.
+    pub fn check(&self) -> io::Result<()> {
+        let pieces = self.total().div_ceil(self.piece_length.max(1));
+        if self.piece_length == 0 || (self.hashes.len() as u64) < pieces {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "torrent's piece hashes do not cover its files",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Where file `index` lives below `folder`, as librqbit places it.
+    pub fn path_in(&self, folder: &Path, index: usize) -> io::Result<PathBuf> {
+        let span = self.files.get(index).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "the torrent has no such file")
+        })?;
+        // A component such as `C:` would replace the folder on join.
+        let mut path = PathBuf::from(folder);
+        for part in &span.path {
+            let mut components = Path::new(part).components();
+            match (components.next(), components.next()) {
+                (Some(Component::Normal(_)), None) => path.push(part),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "torrent file path is not a plain name",
+                    ));
+                }
+            }
+        }
+        Ok(path)
     }
 
     /// The URL of one file on one seed, as BEP 19 builds it.
@@ -186,6 +235,123 @@ fn sparse(file: &File) {
 #[cfg(not(windows))]
 fn sparse(_: &File) {}
 
+/// A torrent's files below one folder, at the paths librqbit uses, opened as
+/// they are needed.
+pub(crate) struct Tree {
+    folder: PathBuf,
+    /// Create missing files, sparse, and open them for writing. Otherwise
+    /// files are only read and missing ones are reported as such.
+    write: bool,
+    open: HashMap<usize, File>,
+}
+
+impl Tree {
+    pub fn new(folder: &Path, write: bool) -> Self {
+        Self {
+            folder: folder.to_owned(),
+            write,
+            open: HashMap::new(),
+        }
+    }
+
+    /// File `index`, or None if it is missing and the tree is read only.
+    pub fn file(&mut self, layout: &Layout, index: usize) -> io::Result<Option<&mut File>> {
+        if !self.open.contains_key(&index) {
+            let path = layout.path_in(&self.folder, index)?;
+            let file = if self.write {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let existed = path.exists();
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(&path)?;
+                if !existed {
+                    sparse(&file);
+                }
+                file
+            } else {
+                match File::open(&path) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            };
+            self.open.insert(index, file);
+        }
+        Ok(self.open.get_mut(&index))
+    }
+
+    /// Bytes of file `index` from `offset`.
+    pub fn read_at(
+        &mut self,
+        layout: &Layout,
+        index: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<()> {
+        let file = self
+            .file(layout, index)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
+    }
+
+    /// Every byte of `piece`, from each file it spans, with padding as
+    /// zeros. None if one of those files is missing or too short.
+    pub fn read_piece(&mut self, layout: &Layout, piece: u32) -> io::Result<Option<Vec<u8>>> {
+        let (start, end) = layout.piece_range(piece);
+        let mut data = vec![0; (end - start) as usize];
+        for (index, f) in layout.files.iter().enumerate() {
+            let (a, b) = (start.max(f.offset), end.min(f.offset + f.len));
+            if a >= b || f.padding {
+                continue;
+            }
+            let part = &mut data[(a - start) as usize..(b - start) as usize];
+            match self.read_at(layout, index, a - f.offset, part) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(data))
+    }
+
+    /// Write a verified piece into the files it spans, or with `only` into
+    /// that one file. Padding is never written. The tree must be writable.
+    pub fn write_piece(
+        &mut self,
+        layout: &Layout,
+        piece: u32,
+        data: &[u8],
+        only: Option<usize>,
+    ) -> io::Result<()> {
+        let (start, end) = layout.piece_range(piece);
+        for (index, f) in layout.files.iter().enumerate() {
+            let (a, b) = (start.max(f.offset), end.min(f.offset + f.len));
+            if a >= b || f.padding || only.is_some_and(|only| only != index) {
+                continue;
+            }
+            let file = self
+                .file(layout, index)?
+                .ok_or_else(|| io::Error::other("the folder is read only"))?;
+            file.seek(SeekFrom::Start(a - f.offset))?;
+            file.write_all(&data[(a - start) as usize..(b - start) as usize])?;
+        }
+        Ok(())
+    }
+}
+
 type Fetch = Shared<BoxFuture<'static, Result<bool, String>>>;
 
 #[derive(Default)]
@@ -226,7 +392,10 @@ pub(crate) struct WebSeed {
     runtime: Handle,
     /// Index of the streamed file in `layout.files`.
     file: usize,
-    store: Mutex<File>,
+    /// Store and reuse whole pieces, including other files' parts of
+    /// boundary pieces, rather than only the streamed file's bytes.
+    whole: bool,
+    store: Mutex<Tree>,
     have: Mutex<Vec<bool>>,
     inflight: Mutex<HashMap<u32, Fetch>>,
     /// The piece the reader is at. Queued pieces outside its window are
@@ -248,38 +417,14 @@ impl WebSeed {
         layout: Layout,
         seeds: Vec<String>,
         file: usize,
+        whole: bool,
         folder: &Path,
         runtime: Handle,
         user_agent: &str,
     ) -> io::Result<Arc<Self>> {
-        let invalid = |what| io::Error::new(io::ErrorKind::InvalidData, what);
-        // librqbit checks neither of these, and reads below index by piece.
-        let pieces = layout.total().div_ceil(layout.piece_length.max(1));
-        if layout.piece_length == 0 || layout.hashes.len() as u64 != pieces {
-            return Err(invalid("torrent's piece hashes do not cover its files"));
-        }
-        // A component such as `C:` would replace the cache folder on join.
-        let mut path = PathBuf::from(folder);
-        for part in &layout.files[file].path {
-            let mut components = Path::new(part).components();
-            match (components.next(), components.next()) {
-                (Some(Component::Normal(_)), None) => path.push(part),
-                _ => return Err(invalid("torrent file path is not a plain name")),
-            }
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let existed = path.exists();
-        let store = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        if !existed {
-            sparse(&store);
-        }
+        layout.check()?;
+        let mut store = Tree::new(folder, true);
+        store.file(&layout, file)?;
         let client = reqwest::Client::builder()
             .user_agent(user_agent)
             .connect_timeout(Duration::from_secs(15))
@@ -294,6 +439,7 @@ impl WebSeed {
             client,
             runtime,
             file,
+            whole,
             store: Mutex::new(store),
             have: Mutex::new(vec![false; pieces]),
             inflight: Mutex::default(),
@@ -326,19 +472,6 @@ impl WebSeed {
     pub fn host(&self) -> String {
         let seed = &self.seeds[self.preferred.load(Ordering::Relaxed)];
         seed.split('/').nth(2).unwrap_or(seed).to_owned()
-    }
-
-    /// The streamed file's piece range.
-    fn pieces(&self) -> (u32, u32) {
-        let f = &self.layout.files[self.file];
-        let pl = self.layout.piece_length;
-        let first = (f.offset / pl) as u32;
-        let end = if f.len == 0 {
-            first
-        } else {
-            ((f.offset + f.len - 1) / pl) as u32 + 1
-        };
-        (first, end)
     }
 
     fn ahead(&self) -> u32 {
@@ -382,7 +515,7 @@ impl WebSeed {
     /// The reader is at `piece`. Request it and the window after it.
     fn advance(self: &Arc<Self>, piece: u32) -> Option<Fetch> {
         self.position.store(piece, Ordering::Relaxed);
-        let (_, end) = self.pieces();
+        let end = self.layout.file_pieces(self.file).end;
         let wanted = self.request(piece);
         for next in piece + 1..(piece + 1 + self.ahead()).min(end) {
             self.request(next);
@@ -466,31 +599,25 @@ impl WebSeed {
         Ok(true)
     }
 
-    /// A piece wholly inside the streamed file that a previous session
-    /// already stored. Pieces that cross into other files are fetched again.
+    /// A piece that a previous session already stored. Unless whole pieces
+    /// are stored, pieces that cross into other files are fetched again.
     fn reuse(&self, piece: u32, hash: &[u8; 20]) -> bool {
         let (start, end) = self.layout.piece_range(piece);
         let f = &self.layout.files[self.file];
-        if start < f.offset || end > f.offset + f.len {
+        if !self.whole && (start < f.offset || end > f.offset + f.len) {
             return false;
         }
-        let mut data = vec![0; (end - start) as usize];
-        let mut store = self.store.lock().unwrap();
-        let read = store
-            .seek(SeekFrom::Start(start - f.offset))
-            .and_then(|_| store.read_exact(&mut data));
-        read.is_ok() && sha1_smol::Sha1::from(&data).digest().bytes() == *hash
+        let data = self.store.lock().unwrap().read_piece(&self.layout, piece);
+        matches!(data, Ok(Some(data)) if sha1_smol::Sha1::from(&data).digest().bytes() == *hash)
     }
 
-    /// Write the streamed file's part of a verified piece.
+    /// Write a verified piece: all of it, or only the streamed file's part.
     fn write(&self, piece: u32, data: &[u8]) -> io::Result<()> {
-        let (start, end) = self.layout.piece_range(piece);
-        let f = &self.layout.files[self.file];
-        let from = start.max(f.offset);
-        let to = end.min(f.offset + f.len);
-        let mut store = self.store.lock().unwrap();
-        store.seek(SeekFrom::Start(from - f.offset))?;
-        store.write_all(&data[(from - start) as usize..(to - start) as usize])
+        let only = (!self.whole).then_some(self.file);
+        self.store
+            .lock()
+            .unwrap()
+            .write_piece(&self.layout, piece, data, only)
     }
 
     /// All bytes of one piece, from every file it spans, trying seeds from
@@ -563,9 +690,10 @@ impl WebSeed {
     }
 
     fn read_at(&self, position: u64, buf: &mut [u8]) -> io::Result<()> {
-        let mut store = self.store.lock().unwrap();
-        store.seek(SeekFrom::Start(position))?;
-        store.read_exact(buf)
+        self.store
+            .lock()
+            .unwrap()
+            .read_at(&self.layout, self.file, position, buf)
     }
 }
 
@@ -697,7 +825,16 @@ mod tests {
             hashes: vec![[0; 20]; hashes],
         };
         let open = |layout| {
-            WebSeed::new(layout, vec![], 0, dir.path(), runtime.handle().clone(), "t").map(|_| ())
+            WebSeed::new(
+                layout,
+                vec![],
+                0,
+                false,
+                dir.path(),
+                runtime.handle().clone(),
+                "t",
+            )
+            .map(|_| ())
         };
         assert!(open(layout("clip.mkv", 3)).is_ok());
         // Ten bytes in 4-byte pieces need three hashes.

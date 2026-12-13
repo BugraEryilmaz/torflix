@@ -443,12 +443,13 @@ impl<'a> Repo<'a> {
     }
 
     /// Delete a torrent's metainfo once no work plays from it or keeps it
-    /// as another source.
+    /// as another source, and no download needs it.
     pub(crate) fn forget_unused(&self, info_hash: &str) -> Result<()> {
         self.tx.execute(
             "DELETE FROM torrents WHERE info_hash = ?1
              AND NOT EXISTS (SELECT 1 FROM torrent_files WHERE info_hash = ?1)
-             AND NOT EXISTS (SELECT 1 FROM work_sources WHERE info_hash = ?1)",
+             AND NOT EXISTS (SELECT 1 FROM work_sources WHERE info_hash = ?1)
+             AND NOT EXISTS (SELECT 1 FROM downloads WHERE info_hash = ?1)",
             [info_hash],
         )?;
         Ok(())
