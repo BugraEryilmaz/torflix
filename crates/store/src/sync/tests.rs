@@ -618,3 +618,40 @@ fn matching_a_played_file_keeps_its_history_for_the_viewer() {
     assert_eq!(conflicts[0].local, (3_000_000, false));
     assert_eq!(conflicts[0].remote.position_ms, 1_200_000);
 }
+
+#[test]
+fn an_unplayed_file_for_a_synced_episode_takes_the_space_state() {
+    let mut space = Space::default();
+    let (mut a, mut b) = (Device::new(true), Device::new(true));
+    let a1 = a.episode(1);
+    a.play(a1, 3_000_000, true);
+    a.play(a1, 1_200_000, false);
+    a.sync(&mut space);
+    a.sync(&mut space);
+    assert!(b.sync(&mut space), "B marks the episode it does not have");
+    let b1 = b.episode(1);
+    assert!(b.conflicts().is_empty());
+    assert_eq!(b.progress(b1), (1_200_000, true));
+}
+
+#[test]
+fn unmarking_a_series_page_mark_on_a_library_episode_is_shared() {
+    let mut space = Space::default();
+    let mut b = Device::new(false);
+    let (profile, series) = (b.profile, b.series);
+    b.db.transaction(|r| r.mark_episodes(profile, series, &[(1, 2)], true))
+        .unwrap();
+    b.episode(2);
+    b.db.transaction(|r| {
+        r.link_sync(profile, "https://sync.example", "Home", 2)?;
+        r.finish_review(profile, &HashSet::new())
+    })
+    .unwrap();
+    b.sync(&mut space);
+    let key = protocol::episode_key(SERIES, 1, 2);
+    assert!(space.records[&key].watched);
+    b.db.transaction(|r| r.mark_episodes(profile, series, &[(1, 2)], false))
+        .unwrap();
+    b.sync(&mut space);
+    assert!(!space.records[&key].watched);
+}

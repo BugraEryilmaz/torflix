@@ -688,20 +688,22 @@ impl Repo<'_> {
                     i64::from(reset),
                 ],
             )?;
-            if let Some((season, number)) = link.episode {
-                self.tx.execute(
-                    "UPDATE episode_marks SET watched = ?5, marked_ms = ?6
-                     WHERE profile_id = ?1 AND catalog_id = ?2 AND season = ?3 AND number = ?4",
-                    params![
-                        profile.0,
-                        link.id,
-                        season,
-                        number,
-                        record.watched,
-                        record.activity_ms
-                    ],
-                )?;
-            }
+        }
+        // A series-page mark follows too, even when progress already matched.
+        if let Some((season, number)) = link.episode {
+            self.tx.execute(
+                "UPDATE episode_marks SET watched = ?5, marked_ms = ?6
+                 WHERE profile_id = ?1 AND catalog_id = ?2 AND season = ?3 AND number = ?4
+                   AND watched != ?5",
+                params![
+                    profile.0,
+                    link.id,
+                    season,
+                    number,
+                    record.watched,
+                    record.activity_ms
+                ],
+            )?;
         }
         self.mark_applied(profile, &record.key)?;
         Ok(!same || reset)
@@ -1019,17 +1021,16 @@ impl Repo<'_> {
                 continue;
             };
             // A file played before it was matched has history of its own:
-            // the viewer chooses when the two differ.
-            match self.local_state(profile, &key)? {
-                Some((position, watched))
-                    if watched != record.watched
-                        || position.abs_diff(record.position_ms) > CLOSE_MS =>
-                {
-                    self.open_conflict(profile, &record)?
-                }
-                _ => {
-                    self.apply_record(profile, &record)?;
-                }
+            // the viewer chooses when the two differ. A series-page mark is
+            // not the file's history.
+            let p = self.progress(profile, work)?;
+            if (p.position_ms > 0 || p.watched)
+                && (p.watched != record.watched
+                    || p.position_ms.abs_diff(record.position_ms) > CLOSE_MS)
+            {
+                self.open_conflict(profile, &record)?
+            } else {
+                self.apply_record(profile, &record)?;
             }
         }
         Ok(())
