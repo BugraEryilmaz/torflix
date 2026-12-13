@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_torrents.sql"),
+];
 
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
@@ -45,21 +48,36 @@ fn apply(conn: &mut Connection, path: Option<&Path>, migrations: &[&str]) -> Res
             .context("Cannot back up the database before upgrading it")?;
         log::info!("Backed up schema {current} before migrating");
     }
-    for (index, sql) in migrations.iter().enumerate().skip(current) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)
-            .with_context(|| format!("Migration {} failed", index + 1))?;
-        tx.pragma_update(None, "user_version", (index + 1) as i64)?;
-        tx.commit()?;
-    }
-    let violations: i64 =
-        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
-            r.get(0)
-        })?;
-    if violations > 0 {
-        bail!("The migrated database has {violations} broken references");
-    }
-    Ok(())
+    // Rebuilding a table drops the old one, which with foreign keys on
+    // would cascade to every row referring to it. SQLite's documented
+    // procedure turns them off, which only works outside a transaction, and
+    // checks the references afterwards.
+    let enforced: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = migrations
+        .iter()
+        .enumerate()
+        .skip(current)
+        .try_for_each(|(index, sql)| {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)
+                .with_context(|| format!("Migration {} failed", index + 1))?;
+            let violations: i64 =
+                tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                    r.get(0)
+                })?;
+            if violations > 0 {
+                bail!(
+                    "Migration {} left {violations} broken references",
+                    index + 1
+                );
+            }
+            tx.pragma_update(None, "user_version", (index + 1) as i64)?;
+            tx.commit()?;
+            Ok(())
+        });
+    conn.pragma_update(None, "foreign_keys", enforced)?;
+    result
 }
 
 #[cfg(test)]
@@ -116,6 +134,45 @@ mod tests {
             .query_row("SELECT text FROM notes", [], |r| r.get(0))
             .unwrap();
         assert_eq!(text, "kept");
+    }
+
+    #[test]
+    fn the_torrent_migration_keeps_existing_history() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        apply(&mut conn, None, &MIGRATIONS[..1]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO profiles (id, name, created_ms) VALUES (1, 'Ada', 0);
+             INSERT INTO works (id, kind, title, created_ms) VALUES (7, 'local', 'Film', 0);
+             INSERT INTO local_files VALUES (7, '/films/Film.mkv', 10);
+             INSERT INTO progress (profile_id, work_id, position_ms) VALUES (1, 7, 5000);
+             INSERT INTO watch_events (profile_id, work_id, kind, at_ms)
+                 VALUES (1, 7, 'started', 0);",
+        )
+        .unwrap();
+        run(&mut conn, None).unwrap();
+        assert_eq!(version(&conn).unwrap(), SCHEMA_VERSION);
+        let kept: (String, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT w.title, w.provisional, f.size, p.position_ms,
+                        (SELECT count(*) FROM watch_events)
+                 FROM works w JOIN local_files f ON f.work_id = w.id
+                 JOIN progress p ON p.work_id = w.id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("Film".into(), 1, 10, 5000, 1));
+        let enforced: bool = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert!(enforced, "foreign keys are back on");
+        // References to the rebuilt table still cascade.
+        conn.execute("DELETE FROM works WHERE id = 7", []).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM progress", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

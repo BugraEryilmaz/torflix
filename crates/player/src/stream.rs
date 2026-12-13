@@ -40,8 +40,10 @@ pub struct Source {
     /// Wakes a blocked read. It must not block, may run on any thread and must
     /// stay in effect, so a read that starts afterwards fails too.
     pub interrupt: Box<dyn Fn() + Send + Sync>,
-    /// One line describing the transfer, sampled with each snapshot.
-    pub status: Box<dyn Fn() -> String + Send>,
+    /// One line describing the transfer, sampled with each snapshot. The
+    /// argument says whether the player is short of data: it has not
+    /// started, or it paused to buffer.
+    pub status: Box<dyn Fn(bool) -> String + Send>,
 }
 
 impl Source {
@@ -57,7 +59,7 @@ impl Source {
             reader: Box::new(file),
             // Local reads finish without waiting on peers.
             interrupt: Box::new(|| {}),
-            status: Box::new(|| "Local file".into()),
+            status: Box::new(|_| "Local file".into()),
         })
     }
 }
@@ -260,7 +262,7 @@ mod tests {
                 *wake.0.lock().unwrap() = true;
                 wake.1.notify_all();
             }),
-            status: Box::new(String::new),
+            status: Box::new(|_| String::new()),
         });
         let data = std::ptr::from_ref(&source).cast_mut().cast();
         let mut out = MaybeUninit::uninit();

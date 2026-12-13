@@ -3,14 +3,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
-use torflix_player::Source;
-use torflix_store::{Db, Store};
-use torflix_torrent::{Cache, Engine};
+use torflix_core::WorkId;
+use torflix_store::{Db, Imported, Store};
+use torflix_torrent::{Cache, Cancel};
 
 #[cfg(not(any(windows, target_os = "macos")))]
 compile_error!("Torflix supports Windows and macOS only.");
 
 mod platform;
+mod torrents;
 mod ui;
 
 use platform::credentials::Credentials;
@@ -26,11 +27,22 @@ const USAGE: &str = "Usage: torflix-desktop [<local.mkv|local.mp4|file.torrent|m
 /// Where torrents are cached and which peers they use.
 #[derive(Clone)]
 pub struct Config {
+    /// Peers named on the command line. When given, torrents talk only to
+    /// them, without trackers, the DHT or web seeds.
     peers: Vec<SocketAddr>,
     /// Defaults to the media folder in the platform cache directory.
     cache: Option<PathBuf>,
     /// MiB. Overrides the device setting for this run.
     limit: Option<u64>,
+}
+
+impl Config {
+    /// The torrent piece cache.
+    pub fn folder(&self) -> PathBuf {
+        self.cache
+            .clone()
+            .unwrap_or_else(torflix_torrent::default_folder)
+    }
 }
 
 struct Args {
@@ -131,42 +143,25 @@ pub fn local_media(path: &Path) -> Result<(PathBuf, u64), String> {
     Ok((path, metadata.len()))
 }
 
-/// The engine must outlive the player, which owns the stream until it closes.
-/// `limit` is the cache target in MiB.
-pub fn open(
+/// Resolve a torrent or magnet named on the command line and add its largest
+/// video to the library. Exits if that fails.
+fn import(
     input: &str,
     config: &Config,
-    limit: u64,
-) -> Result<(Source, Option<(Engine, Cache)>), String> {
-    if !is_torrent(input) {
-        let path = Path::new(input);
-        if !path.is_file() {
-            return Err("Cannot find the file. Was it moved or its drive disconnected?".into());
-        }
-        return Ok((Source::file(path).map_err(|e| e.to_string())?, None));
+    device: &torflix_core::DeviceSettings,
+    store: &Store,
+) -> WorkId {
+    log::info!("Resolving a torrent from the command line");
+    let metainfo = torrents::resolve(input, config, device, &Cancel::new())
+        .unwrap_or_else(|e| fail(format!("Cannot import the torrent: {e}"), 2));
+    let file = torflix_core::policy::torrent::default_video(&metainfo.files)
+        .expect("resolve checks for a video");
+    let title = torrents::suggested_title(&metainfo, file);
+    let torrent = torrents::chosen(&metainfo, file).expect("the file exists");
+    match store.run_blocking(move |r| r.add_torrent(&torrent, &title, true)) {
+        Ok(Imported::Added(work) | Imported::Existing(work)) => work.id,
+        Err(e) => fail(format!("{e:#}"), 1),
     }
-    let error = |e: anyhow::Error| format!("{e:#}");
-    let folder = config
-        .cache
-        .clone()
-        .unwrap_or_else(torflix_torrent::default_folder);
-    // Trims what earlier sessions left, including after a crash.
-    let target = limit
-        .checked_mul(1 << 20)
-        .ok_or("The cache limit is too large")?;
-    let cache = Cache::open(&folder, target).map_err(|e| e.to_string())?;
-    let engine = Engine::new(&folder, None, None).map_err(error)?;
-    let stream = engine
-        .open(input, config.peers.clone(), &cache)
-        .map_err(error)?;
-    let source = Source {
-        name: stream.name.clone(),
-        size: stream.size,
-        status: Box::new(stream.status()),
-        interrupt: Box::new(stream.interrupt()),
-        reader: Box::new(stream.into_reader()),
-    };
-    Ok((source, Some((engine, cache))))
 }
 
 fn fail(message: impl std::fmt::Display, code: i32) -> ! {
@@ -206,25 +201,41 @@ fn main() {
     let db = Db::open(&paths.database()).unwrap_or_else(|e| fail(format!("{e:#}"), 1));
     let store = Store::spawn(db);
 
-    // Local files join the library. Torrents play without saved history.
-    let mut transient = Vec::new();
-    let mut play = None;
+    let mut config = args.config;
+    config.cache.get_or_insert_with(|| paths.media_cache());
+    let device = store
+        .run_blocking(|r| r.device_settings())
+        .unwrap_or_else(|e| fail(format!("{e:#}"), 1));
+    // Return idle cache use to its target after an earlier crash, without
+    // holding up the window.
+    let (folder, target) = (
+        config.folder(),
+        config.limit.unwrap_or(device.cache_limit_mib) << 20,
+    );
+    std::thread::spawn(move || match Cache::open(&folder, target) {
+        Ok(cache) => log::info!(
+            "Cache holds {} MiB idle",
+            cache.idle_usage().unwrap_or_default() >> 20
+        ),
+        Err(e) => log::warn!("Cannot open the media cache: {e}"),
+    });
+
+    // Files and torrents named on the command line join the library.
+    let mut play: Option<WorkId> = None;
     for input in &args.inputs {
-        let target = if is_torrent(input) {
-            transient.push(input.clone());
-            input.clone()
+        let work = if is_torrent(input) {
+            import(input, &config, &device, &store)
         } else {
             let (path, size) = match local_media(Path::new(input)) {
                 Ok(found) => found,
                 Err(e) => fail(format!("{e}: {}", platform::redact::Sensitive(input)), 2),
             };
-            let saved = path.clone();
             store
-                .run_blocking(move |r| r.add_local_file(&saved, size))
-                .unwrap_or_else(|e| fail(format!("{e:#}"), 1));
-            path.to_string_lossy().into_owned()
+                .run_blocking(move |r| r.add_local_file(&path, size))
+                .unwrap_or_else(|e| fail(format!("{e:#}"), 1))
+                .id
         };
-        play.get_or_insert(target);
+        play.get_or_insert(work);
     }
     let start =
         Start::load(&store, args.profile.clone()).unwrap_or_else(|e| fail(format!("{e:#}"), 1));
@@ -232,14 +243,11 @@ fn main() {
         fail("--play needs a profile: add --profile NAME", 2);
     }
     let play = play.filter(|_| args.play);
-    let mut config = args.config;
-    config.cache.get_or_insert_with(|| paths.media_cache());
     let services = Services {
         store,
         credentials: Credentials::os(),
         paths,
         config,
-        transient,
         samples: args.samples,
         artwork_delay: args.artwork_delay,
     };
@@ -285,8 +293,8 @@ fn main() {
                     false
                 });
                 shell.update(cx, |shell, cx| {
-                    if let Some(input) = &play {
-                        shell.play_input(input, window, cx);
+                    if let Some(work) = play {
+                        shell.play_work(work, window, cx);
                     }
                     if let Some(seconds) = bench {
                         // The first render requests the next frame.

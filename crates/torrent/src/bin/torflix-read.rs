@@ -62,7 +62,7 @@ fn main() -> anyhow::Result<()> {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(10));
-                println!("{:7.1} {}", start.elapsed().as_secs_f64(), progress());
+                println!("{:7.1} {}", start.elapsed().as_secs_f64(), progress(true));
             }
         });
     }
@@ -81,14 +81,14 @@ fn main() -> anyhow::Result<()> {
         log(format!(
             "read at {fraction:.3} in {:.1} s   {}",
             begun.elapsed().as_secs_f64(),
-            status()
+            status(true)
         ));
     }
     for _ in 0..hold {
         std::thread::sleep(Duration::from_secs(1));
     }
     if hold > 0 {
-        log(format!("held {hold} s   {}", status()));
+        log(format!("held {hold} s   {}", status(true)));
     }
     // Close every torrent handle before stopping, as the player does.
     drop((reader, status));

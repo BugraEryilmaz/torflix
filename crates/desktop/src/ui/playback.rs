@@ -1,9 +1,13 @@
 //! One playback session: starting it from the profile's history and
-//! settings, saving checkpoints while it plays, applying the track policy
-//! and saving the final position before anything else happens.
+//! settings, opening its file or torrent, saving checkpoints while it plays,
+//! applying the track policy and saving the final position before anything
+//! else happens.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, SharedString, Window};
 use torflix_core::policy::tracks::{TrackKind, choose_audio, choose_subtitle};
@@ -12,10 +16,51 @@ use torflix_core::settings::language_tags;
 use torflix_core::{ProfileId, WorkId};
 use torflix_player::{Action, Options, Snapshot};
 use torflix_store::Applied;
+use torflix_torrent::Cancel;
 
-use crate::is_torrent;
 use crate::platform::redact::Sensitive;
+use crate::torrents;
 use crate::ui::home::{AfterStop, Page, Shell};
+use crate::ui::library::Source;
+
+/// Free space is checked this often while a torrent plays.
+const SPACE_CHECK: Duration = Duration::from_secs(5);
+
+/// Tells sessions apart, so events from one that has ended are ignored.
+static SESSIONS: AtomicU64 = AtomicU64::new(1);
+
+/// Pauses torrent playback before the cache's volume falls below the floor.
+pub struct SpaceGuard {
+    pub folder: PathBuf,
+    /// Bytes.
+    pub floor: u64,
+    checked: Option<Instant>,
+    /// Below the floor at the last check.
+    pub low: bool,
+}
+
+impl SpaceGuard {
+    pub fn new(folder: PathBuf, floor: u64) -> Self {
+        Self {
+            folder,
+            floor,
+            checked: None,
+            low: false,
+        }
+    }
+
+    /// Whether free space has just fallen below the floor.
+    fn fell(&mut self) -> bool {
+        if self.checked.is_some_and(|at| at.elapsed() < SPACE_CHECK) {
+            return false;
+        }
+        self.checked = Some(Instant::now());
+        let low = torflix_torrent::free_space(&self.folder).is_ok_and(|free| free < self.floor);
+        let fell = low && !self.low;
+        self.low = low;
+        fell
+    }
+}
 
 /// Where a session's history goes.
 pub struct Saving {
@@ -26,6 +71,7 @@ pub struct Saving {
 }
 
 pub struct Session {
+    pub id: u64,
     pub actions: mpsc::Sender<Action>,
     pub state: Snapshot,
     /// The card that started it.
@@ -35,6 +81,10 @@ pub struct Session {
     pub watch: Watch,
     /// The profile's track preferences were applied, or the viewer chose.
     pub tracks_chosen: bool,
+    /// Ends opening early: checking cached pieces and reading sidecars.
+    pub cancel: Cancel,
+    /// Set while a torrent plays.
+    pub space: Option<SpaceGuard>,
 }
 
 impl Session {
@@ -42,6 +92,7 @@ impl Session {
     #[cfg(test)]
     pub fn fake(card: u64, title: &str, actions: mpsc::Sender<Action>) -> Self {
         Self {
+            id: SESSIONS.fetch_add(1, Ordering::Relaxed),
             actions,
             state: Snapshot::default(),
             card,
@@ -49,6 +100,8 @@ impl Session {
             saving: None,
             watch: Watch::new(),
             tracks_chosen: true,
+            cancel: Cancel::new(),
+            space: None,
         }
     }
 }
@@ -77,6 +130,8 @@ impl Shell {
                 .map(language_tags)
                 .unwrap_or_default(),
             hardware_decoding: self.device.hardware_decoding,
+            subtitle_files: Vec::new(),
+            read_ahead: false,
         }
     }
 
@@ -95,7 +150,7 @@ impl Shell {
             self.show_controls(window, cx);
             return;
         }
-        let Some(input) = work.input.clone() else {
+        let Some(source) = work.source.clone() else {
             self.notice = format!("“{}” is a sample card with no source", work.title).into();
             cx.notify();
             return;
@@ -113,20 +168,22 @@ impl Shell {
             _ => None,
         };
         let mut options = self.options();
-        if saving.is_none() {
-            // Unsaved inputs resume within this run unless nearly finished.
-            options.start = match work.progress() {
-                Some(p) if p < 0.95 => work.played,
-                _ => 0.,
-            };
-        }
         let (card, title) = (work.id, work.title.clone());
         log::info!("Playing {}", Sensitive(&title));
         let (actions, receive) = mpsc::channel();
         let (send, events) = async_channel::bounded(4);
         let store = self.store.clone();
         let config = self.config.clone();
+        let device = self.device.clone();
         let limit = self.config.limit.unwrap_or(self.device.cache_limit_mib);
+        let cancel = Cancel::new();
+        let space = matches!(source, Source::Torrent { .. }).then(|| {
+            SpaceGuard::new(
+                self.config.folder(),
+                self.device.free_space_floor_mib.saturating_mul(1 << 20),
+            )
+        });
+        let opening = cancel.clone();
         thread::spawn(move || {
             if let Some((profile, work)) = saving {
                 match store.run_blocking(move |r| r.start_playback(profile, work)) {
@@ -142,13 +199,38 @@ impl Shell {
                     }
                 }
             }
-            if is_torrent(&input) {
+            let notice = |text: &str| {
                 let _ = send.try_send(Event::Snapshot(Box::new(Snapshot {
-                    notice: "Opening the torrent and checking cached pieces".into(),
+                    notice: text.into(),
                     ..Default::default()
                 })));
-            }
-            let result = crate::open(&input, &config, limit).and_then(|(source, engine)| {
+            };
+            let opened = match source {
+                Source::File(path) => {
+                    if path.is_file() {
+                        torflix_player::Source::file(&path)
+                            .map(|source| (source, None))
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Err("Cannot find the file. Was it moved or its drive disconnected?".into())
+                    }
+                }
+                Source::Torrent { info_hash, file } => {
+                    notice("Opening the torrent and checking cached pieces");
+                    store
+                        .run_blocking(move |r| r.metainfo(&info_hash))
+                        .map_err(|e| format!("{e:#}"))
+                        .and_then(|metainfo| {
+                            torrents::open(&metainfo, file, &config, &device, limit, &opening)
+                        })
+                        .map(|opened| {
+                            options.subtitle_files = opened.subtitles;
+                            options.read_ahead = true;
+                            (opened.source, Some((opened.engine, opened.cache)))
+                        })
+                }
+            };
+            let result = opened.and_then(|(source, engine)| {
                 // SAFETY: The host surface belongs to `Shell`, which lives as long
                 // as the window. Quitting waits for this session to end first.
                 let result = unsafe {
@@ -157,7 +239,8 @@ impl Shell {
                     })
                 };
                 if let Some((engine, cache)) = engine {
-                    // Release the entry, then return idle usage to the target.
+                    // Stop every transfer, release the entry, then return
+                    // idle usage to the target.
                     drop(engine);
                     match cache.trim() {
                         Ok(kept) => log::info!("Cache trimmed to {} MiB", kept >> 20),
@@ -166,13 +249,20 @@ impl Shell {
                 }
                 result
             });
+            // Stopping while it opened is a stop, not a failure.
+            let result = match result {
+                Err(_) if opening.is_cancelled() => Ok(End::Stopped),
+                result => result,
+            };
             // libmpv is destroyed by now and has left the host surface.
             let _ = send.send_blocking(Event::Ended(result));
         });
+        let id = SESSIONS.fetch_add(1, Ordering::Relaxed);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
-                let handled =
-                    this.update_in(cx, |shell, window, cx| shell.handle(event, window, cx));
+                let handled = this.update_in(cx, |shell, window, cx| {
+                    shell.handle_from(id, event, window, cx)
+                });
                 if handled.is_err() {
                     break;
                 }
@@ -180,6 +270,7 @@ impl Shell {
         })
         .detach();
         self.session = Some(Session {
+            id,
             actions,
             state: Snapshot::default(),
             card,
@@ -191,6 +282,8 @@ impl Shell {
             }),
             watch: Watch::new(),
             tracks_chosen: false,
+            cancel,
+            space,
         });
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
@@ -237,6 +330,40 @@ impl Shell {
         }
         if let Some(id) = choose_subtitle(tracks, audio.or(current), &self.settings) {
             let _ = session.actions.send(Action::Subtitles(id as i32));
+        }
+    }
+
+    /// Apply an event from session `id`. Events from a session that has
+    /// already ended are dropped.
+    pub(crate) fn handle_from(
+        &mut self,
+        id: u64,
+        event: Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.as_ref().map(|s| s.id) != Some(id) {
+            log::debug!("Ignored an event from an ended session");
+            return;
+        }
+        self.handle(event, window, cx);
+    }
+
+    /// Pause before the cache's volume runs out of room.
+    fn guard_space(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if session.space.as_mut().is_some_and(SpaceGuard::fell) {
+            let _ = session.actions.send(Action::Hold);
+            let floor = session.space.as_ref().map_or(0, |s| s.floor);
+            log::warn!("Paused: free space fell below the floor");
+            self.notice = format!(
+                "Paused: the cache drive has less than {:.1} GiB free. Free some space or lower \
+                 the floor in Settings, then resume.",
+                floor as f64 / (1u64 << 30) as f64
+            )
+            .into();
         }
     }
 
@@ -297,6 +424,7 @@ impl Shell {
                     }
                 }
                 self.choose_tracks(&state);
+                self.guard_space();
                 let session = self.session.as_mut().expect("checked above");
                 let checkpoint = state.time.and_then(|time| {
                     session.watch.observe(Sample {
@@ -332,7 +460,9 @@ impl Shell {
                         // Report failure to scripts, as the earlier probes did.
                         std::process::exit(1);
                     }
-                    self.notice = format!("Playback failed: {error}").into();
+                    self.notice =
+                        format!("Playback failed: {error}. Enter retries, E replaces the source.")
+                            .into();
                 }
                 // Leave fullscreen and hand focus back to the card.
                 if window.is_fullscreen() {
@@ -373,6 +503,10 @@ impl Shell {
 
     pub fn send(&self, action: Action) {
         if let Some(session) = &self.session {
+            if action == Action::Quit {
+                // The player may still be opening, with nothing reading actions.
+                session.cancel.cancel();
+            }
             let _ = session.actions.send(action);
         }
     }

@@ -8,7 +8,10 @@ pub enum Edge {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Toggle pause.
     Pause,
+    /// Pause if playing, for example when disk space runs low.
+    Hold,
     Seek(i32),
     Fullscreen,
     Windowed,
