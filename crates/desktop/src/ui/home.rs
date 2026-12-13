@@ -252,7 +252,7 @@ pub(crate) fn load_saved(r: &torflix_store::Repo, profile: ProfileId) -> anyhow:
     let mut saved = Saved {
         continuing: r.continue_watching(profile, CONTINUING)?,
         library: r.library(profile)?,
-        posters: r.work_posters()?,
+        titles: r.work_titles()?,
         ..Default::default()
     };
     let settings = r.profile_settings(profile)?;
@@ -376,7 +376,7 @@ impl Shell {
                 let mut posters =
                     Posters::new(artwork_delay).with_artwork(paths.cache.join("artwork"));
                 if credentials.get(crate::ui::settings::TMDB).is_some() {
-                    posters.fetch = Some(http.clone());
+                    posters.set_fetch(Some(http.clone()));
                 }
                 posters
             },
@@ -447,7 +447,10 @@ impl Shell {
                 let applied = this.update_in(cx, |shell, window, cx| match event {
                     BackgroundEvent::Changed => shell.background_changed(window, cx),
                     BackgroundEvent::Library(_) => {
-                        shell.refresh(None, window, cx);
+                        // Home refreshes as part of the change.
+                        if shell.page != Page::Home {
+                            shell.refresh(None, window, cx);
+                        }
                         shell.background_changed(window, cx);
                     }
                     BackgroundEvent::Progress {
@@ -521,6 +524,11 @@ impl Shell {
             let shelf = self.shelves.get(self.current)?;
             shelf.works.get(shelf.selected).map(|w| w.id)
         });
+        // A refresh while the viewer chooses genres leaves focus there.
+        let welcoming = self
+            .welcome
+            .as_ref()
+            .is_some_and(|w| w.focus.is_focused(window));
         self.shelves = data
             .into_iter()
             .enumerate()
@@ -543,6 +551,9 @@ impl Shell {
             // Keep the selection without taking focus from another page.
             self.current = shelf;
             self.shelves[shelf].selected = item;
+        }
+        if welcoming {
+            self.focus_welcome(window, cx);
         }
         cx.notify();
     }
@@ -586,6 +597,9 @@ impl Shell {
         if switched {
             self.dismissed.clear();
             self.autoplay = None;
+            // Another profile's genre choice and title page are not this one's.
+            self.welcome = None;
+            self.discover.title = None;
         }
         self.apply_saved(&active.saved, select, window, cx);
         self.focus_shelf(window, cx);
@@ -872,6 +886,11 @@ impl Shell {
         match selected {
             Some(item) => self.select(self.current, item, window, cx),
             None => cx.notify(),
+        }
+        // Episodes may have aired or been found while Home was hidden. While
+        // a title plays, its card shows live progress instead.
+        if self.session.is_none() {
+            self.refresh(None, window, cx);
         }
     }
 
@@ -1352,6 +1371,10 @@ impl Render for Shell {
             Page::Activity => self.activity_view(window, cx),
             Page::Shortcuts => self.shortcuts_view(window, cx),
         };
+        // The next episode's offer lapses once the viewer leaves Home.
+        if self.page != Page::Home {
+            self.autoplay = None;
+        }
         let rem = rem_size(self.settings.text_size, window.viewport_size());
         if window.rem_size() != rem {
             window.set_rem_size(rem);

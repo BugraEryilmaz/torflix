@@ -52,7 +52,8 @@ pub struct Welcome {
 impl Welcome {
     pub fn new(cx: &mut App) -> Self {
         Self {
-            focus: cx.focus_handle(),
+            // Before the shelves in Tab order.
+            focus: cx.focus_handle().tab_stop(true).tab_index(-1),
             selected: 0,
             chosen: Vec::new(),
         }

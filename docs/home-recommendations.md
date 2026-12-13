@@ -2,7 +2,7 @@
 
 This is stage 6 of the [roadmap](roadmap.md#6-home-recommendations-and-usability). Home now shows what each profile should watch next, what just became available, what airs soon and what it might like, with the reason for each suggestion. A new profile is asked which genres it likes. The next episode starts after a countdown that can be cancelled. Everything is reachable from the keyboard and labelled for screen readers, and text and subtitles can be made larger. It builds on [following](following-preparation.md) from stage 5 and [Discover](catalog-sources.md) from stage 3.
 
-Home reads only the database, so it works offline. Only a title that is suggested but not saved on this computer needs TMDB to open.
+Home reads only the database, so it works offline. It reloads when background work finds or schedules an episode and when the viewer returns to it. Only a title that is suggested but not saved on this computer needs TMDB to open.
 
 ## Home
 
@@ -57,7 +57,7 @@ A search that answers after a newer search started, or after a title was opened,
 
 ## The next episode
 
-When an episode plays to its end, Home offers the next one. If it is in the library and **Settings › Home and reading › Next episode** is on, it starts after a countdown of 10 seconds, or 5, 20 or 30. **Enter** starts it at once and **Escape** or **Cancel** stops the countdown, leaving the episode in Up Next. Without a source, the offer waits, and Enter opens the episode's page to find one. Stopping before the end offers nothing, and a countdown stops if the viewer leaves Home before it ends.
+When an episode plays to its end, Home offers the next one. If it is in the library and **Settings › Home and reading › Next episode** is on, it starts after a countdown of 10 seconds, or 5, 20 or 30. **Enter** starts it at once and **Escape** or **Cancel** stops the countdown, leaving the episode in Up Next. Without a source, the offer waits, and Enter opens the episode's page to find one. Stopping before the end offers nothing, and the offer lapses when the viewer leaves Home.
 
 ## Reading and scaling
 

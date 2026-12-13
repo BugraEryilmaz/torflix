@@ -392,11 +392,8 @@ impl Shell {
                             fetched += 1;
                         }
                     }
-                    Err(e) => {
-                        failure = Some(e.to_string());
-                        // Offline: the rest would fail the same way.
-                        break;
-                    }
+                    // The saved list stays; the others are still tried.
+                    Err(e) => failure = Some(e.to_string()),
                 }
             }
             let _ = send.send_blocking(Ok((fetched, failure)));
@@ -439,9 +436,13 @@ impl Shell {
             }
         });
         let artwork = self.paths.cache.join("artwork");
+        // Whichever title the viewer opened last wins, saved or looked up.
+        self.discover.generation += 1;
+        let generation = self.discover.generation;
         cx.spawn_in(window, async move |this, cx| {
             let found = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match found {
+                _ if shell.discover.generation != generation => {}
                 Ok(Some(catalog)) => {
                     let poster = catalog
                         .title
@@ -483,7 +484,7 @@ impl Shell {
             );
             return;
         }
-        self.discover.hits = vec![torflix_providers::tmdb::Hit {
+        let hit = torflix_providers::tmdb::Hit {
             id: title.tmdb_id,
             kind: match title.kind {
                 TitleKind::Movie => torflix_providers::Kind::Movie,
@@ -493,10 +494,11 @@ impl Shell {
             year: title.year,
             overview: title.overview.clone(),
             poster: title.poster.clone(),
-        }];
+        };
+        // The results and suggestions stay as they were for Back.
         self.discover.title = None;
         self.show_discover(window, cx);
-        self.open_hit(0, window, cx);
+        self.look_up(hit, window, cx);
     }
 
     /// The card selected on Home.
@@ -553,8 +555,8 @@ impl Shell {
 
     /// F on Home: like the selected card's title, or stop liking it.
     pub(crate) fn favorite_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((open, _)) = self.selected_open() else {
-            self.notice = "Only catalog titles can be favorites".into();
+        let Some((open, _)) = self.selected_open().filter(|(o, _)| o.title.tmdb_id != 0) else {
+            self.notice = "Only TMDB catalog titles can be favorites".into();
             cx.notify();
             return;
         };

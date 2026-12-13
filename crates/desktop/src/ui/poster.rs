@@ -23,6 +23,8 @@ use crate::ui::home::Shell;
 
 /// Decoded posters kept after they scroll out of view.
 const KEEP: usize = 160;
+/// A poster that could not be read or fetched is tried again after this.
+const RETRY: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
@@ -34,7 +36,8 @@ struct Key {
 enum Slot {
     Loading(#[allow(dead_code)] Task<()>),
     Ready(Arc<RenderImage>, u64),
-    Missing,
+    /// Since when.
+    Missing(std::time::Instant),
 }
 
 pub enum Poster {
@@ -52,7 +55,7 @@ pub struct Posters {
     /// The artwork cache.
     folder: Option<PathBuf>,
     /// Fetches missing artwork. None without a TMDB token, or offline.
-    pub fetch: Option<Arc<Http>>,
+    fetch: Option<Arc<Http>>,
 }
 
 impl Posters {
@@ -65,6 +68,14 @@ impl Posters {
             folder: None,
             fetch: None,
         }
+    }
+
+    /// Fetch missing artwork with `fetch`, or stop. Posters that were
+    /// missing are tried again.
+    pub fn set_fetch(&mut self, fetch: Option<Arc<Http>>) {
+        self.fetch = fetch;
+        self.slots
+            .retain(|_, slot| !matches!(slot, Slot::Missing(_)));
     }
 
     /// Read TMDB posters from this artwork cache.
@@ -90,9 +101,9 @@ impl Posters {
                 *used = self.frame;
                 return Poster::Ready(image.clone());
             }
-            Some(Slot::Missing) => return Poster::Missing,
+            Some(Slot::Missing(since)) if since.elapsed() < RETRY => return Poster::Missing,
             Some(Slot::Loading(_)) => return Poster::Pending,
-            None => {}
+            Some(Slot::Missing(_)) | None => {}
         }
         let art = match (artwork, &self.folder) {
             (Some(path), Some(folder)) => {
@@ -121,7 +132,7 @@ impl Posters {
             let _ = this.update(cx, |shell, cx| {
                 let slot = match image {
                     Some(image) => Slot::Ready(Arc::new(image), shell.posters.frame),
-                    None => Slot::Missing,
+                    None => Slot::Missing(std::time::Instant::now()),
                 };
                 shell.posters.slots.insert(key, slot);
                 cx.notify();

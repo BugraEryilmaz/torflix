@@ -34,14 +34,16 @@ fn next_card(
     let Some(link) = r.work_link(finished)? else {
         return Ok(None);
     };
-    if link.episode.is_none() {
+    let Some(ended) = link.episode else {
         return Ok(None);
-    }
+    };
     let Some(catalog) = r.catalog(link.id)? else {
         return Ok(None);
     };
     let watched = r.watched_episodes(profile, catalog.id)?;
-    let Some(number) = next_episode(&catalog.episodes, &watched) else {
+    // Only an episode after the one that ended: one whose ending did not
+    // count as watched is not offered again.
+    let Some(number) = next_episode(&catalog.episodes, &watched).filter(|n| *n > ended) else {
         return Ok(None);
     };
     let Some(episode) = find(&catalog.episodes, number) else {

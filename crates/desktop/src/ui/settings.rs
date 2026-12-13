@@ -325,7 +325,7 @@ impl Shell {
         };
         self.settings_page.tmdb.text.clear();
         self.settings_page.tmdb_saved = true;
-        self.posters.fetch = Some(self.http.clone());
+        self.posters.set_fetch(Some(self.http.clone()));
         self.providers_changed();
         cx.notify();
     }
@@ -337,7 +337,7 @@ impl Shell {
         };
         self.settings_page.tmdb_saved = self.credentials.get(TMDB).is_some();
         if !self.settings_page.tmdb_saved {
-            self.posters.fetch = None;
+            self.posters.set_fetch(None);
         }
         self.providers_changed();
         cx.notify();

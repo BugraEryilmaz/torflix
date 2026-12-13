@@ -147,8 +147,8 @@ pub struct ShelfData {
 pub struct Saved {
     pub continuing: Vec<(torflix_core::Work, Progress)>,
     pub library: Vec<(torflix_core::Work, Progress)>,
-    /// Catalog posters of linked works.
-    pub posters: std::collections::HashMap<WorkId, String>,
+    /// The catalog titles of linked works.
+    pub titles: std::collections::HashMap<WorkId, (torflix_store::CatalogLink, TitleRef)>,
     pub up_next: Vec<Work>,
     pub newly: Vec<Work>,
     pub coming: Vec<Work>,
@@ -198,7 +198,14 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
     };
     let card = |(work, progress): &(torflix_core::Work, Progress)| {
         let mut card = Work::saved(work, progress);
-        card.artwork = saved.posters.get(&work.id).cloned();
+        if let Some((link, title)) = saved.titles.get(&work.id) {
+            card.artwork = title.poster.clone();
+            card.open = Some(Open {
+                title: title.clone(),
+                catalog: Some(link.id),
+                episode: link.episode,
+            });
+        }
         card
     };
     let mut continuing: Vec<Work> = saved.continuing.iter().map(card).collect();

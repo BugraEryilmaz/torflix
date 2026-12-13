@@ -626,6 +626,8 @@ impl Shell {
                             shell.refresh(Some(card), window, cx);
                             if let Some(work) = finished {
                                 shell.offer_next(work, window, cx);
+                                // A finished title seeds suggestions.
+                                shell.refresh_suggestions(window, cx);
                             }
                         }
                     });

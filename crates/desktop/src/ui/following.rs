@@ -142,6 +142,8 @@ impl Shell {
                     shell.background(BackgroundCommand::Reconcile);
                     shell.load_following(cx);
                     shell.refresh(None, window, cx);
+                    // Follows and finished series seed suggestions.
+                    shell.refresh_suggestions(window, cx);
                 }
                 Err(e) => shell.report(format!("Not saved: {e:#}"), cx),
             });

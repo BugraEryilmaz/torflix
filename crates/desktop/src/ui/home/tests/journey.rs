@@ -373,6 +373,20 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     let _sent = fake_player(&shell, cx);
     let mut clock = 0.;
 
+    // A library card opens its title page at its episode.
+    shell.update_in(cx, |s, window, cx| {
+        let (shelf, item) = s.find(second.0 as u64).expect("a card");
+        s.select(shelf, item, window, cx);
+    });
+    cx.simulate_keystrokes("t");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().expect("the title page");
+        assert_eq!(view.link().episode, Some((1, 2)));
+    });
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.run_until_parked();
+
     // Played to the end: the next episode counts down, then plays.
     play_work(&shell, cx, first);
     play_through(&shell, cx, &mut clock, 0., 600.);
@@ -394,6 +408,19 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     play_through(&shell, cx, &mut clock, 0., 5.);
     end(&shell, cx, End::Stopped);
     shell.read_with(cx, |s, _| assert!(s.autoplay.is_none()));
+
+    // Leaving Home ends the offer.
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    shell.read_with(cx, |s, _| assert!(s.autoplay.is_some()));
+    shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert!(s.autoplay.is_none()));
+    assert_eq!(playing(&shell, cx), None);
 
     // Escape cancels the countdown.
     play_work(&shell, cx, first);
@@ -502,8 +529,16 @@ fn a_viewer_goes_from_a_suggestion_to_the_next_episode(cx: &mut TestAppContext) 
     cx.simulate_accessibility_activation();
     let sent = fake_player(&shell, cx);
 
-    // A new profile is welcomed; Escape skips it for good.
+    // A new profile is welcomed, and keeps its place there while Home
+    // reloads. Escape skips it for good.
     assert!(a11y(cx).contains("Welcome, Ada"));
+    shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+    cx.run_until_parked();
+    let welcoming = cx.update(|window, cx| {
+        let s = shell.read(cx);
+        s.welcome.as_ref().unwrap().focus.is_focused(window)
+    });
+    assert!(welcoming, "a refresh keeps focus in the welcome");
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     let settings = store

@@ -159,6 +159,43 @@ pub struct DiscoverPage {
     pub generation: u64,
     /// Bumped by every source search.
     pub search_generation: u64,
+    /// Where the results and the episodes were laid out, to keep the one
+    /// chosen with the keyboard in view.
+    result_rows: Rows,
+    episode_rows: Rows,
+}
+
+/// The bounds of a list's rows at the last layout.
+#[derive(Clone, Default)]
+struct Rows(std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>);
+
+impl Rows {
+    fn record(&self) -> impl Fn(Vec<gpui::Bounds<gpui::Pixels>>, &mut Window, &mut App) + 'static {
+        let rows = self.0.clone();
+        move |bounds, _, _| *rows.borrow_mut() = bounds
+    }
+
+    /// Scroll just enough to show row `index` once the next frame is laid out.
+    fn reveal(&self, scroll: &ScrollHandle, index: usize, window: &mut Window) {
+        let (rows, scroll) = (self.0.clone(), scroll.clone());
+        window.on_next_frame(move |window, _| {
+            let Some(row) = rows.borrow().get(index).copied() else {
+                return;
+            };
+            let view = scroll.bounds();
+            let mut offset = scroll.offset();
+            if row.bottom() > view.bottom() {
+                offset.y -= row.bottom() - view.bottom();
+            }
+            if row.top() < view.top() {
+                offset.y += view.top() - row.top();
+            }
+            if offset != scroll.offset() {
+                scroll.set_offset(offset);
+                window.refresh();
+            }
+        });
+    }
 }
 
 impl DiscoverPage {
@@ -173,6 +210,8 @@ impl DiscoverPage {
             selected: 0,
             searching: false,
             title: None,
+            result_rows: Rows::default(),
+            episode_rows: Rows::default(),
             generation: 0,
             search_generation: 0,
         }
@@ -336,9 +375,13 @@ impl Shell {
 
     /// Open a search result: look it up, save it, cache its poster.
     pub fn open_hit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.discover.hits.get(index).cloned() else {
-            return;
-        };
+        if let Some(hit) = self.discover.hits.get(index).cloned() {
+            self.look_up(hit, window, cx);
+        }
+    }
+
+    /// Look a title up on TMDB, save it and show its page.
+    pub(crate) fn look_up(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.tmdb_key(cx) else {
             return;
         };
@@ -465,6 +508,7 @@ impl Shell {
             return;
         }
         let generation = self.discover.generation;
+        let wanted = link.clone();
         let reply = self.store.run(move |r| r.work_for(&link));
         cx.spawn_in(window, async move |this, cx| {
             let work = reply.await;
@@ -472,7 +516,10 @@ impl Shell {
                 if shell.discover.generation != generation {
                     return;
                 }
-                if let Some(view) = shell.discover.title.as_mut() {
+                // Another episode may be selected by now.
+                if let Some(view) = shell.discover.title.as_mut()
+                    && view.link() == wanted
+                {
                     match work {
                         Ok(work) => view.work = work,
                         Err(e) => log::warn!("Cannot read the library: {e:#}"),
@@ -1122,6 +1169,13 @@ impl Shell {
                 "/" => self.discover.query.focus.focus(window, cx),
                 _ => return,
             }
+            // The suggestions' heading is the list's first row.
+            let heading = usize::from(self.discover.hits.is_empty() && !self.suggested.is_empty());
+            self.discover.result_rows.reveal(
+                &self.discover.scroll,
+                self.discover.selected + heading,
+                window,
+            );
             cx.notify();
             return;
         };
@@ -1186,10 +1240,17 @@ impl Shell {
             return;
         };
         let season = episodes[index].season;
+        let row = episodes[..index]
+            .iter()
+            .filter(|e| e.season == season)
+            .count();
         if let Some(view) = self.discover.title.as_mut() {
             view.season = Some(season);
         }
         self.select_episode(index, window, cx);
+        self.discover
+            .episode_rows
+            .reveal(&self.discover.scroll, row, window);
     }
 
     fn step_season(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1263,6 +1324,7 @@ impl Shell {
                 cx.notify();
             }));
         let mut list = div()
+            .on_children_prepainted(self.discover.result_rows.record())
             .id("discover-results")
             .role(Role::List)
             .aria_label("Search results")
@@ -1529,6 +1591,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let rows = self.discover.episode_rows.record();
         let view = self.discover.title.as_ref().expect("a title");
         let mut seasons: Vec<u32> = view.catalog.episodes.iter().map(|e| e.season).collect();
         seasons.sort_by_key(|s| (*s == 0, *s));
@@ -1551,6 +1614,7 @@ impl Shell {
             );
         }
         let mut list = div()
+            .on_children_prepainted(rows)
             .id("episodes")
             .role(Role::List)
             .aria_label("Episodes")
