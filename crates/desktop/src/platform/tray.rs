@@ -4,6 +4,8 @@
 
 use gpui::{App, Window};
 
+// Only the tray sends these, and Linux has none.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub enum Command {
     Show,
     Quit,
@@ -41,7 +43,7 @@ mod imp {
     pub fn install(send: async_channel::Sender<Command>) -> Result<Tray, String> {
         let error = |e: &dyn std::fmt::Display| e.to_string();
         let master = image::load_from_memory_with_format(
-            include_bytes!("../../../assets/torflix.png"),
+            include_bytes!("../../../../assets/torflix.png"),
             image::ImageFormat::Png,
         )
         .map_err(|e| error(&e))?

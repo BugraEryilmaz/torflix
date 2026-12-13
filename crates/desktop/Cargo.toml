@@ -9,10 +9,15 @@ publish = false
 # release with AccessKit, which the Home view needs for screen readers.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+torflix-core = { path = "../core" }
 torflix-player = { path = "../player" }
+torflix-store = { path = "../store" }
 torflix-torrent = { path = "../torrent" }
 async-channel = "2"
 anyhow = "1"
+directories = "6"
+jiff = "0.2"
+log = "0.4"
 # Decodes the tray icon, and frames generated poster art for GPUI.
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
@@ -22,11 +27,16 @@ raw-window-handle = "0.6"
 tray-icon = "0.28"
 
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSResponder", "NSWindow", "NSScreen", "NSView",
@@ -41,3 +51,4 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 [dev-dependencies]
 # Headless windows, simulated input and the AccessKit tree for tests.
 gpui = { version = "=0.3.0", features = ["test-support"] }
+tempfile = "3"

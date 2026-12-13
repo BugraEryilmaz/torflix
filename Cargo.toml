@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/desktop", "crates/player", "crates/providers", "crates/torrent"]
+members = [
+    "crates/core",
+    "crates/desktop",
+    "crates/player",
+    "crates/providers",
+    "crates/store",
+    "crates/torrent",
+]
 resolver = "3"
 
 [profile.dev]

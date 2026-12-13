@@ -13,6 +13,7 @@ Torflix is a planned native Rust and GPUI desktop app for watching movies and se
 3. [Optional watch sync](docs/sync.md) describes device pairing, offline changes and a proposed deployment alongside Thiscord.
 4. [Releases and automatic updates](docs/updates.md) covers GitHub Actions, signed packages and recovery.
 5. [Implementation checklist](docs/roadmap.md) gives the build order, technical experiments and acceptance tests.
+6. [Stage 1 desktop foundation](docs/desktop.md) describes profiles, saved history, settings, data locations and logging in the current app.
 
 [Logo assets](assets/README.md) · [SVG](assets/torflix.svg) · [PNG](assets/torflix.png)
 

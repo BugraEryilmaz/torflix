@@ -1,0 +1,346 @@
+//! Profile and device settings, and the rules that keep them valid.
+//!
+//! The store saves only validated settings. On load, an invalid field (from a
+//! hand-edited database or an older version) falls back to its default and is
+//! reported, so one bad value never discards the rest.
+
+use serde::{Deserialize, Serialize};
+
+/// Languages offered in Settings, as ISO 639-1 codes with English names.
+/// Tracks may use either the two- or three-letter form.
+pub const LANGUAGES: &[(&str, &str, &str)] = &[
+    ("en", "eng", "English"),
+    ("fr", "fre", "French"),
+    ("de", "ger", "German"),
+    ("es", "spa", "Spanish"),
+    ("it", "ita", "Italian"),
+    ("pt", "por", "Portuguese"),
+    ("nl", "dut", "Dutch"),
+    ("tr", "tur", "Turkish"),
+    ("ja", "jpn", "Japanese"),
+    ("ko", "kor", "Korean"),
+    ("zh", "chi", "Chinese"),
+];
+
+/// Bibliographic and terminologic ISO 639-2 codes that differ.
+const ALIASES: &[(&str, &str)] = &[("fra", "fr"), ("deu", "de"), ("nld", "nl"), ("zho", "zh")];
+
+/// Reduce a track or setting language tag to its two-letter form where known.
+/// Unknown tags are lowercased and kept, so they still compare equal.
+pub fn normalize_language(tag: &str) -> String {
+    let primary = tag
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some((two, _, _)) = LANGUAGES.iter().find(|(_, three, _)| *three == primary) {
+        return (*two).into();
+    }
+    if let Some((_, two)) = ALIASES.iter().find(|(three, _)| *three == primary) {
+        return (*two).into();
+    }
+    primary
+}
+
+/// Every tag a track may use for this language, two-letter form first.
+pub fn language_tags(code: &str) -> Vec<String> {
+    let code = normalize_language(code);
+    let mut tags = vec![code.clone()];
+    for (two, three, _) in LANGUAGES {
+        if *two == code {
+            tags.push((*three).into());
+        }
+    }
+    for (three, two) in ALIASES {
+        if *two == code {
+            tags.push((*three).into());
+        }
+    }
+    tags
+}
+
+pub fn language_name(code: &str) -> &str {
+    LANGUAGES
+        .iter()
+        .find(|(two, _, _)| *two == code)
+        .map(|(_, _, name)| *name)
+        .unwrap_or(code)
+}
+
+/// A two- or three-letter primary tag with an optional region, such as
+/// `en`, `por` or `pt-BR`.
+fn valid_language(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    let primary = parts.next().unwrap_or_default();
+    let region = parts.next();
+    (2..=3).contains(&primary.len())
+        && primary.bytes().all(|b| b.is_ascii_lowercase())
+        && parts.next().is_none()
+        && region.is_none_or(|r| {
+            (r.len() == 2 && r.bytes().all(|b| b.is_ascii_uppercase()))
+                || (r.len() == 3 && r.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleMode {
+    Off,
+    /// Full subtitles for audio outside the understood languages, forced
+    /// subtitles otherwise.
+    #[default]
+    Auto,
+    /// Only forced tracks, never full dialogue.
+    ForcedOnly,
+    Always,
+}
+
+impl SubtitleMode {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Auto, Self::ForcedOnly, Self::Always];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Auto => "Auto",
+            Self::ForcedOnly => "Forced only",
+            Self::Always => "Always",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Framing {
+    /// Show the whole frame.
+    #[default]
+    Fit,
+    /// Fill the viewport, which can trim picture.
+    Fill,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invalid {
+    pub field: &'static str,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.field, self.reason)
+    }
+}
+
+pub const SUBTITLE_LIFT_MAX: u8 = 90;
+pub const SUBTITLE_LIFT_STEP: u8 = 5;
+
+/// Playback defaults owned by one profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileSettings {
+    /// Preferred spoken language. `None` keeps the file's original audio.
+    pub audio_language: Option<String>,
+    /// Languages the viewer understands without subtitles.
+    pub understood: Vec<String>,
+    pub subtitles: SubtitleMode,
+    pub subtitle_language: String,
+    /// Percent of the picture height subtitles are raised by.
+    pub subtitle_lift: u8,
+    pub framing: Framing,
+    /// Percent.
+    pub volume: u8,
+}
+
+impl Default for ProfileSettings {
+    fn default() -> Self {
+        Self {
+            audio_language: None,
+            understood: vec!["en".into()],
+            subtitles: SubtitleMode::Auto,
+            subtitle_language: "en".into(),
+            subtitle_lift: 0,
+            framing: Framing::Fit,
+            volume: 100,
+        }
+    }
+}
+
+impl ProfileSettings {
+    pub fn validate(&self) -> Result<(), Vec<Invalid>> {
+        let mut invalid = Vec::new();
+        let mut fail = |field, reason: &str| {
+            invalid.push(Invalid {
+                field,
+                reason: reason.into(),
+            })
+        };
+        if self
+            .audio_language
+            .as_deref()
+            .is_some_and(|l| !valid_language(l))
+        {
+            fail("audio_language", "not a language tag");
+        }
+        if self.understood.iter().any(|l| !valid_language(l)) {
+            fail("understood", "not a language tag");
+        }
+        if self.understood.len() > LANGUAGES.len() * 2 {
+            fail("understood", "too many languages");
+        }
+        if !valid_language(&self.subtitle_language) {
+            fail("subtitle_language", "not a language tag");
+        }
+        if self.subtitle_lift > SUBTITLE_LIFT_MAX
+            || !self.subtitle_lift.is_multiple_of(SUBTITLE_LIFT_STEP)
+        {
+            fail("subtitle_lift", "use 0 to 90 in steps of 5");
+        }
+        if self.volume > 100 {
+            fail("volume", "use 0 to 100");
+        }
+        if invalid.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid)
+        }
+    }
+
+    /// Replace each invalid field with its default.
+    pub fn sanitized(mut self) -> (Self, Vec<Invalid>) {
+        let Err(invalid) = self.validate() else {
+            return (self, Vec::new());
+        };
+        let default = Self::default();
+        for field in &invalid {
+            match field.field {
+                "audio_language" => self.audio_language = default.audio_language.clone(),
+                "understood" => self.understood = default.understood.clone(),
+                "subtitle_language" => self.subtitle_language = default.subtitle_language.clone(),
+                "subtitle_lift" => self.subtitle_lift = default.subtitle_lift,
+                "volume" => self.volume = default.volume,
+                _ => unreachable!("every validated field has a default"),
+            }
+        }
+        (self, invalid)
+    }
+
+    pub fn understands(&self, language: &str) -> bool {
+        let language = normalize_language(language);
+        self.understood
+            .iter()
+            .any(|l| normalize_language(l) == language)
+    }
+}
+
+pub const CACHE_LIMIT_MIN_MIB: u64 = 256;
+pub const CACHE_LIMIT_MAX_MIB: u64 = 1 << 20;
+
+/// Settings for this installation, shared by every profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceSettings {
+    /// Reusable media cache target in MiB. Active playback may exceed it.
+    pub cache_limit_mib: u64,
+    /// Closing the window hides it to the tray when a tray is available.
+    pub close_to_tray: bool,
+    pub hardware_decoding: bool,
+}
+
+impl Default for DeviceSettings {
+    fn default() -> Self {
+        Self {
+            cache_limit_mib: 2048,
+            close_to_tray: true,
+            hardware_decoding: true,
+        }
+    }
+}
+
+impl DeviceSettings {
+    pub fn validate(&self) -> Result<(), Vec<Invalid>> {
+        if (CACHE_LIMIT_MIN_MIB..=CACHE_LIMIT_MAX_MIB).contains(&self.cache_limit_mib) {
+            Ok(())
+        } else {
+            Err(vec![Invalid {
+                field: "cache_limit_mib",
+                reason: "use 256 MiB to 1 TiB".into(),
+            }])
+        }
+    }
+
+    pub fn sanitized(mut self) -> (Self, Vec<Invalid>) {
+        match self.validate() {
+            Ok(()) => (self, Vec::new()),
+            Err(invalid) => {
+                self.cache_limit_mib = Self::default().cache_limit_mib;
+                (self, invalid)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid() {
+        assert_eq!(ProfileSettings::default().validate(), Ok(()));
+        assert_eq!(DeviceSettings::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn language_tags() {
+        for good in ["en", "por", "pt-BR", "es-419"] {
+            assert!(valid_language(good), "{good}");
+        }
+        for bad in ["", "e", "EN", "engl", "en-br", "en-US-x", "e1"] {
+            assert!(!valid_language(bad), "{bad}");
+        }
+        assert_eq!(normalize_language("eng"), "en");
+        assert_eq!(normalize_language("fra"), "fr");
+        assert_eq!(normalize_language("pt-BR"), "pt");
+        assert_eq!(normalize_language("XYZ"), "xyz");
+        assert_eq!(super::language_tags("fr"), ["fr", "fre", "fra"]);
+        assert_eq!(super::language_tags("eng"), ["en", "eng"]);
+    }
+
+    #[test]
+    fn invalid_fields_fall_back_alone() {
+        let settings = ProfileSettings {
+            volume: 140,
+            subtitle_lift: 7,
+            subtitle_language: "French".into(),
+            framing: Framing::Fill,
+            ..Default::default()
+        };
+        let errors = settings.validate().unwrap_err();
+        assert_eq!(errors.len(), 3);
+        let (fixed, reported) = settings.sanitized();
+        assert_eq!(reported, errors);
+        assert_eq!(fixed.volume, 100);
+        assert_eq!(fixed.subtitle_lift, 0);
+        assert_eq!(fixed.subtitle_language, "en");
+        assert_eq!(fixed.framing, Framing::Fill, "valid fields are kept");
+    }
+
+    #[test]
+    fn unknown_and_missing_fields_deserialize() {
+        let settings: ProfileSettings =
+            serde_json::from_str(r#"{"volume": 40, "future": true}"#).unwrap();
+        assert_eq!(settings.volume, 40);
+        assert_eq!(settings.subtitles, SubtitleMode::Auto);
+    }
+
+    #[test]
+    fn cache_limit_is_bounded() {
+        let device = DeviceSettings {
+            cache_limit_mib: 10,
+            close_to_tray: false,
+            ..Default::default()
+        };
+        let (fixed, errors) = device.sanitized();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(fixed.cache_limit_mib, 2048);
+        assert!(!fixed.close_to_tray);
+    }
+}

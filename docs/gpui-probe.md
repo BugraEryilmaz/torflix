@@ -31,9 +31,9 @@ Each argument becomes a playable card at the start of Continue Watching. Every o
 
 | Option | Effect |
 | --- | --- |
-| `--play` | Play the first input at once and quit when it ends, with exit code 1 on failure. Skips the tray. Timed runs use this. |
+| `--play` | Play the first input at once and quit when it ends, with exit code 1 on failure. Skips the tray. Timed runs use this, with `--profile NAME`. |
 | `--background` | Open without activating the app or taking keyboard focus |
-| `--samples N` | Cards in the Recommended shelf, 2000 by default |
+| `--samples N` | Add generated shelves with N cards in Recommended. Off by default. The measurements below used 2000. |
 | `--artwork-delay MS` | Longest simulated artwork delay, 1500 by default. Cards show a placeholder until their art arrives. |
 | `--no-tray` | Closing the window quits instead of hiding to the tray |
 | `--bench-scroll SECONDS` | Scroll the largest shelf every frame, print frame pacing and quit |
@@ -42,14 +42,14 @@ Set `TORFLIX_MPV_LOG` to a file path to keep libmpv's log, which records the swa
 
 ## Keys
 
-On Home, arrows move between cards and shelves. Up and Down keep the screen column. Home and End jump within a shelf, Tab and Shift+Tab move between shelves, Enter or Space plays, and C returns to a running session. On the player page the [0A controls](playback-probe.md#controls) apply, and also:
+On Home, arrows move between cards and shelves. Up and Down keep the screen column. Home and End jump within a shelf, Tab and Shift+Tab move between shelves, Enter or Space plays, and C returns to a running session. [Stage 1](desktop.md#keys) adds O, P, S and M. On the player page the [0A controls](playback-probe.md#controls) apply, and also:
 
 | Key | Action |
 | --- | --- |
 | F, Escape, double click | Toggle the app window's fullscreen, leave it |
 | I | Show or hide framing and diagnostics beside the video |
 | H or Backspace | Return to Home while the title keeps playing. Its card shows live progress. |
-| Q | Stop and return focus to the card. Playing it again resumes unless 95% was watched. |
+| Q | Stop and return focus to the card. Playing it again resumes from the saved position. |
 
 In fullscreen the control bar hides three seconds after the last key or mouse move. Any key or mouse move brings it back, and the video shrinks to make room for it.
 

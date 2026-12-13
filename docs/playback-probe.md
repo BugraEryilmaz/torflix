@@ -2,7 +2,7 @@
 
 This is the first experiment in the [roadmap](roadmap.md). Run one trusted local MKV or MP4 per launch. GPUI owns the controls and the main event loop. A worker creates a linked libmpv client with gpu-next and sends snapshots to GPUI. Pressing Q or reaching EOF ends the session. There is no player subprocess or HTTP server.
 
-Since [Phase 0D](gpui-probe.md) the video plays inside the app window and the app opens on Home. Pass `--play` to start the first input at once and quit when it ends, as the measurements below did. They were taken when libmpv still opened its own window.
+Since [Phase 0D](gpui-probe.md) the video plays inside the app window and the app opens on Home. Pass `--play` to start the first input at once and quit when it ends, as the measurements below did. Since [stage 1](desktop.md) `--play` also needs `--profile NAME`, and `--data-dir DIR` keeps a probe's history and settings apart from everyday use. They were taken when libmpv still opened its own window.
 
 ## Build and run
 
@@ -17,7 +17,7 @@ On Windows use `python` or `py`. For x64 MSVC install the Visual Studio C++ buil
 ```powershell
 cargo build --locked
 Copy-Item target/libmpv/libmpv-2.dll target/debug/
-./target/debug/torflix-desktop.exe target/hdr-bars.mkv --play
+./target/debug/torflix-desktop.exe target/hdr-bars.mkv --play --profile Probe --data-dir target/probe-data
 ```
 
 On Apple silicon use Command Line Tools and Homebrew mpv with libmpv and macvk support. GPUI compiles Metal shaders at runtime. Point the linker directly at the native library.
@@ -26,7 +26,7 @@ On Apple silicon use Command Line Tools and Homebrew mpv with libmpv and macvk s
 export LIBRARY_PATH="$(brew --prefix mpv)/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 cargo build --locked
 otool -L target/debug/torflix-desktop
-./target/debug/torflix-desktop target/hdr-bars.mkv --play
+./target/debug/torflix-desktop target/hdr-bars.mkv --play --profile Probe --data-dir target/probe-data
 ```
 
 These are development paths. A Windows distribution would place the matching DLL beside the executable. A Mac bundle would need the dylib and its dependencies under `Contents/Frameworks` with matching install names and signatures. Neither packaging nor redistribution is part of this probe.

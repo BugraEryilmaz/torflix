@@ -56,7 +56,7 @@ GPUI owns the interface and libmpv owns native HDR presentation, in the same win
 
 ## Proposed repository layout
 
-The [local playback probe](playback-probe.md) starts with the desktop and player crates. Create the rest of the layout as features land.
+The desktop, core, store, player, torrent and providers crates exist since [stage 1](desktop.md). The store keeps its migrations in `crates/store/migrations`. Create the rest of the layout as features land.
 
 ```text
 torflix/

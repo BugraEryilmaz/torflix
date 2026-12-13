@@ -19,6 +19,10 @@ pub enum Action {
     Zoom(i32),
     Pan(i32, i32),
     Subtitle(i32),
+    /// Select an audio track by player ID.
+    Audio(i32),
+    /// Select a subtitle track by player ID, or 0 for none.
+    Subtitles(i32),
     Reset,
     Quit,
 }
