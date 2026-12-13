@@ -684,7 +684,10 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let marked = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match marked {
-                Ok(_) => shell.refresh(Some(card), window, cx),
+                Ok(_) => {
+                    shell.background(BackgroundCommand::Reconcile);
+                    shell.refresh(Some(card), window, cx)
+                }
                 Err(e) => shell.report(format!("Cannot save the watched state: {e:#}"), cx),
             });
         })

@@ -113,8 +113,8 @@ pub struct Env {
     pub http: Arc<Http>,
     pub config: Config,
     pub device: DeviceSettings,
-    /// The profile on screen.
-    pub active: Option<ProfileId>,
+    /// The profile on screen, read when a notification is shown.
+    pub active: Arc<Mutex<Option<ProfileId>>>,
     pub events: async_channel::Sender<Event>,
 }
 
@@ -132,7 +132,7 @@ impl Env {
     /// Show a notification. A profile not on screen gets a generic text,
     /// since others may share the screen.
     fn notify(&self, profile: ProfileId, title: &str, body: &str) {
-        if self.active == Some(profile) {
+        if *self.active.lock().unwrap() == Some(profile) {
             self.notifier.show(title, body);
         } else {
             self.notifier
@@ -241,7 +241,7 @@ impl Background {
             http: setup.http,
             config: setup.config,
             device: setup.device,
-            active: setup.profile,
+            active: Arc::new(Mutex::new(setup.profile)),
             events: send,
         };
         let coordinator = Coordinator {
@@ -316,7 +316,7 @@ impl Coordinator {
         let mut checking = false;
         let mut transferring = false;
         let mut quit: Option<async_channel::Sender<()>> = None;
-        let checks_cancel = Cancel::new();
+        let mut checks_cancel = Cancel::new();
         let mut pending = Pending {
             recover: true,
             recheck: true,
@@ -335,11 +335,17 @@ impl Coordinator {
                 None => {}
                 Some(Command::Reconcile) => pending.reconcile = true,
                 Some(Command::Recheck) => pending.recheck = true,
-                Some(Command::Profile(profile)) => self.env.active = profile,
+                Some(Command::Profile(profile)) => *self.env.active.lock().unwrap() = profile,
                 Some(Command::Device(device)) => {
                     self.env.device = device;
                     if !self.transfers_ok() {
                         self.shared.cancel_transfer();
+                    }
+                    // A check in flight stops before it announces or
+                    // fetches a torrent.
+                    if self.env.device.background_paused || !self.env.transfers_allowed() {
+                        checks_cancel.cancel();
+                        checks_cancel = Cancel::new();
                     }
                     pending.reconcile = true;
                 }
@@ -360,8 +366,10 @@ impl Coordinator {
                     quit = Some(done);
                 }
             }
+            // Quitting waits for the transfer, which writes the cache. A
+            // check left running is released at the next start.
             if let Some(done) = &quit {
-                if !checking && !transferring {
+                if !transferring {
                     log::info!("Background work stopped");
                     let _ = done.try_send(());
                     return;
@@ -378,7 +386,21 @@ impl Coordinator {
             }
             last_tick = now;
             if self.env.device.background_paused {
+                // Cache bookkeeping, such as after Clear media cache, still
+                // runs.
+                if !checking && pending.recheck {
+                    pending.recheck = false;
+                    self.maintain(Pending {
+                        recheck: true,
+                        ..Pending::default()
+                    });
+                    checking = true;
+                }
                 continue;
+            }
+            // Unplugging the charger stops a running preparation.
+            if transferring && !self.transfers_ok() {
+                self.shared.cancel_transfer();
             }
             if !checking {
                 checking = if pending.any() {
@@ -466,24 +488,37 @@ impl Coordinator {
         } else {
             LEASE_MS
         };
+        // A transfer registers before it claims, under the lock playback
+        // takes, so playback either waits for it or keeps it from starting.
+        let cancel = if transfers {
+            let mut gate = self.shared.gate.lock().unwrap();
+            if gate.foreground > 0 {
+                return false;
+            }
+            let cancel = Cancel::new();
+            gate.transfer = Some(cancel.clone());
+            cancel
+        } else {
+            cancel.clone()
+        };
         let claimed = self
             .env
             .store
             .run_blocking(move |r| r.claim(transfers, now_ms(), lease));
         let job = match claimed {
-            Ok(Some(job)) => job.job,
-            Ok(None) => return false,
+            Ok(Some(job)) => Some(job.job),
+            Ok(None) => None,
             Err(e) => {
                 log::warn!("Cannot read the background queue: {e:#}");
-                return false;
+                None
             }
         };
-        let cancel = if transfers {
-            let cancel = Cancel::new();
-            self.shared.gate.lock().unwrap().transfer = Some(cancel.clone());
-            cancel
-        } else {
-            cancel.clone()
+        let Some(job) = job else {
+            if transfers {
+                self.shared.gate.lock().unwrap().transfer = None;
+                self.shared.changed.notify_all();
+            }
+            return false;
         };
         let env = self.env.clone();
         let commands = self.commands.clone();

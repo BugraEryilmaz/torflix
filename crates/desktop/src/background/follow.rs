@@ -516,10 +516,7 @@ fn announce(
     };
     let quality = find.quality.clone();
     let key = release_key(catalog, number);
-    let profiles: Vec<(ProfileId, bool)> = people
-        .iter()
-        .map(|p| (p.follow.profile, p.follow.notify))
-        .collect();
+    let profiles: Vec<ProfileId> = people.iter().map(|p| p.follow.profile).collect();
     let headline = format!("New episode: {title}");
     let body = if quality.is_empty() {
         "A source was found".to_owned()
@@ -530,7 +527,9 @@ fn announce(
     let fresh = env.store.run_blocking(move |r| {
         r.save_find(catalog, number, &find)?;
         let mut fresh = Vec::new();
-        for (profile, notify) in profiles {
+        // Read now: a slow search may end after someone unfollowed.
+        for profile in profiles {
+            let notify = r.follow_of(profile, catalog)?.is_some_and(|f| f.notify);
             if !notify || !r.profile_settings(profile)?.notify_releases {
                 continue;
             }

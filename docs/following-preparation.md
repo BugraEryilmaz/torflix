@@ -49,11 +49,11 @@ Preparation gives way:
 
 - **Quota.** Prepared starts together use at most half of the media cache target. A plan that does not fit waits an hour and says why.
 - **Foreground.** Playback and downloads hold a guard. Taking it stops a running preparation, which keeps what arrived, within 10 seconds, and no new one starts until they finish.
-- **Bandwidth.** Settings › Following › Background transfers limits preparations to 5, 10, 20 or 50 Mbit/s, 20 by default, and never above the download limit.
-- **Battery.** By default nothing is prepared on battery. Schedule, feed and source checks still run.
-- **Pause.** **Pause background work**, in the tray menu, on the Activity page or in Settings, stops all of it until resumed, and a running preparation stops at once.
+- **Bandwidth.** Settings › Following › Background transfers limits preparations to 5, 10, 20 or 50 Mbit/s, 20 by default, and never above the download limit. Like the download limit, it applies to peers in the swarm but not yet to HTTP web seeds.
+- **Battery.** By default nothing is prepared on battery, and a preparation running when the charger is unplugged stops within 30 seconds. Schedule, feed and source checks still run.
+- **Pause.** **Pause background work**, in the tray menu, on the Activity page or in Settings, stops all of it until resumed: a running preparation stops at once, and a running check stops before it announces anything or fetches a torrent. Withdrawing torrent permission does the same.
 
-Prepared starts are checked again against the cache when playback or a download ends, at start, on waking and after **Clear media cache**. One whose pieces were evicted becomes **cleared from the cache** and is prepared again at the next schedule check, about 6 hours later. A plan nobody wants any more, because its profiles watched the episode, stopped following, turned preparation off or the episode was downloaded, is dropped, and its pieces become ordinary cache entries. Quitting stops the running preparation, and the next start continues it.
+Prepared starts are checked again against the cache when playback or a download ends, at start, on waking and after **Clear media cache**. One whose pieces were evicted becomes **cleared from the cache** and is prepared again at the next schedule check, about 6 hours later. A plan nobody wants any more, because its profiles watched the episode, stopped following, turned preparation off or the episode was downloaded, is dropped, and its pieces become ordinary cache entries. Quitting stops the running preparation, and the next start continues it. Quitting does not wait for a running search, which the next start runs again.
 
 ## Activity
 
@@ -80,4 +80,4 @@ Settings › Following holds, for the profile: preparation on or off, minutes to
 - Window tests follow a series from its page, mark episodes and see the next one move, set per-series preparation and notifications, read the Activity page and pause background work.
 - Core tests cover the next-episode order, readiness labels, plans, the quota, the readiness slack, job keys and backoff. Store tests cover follows, marks, finds, job claiming, leases, recovery, notification de-duplication and plans. The test of the pass criterion found that a file smaller than two pieces counted as prepared with nothing cached. That is fixed.
 - Not yet checked: the new pages and real notifications on a display, macOS at all, including battery detection and notification center permissions, a public swarm, and a real sleep and wake.
-- Windows shows toasts from an unpackaged build under a generic application identity, and metered connections are not detected. Home's Up Next shelf is stage 6.
+- Windows shows toasts from an unpackaged build under a generic application identity, and metered connections are not detected. Web seeds are not held to the background limit, as they are not to the download limit. Home's Up Next shelf is stage 6.

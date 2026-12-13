@@ -205,7 +205,21 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
         megabytes(plan.plan.ranges.iter().map(|(a, b)| b - a).sum())
     );
     let fetched = fetch(env, &plan, &metainfo, cancel);
+    if !current(env, &plan) {
+        // Nobody wants it any more, or it wants other ranges now. A new
+        // plan has its own job.
+        return Outcome::Yield(now_ms(), None);
+    }
     let (done, assessment) = measure(env, &plan, &metainfo);
+    let fetched = match fetched {
+        Err(Stop::Rejected(why)) => {
+            // Not the video it claims to be: no amount of retrying helps.
+            set(PlanState::Failed, done, Some(why));
+            return Outcome::Done(None);
+        }
+        Err(Stop::Failed(e)) => Err(e),
+        Ok(()) => Ok(()),
+    };
     match fetched {
         Err(_) if cancel.is_cancelled() => {
             // Playback, a pause or quitting took over. What arrived stays
@@ -241,10 +255,46 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
     }
 }
 
+/// Whether `plan` is still wanted with the same ranges.
+fn current(env: &Env, plan: &PrefetchPlan) -> bool {
+    let (hash, file, ranges) = (plan.info_hash.clone(), plan.file, plan.plan.ranges.clone());
+    env.store
+        .run_blocking(move |r| {
+            Ok(r.plan(&hash, file)?
+                .is_some_and(|p| p.plan.ranges == ranges))
+        })
+        .unwrap_or(true)
+}
+
+/// After a trim, prepared starts whose entries were deleted are stale.
+fn evicted(env: &Env) {
+    let folder = env.config.folder();
+    let marked = env.store.run_blocking(move |r| {
+        for plan in r.plans()? {
+            if matches!(plan.state, PlanState::Ready | PlanState::Partial)
+                && !folder.join(&plan.info_hash).is_dir()
+            {
+                r.set_plan_state(&plan.info_hash, plan.file, PlanState::Stale, 0, 0, None)?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = marked {
+        log::warn!("Cannot check prepared starts: {e:#}");
+    }
+}
+
+/// Why a fetch stopped early.
+enum Stop {
+    Failed(String),
+    /// The file is not the container its name promises.
+    Rejected(String),
+}
+
 /// Read a plan's ranges through an engine limited to the background rate.
-/// Stops at the end, on cancellation, after [`STALL`] without data or at
-/// [`BUDGET`].
-fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Result<(), String> {
+/// Stops at the end, on cancellation, when nobody wants the plan any more,
+/// after [`STALL`] without data or at [`BUDGET`].
+fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Result<(), Stop> {
     let mut device = env.device.clone();
     if let Some(bps) = device.background_bps() {
         device.download_limit_mbps = (bps / 125_000).max(1);
@@ -255,7 +305,8 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
         engine,
         cache,
         ..
-    } = torrents::open_stream(metainfo, plan.file, &env.config, &device, limit, cancel)?;
+    } = torrents::open_stream(metainfo, plan.file, &env.config, &device, limit, cancel)
+        .map_err(Stop::Failed)?;
     let name = stream.name.clone();
     let interrupt = stream.interrupt();
     let total: u64 = plan.plan.ranges.iter().map(|(a, b)| b - a).sum();
@@ -293,29 +344,29 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
     let started = Instant::now();
     let mut reported = Instant::now();
     let result = (|| {
+        let failed = |e: std::io::Error| Stop::Failed(e.to_string());
         for &(start, end) in &plan.plan.ranges {
-            reader
-                .seek(SeekFrom::Start(start))
-                .map_err(|e| e.to_string())?;
+            reader.seek(SeekFrom::Start(start)).map_err(failed)?;
             let mut at = start;
             while at < end {
                 let want = ((end - at) as usize).min(buffer.len());
-                let n = reader
-                    .read(&mut buffer[..want])
-                    .map_err(|e| e.to_string())?;
+                let n = reader.read(&mut buffer[..want]).map_err(failed)?;
                 if n == 0 {
                     break;
                 }
                 if start == 0 && head.len() < 4096 {
                     head.extend_from_slice(&buffer[..n.min(4096 - head.len())]);
                     if head.len() >= 8 {
-                        sources::container_ok(&name, &head)?;
+                        sources::container_ok(&name, &head).map_err(Stop::Rejected)?;
                     }
                 }
                 at += n as u64;
                 let done = read.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
                 if reported.elapsed() >= REPORT {
                     reported = Instant::now();
+                    if !current(env, plan) {
+                        return Err(Stop::Failed("Nobody wants it any more".into()));
+                    }
                     let seconds = started.elapsed().as_secs_f64().max(0.001);
                     let _ = env.events.try_send(Event::Progress {
                         info_hash: plan.info_hash.clone(),
@@ -342,11 +393,13 @@ fn fetch(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], cancel: &Cancel) -> Re
     if let Err(e) = cache.trim() {
         log::warn!("Cache trim failed: {e}");
     }
+    // The trim may have taken older prepared starts.
+    evicted(env);
     match result {
-        Err(_) if stalled.load(Ordering::Acquire) => Err(format!(
+        Err(Stop::Failed(_)) if stalled.load(Ordering::Acquire) => Err(Stop::Failed(format!(
             "No data for {} s: peers or the web seed did not send it",
             STALL.as_secs()
-        )),
+        ))),
         other => other,
     }
 }

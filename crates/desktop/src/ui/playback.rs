@@ -562,6 +562,10 @@ impl Shell {
                     if let Some(saved) = last {
                         saved.await;
                     }
+                    // The next episode may have moved on.
+                    let _ = this.update(cx, |shell, _| {
+                        shell.background(crate::background::Command::Reconcile)
+                    });
                     let _ = this.update_in(cx, |shell, window, cx| match after {
                         AfterStop::Quit => shell.shutdown(cx),
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),

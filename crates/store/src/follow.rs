@@ -611,10 +611,14 @@ impl Repo<'_> {
             )
             .optional()?;
         match existing {
+            // The same bytes, such as a whole small file, may stand for
+            // another number of minutes.
             Some(saved) if saved == ranges => {
                 self.tx.execute(
-                    "UPDATE prefetch_plans SET work_id = ?3 WHERE info_hash = ?1 AND file_index = ?2",
-                    params![info_hash, file as i64, work.0],
+                    "UPDATE prefetch_plans SET work_id = ?3, seconds = ?4,
+                         ready_seconds = CASE WHEN state = 'ready' THEN ?4 ELSE ready_seconds END
+                     WHERE info_hash = ?1 AND file_index = ?2",
+                    params![info_hash, file as i64, work.0, plan.seconds],
                 )?;
             }
             Some(_) => {
@@ -910,6 +914,10 @@ mod tests {
             r.mark_episodes(a, show, &[(1, 2)], false)?;
             assert!(!r.progress(a, work)?.watched);
             assert_eq!(r.watched_episodes(a, show)?, HashSet::from([(1, 1)]));
+            // And Home's mark on the title moves the episode's mark with it.
+            r.mark_episodes(a, show, &[(1, 2)], true)?;
+            r.mark(a, work, false)?;
+            assert_eq!(r.watched_episodes(a, show)?, HashSet::from([(1, 1)]));
             Ok(())
         })
         .unwrap();
@@ -1032,6 +1040,14 @@ mod tests {
             assert_eq!(r.plan_for_work(work)?.unwrap(), saved);
             assert_eq!(r.reserved_bytes("x", 0)?, 200);
             assert_eq!(r.reserved_bytes(&hash, 0)?, 0);
+            // The same bytes for more minutes, as a small file whole.
+            let minutes = Plan {
+                seconds: 600,
+                ..plan.clone()
+            };
+            r.save_plan(work, &hash, 0, &minutes, &[b])?;
+            let saved = r.plan(&hash, 0)?.unwrap();
+            assert_eq!((saved.plan.seconds, saved.ready_seconds), (600, 600));
             // Other ranges start over.
             let longer = Plan {
                 ranges: vec![(0, 300), (900, 1000)],

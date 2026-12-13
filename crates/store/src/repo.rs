@@ -591,6 +591,16 @@ impl<'a> Repo<'a> {
                  revision = revision + 1",
             params![profile.0, work.0, watched, now],
         )?;
+        // An episode marked from its series page follows this mark.
+        if let Some(link) = self.work_link(work)?
+            && let Some((season, number)) = link.episode
+        {
+            self.tx.execute(
+                "UPDATE episode_marks SET watched = ?5, marked_ms = ?6
+                 WHERE profile_id = ?1 AND catalog_id = ?2 AND season = ?3 AND number = ?4",
+                params![profile.0, link.id, season, number, watched, now],
+            )?;
+        }
         let kind = if watched {
             "marked_watched"
         } else {
