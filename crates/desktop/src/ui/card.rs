@@ -5,8 +5,8 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
-use crate::library::Work;
-use crate::poster::Poster;
+use crate::ui::library::Work;
+use crate::ui::poster::Poster;
 
 pub const CARD_WIDTH: f32 = 168.;
 pub const POSTER_HEIGHT: f32 = 252.;

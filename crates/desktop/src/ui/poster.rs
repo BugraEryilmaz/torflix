@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui::{AppContext, Context, RenderImage, Task, Window};
 use image::{Frame, RgbaImage};
 
-use crate::home::Shell;
+use crate::ui::home::Shell;
 
 /// Decoded posters kept after they scroll out of view.
 const KEEP: usize = 160;

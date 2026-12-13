@@ -1,0 +1,107 @@
+# Stage 1 desktop foundation and local playback
+
+This is stage 1 of the [roadmap](roadmap.md). The desktop app now keeps history and settings in SQLite, separates profiles, and resumes local files where each profile stopped. It builds on the [GPUI probe](gpui-probe.md), whose window, player page and native video handoff are unchanged.
+
+## Workspace
+
+| Crate | Holds |
+| --- | --- |
+| `torflix-core` | Profiles, works, progress, validated settings, the checkpoint and completion policy and track selection. No UI, database or native dependencies. |
+| `torflix-store` | Versioned SQLite migrations and typed repositories, served by one worker thread. SQLite is bundled. |
+| `torflix-player` | The libmpv adapter. It now takes the profile's volume, framing, subtitle position, audio languages and hardware decoding, reports tracks and says whether a session ended naturally or was stopped. |
+| `torflix-desktop` | The binary. `platform/` holds directories, the single-instance lock, logging, credentials and the tray. `ui/` holds the GPUI views. |
+| `torflix-torrent`, `torflix-providers` | Unchanged from phases 0B and 0C. |
+
+## Build, run and test
+
+Build libmpv as in the [playback probe](playback-probe.md#build-and-run), then:
+
+```powershell
+cargo build --release --locked
+Copy-Item target/libmpv/libmpv-2.dll target/release/
+./target/release/torflix-desktop.exe
+```
+
+Files named on the command line join the library. **Add files** (O) on Home does the same with the system file picker. Only `.mkv` and `.mp4` files are accepted. Torrents and magnets named on the command line still play, without saved history, until torrent import arrives in stage 2.
+
+| Option | Effect |
+| --- | --- |
+| `--profile NAME` | Open with this profile, creating it if needed. `--play` requires it. |
+| `--data-dir DIR` | Keep the database, cache and logs under one folder instead of the platform directories. Useful for probes and side-by-side checks. |
+
+The other options are listed in the [GPUI probe](gpui-probe.md#build-and-run).
+
+`cargo test --workspace --locked` runs everything headless. On Windows the test binaries load `libmpv-2.dll`, so put `target/libmpv` on `PATH` first. [CI](../.github/workflows/ci.yml) runs formatting, Clippy with warnings denied, the tests and a build on Windows, macOS and Linux. It uses the same Windows libmpv archive, checked by SHA-256, Homebrew's libmpv on macOS and the distribution's `libmpv-dev` on Linux.
+
+## Where data lives
+
+| | History and settings | Disposable cache | Logs |
+| --- | --- | --- | --- |
+| Windows | `%APPDATA%\Torflix\data` | `%LOCALAPPDATA%\Torflix\cache` | `%LOCALAPPDATA%\Torflix\logs` |
+| macOS | `~/Library/Application Support/Torflix` | `~/Library/Caches/Torflix` | `~/Library/Logs/Torflix` |
+| Linux | `$XDG_DATA_HOME/torflix` | `$XDG_CACHE_HOME/torflix` | `$XDG_STATE_HOME/torflix/logs` |
+
+The database is `torflix.db` in the first folder, outside the cache, so clearing disposable data never removes history or settings. Torrent pieces go to `media` in the cache folder. Settings lists these folders.
+
+The database uses WAL and foreign keys. Migrations are numbered SQL files in `crates/store/migrations`, applied in order, each in its own transaction, with the version in SQLite's `user_version`. Before upgrading a database that already has data, Torflix copies it to `torflix.db.vN.bak` with `VACUUM INTO`. A database from a newer Torflix is refused with a message to update.
+
+One worker thread owns the connection. Each request runs in a transaction, and an error rolls it back. The interface sends requests and applies replies, so it never waits on disk.
+
+## One instance
+
+At startup Torflix locks `torflix.lock` in the data folder. A second launch with the same data folder logs that Torflix is already running and exits with status 3. The operating system releases the lock when the process ends, including after a crash. The second launch does not yet bring the first window forward.
+
+## Logs
+
+Logs go to `torflix.log`, which rolls over to `torflix.1.log` at 5 MiB. Warnings and errors also go to stderr. `TORFLIX_LOG` sets the level (`error`, `warn`, `info`, `debug` or `trace`, `info` by default). Other crates log only warnings and errors.
+
+Titles are wrapped as sensitive where they are logged and appear as `<redacted>`. Every line also passes through a filter that replaces magnet links, URL paths and queries, credentials in URLs, secret parameters such as `api_key=` or `token=`, file paths, IPv4 and bracketed IPv6 addresses and hex strings of 32 or more characters. `TORFLIX_LOG_SENSITIVE=1` turns both off for a local debugging session. The filter is a safety net. It cannot recognize a title that was not wrapped.
+
+## Profiles and settings
+
+The profile picker opens at launch when there is more than one profile, and asks for a name when there are none. P on Home returns to it. Arrows choose and Enter opens. Names are 1 to 40 characters and unique regardless of case. Switching profile stops playback, saves its position and then loads the other profile's Home and settings. Profiles keep histories and preferences apart. They are not access control.
+
+Each profile has its own playback settings: spoken language, languages it understands, subtitle mode and language, subtitle position, Fit or Fill and volume. The device has a media cache target, closing to the tray and hardware decoding. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played.
+
+## Playback history
+
+A session reads the profile's history before opening the file and resumes at the saved position. While it plays, progress is saved every 10 seconds of playback, and at once after a pause, a confirmed seek, completion, stop, end of file, profile switch or quit. A crash therefore loses at most one checkpoint interval.
+
+A title is complete when uninterrupted playback crosses into its final 5%, or when it reaches its natural end after at least 5 seconds of uninterrupted playback. A jump of more than 1.5 seconds beyond the elapsed time counts as a seek and starts a new run. Seeking into the credits alone never completes a title. Completion sets the watched flag and resets the resume position, so the next play starts over. Watching it again keeps the flag.
+
+Continue Watching lists partly watched titles, most recent first. Library lists every saved title with this profile's progress. M marks the selected title watched or unwatched. A mark clears its resume position and raises the history's revision. Checkpoints carry the revision read at the start of playback, and the store ignores any that are older, so playback that began before a mark cannot undo it. A title cannot be marked while it plays.
+
+Every start, stop, completion and mark is recorded in `watch_events`.
+
+## Tracks
+
+When the player first lists the tracks, the profile's preferences choose them. Audio prefers the chosen spoken language, then main dialogue over commentary or description, then the default track. Subtitles start off. In Auto, audio the profile understands gets only forced subtitles, and other audio gets full subtitles in the subtitle language. Untagged audio counts as understood. Forced only never falls back to full dialogue. Always prefers full subtitles. L and V open the audio and subtitle menus beside the video, and a choice there replaces the preference for that session.
+
+## Credentials
+
+Provider keys go to the system credential store: Credential Manager on Windows, the login Keychain on macOS and the Secret Service on Linux. Torflix checks the store at startup. If it is missing or locked, or refuses a write, the key is kept in memory until Torflix quits, and Settings says so. Keys never go to the database or the logs, and the field never exposes its value to screen readers. Settings accepts a TMDB read access token now. The catalog that uses it arrives in stage 3.
+
+## Keys
+
+On Home, in addition to the [GPUI probe keys](gpui-probe.md#keys):
+
+| Key | Action |
+| --- | --- |
+| O | Add files to the library |
+| P | Switch profile |
+| S | Settings. Escape returns to Home. |
+| M | Mark the selected title watched or unwatched |
+
+On the player page L and V open the audio and subtitle menus.
+
+## Shutdown
+
+Quitting from the tray, or closing the window when it does not hide to the tray, stops playback, waits for libmpv to leave the native surface, saves the final position, finishes queued database writes, checkpoints the WAL and closes the database, then exits.
+
+## Evidence and limits
+
+- The stage's pass criterion is checked without a display. `crates/store/tests/two_profiles.rs` plays one file as two profiles with different settings, kills the first session without a final checkpoint, restarts from the database file and checks that each resumes within one checkpoint interval with its own settings. A seek into the credits leaves the title incomplete, and later playing through the final 5% completes it for that profile alone.
+- `crates/desktop/src/ui/home/tests.rs` drives the same flow through the window on GPUI's test platform: naming the first profile, choosing with arrows, separate progress and settings after a switch, checkpoints reaching the store while playing, the credits seek, marks, a mark winning over older playback, the track policy, refusing an invalid setting, a pasted key staying out of the accessibility tree and quitting that saves before closing the database. They use a store that answers on the calling thread, so the tests are deterministic.
+- Not yet checked on a real display: the new pages on Windows and macOS, the file picker, keyring access on macOS and Linux, and a ten-minute run that resumes after a restart with libmpv.
+- Linux still has no embedded video surface. It builds, and every test runs, but playback reports that embedding is unavailable.
+- The text field has no selection, cursor movement or IME composition. Settings rows are mouse and screen reader controls without their own keyboard focus yet.

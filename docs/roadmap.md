@@ -55,12 +55,14 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 ## 1. Desktop foundation and local playback
 
-- [ ] Establish the [Cargo workspace](architecture.md#proposed-repository-layout), platform directories, single-instance behavior, logging redaction and CI builds on all three OSes.
-- [ ] Add SQLite migrations, transactional repositories, settings validation, a profile picker and OS credential storage with session-only fallback.
-- [ ] Wire the native UI, async coordinator, playback controls, output diagnostics, track menus, framing and tested HDR adapters.
-- [ ] Implement local file playback, progress checkpoints, explicit watched state, Continue Watching, profile switching and clean shutdown.
+- [x] Establish the [Cargo workspace](architecture.md#proposed-repository-layout), platform directories, single-instance behavior, logging redaction and CI builds on all three OSes.
+- [x] Add SQLite migrations, transactional repositories, settings validation, a profile picker and OS credential storage with session-only fallback.
+- [x] Wire the native UI, async coordinator, playback controls, output diagnostics, track menus, framing and tested HDR adapters.
+- [x] Implement local file playback, progress checkpoints, explicit watched state, Continue Watching, profile switching and clean shutdown.
 
 **Pass when** two profiles play the same file independently, restart, resume within one checkpoint interval and retain different settings. A seek to the credits alone never marks the title complete.
+
+**Status:** Passes headless on Windows. The [stage 1 guide](desktop.md) describes the new `torflix-core` and `torflix-store` crates, platform directories, the single-instance lock, redacted logs, the profile picker, validated per-profile settings, credential storage, track menus, checkpoints and clean shutdown. A store test plays one file as two profiles, restarts from the database file and resumes each within one checkpoint interval with its own settings, and window tests drive the same flow through GPUI's test platform. A seek into the credits never completes a title. Still open: a hand check of the new pages and a resumed libmpv session on a real display, keyring access on macOS and Linux, and Linux video embedding, which stage 0D left open.
 
 ## 2. First torrent playback
 

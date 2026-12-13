@@ -1,0 +1,374 @@
+//! One playback session: starting it from the profile's history and
+//! settings, saving checkpoints while it plays, applying the track policy
+//! and saving the final position before anything else happens.
+
+use std::sync::mpsc;
+use std::thread;
+
+use gpui::{Context, SharedString, Window};
+use torflix_core::policy::tracks::{TrackKind, choose_audio, choose_subtitle};
+use torflix_core::policy::watch::{Checkpoint, End, Sample, Watch};
+use torflix_core::settings::language_tags;
+use torflix_core::{ProfileId, WorkId};
+use torflix_player::{Action, Options, Snapshot};
+use torflix_store::Applied;
+
+use crate::is_torrent;
+use crate::platform::redact::Sensitive;
+use crate::ui::home::{AfterStop, Page, Shell};
+
+/// Where a session's history goes.
+pub struct Saving {
+    pub profile: ProfileId,
+    pub work: WorkId,
+    /// From the history read at start. Known before the first snapshot.
+    pub revision: Option<i64>,
+}
+
+pub struct Session {
+    pub actions: mpsc::Sender<Action>,
+    pub state: Snapshot,
+    /// The card that started it.
+    pub card: u64,
+    pub title: SharedString,
+    pub saving: Option<Saving>,
+    pub watch: Watch,
+    /// The profile's track preferences were applied, or the viewer chose.
+    pub tracks_chosen: bool,
+}
+
+impl Session {
+    /// A session with no player or history behind it, for tests.
+    #[cfg(test)]
+    pub fn fake(card: u64, title: &str, actions: mpsc::Sender<Action>) -> Self {
+        Self {
+            actions,
+            state: Snapshot::default(),
+            card,
+            title: title.to_owned().into(),
+            saving: None,
+            watch: Watch::new(),
+            tracks_chosen: true,
+        }
+    }
+}
+
+pub enum Event {
+    /// History was read and playback is opening.
+    Started {
+        revision: i64,
+    },
+    Snapshot(Box<Snapshot>),
+    Ended(Result<End, String>),
+}
+
+impl Shell {
+    /// Settings that apply when the next session starts.
+    fn options(&self) -> Options {
+        Options {
+            start: 0.,
+            volume: self.settings.volume,
+            fill: self.settings.framing == torflix_core::Framing::Fill,
+            subtitle_lift: self.settings.subtitle_lift,
+            audio_languages: self
+                .settings
+                .audio_language
+                .as_deref()
+                .map(language_tags)
+                .unwrap_or_default(),
+            hardware_decoding: self.device.hardware_decoding,
+        }
+    }
+
+    pub(crate) fn play(
+        &mut self,
+        shelf: usize,
+        item: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(work) = self.shelves.get(shelf).and_then(|s| s.works.get(item)) else {
+            return;
+        };
+        if self.session.is_some() {
+            self.notice = "Stop the current title before playing another".into();
+            self.show_controls(window, cx);
+            return;
+        }
+        let Some(input) = work.input.clone() else {
+            self.notice = format!("“{}” is a sample card with no source", work.title).into();
+            cx.notify();
+            return;
+        };
+        let host = match &self.video {
+            Ok(host) => host.id(),
+            Err(error) => {
+                self.notice = format!("Cannot play here: {error}").into();
+                cx.notify();
+                return;
+            }
+        };
+        let saving = match (work.work, &self.profile) {
+            (Some(work), Some(profile)) => Some((profile.id, work)),
+            _ => None,
+        };
+        let mut options = self.options();
+        if saving.is_none() {
+            // Unsaved inputs resume within this run unless nearly finished.
+            options.start = match work.progress() {
+                Some(p) if p < 0.95 => work.played,
+                _ => 0.,
+            };
+        }
+        let (card, title) = (work.id, work.title.clone());
+        log::info!("Playing {}", Sensitive(&title));
+        let (actions, receive) = mpsc::channel();
+        let (send, events) = async_channel::bounded(4);
+        let store = self.store.clone();
+        let config = self.config.clone();
+        let limit = self.config.limit.unwrap_or(self.device.cache_limit_mib);
+        thread::spawn(move || {
+            if let Some((profile, work)) = saving {
+                match store.run_blocking(move |r| r.start_playback(profile, work)) {
+                    Ok(progress) => {
+                        options.start = progress.resume_at();
+                        let revision = progress.revision;
+                        let _ = send.send_blocking(Event::Started { revision });
+                    }
+                    Err(e) => {
+                        let error = format!("Cannot read this title's history: {e:#}");
+                        let _ = send.send_blocking(Event::Ended(Err(error)));
+                        return;
+                    }
+                }
+            }
+            if is_torrent(&input) {
+                let _ = send.try_send(Event::Snapshot(Box::new(Snapshot {
+                    notice: "Opening the torrent and checking cached pieces".into(),
+                    ..Default::default()
+                })));
+            }
+            let result = crate::open(&input, &config, limit).and_then(|(source, engine)| {
+                // SAFETY: The host surface belongs to `Shell`, which lives as long
+                // as the window. Quitting waits for this session to end first.
+                let result = unsafe {
+                    torflix_player::play(source, &options, host, receive, |state| {
+                        let _ = send.try_send(Event::Snapshot(Box::new(state)));
+                    })
+                };
+                if let Some((engine, cache)) = engine {
+                    // Release the entry, then return idle usage to the target.
+                    drop(engine);
+                    match cache.trim() {
+                        Ok(kept) => log::info!("Cache trimmed to {} MiB", kept >> 20),
+                        Err(e) => log::warn!("Cache trim failed: {e}"),
+                    }
+                }
+                result
+            });
+            // libmpv is destroyed by now and has left the host surface.
+            let _ = send.send_blocking(Event::Ended(result));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let handled =
+                    this.update_in(cx, |shell, window, cx| shell.handle(event, window, cx));
+                if handled.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.session = Some(Session {
+            actions,
+            state: Snapshot::default(),
+            card,
+            title,
+            saving: saving.map(|(profile, work)| Saving {
+                profile,
+                work,
+                revision: None,
+            }),
+            watch: Watch::new(),
+            tracks_chosen: false,
+        });
+        self.after_stop = AfterStop::Return;
+        self.notice = SharedString::default();
+        self.show_controls(window, cx);
+    }
+
+    /// Queue a checkpoint. The store applies writes in order, so the last one
+    /// queued before closing is the last one saved.
+    fn save(&self, checkpoint: Checkpoint, cx: &mut Context<Self>) -> Option<gpui::Task<()>> {
+        let saving = self.session.as_ref()?.saving.as_ref()?;
+        let (profile, work, revision) = (saving.profile, saving.work, saving.revision?);
+        let reply = self
+            .store
+            .run(move |r| r.checkpoint(profile, work, revision, &checkpoint));
+        Some(cx.background_executor().spawn(async move {
+            match reply.await {
+                Ok(Applied::Saved) => {}
+                Ok(Applied::Stale) => {
+                    log::info!("Ignored a checkpoint from before an explicit mark")
+                }
+                Err(e) => log::error!("Cannot save progress: {e:#}"),
+            }
+        }))
+    }
+
+    /// Apply the profile's audio and subtitle preferences once the player
+    /// lists the tracks.
+    fn choose_tracks(&mut self, state: &Snapshot) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if session.tracks_chosen || !state.tracks.iter().any(|t| t.kind == TrackKind::Audio) {
+            return;
+        }
+        session.tracks_chosen = true;
+        let tracks = &state.tracks;
+        let audio = choose_audio(tracks, &self.settings);
+        let current = tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio && t.selected)
+            .map(|t| t.id);
+        if let Some(id) = audio.filter(|id| Some(*id) != current) {
+            let _ = session.actions.send(Action::Audio(id as i32));
+        }
+        if let Some(id) = choose_subtitle(tracks, audio.or(current), &self.settings) {
+            let _ = session.actions.send(Action::Subtitles(id as i32));
+        }
+    }
+
+    pub(crate) fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Started { revision } => {
+                if let Some(saving) = self.session.as_mut().and_then(|s| s.saving.as_mut()) {
+                    saving.revision = Some(revision);
+                }
+            }
+            Event::Snapshot(state) => {
+                let state = *state;
+                #[cfg(target_os = "macos")]
+                let state = Snapshot {
+                    display: self
+                        .video
+                        .as_ref()
+                        .ok()
+                        .and_then(|host| host.display())
+                        .unwrap_or_else(|| {
+                            if state.time.is_some() {
+                                // Playing, but not into the host view.
+                                "Video is not embedded: this libmpv ignores wid. \
+                                 Build it with tools/mpv-macos/build.sh."
+                                    .into()
+                            } else {
+                                "Metal output unknown".into()
+                            }
+                        }),
+                    ..state
+                };
+                if self.quit_after_play {
+                    // Timed probe runs read these from stdout.
+                    println!(
+                        "{:.1} | {} | {} | {} | {} | {} | {:?} {} | {} | {}",
+                        self.started.elapsed().as_secs_f64(),
+                        state.position,
+                        state.transfer,
+                        state.source,
+                        state.renderer,
+                        state.timing,
+                        state.framing,
+                        state.notice,
+                        state.mapping,
+                        state.display.replace('\n', "  ")
+                    );
+                }
+                let Some(card) = self.session.as_ref().map(|s| s.card) else {
+                    return;
+                };
+                // Live progress on the card, even while Home is showing.
+                if let Some(work) = self.card_mut(card) {
+                    if let Some(time) = state.time {
+                        work.played = time;
+                    }
+                    if state.duration.is_some() {
+                        work.duration = state.duration;
+                    }
+                }
+                self.choose_tracks(&state);
+                let session = self.session.as_mut().expect("checked above");
+                let checkpoint = state.time.and_then(|time| {
+                    session.watch.observe(Sample {
+                        clock: state.clock,
+                        time,
+                        duration: state.duration,
+                        paused: state.paused,
+                    })
+                });
+                session.state = state;
+                if let Some(checkpoint) = checkpoint
+                    && let Some(task) = self.save(checkpoint, cx)
+                {
+                    task.detach();
+                }
+            }
+            Event::Ended(result) => {
+                let end = match &result {
+                    Ok(end) => *end,
+                    Err(_) => End::Stopped,
+                };
+                let last = self
+                    .session
+                    .as_mut()
+                    .and_then(|s| s.watch.finish(end))
+                    .and_then(|checkpoint| self.save(checkpoint, cx));
+                let Some(session) = self.session.take() else {
+                    return;
+                };
+                if let Err(error) = result {
+                    log::warn!("Playback failed: {error}");
+                    if self.quit_after_play {
+                        // Report failure to scripts, as the earlier probes did.
+                        std::process::exit(1);
+                    }
+                    self.notice = format!("Playback failed: {error}").into();
+                }
+                // Leave fullscreen and hand focus back to the card.
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
+                let after = if self.quitting || self.quit_after_play {
+                    AfterStop::Quit
+                } else {
+                    std::mem::replace(&mut self.after_stop, AfterStop::Return)
+                };
+                self.page = Page::Home;
+                if after == AfterStop::Return
+                    && let Some((shelf, item)) = self.find(session.card)
+                {
+                    self.select(shelf, item, window, cx);
+                }
+                let card = session.card;
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(saved) = last {
+                        saved.await;
+                    }
+                    let _ = this.update_in(cx, |shell, window, cx| match after {
+                        AfterStop::Quit => shell.shutdown(cx),
+                        AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
+                        AfterStop::Return => shell.refresh(Some(card), window, cx),
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn send(&self, action: Action) {
+        if let Some(session) = &self.session {
+            let _ = session.actions.send(action);
+        }
+    }
+}

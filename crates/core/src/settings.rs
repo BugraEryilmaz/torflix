@@ -42,6 +42,23 @@ pub fn normalize_language(tag: &str) -> String {
     primary
 }
 
+/// Every tag a track may use for this language, two-letter form first.
+pub fn language_tags(code: &str) -> Vec<String> {
+    let code = normalize_language(code);
+    let mut tags = vec![code.clone()];
+    for (two, three, _) in LANGUAGES {
+        if *two == code {
+            tags.push((*three).into());
+        }
+    }
+    for (three, two) in ALIASES {
+        if *two == code {
+            tags.push((*three).into());
+        }
+    }
+    tags
+}
+
 pub fn language_name(code: &str) -> &str {
     LANGUAGES
         .iter()
@@ -172,7 +189,9 @@ impl ProfileSettings {
         if !valid_language(&self.subtitle_language) {
             fail("subtitle_language", "not a language tag");
         }
-        if self.subtitle_lift > SUBTITLE_LIFT_MAX || self.subtitle_lift % SUBTITLE_LIFT_STEP != 0 {
+        if self.subtitle_lift > SUBTITLE_LIFT_MAX
+            || !self.subtitle_lift.is_multiple_of(SUBTITLE_LIFT_STEP)
+        {
             fail("subtitle_lift", "use 0 to 90 in steps of 5");
         }
         if self.volume > 100 {
@@ -281,6 +300,8 @@ mod tests {
         assert_eq!(normalize_language("fra"), "fr");
         assert_eq!(normalize_language("pt-BR"), "pt");
         assert_eq!(normalize_language("XYZ"), "xyz");
+        assert_eq!(super::language_tags("fr"), ["fr", "fre", "fra"]);
+        assert_eq!(super::language_tags("eng"), ["en", "eng"]);
     }
 
     #[test]

@@ -12,6 +12,36 @@ use ffi::{Mpv, Update};
 pub use framing::{Action, Edge, Framing};
 use stream::Input;
 pub use stream::{ReadSeek, Source};
+pub use torflix_core::policy::tracks::{Track, TrackKind};
+pub use torflix_core::policy::watch::End;
+
+/// How a session starts, from the profile's and device's settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    /// Seconds into the file.
+    pub start: f64,
+    /// Percent.
+    pub volume: u8,
+    pub fill: bool,
+    /// Percent of the picture height.
+    pub subtitle_lift: u8,
+    /// Preferred spoken language tags, best first. Empty keeps the default.
+    pub audio_languages: Vec<String>,
+    pub hardware_decoding: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            start: 0.,
+            volume: 100,
+            fill: false,
+            subtitle_lift: 0,
+            audio_languages: Vec::new(),
+            hardware_decoding: true,
+        }
+    }
+}
 
 /// Playback keys, in GPUI's key names. The video surface takes no input,
 /// so these reach the player only through the host window.
@@ -44,6 +74,8 @@ pub fn shortcut(key: &str) -> Option<Action> {
 
 #[derive(Default, Clone)]
 pub struct Snapshot {
+    /// Seconds since the session began, when the player took this sample.
+    pub clock: f64,
     pub source: String,
     pub renderer: String,
     pub mapping: &'static str,
@@ -57,6 +89,8 @@ pub struct Snapshot {
     pub paused: bool,
     pub framing: Framing,
     pub notice: String,
+    /// Audio and subtitle tracks, once the file is open.
+    pub tracks: Vec<Track>,
 }
 
 fn mapping(source: &str, target: &str) -> &'static str {
@@ -71,7 +105,31 @@ fn mapping(source: &str, target: &str) -> &'static str {
     }
 }
 
-fn sample(mpv: &Mpv, framing: Framing, notice: &str, transfer: String) -> Snapshot {
+fn tracks(mpv: &Mpv) -> Vec<Track> {
+    let count = mpv.get("track-list/count").parse::<usize>().unwrap_or(0);
+    (0..count)
+        .filter_map(|i| {
+            let get = |field: &str| mpv.get(&format!("track-list/{i}/{field}"));
+            let text = |field: &str| Some(get(field)).filter(|v| v != "—" && !v.is_empty());
+            let kind = match get("type").as_str() {
+                "audio" => TrackKind::Audio,
+                "sub" => TrackKind::Subtitle,
+                _ => return None,
+            };
+            Some(Track {
+                id: get("id").parse().ok()?,
+                kind,
+                language: text("lang"),
+                title: text("title"),
+                forced: get("forced") == "yes",
+                default: get("default") == "yes",
+                selected: get("selected") == "yes",
+            })
+        })
+        .collect()
+}
+
+fn sample(mpv: &Mpv, clock: f64, framing: Framing, notice: &str, transfer: String) -> Snapshot {
     let get = |key| mpv.get(key);
     let number = |key, precision| {
         let value = get(key);
@@ -83,6 +141,7 @@ fn sample(mpv: &Mpv, framing: Framing, notice: &str, transfer: String) -> Snapsh
     let source = get("video-params/gamma");
     let target = get("video-target-params/gamma");
     Snapshot {
+        clock,
         source: format!(
             "{} × {}   {}   {} fps   {} / {}",
             get("width"),
@@ -123,6 +182,7 @@ fn sample(mpv: &Mpv, framing: Framing, notice: &str, transfer: String) -> Snapsh
         paused: get("pause") == "yes",
         framing,
         notice: notice.into(),
+        tracks: tracks(mpv),
     }
 }
 
@@ -130,6 +190,9 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
     match action {
         Action::Pause => mpv.command(&["cycle", "pause"]),
         Action::Seek(s) => mpv.command(&["seek", &s.to_string(), "relative+exact"]),
+        Action::Audio(id) => mpv.command(&["set", "aid", &id.to_string()]),
+        Action::Subtitles(0) => mpv.command(&["set", "sid", "no"]),
+        Action::Subtitles(id) => mpv.command(&["set", "sid", &id.to_string()]),
         // The host window owns fullscreen. The video follows its element.
         Action::Fullscreen | Action::Windowed => Ok(()),
         Action::Quit => unreachable!(),
@@ -177,11 +240,11 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
 /// returns. libmpv uses it as such, and the patched macOS build dereferences it.
 pub unsafe fn play(
     source: Source,
-    start: f64,
+    options: &Options,
     host: i64,
     actions: Receiver<Action>,
     mut emit: impl FnMut(Snapshot),
-) -> Result<(), String> {
+) -> Result<End, String> {
     let format = match Path::new(&source.name)
         .extension()
         .and_then(|e| e.to_str())
@@ -196,6 +259,16 @@ pub unsafe fn play(
     let host = host.to_string();
     // Diagnostics only: the swapchain mode and colorspace mpv chose.
     let log = std::env::var("TORFLIX_MPV_LOG").unwrap_or_default();
+    let volume = options.volume.min(100).to_string();
+    let sub_pos = (100 - options.subtitle_lift.min(90)).to_string();
+    let alang = options.audio_languages.join(",");
+    let hwdec = |native| {
+        if options.hardware_decoding {
+            native
+        } else {
+            "no"
+        }
+    };
     let mpv = Mpv::new(
         Input {
             size: source.size,
@@ -219,6 +292,11 @@ pub unsafe fn play(
             ("demuxer", "lavf"),
             ("demuxer-lavf-format", format),
             ("cache-on-disk", "no"),
+            ("volume", &volume),
+            ("panscan", if options.fill { "1" } else { "0" }),
+            ("sub-pos", &sub_pos),
+            ("alang", &alang),
+            ("sid", "no"),
             ("wid", &host),
             ("log-file", &log),
             ("vo", "gpu-next"),
@@ -227,7 +305,7 @@ pub unsafe fn play(
             #[cfg(windows)]
             ("gpu-context", "d3d11"),
             #[cfg(windows)]
-            ("hwdec", "d3d11va"),
+            ("hwdec", hwdec("d3d11va")),
             // macvk doesn't report a target transfer to gpu-next. Ask the
             // swapchain to follow each source so SDR stays SDR.
             #[cfg(target_os = "macos")]
@@ -241,36 +319,42 @@ pub unsafe fn play(
             #[cfg(target_os = "macos")]
             ("focus-on", "never"),
             #[cfg(target_os = "macos")]
-            ("hwdec", "videotoolbox"),
+            ("hwdec", hwdec("videotoolbox")),
         ],
     )?;
-    mpv.command(&["set", "start", &format!("{start:.3}")])?;
+    mpv.command(&["set", "start", &format!("{:.3}", options.start.max(0.))])?;
     mpv.command(&["loadfile", stream::URI])?;
 
-    let mut framing = Framing::default();
+    let began = Instant::now();
+    let mut framing = Framing {
+        fill: options.fill,
+        subtitle_lift: options.subtitle_lift.min(90) as i32,
+        ..Framing::default()
+    };
     let mut notice = String::new();
     let mut deadline = Instant::now();
     let mut last = Snapshot::default();
     loop {
         let action = match mpv.poll()? {
-            Update::Close => break,
+            Update::Close => return Ok(End::Stopped),
             Update::Finished => {
                 // The last sample can be half a second short of the end.
                 if let Some(end) = last.duration {
                     last.time = Some(end);
+                    last.clock = began.elapsed().as_secs_f64();
                     emit(last);
                 }
-                break;
+                return Ok(End::Natural);
             }
             _ => match actions.try_recv() {
                 Ok(action) => Some(action),
-                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Disconnected) => return Ok(End::Stopped),
                 Err(TryRecvError::Empty) => None,
             },
         };
         if let Some(action) = action {
             if action == Action::Quit {
-                break;
+                return Ok(End::Stopped);
             }
             notice = control(&mpv, &mut framing, action)
                 .err()
@@ -278,12 +362,17 @@ pub unsafe fn play(
             deadline = Instant::now();
         }
         if Instant::now() >= deadline {
-            last = sample(&mpv, framing, &notice, status());
+            last = sample(
+                &mpv,
+                began.elapsed().as_secs_f64(),
+                framing,
+                &notice,
+                status(),
+            );
             emit(last.clone());
             deadline = Instant::now() + Duration::from_millis(500);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

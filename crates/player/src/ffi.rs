@@ -20,7 +20,7 @@ struct EndFile {
 }
 
 #[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
-#[cfg_attr(target_os = "macos", link(name = "mpv"))]
+#[cfg_attr(not(windows), link(name = "mpv"))]
 unsafe extern "C" {
     fn mpv_create() -> *mut c_void;
     fn mpv_initialize(ctx: *mut c_void) -> c_int;

@@ -6,15 +6,23 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FontWeight, KeyDownEvent, Role, SharedString, Window,
-    div, prelude::*, px, relative, rgb,
+    AnyElement, App, ClickEvent, Context, FontWeight, KeyDownEvent, Role, SharedString, Toggled,
+    Window, div, prelude::*, px, relative, rgb,
 };
-use torflix_player::{Action, Edge, shortcut};
+use torflix_player::{Action, Edge, TrackKind, shortcut};
 
-use crate::card::{ACCENT, MUTED};
-use crate::home::{Shell, button_style};
+use crate::ui::card::{ACCENT, MUTED};
+use crate::ui::home::{Shell, button_style};
 
 const BAR_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The side panel beside the video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Details,
+    Audio,
+    Subtitles,
+}
 
 fn row() -> gpui::Div {
     div().flex().flex_wrap().items_center().gap_2()
@@ -92,16 +100,26 @@ impl Shell {
         }));
     }
 
-    fn toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.details = !self.details;
+    fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = (self.panel != Some(panel)).then_some(panel);
         self.activity(window, cx);
         cx.notify();
+    }
+
+    /// The viewer's choice replaces the profile's preference for this session.
+    fn choose_track(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.session {
+            session.tracks_chosen = true;
+        }
+        self.perform(action, window, cx);
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "h" | "backspace" => self.show_home(window, cx),
-            "i" => self.toggle_details(window, cx),
+            "i" => self.toggle_panel(Panel::Details, window, cx),
+            "l" => self.toggle_panel(Panel::Audio, window, cx),
+            "v" => self.toggle_panel(Panel::Subtitles, window, cx),
             key => match shortcut(key) {
                 Some(action) => self.perform(action, window, cx),
                 None => self.activity(window, cx),
@@ -112,9 +130,7 @@ impl Shell {
     fn bar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let session = self.session.as_ref().expect("a session");
         let s = &session.state;
-        let title = self.shelves[session.shelf].works[session.item]
-            .title
-            .clone();
+        let title = session.title.clone();
         let progress = match (s.time, s.duration) {
             (Some(time), Some(total)) if total > 0. => (time / total).clamp(0., 1.),
             _ => 0.,
@@ -189,18 +205,38 @@ impl Shell {
                             .child(title),
                     )
                     .child(label(&position).flex_none())
-                    .child(
-                        button_style(self.details)
-                            .id("details")
-                            .role(Role::Button)
-                            .aria_label("Framing and diagnostics")
-                            .aria_keyshortcuts("I")
-                            .aria_expanded(self.details)
-                            .hover(|s| s.bg(rgb(0x3a3950)))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_details(window, cx)),
-                            )
-                            .child("Details"),
+                    .children(
+                        [
+                            (Panel::Audio, "audio", "Audio tracks", "L", "Audio"),
+                            (
+                                Panel::Subtitles,
+                                "subtitles",
+                                "Subtitle tracks",
+                                "V",
+                                "Subtitles",
+                            ),
+                            (
+                                Panel::Details,
+                                "details",
+                                "Framing and diagnostics",
+                                "I",
+                                "Details",
+                            ),
+                        ]
+                        .map(|(panel, id, description, key, text)| {
+                            let open = self.panel == Some(panel);
+                            button_style(open)
+                                .id(id)
+                                .role(Role::Button)
+                                .aria_label(description)
+                                .aria_keyshortcuts(key)
+                                .aria_expanded(open)
+                                .hover(|s| s.bg(rgb(0x3a3950)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_panel(panel, window, cx)
+                                }))
+                                .child(text)
+                        }),
                     )
                     .child(if fullscreen {
                         self.button(
@@ -310,17 +346,95 @@ impl Shell {
             .child(div().text_color(rgb(0xff956b)).child(s.notice.clone()))
             .child(label(
                 "Space pause · ←/→ seek · F fullscreen · Esc leave fullscreen · 1/2 Fit/Fill · \
-                 B bars · R reset · =/− zoom · WASD pan · ↑/↓ subtitles · I details · H Home · Q stop",
+                 B bars · R reset · =/− zoom · WASD pan · ↑/↓ subtitles · L audio · V subtitle tracks · \
+                 I details · H Home · Q stop",
             ))
+    }
+
+    fn tracks_panel(
+        &mut self,
+        kind: TrackKind,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let tracks: Vec<_> = self
+            .session
+            .as_ref()
+            .map(|s| {
+                s.state
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == kind)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (title, id) = match kind {
+            TrackKind::Audio => ("Audio", "audio-panel"),
+            TrackKind::Subtitle => ("Subtitles", "subtitles-panel"),
+        };
+        let option = |id: String, text: String, on: bool| {
+            button_style(on)
+                .id(SharedString::from(id))
+                .role(Role::RadioButton)
+                .aria_label(SharedString::from(text.clone()))
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .hover(|s| s.bg(rgb(0xd7471a)).text_color(rgb(0xffffff)))
+                .child(text)
+        };
+        let mut list = div()
+            .id(SharedString::from(format!("{id}-list")))
+            .role(Role::RadioGroup)
+            .aria_label(title)
+            .flex()
+            .flex_col()
+            .gap_2();
+        if kind == TrackKind::Subtitle {
+            let off = !tracks.iter().any(|t| t.selected);
+            list = list.child(option("subtitle-off".into(), "Off".into(), off).on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.choose_track(Action::Subtitles(0), window, cx)
+                }),
+            ));
+        }
+        for track in &tracks {
+            let action = match kind {
+                TrackKind::Audio => Action::Audio(track.id as i32),
+                TrackKind::Subtitle => Action::Subtitles(track.id as i32),
+            };
+            list = list.child(
+                option(format!("{id}-{}", track.id), track.label(), track.selected).on_click(
+                    cx.listener(move |this, _, window, cx| this.choose_track(action, window, cx)),
+                ),
+            );
+        }
+        if tracks.is_empty() {
+            list = list.child(label(match kind {
+                TrackKind::Audio => "No audio tracks reported yet",
+                TrackKind::Subtitle => "No subtitle tracks in this file",
+            }));
+        }
+        div()
+            .id(id)
+            .role(Role::Region)
+            .aria_label(title)
+            .w(px(300.))
+            .h_full()
+            .flex_none()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .bg(rgb(0x14131f))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(list)
     }
 
     pub fn player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(session) = &self.session else {
             return div().into_any_element();
         };
-        let title = self.shelves[session.shelf].works[session.item]
-            .title
-            .clone();
+        let title = session.title.clone();
         let video = match &self.video {
             Ok(host) => host.element(),
             Err(error) => div()
@@ -333,7 +447,15 @@ impl Shell {
                 .into_any_element(),
         };
         let bar = self.bar_visible(window, cx).then(|| self.bar(window, cx));
-        let details = self.details.then(|| self.details_panel(cx));
+        let details = match self.panel {
+            Some(Panel::Details) => Some(self.details_panel(cx).into_any_element()),
+            Some(Panel::Audio) => Some(self.tracks_panel(TrackKind::Audio, cx).into_any_element()),
+            Some(Panel::Subtitles) => Some(
+                self.tracks_panel(TrackKind::Subtitle, cx)
+                    .into_any_element(),
+            ),
+            None => None,
+        };
         div()
             .id("player")
             .key_context("Player")

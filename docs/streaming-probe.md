@@ -23,10 +23,10 @@ Build as in the [playback probe](playback-probe.md#build-and-run) and generate t
 
 ```powershell
 ./target/debug/torflix-seed.exe target/hdr-bars.mkv --rate 8
-./target/debug/torflix-desktop.exe target/hdr-bars.mkv.torrent --peer 127.0.0.1:6881 --play
+./target/debug/torflix-desktop.exe target/hdr-bars.mkv.torrent --peer 127.0.0.1:6881 --play --profile Probe --data-dir target/probe-data
 ```
 
-Pieces go to `torflix-0b` in the system temporary folder unless `--cache DIR` is given. `--cache-limit` sets the target in MiB, 1024 by default. A later run reuses the verified pieces still there. Delete the folder to start cold, and once after upgrading from a build without the cache limit, whose torrent folders have no marker and are never cleaned up.
+Pieces go to the `media` folder of the [cache directory](desktop.md#where-data-lives), or `cache/media` under `--data-dir`, unless `--cache DIR` is given. `--cache-limit` overrides the target in MiB for one run. Otherwise it comes from Settings, 2 GiB by default. A later run reuses the verified pieces still there. Delete the folder to start cold, and once after upgrading from a build without the cache limit, whose torrent folders have no marker and are never cleaned up.
 
 `torflix-read` opens a torrent through the same engine and cache without a window. It seeks to each `--at` fraction of the file and reads `--read` MiB there, then waits `--hold` seconds and trims the cache as the player does on exit. Cache and seek tests use it so they do not take over the desktop. Without `--peer` it reads from the torrent's HTTP web seeds, and `--trackers` tests the public swarm instead. The [provider probe](provider-probe.md#web-seed-support) has those runs.
 

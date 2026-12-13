@@ -1,0 +1,327 @@
+//! “Who's watching?”: choose, switch or add a profile. Arrows move between
+//! profiles, Enter chooses, and Escape returns to Home.
+
+use gpui::{
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Window,
+    div, prelude::*, px, rgb,
+};
+use torflix_core::model::PROFILE_NAME_MAX;
+
+use crate::ui::card::{ACCENT, MUTED, SURFACE};
+use crate::ui::field::{Field, Outcome};
+use crate::ui::home::{Page, Shell, button_style, load_active};
+
+pub struct Picker {
+    pub focus: FocusHandle,
+    /// A profile, or `profiles.len()` for Add profile.
+    pub selected: usize,
+    /// The new profile's name, while adding one.
+    pub name: Option<Field>,
+    pub error: SharedString,
+}
+
+impl Picker {
+    pub fn new(cx: &mut App) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            selected: 0,
+            name: None,
+            error: SharedString::default(),
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        match &self.name {
+            Some(field) => field.focus.focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
+    }
+}
+
+impl Shell {
+    pub fn show_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = Page::Profiles;
+        self.picker.error = SharedString::default();
+        self.picker.selected = self
+            .profile
+            .as_ref()
+            .and_then(|active| self.profiles.iter().position(|p| p.id == active.id))
+            .unwrap_or(0);
+        if self.profiles.is_empty() {
+            self.start_adding(window, cx);
+        } else {
+            self.picker.name = None;
+            self.picker.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.selected = self.profiles.len();
+        let field = Field::new(cx.focus_handle(), PROFILE_NAME_MAX, false);
+        field.focus.focus(window, cx);
+        self.picker.name = Some(field);
+        cx.notify();
+    }
+
+    fn stop_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.name = None;
+        self.picker.error = SharedString::default();
+        self.picker.selected = self.picker.selected.min(self.profiles.len());
+        self.picker.focus(window, cx);
+        cx.notify();
+    }
+
+    fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.selected = index;
+        match self.profiles.get(index) {
+            Some(profile) => {
+                let id = profile.id;
+                self.switch_profile(id, window, cx)
+            }
+            None => self.start_adding(window, cx),
+        }
+    }
+
+    pub(crate) fn create_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = &self.picker.name else {
+            return;
+        };
+        let name = match torflix_core::model::profile_name(&field.text) {
+            Ok(name) => name,
+            Err(error) => {
+                self.picker.error = error.into();
+                cx.notify();
+                return;
+            }
+        };
+        if self.session.is_some() {
+            self.picker.error = "Stop playback before adding a profile".into();
+            cx.notify();
+            return;
+        }
+        let reply = self.store.run(move |r| {
+            let profile = r.create_profile(&name)?;
+            load_active(r, profile)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let created = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| match created {
+                Ok(active) => {
+                    shell.picker.name = None;
+                    shell.picker.error = SharedString::default();
+                    shell.apply_active(active, None, window, cx);
+                }
+                Err(e) => {
+                    shell.picker.error = format!("{e:#}").into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn picker_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.profiles.len() + 1;
+        match event.keystroke.key.as_str() {
+            "left" => self.picker.selected = self.picker.selected.saturating_sub(1),
+            "right" => self.picker.selected = (self.picker.selected + 1).min(count - 1),
+            "home" => self.picker.selected = 0,
+            "end" => self.picker.selected = count - 1,
+            "enter" | "space" => self.choose(self.picker.selected, window, cx),
+            "escape" if self.profile.is_some() => self.show_home(window, cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn name_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = &mut self.picker.name else {
+            return;
+        };
+        cx.stop_propagation();
+        match field.key(event, cx) {
+            Outcome::Submit => self.create_profile(window, cx),
+            Outcome::Cancel if self.profiles.is_empty() => {}
+            Outcome::Cancel => self.stop_adding(window, cx),
+            Outcome::Changed => {
+                self.picker.error = SharedString::default();
+                cx.notify();
+            }
+            Outcome::Ignored => {}
+        }
+    }
+
+    pub(crate) fn profiles_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focused = self.picker.focus.is_focused(window);
+        let count = self.profiles.len() + 1;
+        let active = self.profile.as_ref().map(|p| p.id);
+        let tile = |id: usize, selected: bool| {
+            div()
+                .id(("profile", id))
+                .role(Role::ListBoxOption)
+                .aria_selected(selected)
+                .aria_position_in_set(id + 1)
+                .aria_size_of_set(count)
+                .w(px(150.))
+                .h(px(150.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .cursor_pointer()
+                .bg(rgb(SURFACE))
+                .border_2()
+                .border_color(rgb(if selected && focused {
+                    ACCENT
+                } else if selected {
+                    0x6b6a80
+                } else {
+                    SURFACE
+                }))
+                .hover(|s| s.bg(rgb(0x2a2940)))
+        };
+        let mut tiles = Vec::with_capacity(count);
+        for (i, profile) in self.profiles.iter().enumerate() {
+            let selected = self.picker.selected == i;
+            let current = active == Some(profile.id);
+            let initial: String = profile.name.chars().take(1).collect();
+            let label = if current {
+                format!("{}, current profile", profile.name)
+            } else {
+                profile.name.clone()
+            };
+            tiles.push(
+                tile(i, selected)
+                    .aria_label(SharedString::from(label))
+                    .on_click(cx.listener(move |this, _, window, cx| this.choose(i, window, cx)))
+                    .child(
+                        div()
+                            .size(px(64.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(0x3d2a5c + (i as u32 % 5) * 0x0a1405))
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child(initial.to_uppercase()),
+                    )
+                    .child(div().max_w_full().truncate().child(profile.name.clone()))
+                    .when(current, |t| {
+                        t.child(div().text_xs().text_color(rgb(MUTED)).child("Current"))
+                    }),
+            );
+        }
+        let adding = self.profiles.len();
+        tiles.push(
+            tile(adding, self.picker.selected == adding)
+                .aria_label("Add profile")
+                .on_click(cx.listener(move |this, _, window, cx| this.choose(adding, window, cx)))
+                .child(div().text_3xl().text_color(rgb(MUTED)).child("+"))
+                .child("Add profile"),
+        );
+        let form = self.picker.name.as_ref().map(|field| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            field
+                                .render("profile-name", "New profile name", "Name", window)
+                                .on_key_down(cx.listener(Self::name_key)),
+                        )
+                        .child(
+                            button_style(true)
+                                .id("create-profile")
+                                .role(Role::Button)
+                                .aria_label("Create profile")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.create_profile(window, cx)
+                                }))
+                                .child("Create"),
+                        )
+                        .when(!self.profiles.is_empty(), |row| {
+                            row.child(
+                                button_style(false)
+                                    .id("cancel-profile")
+                                    .role(Role::Button)
+                                    .aria_label("Cancel adding a profile")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.stop_adding(window, cx)
+                                    }))
+                                    .child("Cancel"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("profile-error")
+                        .role(Role::Status)
+                        .aria_label(self.picker.error.clone())
+                        .text_sm()
+                        .text_color(rgb(0xff956b))
+                        .child(self.picker.error.clone()),
+                )
+        });
+        let hint = if self.profiles.is_empty() {
+            "Profiles keep separate history and playback settings. Name the first one."
+        } else if self.profile.is_some() {
+            "← → choose · Enter open · Esc back to Home"
+        } else {
+            "← → choose · Enter open"
+        };
+        div()
+            .id("profiles")
+            .key_context("Profiles")
+            .role(Role::Main)
+            .aria_label("Profiles")
+            .track_focus(&self.picker.focus)
+            .on_key_down(cx.listener(Self::picker_key))
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_6()
+            .p_6()
+            .child(
+                div()
+                    .id("profiles-heading")
+                    .role(Role::Heading)
+                    .aria_level(1)
+                    .aria_label("Who's watching?")
+                    .text_3xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Who's watching?"),
+            )
+            .child(
+                div()
+                    .id("profile-list")
+                    .role(Role::ListBox)
+                    .aria_label("Profiles")
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_4()
+                    .children(tiles),
+            )
+            .children(form)
+            .child(div().text_sm().text_color(rgb(MUTED)).child(hint))
+            .into_any_element()
+    }
+}

@@ -6,7 +6,7 @@ mod migrate;
 mod repo;
 
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use anyhow::{Context, Result, anyhow};
@@ -83,10 +83,18 @@ enum Message {
     Close(async_channel::Sender<()>),
 }
 
+#[derive(Clone)]
+enum Inner {
+    Worker(mpsc::Sender<Message>),
+    /// Runs each request on the calling thread before returning, so replies
+    /// are ready at once. For deterministic interface tests.
+    Inline(Arc<Mutex<Option<Db>>>),
+}
+
 /// A handle to the database worker. Clones share the worker.
 #[derive(Clone)]
 pub struct Store {
-    send: mpsc::Sender<Message>,
+    inner: Inner,
 }
 
 fn closed() -> anyhow::Error {
@@ -118,7 +126,40 @@ impl Store {
                 }
             })
             .expect("spawn the database worker");
-        Self { send }
+        Self {
+            inner: Inner::Worker(send),
+        }
+    }
+
+    /// A store that runs requests on the caller's thread. Only for tests.
+    pub fn inline(db: Db) -> Self {
+        Self {
+            inner: Inner::Inline(Arc::new(Mutex::new(Some(db)))),
+        }
+    }
+
+    fn send(&self, message: Message) {
+        match &self.inner {
+            Inner::Worker(send) => {
+                let _ = send.send(message);
+            }
+            Inner::Inline(db) => {
+                let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
+                match message {
+                    Message::Job(job) => {
+                        if let Some(db) = db.as_mut() {
+                            job(db);
+                        }
+                    }
+                    Message::Close(done) => {
+                        if let Some(db) = db.take() {
+                            db.close();
+                        }
+                        let _ = done.try_send(());
+                    }
+                }
+            }
+        }
     }
 
     fn submit<T: Send + 'static>(
@@ -130,7 +171,7 @@ impl Store {
             let _ = reply.try_send(db.transaction(f));
         });
         // A closed worker drops the reply sender, which the caller reports.
-        let _ = self.send.send(Message::Job(job));
+        self.send(Message::Job(job));
         result
     }
 
@@ -155,7 +196,7 @@ impl Store {
     /// requests fail.
     pub fn close(&self) -> impl Future<Output = ()> + use<> {
         let (done, wait) = async_channel::bounded(1);
-        let _ = self.send.send(Message::Close(done));
+        self.send(Message::Close(done));
         async move {
             let _ = wait.recv().await;
         }
@@ -163,7 +204,7 @@ impl Store {
 
     pub fn close_blocking(&self) {
         let (done, wait) = async_channel::bounded(1);
-        let _ = self.send.send(Message::Close(done));
+        self.send(Message::Close(done));
         let _ = wait.recv_blocking();
     }
 }
