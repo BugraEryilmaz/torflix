@@ -174,7 +174,7 @@ impl Rows {
     /// row asked for, if any.
     fn record(&self) -> impl Fn(Vec<gpui::Bounds<gpui::Pixels>>, &mut Window, &mut App) + 'static {
         let pending = self.0.clone();
-        move |rows, window, _| {
+        move |rows, window, cx| {
             let Some((index, scroll)) = pending.borrow_mut().take() else {
                 return;
             };
@@ -191,7 +191,11 @@ impl Rows {
             }
             if offset != scroll.offset() {
                 scroll.set_offset(offset);
-                window.refresh();
+                // A refresh asked for while painting is ignored: ask after.
+                let handle = window.window_handle();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.refresh());
+                });
             }
         }
     }

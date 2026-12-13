@@ -444,6 +444,8 @@ impl Shell {
         // A title search still running is superseded.
         self.discover.generation += 1;
         self.discover.searching = false;
+        self.discover.status = format!("Opening “{}”", open.title.name).into();
+        cx.notify();
         let generation = self.discover.generation;
         cx.spawn_in(window, async move |this, cx| {
             let found = reply.await;
@@ -470,8 +472,15 @@ impl Shell {
                         shell.select_episode(index, window, cx);
                     }
                 }
-                Ok(None) => shell.open_suggested(&open.title, window, cx),
-                Err(e) => shell.report(format!("Cannot open it: {e:#}"), cx),
+                Ok(None) => {
+                    shell.discover.status = SharedString::default();
+                    shell.open_suggested(&open.title, window, cx)
+                }
+                Err(e) => {
+                    let message = format!("Cannot open it: {e:#}");
+                    shell.discover.status = message.clone().into();
+                    shell.report(message, cx)
+                }
             });
         })
         .detach();

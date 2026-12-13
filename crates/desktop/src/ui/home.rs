@@ -607,6 +607,7 @@ impl Shell {
             self.discover.generation += 1;
             self.discover.search_generation += 1;
             self.discover.searching = false;
+            self.discover.status = SharedString::default();
         }
         self.apply_saved(&active.saved, select, window, cx);
         self.focus_shelf(window, cx);
@@ -638,7 +639,12 @@ impl Shell {
         // checkpoint.
         if let Some(session) = &self.session {
             let (card, time, duration) = (session.card, session.state.time, session.state.duration);
-            if let Some(work) = self.card_mut(card) {
+            for work in self
+                .shelves
+                .iter_mut()
+                .flat_map(|s| s.works.iter_mut())
+                .filter(|w| w.id == card)
+            {
                 if let Some(time) = time {
                     work.played = time;
                 }
@@ -1387,6 +1393,10 @@ impl Render for Shell {
         if let Some(i) = self.shelves.iter().position(|s| s.focus.is_focused(window)) {
             self.current = i;
         }
+        // The next episode's offer lapses once the viewer leaves Home.
+        if self.page != Page::Home && self.autoplay.take().is_some() {
+            self.notice = SharedString::default();
+        }
         let page = match self.page {
             Page::Home => self.home(window, cx).into_any_element(),
             Page::Player => self.player(window, cx),
@@ -1398,10 +1408,6 @@ impl Render for Shell {
             Page::Activity => self.activity_view(window, cx),
             Page::Shortcuts => self.shortcuts_view(window, cx),
         };
-        // The next episode's offer lapses once the viewer leaves Home.
-        if self.page != Page::Home && self.autoplay.take().is_some() {
-            self.notice = SharedString::default();
-        }
         let rem = rem_size(self.settings.text_size, window.viewport_size());
         if window.rem_size() != rem {
             window.set_rem_size(rem);
