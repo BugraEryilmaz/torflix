@@ -16,6 +16,7 @@ Torflix is a planned native Rust and GPUI desktop app for watching movies and se
 6. [Stage 1 desktop foundation](docs/desktop.md) describes profiles, saved history, settings, data locations and logging in the current app.
 7. [Stage 2 torrent playback](docs/torrent-playback.md) covers importing and playing magnets and `.torrent` files.
 8. [Stage 3 catalog, sources and quality switching](docs/catalog-sources.md) covers Discover, comparing and checking sources, and switching a playing title to another source.
+9. [Stage 4 languages, subtitles and offline downloads](docs/languages-downloads.md) covers language preferences, series choices, subtitle delays, files and online search, and downloads shared by profiles.
 
 [Logo assets](assets/README.md) · [SVG](assets/torflix.svg) · [PNG](assets/torflix.png)
 

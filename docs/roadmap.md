@@ -88,12 +88,14 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 ## 4. Languages, subtitles and offline downloads
 
-- [ ] Implement ordered audio, understood language and subtitle preferences, forced and accessibility flags, series overrides, local subtitle loading and manual sync.
-- [ ] Compare OpenSubtitles and SubDL results, deduplicate, cache, honor quotas and try another match on failure. Test embedded, sidecar, missing and incorrectly tagged tracks.
-- [ ] Add download location selection, size estimate, pause, resume, verification, promotion from cache, removal and missing-volume recovery. Save selected subtitles and metadata with the download.
-- [ ] Verify shared downloads across profiles and safe deletion of the final retained copy. Keep explicit download usage outside the media cache target.
+- [x] Implement ordered audio, understood language and subtitle preferences, forced and accessibility flags, series overrides, local subtitle loading and manual sync.
+- [x] Compare OpenSubtitles and SubDL results, deduplicate, cache, honor quotas and try another match on failure. Test embedded, sidecar, missing and incorrectly tagged tracks.
+- [x] Add download location selection, size estimate, pause, resume, verification, promotion from cache, removal and missing-volume recovery. Save selected subtitles and metadata with the download.
+- [x] Verify shared downloads across profiles and safe deletion of the final retained copy. Keep explicit download usage outside the media cache target.
 
 **Pass when** a complete movie or episode with selected captions plays after a cold restart with networking disabled and the disposable cache cleared. Switching spoken language updates Auto subtitles and preserves explicit Off.
+
+**Status:** Passes headless on Windows. The [stage 4 guide](languages-downloads.md) describes the ordered spoken and subtitle language lists with Original, audio description and SDH preferences, tracks read by meaning when badly tagged, Auto subtitles that follow the audio, series choices, per-subtitle delays, local subtitle files, the merged and ranked OpenSubtitles and SubDL search with quota handling and fallback to the next match, and downloads with their folder, space check, queue, pause and resume, promotion from the cache, verification, saved subtitles and details, missing-drive recovery, shared ownership and migration 4. A test streams a seeded fixture into the media cache, downloads it with the seeder gone from the promoted pieces alone, deletes the cache, reopens the database with torrents disallowed and no peers, and plays the download headless with the profile's Japanese audio and saved French subtitle selected. Window tests check that switching spoken language updates Auto subtitles and keeps an explicit Off. The player test also fixed sidecar subtitle files that never loaded since stage 2. Still open: the new pages on a real display and on macOS, live subtitle searches from the running app and a public-swarm download.
 
 ## 5. Following, notifications and preparation
 

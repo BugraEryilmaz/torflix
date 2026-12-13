@@ -9,6 +9,7 @@ torflix-core = { path = "../core" }
 anyhow = "1"
 jiff = "0.2"
 log = "0.4"
+miniz_oxide = "0.9"
 quick-xml = "0.41"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls"] }
 serde = { version = "1", features = ["derive"] }

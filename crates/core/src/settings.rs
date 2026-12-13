@@ -59,7 +59,54 @@ pub fn language_tags(code: &str) -> Vec<String> {
     tags
 }
 
+/// Stands for the title's original language in an ordered audio list.
+pub const ORIGINAL: &str = "original";
+
+/// Native names, for tracks titled in their own language.
+const NATIVE: &[(&str, &str)] = &[
+    ("deutsch", "de"),
+    ("français", "fr"),
+    ("francais", "fr"),
+    ("español", "es"),
+    ("espanol", "es"),
+    ("castellano", "es"),
+    ("italiano", "it"),
+    ("português", "pt"),
+    ("portugues", "pt"),
+    ("nederlands", "nl"),
+    ("türkçe", "tr"),
+    ("turkce", "tr"),
+    ("日本語", "ja"),
+    ("한국어", "ko"),
+    ("中文", "zh"),
+];
+
+/// The language a track title or tag names in words, such as "English
+/// (SDH)" or "Deutsch", for tracks tagged `und` or not at all.
+pub fn language_from_name(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (two, _, name) in LANGUAGES {
+        let name = name.to_ascii_lowercase();
+        if words.iter().any(|w| *w == name) {
+            return Some(two);
+        }
+    }
+    NATIVE
+        .iter()
+        .find(|(name, _)| {
+            words.iter().any(|w| w == name) || (!name.is_ascii() && lower.contains(name))
+        })
+        .map(|(_, code)| *code)
+}
+
 pub fn language_name(code: &str) -> &str {
+    if code == ORIGINAL {
+        return "Original";
+    }
     LANGUAGES
         .iter()
         .find(|(two, _, _)| *two == code)
@@ -190,16 +237,29 @@ impl std::fmt::Display for Invalid {
 pub const SUBTITLE_LIFT_MAX: u8 = 90;
 pub const SUBTITLE_LIFT_STEP: u8 = 5;
 
+/// At most this many languages in each ordered list.
+pub const LANGUAGE_LIST_MAX: usize = 16;
+
 /// Playback defaults owned by one profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfileSettings {
-    /// Preferred spoken language. `None` keeps the file's original audio.
-    pub audio_language: Option<String>,
-    /// Languages the viewer understands without subtitles.
+    /// Spoken languages, best first. [`ORIGINAL`] stands for the title's
+    /// original language. When none is available the file's default plays.
+    pub audio_languages: Vec<String>,
+    /// Prefer audio description tracks over main dialogue.
+    pub audio_description: bool,
+    /// Languages the viewer understands without subtitles, best first.
     pub understood: Vec<String>,
     pub subtitles: SubtitleMode,
-    pub subtitle_language: String,
+    /// Subtitle languages, best first. Never empty.
+    pub subtitle_languages: Vec<String>,
+    /// Prefer subtitles for the deaf and hard of hearing (SDH), which also
+    /// describe sounds, over plain ones.
+    pub accessibility: bool,
+    /// Search the enabled subtitle providers when the wanted subtitles are
+    /// missing from the file.
+    pub online_subtitles: bool,
     /// Percent of the picture height subtitles are raised by.
     pub subtitle_lift: u8,
     pub framing: Framing,
@@ -216,10 +276,13 @@ pub struct ProfileSettings {
 impl Default for ProfileSettings {
     fn default() -> Self {
         Self {
-            audio_language: None,
+            audio_languages: vec![ORIGINAL.into()],
+            audio_description: false,
             understood: vec!["en".into()],
             subtitles: SubtitleMode::Auto,
-            subtitle_language: "en".into(),
+            subtitle_languages: vec!["en".into()],
+            accessibility: false,
+            online_subtitles: true,
             subtitle_lift: 0,
             framing: Framing::Fit,
             volume: 100,
@@ -240,21 +303,16 @@ impl ProfileSettings {
                 reason: reason.into(),
             })
         };
-        if self
-            .audio_language
-            .as_deref()
-            .is_some_and(|l| !valid_language(l))
-        {
-            fail("audio_language", "not a language tag");
+        if let Some(reason) = list_problem(&self.audio_languages, true) {
+            fail("audio_languages", reason);
         }
-        if self.understood.iter().any(|l| !valid_language(l)) {
-            fail("understood", "not a language tag");
+        if let Some(reason) = list_problem(&self.understood, false) {
+            fail("understood", reason);
         }
-        if self.understood.len() > LANGUAGES.len() * 2 {
-            fail("understood", "too many languages");
-        }
-        if !valid_language(&self.subtitle_language) {
-            fail("subtitle_language", "not a language tag");
+        if let Some(reason) = list_problem(&self.subtitle_languages, false) {
+            fail("subtitle_languages", reason);
+        } else if self.subtitle_languages.is_empty() {
+            fail("subtitle_languages", "choose at least one language");
         }
         if self.subtitle_lift > SUBTITLE_LIFT_MAX
             || !self.subtitle_lift.is_multiple_of(SUBTITLE_LIFT_STEP)
@@ -286,9 +344,11 @@ impl ProfileSettings {
         let default = Self::default();
         for field in &invalid {
             match field.field {
-                "audio_language" => self.audio_language = default.audio_language.clone(),
+                "audio_languages" => self.audio_languages = default.audio_languages.clone(),
                 "understood" => self.understood = default.understood.clone(),
-                "subtitle_language" => self.subtitle_language = default.subtitle_language.clone(),
+                "subtitle_languages" => {
+                    self.subtitle_languages = default.subtitle_languages.clone()
+                }
                 "subtitle_lift" => self.subtitle_lift = default.subtitle_lift,
                 "volume" => self.volume = default.volume,
                 "region" => self.region = default.region.clone(),
@@ -303,6 +363,91 @@ impl ProfileSettings {
         self.understood
             .iter()
             .any(|l| normalize_language(l) == language)
+    }
+
+    /// The first spoken language wanted, `None` for the original. Release
+    /// ranking uses it.
+    pub fn first_audio(&self) -> Option<String> {
+        self.audio_languages
+            .first()
+            .filter(|l| *l != ORIGINAL)
+            .cloned()
+    }
+
+    /// These settings with a series' own choices in place of the profile's.
+    pub fn with_rule(&self, rule: &TrackRule) -> Self {
+        let mut settings = self.clone();
+        if let Some(audio) = &rule.audio_languages {
+            settings.audio_languages = audio.clone();
+        }
+        if let Some(mode) = rule.subtitles {
+            settings.subtitles = mode;
+        }
+        if let Some(languages) = &rule.subtitle_languages {
+            settings.subtitle_languages = languages.clone();
+        }
+        settings
+    }
+}
+
+/// Why a language list is unusable, if it is.
+fn list_problem(list: &[String], original: bool) -> Option<&'static str> {
+    if list
+        .iter()
+        .any(|l| !(valid_language(l) || (original && l == ORIGINAL)))
+    {
+        return Some("not a language tag");
+    }
+    if list.len() > LANGUAGE_LIST_MAX {
+        return Some("too many languages");
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for l in list {
+        let n = normalize_language(l);
+        if seen.contains(&n) {
+            return Some("a language is listed twice");
+        }
+        seen.push(n);
+    }
+    None
+}
+
+/// A profile's own track choices for one series, replacing its defaults
+/// for every episode. Unset fields keep the profile's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackRule {
+    pub audio_languages: Option<Vec<String>>,
+    pub subtitles: Option<SubtitleMode>,
+    pub subtitle_languages: Option<Vec<String>>,
+}
+
+impl TrackRule {
+    pub fn validate(&self) -> Result<(), Invalid> {
+        let problem = self
+            .audio_languages
+            .as_deref()
+            .and_then(|l| list_problem(l, true))
+            .or_else(|| {
+                self.subtitle_languages
+                    .as_deref()
+                    .and_then(|l| list_problem(l, false))
+            })
+            .or_else(|| {
+                (self.subtitle_languages.as_ref().is_some_and(Vec::is_empty))
+                    .then_some("choose at least one subtitle language")
+            });
+        match problem {
+            Some(reason) => Err(Invalid {
+                field: "track_rule",
+                reason: reason.into(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -352,6 +497,8 @@ pub struct DeviceSettings {
     pub archive_search: bool,
     /// PeerTube instances searched for sources. Empty turns PeerTube off.
     pub peertube_hosts: Vec<String>,
+    /// Where offline downloads go. `None` uses the platform's video folder.
+    pub download_folder: Option<std::path::PathBuf>,
 }
 
 impl Default for DeviceSettings {
@@ -370,6 +517,7 @@ impl Default for DeviceSettings {
                 "vod.newellijay.tv".into(),
                 "fedi.video".into(),
             ],
+            download_folder: None,
         }
     }
 }
@@ -403,6 +551,13 @@ impl DeviceSettings {
                 "use up to 8 host names such as video.blender.org",
             );
         }
+        if self
+            .download_folder
+            .as_deref()
+            .is_some_and(|f| !f.is_absolute() || f.as_os_str().len() > 1024)
+        {
+            fail("download_folder", "choose a folder by its full path");
+        }
         if invalid.is_empty() {
             Ok(())
         } else {
@@ -418,6 +573,7 @@ impl DeviceSettings {
         let default = Self::default();
         for field in &invalid {
             match field.field {
+                "download_folder" => self.download_folder = None,
                 "cache_limit_mib" => self.cache_limit_mib = default.cache_limit_mib,
                 "download_limit_mbps" => self.download_limit_mbps = default.download_limit_mbps,
                 "upload_limit_mbps" => self.upload_limit_mbps = default.upload_limit_mbps,
@@ -474,7 +630,7 @@ mod tests {
         let settings = ProfileSettings {
             volume: 140,
             subtitle_lift: 7,
-            subtitle_language: "French".into(),
+            subtitle_languages: vec!["French".into()],
             framing: Framing::Fill,
             ..Default::default()
         };
@@ -484,8 +640,64 @@ mod tests {
         assert_eq!(reported, errors);
         assert_eq!(fixed.volume, 100);
         assert_eq!(fixed.subtitle_lift, 0);
-        assert_eq!(fixed.subtitle_language, "en");
+        assert_eq!(fixed.subtitle_languages, ["en"]);
         assert_eq!(fixed.framing, Framing::Fill, "valid fields are kept");
+    }
+
+    #[test]
+    fn language_lists_are_ordered_unique_and_bounded() {
+        let mut settings = ProfileSettings {
+            audio_languages: vec!["ja".into(), ORIGINAL.into(), "en".into()],
+            subtitle_languages: vec!["en".into(), "fr".into()],
+            ..Default::default()
+        };
+        assert_eq!(settings.validate(), Ok(()));
+        assert_eq!(settings.first_audio().as_deref(), Some("ja"));
+        settings.subtitle_languages = vec!["en".into(), "eng".into()];
+        assert_eq!(
+            settings.validate().unwrap_err()[0].field,
+            "subtitle_languages"
+        );
+        settings.subtitle_languages.clear();
+        assert!(settings.validate().is_err(), "subtitles need a language");
+        settings.subtitle_languages = vec![ORIGINAL.into()];
+        assert!(settings.validate().is_err(), "original is for audio only");
+        settings.subtitle_languages = vec!["en".into()];
+        settings.understood = vec!["en".into(); 2];
+        assert!(settings.validate().is_err());
+        assert_eq!(ProfileSettings::default().first_audio(), None);
+    }
+
+    #[test]
+    fn a_series_rule_replaces_only_what_it_sets() {
+        let profile = ProfileSettings::default();
+        let rule = TrackRule {
+            audio_languages: Some(vec!["ja".into()]),
+            subtitles: Some(SubtitleMode::Always),
+            subtitle_languages: None,
+        };
+        assert_eq!(rule.validate(), Ok(()));
+        let merged = profile.with_rule(&rule);
+        assert_eq!(merged.audio_languages, ["ja"]);
+        assert_eq!(merged.subtitles, SubtitleMode::Always);
+        assert_eq!(merged.subtitle_languages, profile.subtitle_languages);
+        assert_eq!(profile.with_rule(&TrackRule::default()), profile);
+        assert!(TrackRule::default().is_empty());
+        let bad = TrackRule {
+            subtitle_languages: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn languages_named_in_words() {
+        assert_eq!(language_from_name("English (SDH)"), Some("en"));
+        assert_eq!(language_from_name("Deutsch"), Some("de"));
+        assert_eq!(language_from_name("日本語字幕"), Some("ja"));
+        assert_eq!(language_from_name("Signs & Songs"), None);
+        assert_eq!(language_from_name("Frenchman"), None);
+        assert_eq!(language_name(ORIGINAL), "Original");
     }
 
     #[test]

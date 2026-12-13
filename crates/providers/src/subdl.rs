@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::{Error, Failure, Http, Result, Subtitle};
 
-const NAME: &str = "subdl";
+pub const NAME: &str = "subdl";
 pub const DOWNLOAD_BASE: &str = "https://dl.subdl.com";
 
 pub struct SubDl<'a> {
@@ -30,6 +30,8 @@ struct Search {
 struct Entry {
     #[serde(default)]
     release_name: String,
+    #[serde(default)]
+    name: Option<String>,
     language: Option<String>,
     #[serde(default)]
     lang: String,
@@ -114,6 +116,8 @@ fn convert(found: Search) -> Result<Vec<Subtitle>> {
             hearing_impaired: e.hi,
             downloads: None,
             id: e.url,
+            fps: None,
+            file_name: e.name.map(|n| n.trim_start_matches("SUBDL::").to_owned()),
         })
         .collect())
 }
@@ -129,6 +133,7 @@ mod tests {
         let subs = convert(found).unwrap();
         assert!(!subs.is_empty());
         assert!(subs.iter().all(|s| s.id.starts_with('/')));
+        assert_eq!(subs[0].file_name.as_deref(), Some("fixture-en.zip"));
     }
 
     #[test]

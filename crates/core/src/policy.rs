@@ -3,6 +3,7 @@
 //! torrent to play, how releases rank, whether a provider is healthy and
 //! whether two encodes can be switched between.
 
+pub mod download;
 pub mod health;
 pub mod names;
 pub mod release;

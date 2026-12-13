@@ -9,6 +9,7 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, KeyDownEvent, Role, SharedString, Toggled,
     Window, div, prelude::*, px, relative, rgb,
 };
+use torflix_core::policy::tracks::SubtitleControl;
 use torflix_player::{Action, Edge, TrackKind, shortcut};
 
 use crate::ui::card::{ACCENT, MUTED};
@@ -117,9 +118,18 @@ impl Shell {
     }
 
     /// The viewer's choice replaces the profile's preference for this session.
-    fn choose_track(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+    /// A subtitle choice, Off included, then stays when the audio changes.
+    pub(crate) fn choose_track(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(session) = &mut self.session {
             session.tracks_chosen = true;
+            if matches!(action, Action::Subtitles(_)) {
+                session.captions.control = SubtitleControl::Manual;
+            }
         }
         self.perform(action, window, cx);
     }
@@ -358,8 +368,8 @@ impl Shell {
             .child(div().text_color(rgb(0xff956b)).child(s.notice.clone()))
             .child(label(
                 "Space pause · ←/→ seek · F fullscreen · Esc leave fullscreen · 1/2 Fit/Fill · \
-                 B bars · R reset · =/− zoom · WASD pan · ↑/↓ subtitles · L audio · V subtitle tracks · \
-                 O sources · I details · H Home · Q stop",
+                 B bars · R reset · =/− zoom · WASD pan · ↑/↓ subtitles · Z/X subtitle delay · L audio · \
+                 V subtitle tracks · O sources · I details · H Home · Q stop",
             ))
     }
 
@@ -425,11 +435,13 @@ impl Shell {
                 TrackKind::Subtitle => "No subtitle tracks in this file",
             }));
         }
+        let series = self.series_section(kind, cx);
+        let more = (kind == TrackKind::Subtitle).then(|| self.captions_section(cx));
         div()
             .id(id)
             .role(Role::Region)
             .aria_label(title)
-            .w(px(300.))
+            .w(px(320.))
             .h_full()
             .flex_none()
             .overflow_y_scroll()
@@ -440,6 +452,8 @@ impl Shell {
             .bg(rgb(0x14131f))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(list)
+            .children(series)
+            .children(more)
     }
 
     pub fn player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

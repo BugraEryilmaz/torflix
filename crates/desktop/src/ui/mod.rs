@@ -1,8 +1,10 @@
 //! GPUI views and reusable components.
 
+pub mod captions;
 pub mod card;
 pub mod controls;
 pub mod discover;
+pub mod downloads;
 pub mod field;
 pub mod home;
 pub mod import;

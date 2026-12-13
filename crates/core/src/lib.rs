@@ -8,5 +8,5 @@ pub mod settings;
 
 pub use model::{Profile, ProfileId, Progress, Work, WorkId, WorkKind};
 pub use settings::{
-    DeviceSettings, Framing, HdrChoice, Invalid, ProfileSettings, Quality, SubtitleMode,
+    DeviceSettings, Framing, HdrChoice, Invalid, ProfileSettings, Quality, SubtitleMode, TrackRule,
 };

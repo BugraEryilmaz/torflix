@@ -4,6 +4,7 @@
 
 mod catalog;
 mod migrate;
+mod offline;
 mod repo;
 
 use std::path::Path;
@@ -15,6 +16,7 @@ use rusqlite::Connection;
 
 pub use catalog::{CatalogId, CatalogImported, CatalogLink, NewSource, SavedCatalog, SavedSource};
 pub use migrate::SCHEMA_VERSION;
+pub use offline::{Download, DownloadFile, PARTIAL, Released, SubtitleMatch, WorkContext};
 pub use repo::{Applied, Imported, NewTorrent, Repo, now_ms};
 
 pub struct Db {

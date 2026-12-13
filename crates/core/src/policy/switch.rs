@@ -8,7 +8,6 @@
 //! needs the viewer's confirmation and then starts from the beginning.
 
 use crate::policy::tracks::{Track, TrackKind};
-use crate::settings::normalize_language;
 
 /// The new file must resume within this many seconds of the confirmed
 /// position.
@@ -146,15 +145,15 @@ impl Handoff {
             .iter()
             .find(|t| t.kind == TrackKind::Audio && t.selected)
             .map(|t| AudioChoice {
-                language: t.language.as_deref().map(normalize_language),
+                language: t.spoken(),
                 title: t.title.clone(),
             });
         let subtitle = tracks
             .iter()
             .find(|t| t.kind == TrackKind::Subtitle && t.selected)
             .map_or(SubtitleChoice::Off, |t| SubtitleChoice::Track {
-                language: t.language.as_deref().map(normalize_language),
-                forced: t.forced,
+                language: t.spoken(),
+                forced: t.is_forced(),
             });
         Self {
             time,
@@ -170,9 +169,7 @@ impl Handoff {
     /// file cannot honour falls back to its default audio and to no
     /// subtitles rather than a different subtitle language.
     pub fn reselect(&self, tracks: &[Track]) -> (Option<i64>, i64) {
-        let same_language = |t: &Track, language: &Option<String>| {
-            t.language.as_deref().map(normalize_language) == *language
-        };
+        let same_language = |t: &Track, language: &Option<String>| t.spoken() == *language;
         let audio = self.audio.as_ref().and_then(|choice| {
             let candidates: Vec<&Track> = tracks
                 .iter()
@@ -194,7 +191,7 @@ impl Handoff {
                     .collect();
                 candidates
                     .iter()
-                    .find(|t| t.forced == *forced)
+                    .find(|t| t.is_forced() == *forced)
                     // Never show full dialogue for a forced-only choice.
                     .or_else(|| candidates.iter().find(|_| !*forced))
                     .map_or(0, |t| t.id)
@@ -284,10 +281,8 @@ mod tests {
             id,
             kind,
             language: language.map(str::to_owned),
-            title: None,
             forced,
-            default: false,
-            selected: false,
+            ..Default::default()
         }
     }
 

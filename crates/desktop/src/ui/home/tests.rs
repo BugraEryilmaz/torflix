@@ -670,10 +670,8 @@ fn the_profile_track_policy_applies_once(cx: &mut TestAppContext) {
         id,
         kind,
         language: Some(language.into()),
-        title: None,
         forced,
-        default: false,
-        selected: false,
+        ..Default::default()
     };
     let tracks = vec![
         track(1, TrackKind::Audio, "jpn", false),
@@ -709,9 +707,9 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Settings));
     let tree = a11y(cx);
     for name in [
-        "Spoken language",
+        "Spoken languages",
         "Languages I understand",
-        "Subtitle language",
+        "Subtitle languages",
         "Media cache",
         "TMDB API read access token",
         "Keys are kept until Torflix quits",
@@ -719,7 +717,7 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
         assert!(tree.contains(name), "{name} missing");
     }
     shell.update_in(cx, |s, window, cx| {
-        s.change_profile(|s| s.audio_language = Some("ja".into()), window, cx);
+        s.change_profile(|s| s.audio_languages = vec!["ja".into()], window, cx);
         s.change_profile(|s| s.volume = 120, window, cx);
         s.change_device(|d| d.cache_limit_mib = 4096, window, cx);
     });
@@ -735,9 +733,9 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
             ))
         })
         .unwrap();
-    assert_eq!(g.audio_language.as_deref(), Some("ja"));
+    assert_eq!(g.audio_languages, ["ja"]);
     assert_eq!(g.volume, 100, "the invalid value was refused");
-    assert_eq!(a.audio_language, None, "Ada keeps her own");
+    assert_eq!(a.audio_languages, ["original"], "Ada keeps her own");
     assert_eq!(device.cache_limit_mib, 4096);
     cx.simulate_keystrokes("escape");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
@@ -1706,4 +1704,378 @@ fn a_nearly_equal_runtime_asks_first(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| {
         assert!(s.session.as_ref().unwrap().switcher.pending.is_none())
     });
+}
+
+fn tracks_snapshot(tracks: &[Track]) -> Event {
+    Event::Snapshot(Box::new(Snapshot {
+        tracks: tracks.to_vec(),
+        ..Default::default()
+    }))
+}
+
+/// English and Japanese audio, English forced and full subtitles.
+fn bilingual(audio: i64, subtitle: Option<i64>) -> Vec<Track> {
+    let track = |id, kind, language: &str, forced, selected| Track {
+        id,
+        kind,
+        language: Some(language.into()),
+        forced,
+        default: id == 1,
+        selected,
+        ..Default::default()
+    };
+    vec![
+        track(1, TrackKind::Audio, "eng", false, audio == 1),
+        track(2, TrackKind::Audio, "jpn", false, audio == 2),
+        track(1, TrackKind::Subtitle, "eng", true, subtitle == Some(1)),
+        track(2, TrackKind::Subtitle, "eng", false, subtitle == Some(2)),
+    ]
+}
+
+#[gpui::test]
+fn switching_spoken_language_updates_auto_subtitles_and_keeps_off(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let sent = fake_session(&shell, cx);
+    shell.update_in(cx, |s, _, _| {
+        s.session.as_mut().unwrap().tracks_chosen = false
+    });
+    let show = |cx: &mut VisualTestContext, tracks: Vec<Track>| {
+        shell.update_in(cx, |s, window, cx| {
+            s.handle(tracks_snapshot(&tracks), window, cx)
+        });
+    };
+    // English audio is understood: Auto shows only the forced signs.
+    show(cx, bilingual(1, None));
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitles(1)]);
+    show(cx, bilingual(1, Some(1)));
+    // The viewer switches to Japanese audio: full English subtitles follow.
+    show(cx, bilingual(2, Some(1)));
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitles(2)]);
+    show(cx, bilingual(2, Some(2)));
+    // And back to English: the signs again.
+    show(cx, bilingual(1, Some(2)));
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitles(1)]);
+    show(cx, bilingual(1, Some(1)));
+    // An explicit Off survives the next language switch.
+    shell.update_in(cx, |s, window, cx| {
+        s.choose_track(Action::Subtitles(0), window, cx)
+    });
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitles(0)]);
+    show(cx, bilingual(1, None));
+    show(cx, bilingual(2, None));
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), []);
+}
+
+#[gpui::test]
+fn subtitle_delays_are_kept_per_subtitle(cx: &mut TestAppContext) {
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store.clone(), 8, Some("Ada"));
+    let sent = fake_session(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        let prepared = crate::ui::captions::Prepared {
+            media: "aa:0".into(),
+            delays: vec![("en||false|false".into(), 700)],
+            ..Default::default()
+        };
+        s.handle(Event::Prepared(Box::new(prepared)), window, cx)
+    });
+    let show = |cx: &mut VisualTestContext, subtitle: Option<i64>, delay: i64| {
+        let tracks = bilingual(2, subtitle);
+        shell.update_in(cx, |s, window, cx| {
+            s.handle(
+                Event::Snapshot(Box::new(Snapshot {
+                    tracks,
+                    subtitle_delay_ms: delay,
+                    ..Default::default()
+                })),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+    };
+    // Showing the full subtitles applies their remembered delay.
+    show(cx, Some(2), 0);
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SubtitleDelayTo(700)]
+    );
+    show(cx, Some(2), 700);
+    // A change by the viewer is saved for this subtitle only.
+    show(cx, Some(2), 900);
+    // The forced subtitles have none: back to zero.
+    show(cx, Some(1), 900);
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SubtitleDelayTo(0)]
+    );
+    show(cx, Some(1), 0);
+    let saved = store.run_blocking(|r| r.subtitle_delays("aa:0")).unwrap();
+    assert_eq!(saved, [("en||false|false".to_owned(), 900)]);
+}
+
+#[gpui::test]
+fn a_series_keeps_its_own_track_choice(cx: &mut TestAppContext) {
+    use torflix_core::catalog::{CatalogTitle, ExternalId, TitleKind};
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let series = store
+        .run_blocking(|r| {
+            let title = CatalogTitle {
+                kind: TitleKind::Series,
+                name: "Coastline".into(),
+                original_name: None,
+                year: None,
+                original_language: Some("ja".into()),
+                overview: String::new(),
+                runtime: None,
+                status: String::new(),
+                genres: Vec::new(),
+                poster: None,
+                ids: vec![ExternalId::new("tmdb", "1")],
+                releases: Vec::new(),
+                credits: Vec::new(),
+                seasons: vec![1],
+                network: None,
+                timezone: None,
+            };
+            r.save_catalog(&title, &[])
+        })
+        .unwrap();
+    let work = store
+        .run_blocking(|r| {
+            Ok(r.add_local_file(std::path::Path::new("/films/E1.mkv"), 1)?
+                .id)
+        })
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+    cx.run_until_parked();
+    let (shelf, item) = shell.read_with(cx, |s, _| s.find(work.0 as u64).unwrap());
+    let sent = session_on(&shell, cx, shelf, item);
+    let prepare = |cx: &mut VisualTestContext, rule: Option<torflix_core::TrackRule>| {
+        shell.update_in(cx, |s, window, cx| {
+            // As a new session starts.
+            let session = s.session.as_mut().unwrap();
+            session.tracks_chosen = false;
+            session.captions = crate::ui::captions::Captions::new(&s.settings);
+            s.handle(
+                Event::Prepared(Box::new(crate::ui::captions::Prepared {
+                    context: torflix_store::WorkContext {
+                        catalog_id: Some(series),
+                        series: true,
+                        original_language: Some("ja".into()),
+                        ..Default::default()
+                    },
+                    rule,
+                    ..Default::default()
+                })),
+                window,
+                cx,
+            )
+        });
+    };
+    // Original audio is Japanese, which Ada does not understand.
+    prepare(cx, None);
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(tracks_snapshot(&bilingual(1, None)), window, cx)
+    });
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::Audio(2), Action::Subtitles(2)]
+    );
+    // She keeps English audio for the series.
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(tracks_snapshot(&bilingual(1, Some(1))), window, cx);
+        s.keep_for_series(TrackKind::Audio, cx);
+    });
+    cx.run_until_parked();
+    let rule = store
+        .run_blocking(move |r| r.track_rule(ProfileId(1), series))
+        .unwrap()
+        .expect("saved");
+    assert_eq!(rule.audio_languages, Some(vec!["en".to_owned()]));
+    // The next episode plays English with only forced subtitles.
+    prepare(cx, Some(rule));
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(tracks_snapshot(&bilingual(2, None)), window, cx)
+    });
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::Audio(1), Action::Subtitles(1)]
+    );
+    assert!(a11y_after_panel(&shell, cx).contains("Forget this series' audio and subtitle choice"));
+}
+
+fn a11y_after_panel(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, _, cx| {
+        s.panel = Some(crate::ui::controls::Panel::Audio);
+        cx.notify();
+    });
+    a11y(cx)
+}
+
+#[gpui::test]
+fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_keystrokes("s");
+    let tree = a11y(cx);
+    for name in [
+        "Spoken languages, best first",
+        "Add Japanese",
+        "Remove Original",
+        "Subtitle languages, best first",
+        "Prefer subtitles for the deaf and hard of hearing (SDH)",
+        "SubDL API key",
+        "OpenSubtitles user name",
+    ] {
+        assert!(tree.contains(name), "{name} missing");
+    }
+    cx.simulate_resize(size(px(1600.), px(3000.)));
+    cx.run_until_parked();
+    click(cx, "audio-add-ja");
+    click(cx, "audio-up-ja");
+    click(cx, "subtitle-add-fr");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.settings.audio_languages, ["ja", "original"]);
+        assert_eq!(s.settings.subtitle_languages, ["en", "fr"]);
+    });
+    // The last subtitle language cannot go.
+    click(cx, "subtitle-remove-en");
+    click(cx, "subtitle-remove-fr");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.settings.subtitle_languages, ["fr"]);
+        assert!(s.notice.starts_with("Not saved"), "{}", s.notice);
+    });
+}
+
+/// Click the element with debug selector `selector`.
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    cx.run_until_parked();
+    let position = cx.debug_bounds(selector).expect(selector).center();
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn shared_downloads_delete_files_only_for_the_last_profile(cx: &mut TestAppContext) {
+    use torflix_store::{DownloadFile, NewTorrent};
+    let root = tempfile::tempdir().unwrap();
+    let (store, ada, grace, _) = two_profiles(None);
+    let path = root.path().to_owned();
+    let download = store
+        .run_blocking(move |r| {
+            let torrent = NewTorrent {
+                info_hash: "c".repeat(40),
+                name: "Pack".into(),
+                metainfo: vec![1; 64],
+                file: 0,
+                path: "Pack/Harbour.mkv".into(),
+                size: 4,
+            };
+            let work = r.add_torrent(&torrent, "Harbour", false)?.work().clone();
+            let (d, _) = r.start_download(ada, work.id, &path)?;
+            r.start_download(grace, work.id, &path)?;
+            Ok(d)
+        })
+        .unwrap();
+    std::fs::create_dir_all(download.dir()).unwrap();
+    std::fs::write(download.video(), b"film").unwrap();
+    std::fs::write(download.dir().join("Harbour.en.srt"), b"1").unwrap();
+    let id = download.id;
+    store
+        .run_blocking(move |r| {
+            r.complete_download(
+                id,
+                &[DownloadFile {
+                    name: "Harbour.en.srt".into(),
+                    kind: "subtitle".into(),
+                    language: Some("en".into()),
+                }],
+            )
+        })
+        .unwrap();
+
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1200.), px(1200.)));
+    cx.simulate_keystrokes("g");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Harbour, Ready offline, 100%. Another profile keeps it too"),
+        "{tree}"
+    );
+    assert!(tree.contains("kept apart from the"));
+    // Grace keeps it, so Ada cannot delete the files, only let it go.
+    assert!(!tree.contains("Delete Harbour's files"));
+    click(cx, &*format!("download-{id}-remove").leak());
+    assert!(download.video().is_file());
+    let tree = a11y(cx);
+    assert!(
+        !tree.contains("Harbour, Ready offline"),
+        "gone from Ada's list"
+    );
+
+    // Grace is the last to keep it and may delete the files.
+    shell.update_in(cx, |s, window, cx| s.switch_profile(grace, window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("g");
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Delete Harbour's files from this computer"),
+        "{tree}"
+    );
+    click(cx, &*format!("download-{id}-delete").leak());
+    assert!(!download.video().exists());
+    assert!(!download.dir().exists());
+    let left = store.run_blocking(|r| r.downloads()).unwrap();
+    assert!(left.is_empty());
+}
+
+#[gpui::test]
+fn a_subtitle_file_the_player_refused_does_not_hold_up_the_track_choice(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let sent = fake_session(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.session.as_mut().unwrap().tracks_chosen = false;
+        let prepared = crate::ui::captions::Prepared {
+            externals: 1,
+            ..Default::default()
+        };
+        s.handle(Event::Prepared(Box::new(prepared)), window, cx);
+        // Listed without the file it was handed: wait for it.
+        s.handle(tracks_snapshot(&bilingual(2, None)), window, cx);
+    });
+    assert_eq!(sent.try_iter().count(), 0);
+    // The player says it tried it: choose from what loaded.
+    shell.update_in(cx, |s, window, cx| {
+        let state = Snapshot {
+            tracks: bilingual(2, None),
+            loaded: true,
+            ..Default::default()
+        };
+        s.handle(Event::Snapshot(Box::new(state)), window, cx)
+    });
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::Audio(1), Action::Subtitles(1)]
+    );
 }

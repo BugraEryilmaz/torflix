@@ -9,6 +9,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_torrents.sql"),
     include_str!("../migrations/0003_catalog.sql"),
+    include_str!("../migrations/0004_languages_downloads.sql"),
 ];
 
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
@@ -174,6 +175,37 @@ mod tests {
             .query_row("SELECT count(*) FROM progress", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn the_language_migration_turns_single_languages_into_lists() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply(&mut conn, None, &MIGRATIONS[..3]).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO profiles (id, name, created_ms) VALUES (1, 'Ada', 0), (2, 'Grace', 0), (3, 'Lin', 0);
+               INSERT INTO profile_settings VALUES
+                   (1, '{"audio_language": "fr", "subtitle_language": "de", "volume": 40}'),
+                   (2, '{"audio_language": null}'),
+                   (3, 'not json');"#,
+        )
+        .unwrap();
+        run(&mut conn, None).unwrap();
+        let json = |id: i64| -> String {
+            conn.query_row(
+                "SELECT json FROM profile_settings WHERE profile_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let ada: serde_json::Value = serde_json::from_str(&json(1)).unwrap();
+        assert_eq!(ada["audio_languages"], serde_json::json!(["fr"]));
+        assert_eq!(ada["subtitle_languages"], serde_json::json!(["de"]));
+        assert_eq!(ada["volume"], 40);
+        assert!(ada.get("audio_language").is_none());
+        // Original audio was the absence of a language: the default list.
+        assert_eq!(json(2), "{}");
+        assert_eq!(json(3), "not json", "unreadable settings are left to load");
     }
 
     #[test]

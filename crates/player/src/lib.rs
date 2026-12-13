@@ -72,6 +72,37 @@ pub struct Switch {
     pub timeout: Duration,
 }
 
+/// A subtitle file to show beside the video, from a download, a provider or
+/// the viewer's own disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddSubtitle {
+    pub path: PathBuf,
+    /// The track's name in menus.
+    pub title: Option<String>,
+    /// A language tag such as `en`.
+    pub language: Option<String>,
+    /// Show it at once. Otherwise it is only listed.
+    pub select: bool,
+}
+
+/// What the host can ask of a running session besides controls.
+pub enum Request {
+    Switch(Switch),
+    AddSubtitle(AddSubtitle),
+}
+
+impl From<Switch> for Request {
+    fn from(switch: Switch) -> Self {
+        Self::Switch(switch)
+    }
+}
+
+impl From<AddSubtitle> for Request {
+    fn from(add: AddSubtitle) -> Self {
+        Self::AddSubtitle(add)
+    }
+}
+
 /// Where the latest switch stands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum SwitchStatus {
@@ -116,6 +147,8 @@ const KEYS: &[(&str, Action)] = &[
     ("s", Action::Pan(0, 1)),
     ("up", Action::Subtitle(5)),
     ("down", Action::Subtitle(-5)),
+    ("z", Action::SubtitleDelay(-100)),
+    ("x", Action::SubtitleDelay(100)),
     ("q", Action::Quit),
 ];
 
@@ -151,6 +184,10 @@ pub struct Snapshot {
     /// Video size in pixels, once known.
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// The subtitle delay in milliseconds. Positive shows them later.
+    pub subtitle_delay_ms: i64,
+    /// The file is loaded and its subtitle files were tried.
+    pub loaded: bool,
 }
 
 fn mapping(source: &str, target: &str) -> &'static str {
@@ -185,13 +222,16 @@ fn tracks(mpv: &Mpv) -> Vec<Track> {
                 forced: get("forced") == "yes",
                 default: get("default") == "yes",
                 selected: get("selected") == "yes",
+                hearing_impaired: get("hearing-impaired") == "yes",
+                visual_impaired: get("visual-impaired") == "yes",
+                external: get("external") == "yes",
             })
         })
         .collect()
 }
 
 /// The `lang` of a `name.lang.ext` subtitle file.
-fn file_language(path: &str) -> Option<String> {
+pub fn file_language(path: &str) -> Option<String> {
     let stem = Path::new(path).file_stem()?;
     let lang = Path::new(stem).extension()?.to_str()?;
     ((2..=3).contains(&lang.len()) && lang.chars().all(|c| c.is_ascii_alphabetic()))
@@ -268,6 +308,11 @@ fn sample(
         generation: 0,
         width: get("width").parse().ok(),
         height: get("height").parse().ok(),
+        subtitle_delay_ms: get("sub-delay")
+            .parse::<f64>()
+            .map(|d| (d * 1000.).round() as i64)
+            .unwrap_or(0),
+        loaded: false,
     }
 }
 
@@ -296,6 +341,18 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
         Action::Audio(id) => mpv.command(&["set", "aid", &id.to_string()]),
         Action::Subtitles(0) => mpv.command(&["set", "sid", "no"]),
         Action::Subtitles(id) => mpv.command(&["set", "sid", &id.to_string()]),
+        Action::SubtitleDelay(ms) => {
+            mpv.command(&["add", "sub-delay", &format!("{:.3}", ms as f64 / 1000.)])?;
+            let now = mpv.get("sub-delay").parse::<f64>().unwrap_or(0.);
+            mpv.command(&[
+                "show-text",
+                &format!("Subtitle delay {:+.0} ms", now * 1000.),
+                "800",
+            ])
+        }
+        Action::SubtitleDelayTo(ms) => {
+            mpv.command(&["set", "sub-delay", &format!("{:.3}", ms as f64 / 1000.)])
+        }
         // The host window owns fullscreen. The video follows its element.
         Action::Fullscreen | Action::Windowed => Ok(()),
         Action::Quit => unreachable!(),
@@ -334,6 +391,25 @@ fn format_of(name: &str) -> Result<&'static str, String> {
         Some("mp4") => Ok("mov"),
         _ => Err("Choose an .mkv or .mp4 file".into()),
     }
+}
+
+/// Add a subtitle file. The video's forced demuxer format would apply to
+/// the subtitle file too, so it is lifted while the file opens.
+fn add_subtitle(mpv: &Mpv, add: &AddSubtitle) -> Result<(), String> {
+    let video_format = mpv.get("demuxer-lavf-format");
+    let video_format = if video_format == "—" {
+        ""
+    } else {
+        video_format.as_str()
+    };
+    let path = add.path.to_string_lossy().into_owned();
+    let flag = if add.select { "select" } else { "auto" };
+    let title = add.title.clone().unwrap_or_default();
+    let language = add.language.clone().unwrap_or_default();
+    mpv.command(&["set", "demuxer-lavf-format", ""])?;
+    let added = mpv.command(&["sub-add", &path, flag, &title, &language]);
+    mpv.command(&["set", "demuxer-lavf-format", video_format])?;
+    added
 }
 
 type Status = Box<dyn Fn(bool) -> String + Send>;
@@ -403,7 +479,7 @@ pub unsafe fn play(
     options: &Options,
     host: i64,
     actions: Receiver<Action>,
-    switches: Receiver<Switch>,
+    requests: Receiver<impl Into<Request>>,
     mut emit: impl FnMut(Snapshot),
 ) -> Result<End, String> {
     let format = format_of(&source.name)?;
@@ -493,14 +569,17 @@ pub unsafe fn play(
         &settings,
     )?;
     mpv.command(&["set", "start", &format!("{:.3}", options.start.max(0.))])?;
-    for file in &options.subtitle_files {
-        mpv.command(&[
-            "change-list",
-            "sub-files",
-            "append",
-            &file.to_string_lossy(),
-        ])?;
-    }
+    // Added once each file is open: libmpv drops them with every load.
+    let mut externals: Vec<AddSubtitle> = options
+        .subtitle_files
+        .iter()
+        .map(|path| AddSubtitle {
+            title: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            language: file_language(&path.to_string_lossy()),
+            path: path.clone(),
+            select: false,
+        })
+        .collect();
     mpv.command(&["loadfile", stream::URI])?;
 
     let began = Instant::now();
@@ -534,6 +613,11 @@ pub unsafe fn play(
             }
             Update::Loaded => {
                 loaded = true;
+                for add in &externals {
+                    if let Err(e) = add_subtitle(&mpv, add) {
+                        notice = format!("Cannot load a subtitle file: {e}");
+                    }
+                }
                 if let Some(p) = &mut pending {
                     p.loaded = true;
                 }
@@ -588,7 +672,23 @@ pub unsafe fn play(
             Err(TryRecvError::Empty) => {}
         }
 
-        if let Ok(request) = switches.try_recv() {
+        let request = match requests.try_recv().map(Into::into) {
+            Ok(Request::AddSubtitle(add)) => {
+                externals.push(AddSubtitle {
+                    select: false,
+                    ..add.clone()
+                });
+                notice = add_subtitle(&mpv, &add)
+                    .err()
+                    .map(|e| format!("Cannot load the subtitles: {e}"))
+                    .unwrap_or_default();
+                deadline = Instant::now();
+                None
+            }
+            Ok(Request::Switch(switch)) => Some(switch),
+            Err(_) => None,
+        };
+        if let Some(request) = request {
             let time = mpv.get("time-pos").parse::<f64>().ok().or(last.time);
             let refuse = if pending.is_some() {
                 Some("Another switch is still in progress".to_owned())
@@ -760,6 +860,7 @@ pub unsafe fn play(
                 starving,
             );
             last.generation = generation;
+            last.loaded = loaded;
             last.switch = switch_status.clone();
             if let Some(p) = &pending {
                 // Positions during a switch belong to no settled file.
