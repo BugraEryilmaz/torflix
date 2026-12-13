@@ -469,6 +469,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.profile.as_ref().map(|p| p.id) == Some(id) {
+            // Choosing this profile again cancels a switch still waiting
+            // for playback to stop.
+            if matches!(self.after_stop, AfterStop::Switch(_)) {
+                self.after_stop = AfterStop::Return;
+                self.notice = SharedString::default();
+            }
             self.show_home(window, cx);
             return;
         }

@@ -262,6 +262,7 @@ pub unsafe fn play(
     let volume = options.volume.min(100).to_string();
     let sub_pos = (100 - options.subtitle_lift.min(90)).to_string();
     let alang = options.audio_languages.join(",");
+    #[cfg(any(windows, target_os = "macos"))]
     let hwdec = |native| {
         if options.hardware_decoding {
             native

@@ -190,7 +190,9 @@ fn main() {
     }
     platform::log::init(&paths.logs);
     log::info!("Torflix {} starting", env!("CARGO_PKG_VERSION"));
-    let instance = match instance::acquire(&paths.data) {
+    // Held until main returns. GPUI drops the run closure after startup, so
+    // the lock must not move into it.
+    let _instance = match instance::acquire(&paths.data) {
         Ok(instance) => instance,
         Err(instance::Error::AlreadyRunning) => fail(
             "Torflix is already running. Open it from the taskbar, dock or tray.",
@@ -211,7 +213,7 @@ fn main() {
         } else {
             let (path, size) = match local_media(Path::new(input)) {
                 Ok(found) => found,
-                Err(e) => fail(format!("{e}: {input}"), 2),
+                Err(e) => fail(format!("{e}: {}", platform::redact::Sensitive(input)), 2),
             };
             let saved = path.clone();
             store
@@ -241,8 +243,6 @@ fn main() {
     let (bench, background, want_tray) = (args.bench, args.background, args.tray);
 
     gpui_platform::application().run(move |cx: &mut App| {
-        // Held until the process ends.
-        let _instance = &instance;
         ui::home::bind_keys(cx);
         let (send, commands) = async_channel::unbounded();
         // A timed --play run has nothing to return to, so it skips the tray.

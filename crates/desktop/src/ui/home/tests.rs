@@ -565,6 +565,35 @@ fn a_seek_into_the_credits_does_not_complete(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_seek_that_stops_at_the_end_does_not_complete(cx: &mut TestAppContext) {
+    let (store, ada, _, work) = two_profiles(None);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = session_on(&shell, cx, 0, 0);
+    // Resumed in the credits, 4.5 s played, paused, then +10 s stops at the end.
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 594., 598.5);
+    let paused = |clock: f64, time: f64| {
+        Event::Snapshot(Box::new(Snapshot {
+            clock,
+            time: Some(time),
+            duration: Some(600.),
+            paused: true,
+            ..Default::default()
+        }))
+    };
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(paused(clock, 598.5), window, cx);
+        s.perform(Action::Seek(10), window, cx);
+        s.handle(paused(clock + 0.1, 600.), window, cx);
+        s.handle(Event::Ended(Ok(End::Natural)), window, cx);
+    });
+    cx.run_until_parked();
+    let saved = store.run_blocking(move |r| r.progress(ada, work)).unwrap();
+    assert!(!saved.watched);
+    assert_eq!(saved.position_ms, 594_000, "resumes with time to finish");
+}
+
+#[gpui::test]
 fn m_marks_the_selected_title_watched_and_unwatched(cx: &mut TestAppContext) {
     let (store, ada, _, work) = two_profiles(None);
     store
@@ -763,6 +792,39 @@ fn quitting_saves_the_position_then_closes_the_database(cx: &mut TestAppContext)
         .run_blocking(move |r| r.profile_settings(ada))
         .unwrap();
     assert_eq!(settings.volume, 40);
+}
+
+#[gpui::test]
+fn playback_ending_behind_settings_keeps_settings_open(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let _sent = fake_session(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings(window, cx);
+        s.handle(Event::Ended(Ok(End::Natural)), window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.is_none());
+        assert_eq!(s.page, Page::Settings);
+    });
+}
+
+#[gpui::test]
+fn choosing_the_current_profile_again_cancels_a_pending_switch(cx: &mut TestAppContext) {
+    let (store, ada, grace, _) = two_profiles(None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = session_on(&shell, cx, 0, 0);
+    shell.update_in(cx, |s, window, cx| {
+        s.switch_profile(grace, window, cx);
+        assert!(s.after_stop == AfterStop::Switch(grace));
+        s.switch_profile(ada, window, cx);
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.profile.as_ref().map(|p| p.id), Some(ada));
+        assert!(s.notice.is_empty());
+    });
 }
 
 #[gpui::test]

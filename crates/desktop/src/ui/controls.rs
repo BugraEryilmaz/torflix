@@ -57,7 +57,13 @@ impl Shell {
             Action::Fullscreen => window.toggle_fullscreen(),
             Action::Windowed if window.is_fullscreen() => window.toggle_fullscreen(),
             Action::Windowed => {}
-            action => self.send(action),
+            action => {
+                if let (Action::Seek(_), Some(session)) = (action, self.session.as_mut()) {
+                    // Samples cannot tell a seek clamped at the end from playback.
+                    session.watch.seeked();
+                }
+                self.send(action)
+            }
         }
         self.activity(window, cx);
     }

@@ -343,8 +343,13 @@ impl Shell {
                 } else {
                     std::mem::replace(&mut self.after_stop, AfterStop::Return)
                 };
-                self.page = Page::Home;
+                // Settings or the profile picker stay open if the viewer is there.
+                let was_playing = self.page == Page::Player;
+                if was_playing {
+                    self.page = Page::Home;
+                }
                 if after == AfterStop::Return
+                    && was_playing
                     && let Some((shelf, item)) = self.find(session.card)
                 {
                     self.select(shelf, item, window, cx);

@@ -4,15 +4,15 @@
 //! them into checkpoints: every [`CHECKPOINT_INTERVAL`] of playback, and at
 //! once after a pause, a confirmed seek, completion, stop or natural end.
 //!
-//! A title is complete when uninterrupted playback crosses into its final 5%,
-//! or when it reaches its natural end after at least [`END_RUN`] seconds of
-//! uninterrupted playback. Seeking into the credits alone never completes it.
+//! A title is complete when at least [`END_RUN`] seconds of uninterrupted
+//! playback carry it into its final 5% or to its natural end. Seeking into
+//! the credits alone never completes it.
 
 /// Seconds between checkpoints during playback.
 pub const CHECKPOINT_INTERVAL: f64 = 10.;
 /// The fraction of the duration that playback must cross to complete.
 pub const COMPLETE_AT: f64 = 0.95;
-/// Seconds of uninterrupted playback before a natural end counts as watched.
+/// Seconds of uninterrupted playback a run needs before it can complete.
 pub const END_RUN: f64 = 5.;
 /// Allowed difference between media time and the clock before a jump counts
 /// as a seek. Samples can arrive late, but never run ahead by this much.
@@ -65,6 +65,8 @@ pub struct Watch {
     run_start: f64,
     /// Seconds played since then.
     run_played: f64,
+    /// Unpaused clock seconds since then, the most `run_played` can be.
+    run_clock: f64,
     saved_clock: f64,
     completed: bool,
 }
@@ -80,6 +82,16 @@ impl Watch {
 
     pub fn completed(&self) -> bool {
         self.completed
+    }
+
+    /// The viewer asked for a seek. The run starts over even if the samples
+    /// show only a short jump, as when the seek stops at the end.
+    pub fn seeked(&mut self) {
+        if let Some(last) = self.last {
+            self.run_start = last.time;
+        }
+        self.run_played = 0.;
+        self.run_clock = 0.;
     }
 
     pub fn observe(&mut self, sample: Sample) -> Option<Checkpoint> {
@@ -100,14 +112,23 @@ impl Watch {
         if !(-0.25..=elapsed + SLACK).contains(&moved) {
             self.run_start = sample.time;
             self.run_played = 0.;
+            self.run_clock = 0.;
             return Some(self.checkpoint(Reason::Seek));
         }
-        self.run_played += moved.max(0.);
+        // A short jump, such as a seek clamped at the end, passes as
+        // playback, but only time that really passed counts as watched.
+        if !last.paused {
+            self.run_clock += elapsed;
+        }
+        self.run_played = (self.run_played + moved.max(0.)).min(self.run_clock);
         if !self.completed
             && let Some(duration) = self.duration
         {
             let threshold = duration * COMPLETE_AT;
-            if sample.time >= threshold && self.run_start < threshold {
+            if self.run_start < threshold
+                && self.run_start + self.run_played >= threshold
+                && self.run_played >= END_RUN
+            {
                 self.completed = true;
                 return Some(self.checkpoint(Reason::Completed));
             }
@@ -137,7 +158,16 @@ impl Watch {
             }
             End::Stopped => Reason::Stopped,
         };
-        Some(self.checkpoint(reason))
+        let mut checkpoint = self.checkpoint(reason);
+        if reason == Reason::Ended
+            && !self.completed
+            && let Some(duration) = self.duration
+        {
+            // Resuming at the very end would end again at once, so resume
+            // with enough left to finish the title by watching it.
+            checkpoint.position_ms = checkpoint.position_ms.min(millis(duration - END_RUN - 1.));
+        }
+        Some(checkpoint)
     }
 
     fn checkpoint(&mut self, reason: Reason) -> Checkpoint {
@@ -281,15 +311,66 @@ mod tests {
         play(&mut watch, &mut clock, 97., 100.);
         let end = watch.finish(End::Natural).unwrap();
         assert!(!end.completed);
+        // It resumes far enough from the end to finish by watching.
+        assert_eq!(end.position_ms, 94_000);
+        let mut watch = Watch::new();
+        play(&mut watch, &mut clock, 94., 100.);
+        assert!(watch.finish(End::Natural).unwrap().completed);
+    }
+
+    #[test]
+    fn a_short_seek_to_the_end_is_not_credited_as_watching() {
+        let at = |clock, time, paused| Sample {
+            clock,
+            time,
+            duration: Some(20.),
+            paused,
+        };
+        // Resumed paused just short of 95%, then seeked to the end.
+        let mut watch = Watch::new();
+        watch.observe(at(0., 18.92, true));
+        watch.observe(at(0.5, 18.92, true));
+        assert_eq!(watch.observe(at(0.6, 20., true)), None);
+        let end = watch.finish(End::Natural).unwrap();
+        assert!(!end.completed);
+        assert_eq!(end.position_ms, 14_000);
+        // A seek the viewer asked for starts a new run, so the half second
+        // before a pause does not pay for the jump either.
+        let mut watch = Watch::new();
+        let mut clock = 0.;
+        play_in(&mut watch, &mut clock, 14.25, 18.75, 20.);
+        watch.observe(at(5., 18.75, true));
+        watch.seeked();
+        assert_eq!(watch.observe(at(5.1, 20., true)), None);
+        assert!(!watch.finish(End::Natural).unwrap().completed);
+        // Half a second of stalled playback does not pay for the jump either.
+        let mut watch = Watch::new();
+        watch.observe(at(0., 18.92, false));
+        watch.observe(at(0.5, 18.92, true));
+        assert_eq!(watch.observe(at(0.6, 20., true)), None);
+        assert!(!watch.finish(End::Natural).unwrap().completed);
+        // Resumed in the credits, 4.25 s played, then the last 1.25 s skipped.
+        let mut watch = Watch::new();
+        let mut clock = 0.;
+        play_in(&mut watch, &mut clock, 114.5, 118.75, 120.);
+        watch.observe(Sample {
+            clock: clock - 0.45,
+            time: 120.,
+            duration: Some(120.),
+            paused: false,
+        });
+        assert!(!watch.finish(End::Natural).unwrap().completed);
     }
 
     #[test]
     fn a_resumed_session_crosses_the_threshold() {
-        // Resuming at 94% is a start position, not a seek.
+        // Resuming at 94% is a start position, not a seek, and completes
+        // once the run has played END_RUN seconds.
         let mut watch = Watch::new();
         let mut clock = 0.;
-        let saved = play(&mut watch, &mut clock, 94., 96.);
+        let saved = play(&mut watch, &mut clock, 94., 99.);
         assert_eq!(reasons(&saved), [Reason::Completed]);
+        assert!(watch.completed());
         // But resuming inside the final 5% needs a natural end.
         let mut watch = Watch::new();
         play_in(&mut watch, &mut clock, 960., 999., 1000.);
