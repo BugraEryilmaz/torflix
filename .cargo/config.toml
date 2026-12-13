@@ -1,0 +1,6 @@
+[build]
+# Final binaries stay in each checkout's target directory. Dependencies,
+# build-script output and incremental state are shared per user and OS in
+# ~/.cargo/torflix, across every clone and worktree. CI overrides this with
+# its own runner slot; see docs/ci.md.
+build-dir = "{cargo-cache-home}/torflix"

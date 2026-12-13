@@ -1,18 +1,23 @@
 name: CI
 
 on:
-  push:
-    branches: [master]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # No debug info: faster builds and smaller caches.
-  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  TORFLIX_DISABLE_LOCAL_CACHE: ${{ vars.TORFLIX_DISABLE_LOCAL_CACHE }}
+  HOMEBREW_NO_AUTO_UPDATE: "1"
 
 jobs:
   check:
@@ -20,52 +25,60 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: windows
+            runner: [self-hosted, Windows, X64]
+          - os: macos
+            runner: [self-hosted, macOS, ARM64]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Rust from rust-toolchain.toml
         run: rustup toolchain install
-
-      - name: Linux libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libmpv-dev libdbus-1-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev \
-            libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev \
-            libvulkan-dev libssl-dev libzstd-dev
 
       # Upstream libmpv links and runs the tests. Shipping builds need the
       # patched build from tools/mpv-macos to embed video.
       - name: macOS libmpv
         if: runner.os == 'macOS'
         run: |
-          brew install mpv
+          brew list --versions mpv >/dev/null || brew install mpv
           echo "LIBRARY_PATH=$(brew --prefix mpv)/lib" >> "$GITHUB_ENV"
 
       # The tested development archive from docs/playback-probe.md. Rust's raw
-      # DLL import needs no import library, but tests load the DLL.
+      # DLL import needs no import library, but tests load the DLL. Self-hosted
+      # runners keep the checked archive between jobs.
       - name: Windows libmpv
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $url = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
-          $archive = "$env:RUNNER_TEMP\mpv-dev.7z"
-          Invoke-WebRequest $url -OutFile $archive
-          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash
-          if ($hash -ne "9F7CB0C52E4E1297AA5AB2E33FE59273B81646A8D93B9361042D8D4C875D3AF5") {
-            throw "libmpv archive checksum mismatch: $hash"
+          $sha = "9F7CB0C52E4E1297AA5AB2E33FE59273B81646A8D93B9361042D8D4C875D3AF5"
+          $base = if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { Split-Path $env:RUNNER_TEMP -Parent } else { $env:RUNNER_TEMP }
+          $dir = Join-Path $base "torflix-tools/libmpv-$($sha.Substring(0, 16))"
+          if (-not (Test-Path (Join-Path $dir 'libmpv-2.dll'))) {
+            $archive = Join-Path $env:RUNNER_TEMP 'mpv-dev.7z'
+            Invoke-WebRequest $url -OutFile $archive
+            $hash = (Get-FileHash $archive -Algorithm SHA256).Hash
+            if ($hash -ne $sha) { throw "libmpv archive checksum mismatch: $hash" }
+            $partial = "$dir.partial"
+            Remove-Item $partial -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force $partial | Out-Null
+            # Windows' bsdtar reads 7z; self-hosted runners need not have 7-Zip.
+            tar -xf $archive -C $partial
+            if ($LASTEXITCODE) { throw "tar failed: $LASTEXITCODE" }
+            Move-Item $partial $dir
           }
-          7z x $archive "-o$env:RUNNER_TEMP\libmpv" | Out-Null
-          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\libmpv"
+          Add-Content $env:GITHUB_PATH $dir
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/cargo-cache
+        with:
+          key: check-${{ matrix.os }}
 
       - name: Format
-        if: runner.os == 'Linux'
+        if: runner.os == 'Windows'
         run: cargo fmt --all --check
 
       - name: Lint

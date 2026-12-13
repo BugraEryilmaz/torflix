@@ -42,7 +42,7 @@ The coordinator owns decisions. A playback session owns one logical viewing atte
 | Local state | rusqlite with bundled SQLite and versioned SQL migrations | One writer, transactional history and a durable job queue. No database service. |
 | Optional sync | Rust, Axum, Tokio and a separate SQLite database on the VPS | Small, invitation-only service. No media infrastructure or shared Thiscord database. |
 | Desktop updates | GitHub Actions, GitHub Releases and a Rust updater | Verify a signed manifest and target-specific package before replacing the complete application. |
-| Desktop integration | [tray-icon](https://docs.rs/tray-icon/latest/tray_icon/), native notifications, platform directories and [keyring](https://docs.rs/keyring/latest/keyring/v1/) | Handle the macOS main loop, Windows tray, and Linux status indicators explicitly. Test the no-tray and locked-keyring cases. |
+| Desktop integration | [tray-icon](https://docs.rs/tray-icon/latest/tray_icon/), native notifications, platform directories and [keyring](https://docs.rs/keyring/latest/keyring/v1/) | Handle the macOS main loop and the Windows tray explicitly. Test the no-tray and locked-keyring cases. |
 
 GPUI is selected. Validate the remaining candidates and pin tested versions and native binaries during the [first experiments](roadmap.md). In particular, a stream with read-ahead does not establish a disk limit.
 
@@ -92,7 +92,7 @@ torflix/
   deploy/sync/                 service, reverse proxy and backup examples
   tests/fixtures/              small licensed media, torrent manifests, API responses
   crates/desktop/tests/        end-to-end scenarios using fake providers and peers
-  packaging/                   windows/, macos/, linux/, third-party notices
+  packaging/                   windows/, macos/, third-party notices
   .github/workflows/           CI checks and tagged desktop release pipeline
 ```
 
@@ -129,7 +129,6 @@ Start with libmpv managing a native video surface in the same process. Use a ded
 | --- | --- | --- |
 | Windows | D3D11 hardware decode and gpu-next with D3D11 output | Active display in HDR mode, correct swapchain color space, highlights and black levels on the 3440×1440 HDR10 desktop with RTX 4070 Ti. |
 | macOS | VideoToolbox decode and an EDR-capable native surface | Verify the actual linked build supports the presentation path on Apple silicon. If the standalone Cocoa path is unavailable to libmpv, test an app-owned [Metal EDR layer](https://developer.apple.com/documentation/metal/displaying-hdr-content-in-a-metal-layer) with an appropriate high-precision frame path. |
-| Linux | Supported hardware decode with gpu-next on an HDR-capable Wayland compositor and Vulkan driver | Validate color-management negotiation on a documented working configuration. Exercise the SDR fallback on an incompatible compositor or X11. |
 
 The [mpv output options](https://mpv.io/manual/master/#options-target-colorspace-hint) describe platform-dependent color signaling. Prove the complete path on hardware. If a linked player cannot deliver HDR reliably, evaluate a Rust-controlled FFmpeg and libplacebo presentation adapter for that platform before freezing the player contract. This is a substantial contingency, including audio sync, subtitle composition and frame pacing.
 

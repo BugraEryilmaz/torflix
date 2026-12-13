@@ -66,4 +66,4 @@ Findings for the engine decision:
 
 Closing the window while the torrent is still opening does nothing until metadata resolves, which can take up to 60 s, and until the cached pieces are checked. Quit is only cancellable once playback has started.
 
-Still open for 0B: a season pack with shared boundary pieces, a corrupt piece, measurements beyond one peer, a cache limit test with the player and a throttled peer, prefetch that halts, a configurable read-ahead window, a read timeout that reports a recoverable error, and macOS and Linux runs. The player changes type-check for macOS, but nothing in this slice was built or run on a Mac.
+Still open for 0B: a season pack with shared boundary pieces, a corrupt piece, measurements beyond one peer, a cache limit test with the player and a throttled peer, prefetch that halts, a configurable read-ahead window, a read timeout that reports a recoverable error, and macOS runs. The player changes type-check for macOS, but nothing in this slice was built or run on a Mac.

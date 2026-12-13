@@ -7,7 +7,6 @@
 ```text
 Windows profile  -> local SQLite + pending changes -> HTTPS -+
 macOS profile    -> local SQLite + pending changes -> HTTPS -+-> reverse proxy -> Rust API -> sync SQLite
-Linux profile    -> local SQLite + pending changes -> HTTPS -+
 ```
 
 The arrows show who initiates requests. Clients send and receive state. There are no inbound desktop connections for sync. The VPS never joins swarms, serves video or resolves sources.

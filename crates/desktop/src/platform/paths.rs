@@ -4,7 +4,6 @@
 //! | --- | --- | --- | --- |
 //! | Windows | `%APPDATA%\Torflix\data` | `%LOCALAPPDATA%\Torflix\cache` | `%LOCALAPPDATA%\Torflix\logs` |
 //! | macOS | `~/Library/Application Support/Torflix` | `~/Library/Caches/Torflix` | `~/Library/Logs/Torflix` |
-//! | Linux | `$XDG_DATA_HOME/torflix` | `$XDG_CACHE_HOME/torflix` | `$XDG_STATE_HOME/torflix/logs` |
 //!
 //! The database stays outside the cache, so clearing disposable data never
 //! removes history or settings.
@@ -31,11 +30,6 @@ impl Paths {
             .ok_or("Cannot find the home directory")?
             .home_dir()
             .join("Library/Logs/Torflix");
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let logs = dirs
-            .state_dir()
-            .unwrap_or_else(|| dirs.data_local_dir())
-            .join("logs");
         Ok(Self {
             data: dirs.data_dir().to_path_buf(),
             cache,

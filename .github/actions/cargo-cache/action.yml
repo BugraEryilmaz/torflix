@@ -1,0 +1,50 @@
+name: Cargo build cache
+description: Keep self-hosted build output on disk; use GitHub caching on hosted runners.
+inputs:
+  key:
+    description: Distinct build job and platform identifier, used only for the hosted cache
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Select Cargo target directory
+      shell: pwsh
+      env:
+        CACHE_REPOSITORY: ${{ github.repository }}
+        CACHE_RUNNER: ${{ runner.name }}
+        CACHE_OS: ${{ runner.os }}
+        CACHE_ARCH: ${{ runner.arch }}
+        CACHE_ENVIRONMENT: ${{ runner.environment }}
+        CACHE_DISABLED: ${{ env.TORFLIX_DISABLE_LOCAL_CACHE }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $local = $env:CACHE_ENVIRONMENT -eq 'self-hosted' -and $env:CACHE_DISABLED -ne 'true'
+        $target = Join-Path $env:GITHUB_WORKSPACE 'target'
+        if ($local) {
+          # One job at a time per runner service: reuse the same slot across PRs.
+          # Cargo invalidates on source, toolchain, feature and lockfile changes.
+          $scope = "$env:CACHE_REPOSITORY/$env:CACHE_RUNNER/$env:CACHE_OS/$env:CACHE_ARCH/v1"
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($scope))).Replace('-', '').ToLowerInvariant()
+          $sha.Dispose()
+          # MSVC and CMake append deep scratch and PDB paths, so keep Windows short.
+          $relative = if ($IsWindows) { "tc/$($hash.Substring(0, 32))" } else { "torflix-cargo/$hash" }
+          # Beside _temp in the runner's _work folder, outside checkout cleanup.
+          $target = Join-Path (Split-Path $env:RUNNER_TEMP -Parent) $relative
+        }
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        if ($local) {
+          @{ version = 1; scope = $scope } | ConvertTo-Json |
+            Set-Content -LiteralPath (Join-Path $target 'torflix-cache.json')
+        }
+        "CARGO_TARGET_DIR=$target" >> $env:GITHUB_ENV
+        # Override the repository's shared development build-dir too.
+        "CARGO_BUILD_BUILD_DIR=$target" >> $env:GITHUB_ENV
+        "TORFLIX_LOCAL_CACHE=$($local.ToString().ToLowerInvariant())" >> $env:GITHUB_ENV
+        Write-Output "Cargo target directory: $target (persistent: $local)"
+    - uses: Swatinem/rust-cache@v2
+      if: env.TORFLIX_LOCAL_CACHE != 'true'
+      with:
+        key: ${{ inputs.key }}
+        cache-workspace-crates: 'true'
+        cache-on-failure: 'true'

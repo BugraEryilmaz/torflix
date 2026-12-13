@@ -31,7 +31,7 @@ Files named on the command line join the library. **Add files** (O) on Home does
 
 The other options are listed in the [GPUI probe](gpui-probe.md#build-and-run).
 
-`cargo test --workspace --locked` runs everything headless. On Windows the test binaries load `libmpv-2.dll`, so put `target/libmpv` on `PATH` first. [CI](../.github/workflows/ci.yml) runs formatting, Clippy with warnings denied, the tests and a build on Windows, macOS and Linux. It uses the same Windows libmpv archive, checked by SHA-256, Homebrew's libmpv on macOS and the distribution's `libmpv-dev` on Linux.
+`cargo test --workspace --locked` runs everything headless. On Windows the test binaries load `libmpv-2.dll`, so put `target/libmpv` on `PATH` first. [CI](../.github/workflows/ci.yml) runs formatting, Clippy with warnings denied, the tests and a build on self-hosted Windows and macOS runners. It uses the same Windows libmpv archive, checked by SHA-256, and Homebrew's libmpv on macOS. [CI builds and caches](ci.md) describes the runners and the shared build directory.
 
 ## Where data lives
 
@@ -39,7 +39,6 @@ The other options are listed in the [GPUI probe](gpui-probe.md#build-and-run).
 | --- | --- | --- | --- |
 | Windows | `%APPDATA%\Torflix\data` | `%LOCALAPPDATA%\Torflix\cache` | `%LOCALAPPDATA%\Torflix\logs` |
 | macOS | `~/Library/Application Support/Torflix` | `~/Library/Caches/Torflix` | `~/Library/Logs/Torflix` |
-| Linux | `$XDG_DATA_HOME/torflix` | `$XDG_CACHE_HOME/torflix` | `$XDG_STATE_HOME/torflix/logs` |
 
 The database is `torflix.db` in the first folder, outside the cache, so clearing disposable data never removes history or settings. Torrent pieces go to `media` in the cache folder. Settings lists these folders.
 
@@ -79,7 +78,7 @@ When the player first lists the tracks, the profile's preferences choose them. A
 
 ## Credentials
 
-Provider keys go to the system credential store: Credential Manager on Windows, the login Keychain on macOS and the Secret Service on Linux. Torflix checks the store at startup. If it is missing or locked, or refuses a write, the key is kept in memory until Torflix quits, and Settings says so. Keys never go to the database or the logs, and the field never exposes its value to screen readers. Settings accepts a TMDB read access token now. The catalog that uses it arrives in stage 3.
+Provider keys go to the system credential store: Credential Manager on Windows and the login Keychain on macOS. Torflix checks the store at startup. If it is missing or locked, or refuses a write, the key is kept in memory until Torflix quits, and Settings says so. Keys never go to the database or the logs, and the field never exposes its value to screen readers. Settings accepts a TMDB read access token now. The catalog that uses it arrives in stage 3.
 
 ## Keys
 
@@ -102,6 +101,5 @@ Quitting from the tray, or closing the window when it does not hide to the tray,
 
 - The stage's pass criterion is checked without a display. `crates/store/tests/two_profiles.rs` plays one file as two profiles with different settings, kills the first session without a final checkpoint, restarts from the database file and checks that each resumes within one checkpoint interval with its own settings. A seek into the credits leaves the title incomplete, and later playing through the final 5% completes it for that profile alone.
 - `crates/desktop/src/ui/home/tests.rs` drives the same flow through the window on GPUI's test platform: naming the first profile, choosing with arrows, separate progress and settings after a switch, checkpoints reaching the store while playing, the credits seek, marks, a mark winning over older playback, the track policy, refusing an invalid setting, a pasted key staying out of the accessibility tree and quitting that saves before closing the database. They use a store that answers on the calling thread, so the tests are deterministic.
-- Not yet checked on a real display: the new pages on Windows and macOS, the file picker, keyring access on macOS and Linux, and a ten-minute run that resumes after a restart with libmpv.
-- Linux still has no embedded video surface. It builds, and every test runs, but playback reports that embedding is unavailable.
+- Not yet checked on a real display: the new pages on Windows and macOS, the file picker, keyring access on macOS, and a ten-minute run that resumes after a restart with libmpv.
 - The text field has no selection, cursor movement or IME composition. Settings rows are mouse and screen reader controls without their own keyboard focus yet.

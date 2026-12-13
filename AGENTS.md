@@ -1,0 +1,24 @@
+# Agent notes
+
+## Platforms
+
+- Torflix targets Windows and macOS only. Linux is dropped for now; do not add Linux code paths, dependencies, CI jobs or docs. `crates/desktop` refuses to compile elsewhere.
+- Rust is pinned in `rust-toolchain.toml`; commit `Cargo.lock` and build with `--locked` in CI.
+
+## Builds and CI
+
+- `.cargo/config.toml` shares intermediate build output across every checkout in `~/.cargo/torflix`. Reuse it; do not create per-task or per-branch target or build directories, and avoid `cargo clean`. For parallel builds use a fixed extra slot as described in [docs/ci.md](docs/ci.md).
+- CI runs on the owner's own machines as self-hosted runners: the Windows desktop and the MacBook Air. Keep both platform jobs in `.github/workflows/ci.yml` passing when changing build requirements. See [docs/ci.md](docs/ci.md).
+
+## Testing without getting in the way
+
+The owner uses these machines while agents work.
+
+- Run tests in the background without taking control of the computer whenever possible: headless tests (GPUI's test platform), command-line tools and logs. Do not steal focus, bring windows to the foreground, send keystrokes or mouse input, or change display, audio or system settings.
+- If a test needs to take control of the computer, or needs the owner not to touch it while it runs, ask first and wait for a yes. This includes live display checks, screen recordings and anything that opens a window over their work.
+
+## The Mac
+
+- The owner's M2 MacBook Air (the macOS reference system, and the macOS CI runner) is usually reachable through T3 Connect as the linked environment "sysadmin's MacBook Air". Use it when a change needs testing on macOS. If T3 has no torflix project there yet, clone one through T3 rather than reusing someone else's scratch checkout.
+- It usually sits with the screen closed and brightness at 0. That can make HDR read wrong, for example no EDR headroom. Ignore HDR oddities there unless the test is about HDR; in that case ask the owner to turn the brightness up before measuring.
+- The testing rules above apply on the Mac too.

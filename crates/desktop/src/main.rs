@@ -7,6 +7,9 @@ use torflix_player::Source;
 use torflix_store::{Db, Store};
 use torflix_torrent::{Cache, Engine};
 
+#[cfg(not(any(windows, target_os = "macos")))]
+compile_error!("Torflix supports Windows and macOS only.");
+
 mod platform;
 mod ui;
 

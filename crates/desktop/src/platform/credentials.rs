@@ -1,5 +1,5 @@
 //! Provider keys and logins in the OS credential store: Credential Manager on
-//! Windows, the login Keychain on macOS and the Secret Service on Linux.
+//! Windows and the login Keychain on macOS.
 //!
 //! If the store is missing or locked, secrets are kept in memory for this
 //! session only, and Settings says so. Secrets never go to the database or
@@ -163,7 +163,7 @@ mod tests {
 
     impl Backend for Missing {
         fn get(&self, _: &str) -> Result<Option<String>, String> {
-            Err("no Secret Service".into())
+            Err("no credential store".into())
         }
         fn set(&self, _: &str, _: &str) -> Result<(), String> {
             unreachable!("never used once unavailable")

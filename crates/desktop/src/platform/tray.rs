@@ -1,32 +1,17 @@
-//! The tray icon, and hiding the window to it. Windows and macOS only:
-//! tray-icon needs a GTK main loop on Linux, which GPUI does not run, so
-//! Linux keeps the window in the taskbar and closing it quits.
+//! The tray icon, and hiding the window to it.
 
 use gpui::{App, Window};
 
-// Only the tray sends these, and Linux has none.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub enum Command {
     Show,
     Quit,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 #[allow(unused_imports)]
 pub use imp::Tray;
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub struct Tray;
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub fn install(_: async_channel::Sender<Command>) -> Result<Tray, String> {
-    Err("No tray on this platform".into())
-}
-
-#[cfg(any(windows, target_os = "macos"))]
 pub use imp::install;
 
-#[cfg(any(windows, target_os = "macos"))]
 mod imp {
     use std::sync::Arc;
 
