@@ -26,6 +26,8 @@ pub struct Options {
     pub fill: bool,
     /// Percent of the picture height.
     pub subtitle_lift: u8,
+    /// Subtitle size, percent of libmpv's default.
+    pub subtitle_size: u8,
     /// Preferred spoken language tags, best first. Empty keeps the default.
     pub audio_languages: Vec<String>,
     pub hardware_decoding: bool,
@@ -46,6 +48,7 @@ impl Default for Options {
             volume: 100,
             fill: false,
             subtitle_lift: 0,
+            subtitle_size: 100,
             audio_languages: Vec::new(),
             hardware_decoding: true,
             subtitle_files: Vec::new(),
@@ -489,6 +492,7 @@ pub unsafe fn play(
     let log = std::env::var("TORFLIX_MPV_LOG").unwrap_or_default();
     let volume = options.volume.min(100).to_string();
     let sub_pos = (100 - options.subtitle_lift.min(90)).to_string();
+    let sub_scale = format!("{:.2}", options.subtitle_size.clamp(50, 250) as f64 / 100.);
     let alang = options.audio_languages.join(",");
     let cache = if options.read_ahead { "yes" } else { "auto" };
     let hwdec = |native| {
@@ -528,6 +532,7 @@ pub unsafe fn play(
         ("volume", &volume),
         ("panscan", if options.fill { "1" } else { "0" }),
         ("sub-pos", &sub_pos),
+        ("sub-scale", &sub_scale),
         ("alang", &alang),
         ("sid", "no"),
         ("log-file", &log),
@@ -604,6 +609,8 @@ pub unsafe fn play(
     let mut failure: Option<String> = None;
     // The loading entry showed its first frame.
     let mut restarted = false;
+    // The frame size the crop was made for.
+    let mut cropped: Option<(u32, u32)> = None;
     loop {
         match mpv.poll() {
             Update::Close => return Ok(End::Stopped),
@@ -846,6 +853,17 @@ pub unsafe fn play(
         }
 
         if Instant::now() >= deadline {
+            if pending.is_none()
+                && let Some((width, height)) = dims(&mpv)
+                && framing.follow_size(&mut cropped, (width, height))
+            {
+                notice = match apply_framing(&mpv, &framing, width, height) {
+                    Ok(()) => format!(
+                        "The picture changed to {width} × {height}, so the crop was removed"
+                    ),
+                    Err(e) => e,
+                };
+            }
             // Opening, seeking or buffering: playback waits for data.
             let starving = mpv.get("paused-for-cache") == "yes"
                 || (mpv.get("core-idle") == "yes" && mpv.get("pause") != "yes")

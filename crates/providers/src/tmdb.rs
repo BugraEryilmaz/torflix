@@ -87,8 +87,21 @@ pub struct Hit {
     pub poster: Option<String>,
 }
 
+/// A title TMDB suggests: related to another, or popular this week.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Suggested {
+    pub hit: Hit,
+    /// Genre names from Torflix's list, mapped from TMDB's numbers.
+    pub genres: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct Multi {
+    results: Vec<MultiHit>,
+}
+
+#[derive(Deserialize)]
+struct Listed {
     results: Vec<MultiHit>,
 }
 
@@ -103,6 +116,8 @@ struct MultiHit {
     #[serde(default)]
     overview: String,
     poster_path: Option<String>,
+    #[serde(default)]
+    genre_ids: Vec<u32>,
 }
 
 #[derive(Deserialize)]
@@ -280,6 +295,22 @@ impl<'a> Tmdb<'a> {
         Ok(hits(found))
     }
 
+    /// Titles TMDB lists as related to a movie or series, best first.
+    pub fn recommendations(&self, kind: Kind, id: u64) -> Result<Vec<Suggested>> {
+        let path = match kind {
+            Kind::Movie => format!("/movie/{id}/recommendations"),
+            Kind::Series => format!("/tv/{id}/recommendations"),
+        };
+        let found: Listed = self.get(&path, &[])?;
+        Ok(suggested(found, Some(kind)))
+    }
+
+    /// Movies and series popular this week.
+    pub fn trending(&self) -> Result<Vec<Suggested>> {
+        let found: Listed = self.get("/trending/all/week", &[])?;
+        Ok(suggested(found, None))
+    }
+
     /// One season's episodes in catalog form. Season 0 holds specials.
     pub fn season_episodes(&self, id: u64, season: u32) -> Result<Vec<ProviderEpisode>> {
         let s: Season = self.get(&format!("/tv/{id}/season/{season}"), &[])?;
@@ -303,23 +334,89 @@ impl<'a> Tmdb<'a> {
     }
 }
 
+fn hit(h: MultiHit, kind: Kind) -> Hit {
+    Hit {
+        id: h.id,
+        kind,
+        name: h.title.or(h.name).unwrap_or_default(),
+        year: year(h.release_date.or(h.first_air_date).as_deref()),
+        overview: h.overview,
+        poster: h.poster_path.filter(|p| !p.is_empty()),
+    }
+}
+
+fn media_kind(media: Option<&str>) -> Option<Kind> {
+    match media {
+        Some("movie") => Some(Kind::Movie),
+        Some("tv") => Some(Kind::Series),
+        _ => None,
+    }
+}
+
 fn hits(found: Multi) -> Vec<Hit> {
     found
         .results
         .into_iter()
         .filter_map(|h| {
-            let kind = match h.media_type.as_deref() {
-                Some("movie") => Kind::Movie,
-                Some("tv") => Kind::Series,
-                _ => return None,
-            };
-            Some(Hit {
-                id: h.id,
-                kind,
-                name: h.title.or(h.name).unwrap_or_default(),
-                year: year(h.release_date.or(h.first_air_date).as_deref()),
-                overview: h.overview,
-                poster: h.poster_path.filter(|p| !p.is_empty()),
+            let kind = media_kind(h.media_type.as_deref())?;
+            Some(hit(h, kind))
+        })
+        .take(20)
+        .collect()
+}
+
+/// TMDB's genre numbers, for movies and series, by name.
+const GENRE_IDS: &[(u32, &str)] = &[
+    (28, "Action"),
+    (12, "Adventure"),
+    (16, "Animation"),
+    (35, "Comedy"),
+    (80, "Crime"),
+    (99, "Documentary"),
+    (18, "Drama"),
+    (10751, "Family"),
+    (14, "Fantasy"),
+    (36, "History"),
+    (27, "Horror"),
+    (10402, "Music"),
+    (9648, "Mystery"),
+    (10749, "Romance"),
+    (878, "Science Fiction"),
+    (53, "Thriller"),
+    (10752, "War"),
+    (37, "Western"),
+    (10759, "Action & Adventure"),
+    (10762, "Kids"),
+    (10765, "Sci-Fi & Fantasy"),
+    (10768, "War & Politics"),
+];
+
+fn genres(numbers: &[u32]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for number in numbers {
+        let Some((_, name)) = GENRE_IDS.iter().find(|(n, _)| n == number) else {
+            continue;
+        };
+        for genre in torflix_core::settings::genre_names(name) {
+            if !names.iter().any(|n| n == genre) {
+                names.push((*genre).to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// Listed titles. Lists of one kind may leave out `media_type`.
+fn suggested(found: Listed, kind: Option<Kind>) -> Vec<Suggested> {
+    found
+        .results
+        .into_iter()
+        .filter_map(|h| {
+            let kind = media_kind(h.media_type.as_deref()).or(kind)?;
+            let genres = genres(&h.genre_ids);
+            Some(Suggested {
+                hit: hit(h, kind),
+                genres,
             })
         })
         .take(20)
@@ -553,6 +650,31 @@ mod tests {
         assert_eq!((hits[0].kind, hits[0].year), (Kind::Movie, Some(1968)));
         assert_eq!(hits[1].kind, Kind::Series);
         assert_eq!(hits[1].poster, None);
+    }
+
+    #[test]
+    fn suggestions_carry_kind_and_genres() {
+        let found: Listed =
+            crate::parse(NAME, include_bytes!("../tests/fixtures/tmdb-trending.json")).unwrap();
+        let listed = suggested(found, None);
+        assert_eq!(listed.len(), 2, "people are dropped");
+        assert_eq!(listed[0].hit.kind, Kind::Movie);
+        assert_eq!(listed[0].genres, ["Drama", "Romance"]);
+        assert_eq!(listed[1].hit.kind, Kind::Series);
+        assert_eq!(
+            listed[1].genres,
+            ["Science Fiction", "Fantasy", "Mystery"],
+            "series genres map to the listed ones, unknown numbers drop"
+        );
+        // A series' related list has no media type: the kind comes from it.
+        let found: Listed = crate::parse(
+            NAME,
+            br#"{"results": [{"id": 5, "name": "Related Show", "genre_ids": [18]}]}"#,
+        )
+        .unwrap();
+        let related = suggested(found, Some(Kind::Series));
+        assert_eq!(related[0].hit.kind, Kind::Series);
+        assert_eq!(related[0].hit.name, "Related Show");
     }
 
     #[test]

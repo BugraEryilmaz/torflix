@@ -109,8 +109,10 @@ impl Shell {
     }
 
     /// Background work changed something.
-    pub(crate) fn background_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn background_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.page {
+            // Up Next, Newly Available and Coming Soon follow schedules and finds.
+            Page::Home => self.refresh(None, window, cx),
             Page::Activity => self.reload_activity(false, cx),
             Page::Discover => self.load_following(cx),
             _ => {}

@@ -110,11 +110,13 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 ## 6. Home, recommendations and usability
 
-- [ ] Add profile-specific Home, Discover, show details, episode statuses, recommendations with reasons, dismissals, favorites and a new-profile starting experience.
-- [ ] Add cancellable autoplay, keyboard shortcuts, focus navigation, screen-reader labels, readable subtitles, display scaling and accessible error recovery.
-- [ ] Test long sessions, changing aspect ratios, atypical season numbering, stale artwork, slow search and fully offline navigation.
+- [x] Add profile-specific Home, Discover, show details, episode statuses, recommendations with reasons, dismissals, favorites and a new-profile starting experience.
+- [x] Add cancellable autoplay, keyboard shortcuts, focus navigation, screen-reader labels, readable subtitles, display scaling and accessible error recovery.
+- [x] Test long sessions, changing aspect ratios, atypical season numbering, stale artwork, slow search and fully offline navigation.
 
 **Pass when** a viewer can discover a title, compare releases, watch, adjust framing and language, stop, resume and start the next episode without entering a torrent URL manually.
+
+**Status:** Passes headless on Windows. The [stage 6 guide](home-recommendations.md) describes Home's Up Next, Newly Available, Coming Soon, Recommended and Favorites shelves read from the database, title pages from any card, favorites and dismissals per profile, local recommendations from favorites, finished titles and follows with TMDB's related and trending lists cached for offline use and a reason on every card, the welcome for a new profile, episode statuses, the cancellable next-episode countdown, the shortcuts page, keyboard navigation in Discover, subtitle and text sizes with text limited by the window's room, crops removed when the picture changes shape, stale poster recovery and migration 6. A window test runs the pass criterion with no network: a new profile opens a suggested series, compares two releases, plays the better one, changes framing and audio, stops, resumes, plays to the end and finds and plays the next episode from the offer. Window tests also cover the new shelves offline, feedback, the countdown, a three-hour session, a stale search answer and the player's controls at 175% text in narrow, 4:3, 21:9 and portrait windows, which failed until text size was limited by the window. The real binary was run on Windows with a seeded data folder and showed the new shelves and the welcome. Still open: live TMDB suggestions in the running app, a screen reader on a real display, and macOS.
 
 ## 7. Optional watch sync
 

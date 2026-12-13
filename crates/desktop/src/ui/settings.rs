@@ -7,7 +7,8 @@ use gpui::{
     SharedString, Toggled, Window, div, prelude::*, px, rgb,
 };
 use torflix_core::settings::{
-    LANGUAGES, ORIGINAL, SUBTITLE_LIFT_MAX, SUBTITLE_LIFT_STEP, language_name,
+    AUTOPLAY_SECONDS, GENRES, LANGUAGES, ORIGINAL, SUBTITLE_LIFT_MAX, SUBTITLE_LIFT_STEP,
+    SUBTITLE_SIZES, TEXT_SIZES, language_name,
 };
 use torflix_core::{DeviceSettings, Framing, ProfileSettings, SubtitleMode};
 
@@ -324,6 +325,7 @@ impl Shell {
         };
         self.settings_page.tmdb.text.clear();
         self.settings_page.tmdb_saved = true;
+        self.posters.set_fetch(Some(self.http.clone()));
         self.providers_changed();
         cx.notify();
     }
@@ -334,6 +336,9 @@ impl Shell {
             Err(e) => format!("Cannot remove the key: {e}").into(),
         };
         self.settings_page.tmdb_saved = self.credentials.get(TMDB).is_some();
+        if !self.settings_page.tmdb_saved {
+            self.posters.set_fetch(None);
+        }
         self.providers_changed();
         cx.notify();
     }
@@ -685,6 +690,19 @@ impl Shell {
             .child(step("volume-up", "+", "Raise volume").on_click(cx.listener(
                 |this, _, w, cx| this.change_profile(|s| s.volume = (s.volume + 5).min(100), w, cx),
             )));
+        let mut subtitle_size = choices();
+        for size in SUBTITLE_SIZES {
+            subtitle_size = subtitle_size.child(
+                radio(
+                    format!("subtitle-size-{size}"),
+                    format!("{size}%"),
+                    s.subtitle_size == *size,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_profile(|s| s.subtitle_size = *size, w, cx)
+                })),
+            );
+        }
         let name = self
             .profile
             .as_ref()
@@ -712,8 +730,97 @@ impl Shell {
                  panel while an episode plays.",
             ))
             .child(setting("Subtitle position", lift))
+            .child(setting("Subtitle size", subtitle_size))
             .child(setting("Framing", framing))
             .child(setting("Volume", volume))
+    }
+
+    /// Home, the next episode and how large the interface reads.
+    fn home_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let s = self.settings.clone();
+        let mut genres = choices();
+        for genre in GENRES {
+            genres = genres.child(
+                chip(
+                    format!("liked-{genre}"),
+                    (*genre).into(),
+                    Role::CheckBox,
+                    s.genres.iter().any(|g| g == genre),
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_profile(
+                        |s| match s.genres.iter().position(|g| g == genre) {
+                            Some(i) => {
+                                s.genres.remove(i);
+                            }
+                            None => s.genres.push((*genre).into()),
+                        },
+                        w,
+                        cx,
+                    );
+                    this.refresh(None, w, cx);
+                })),
+            );
+        }
+        let mut autoplay = choices().child(
+            chip(
+                "autoplay".into(),
+                "Play the next episode on its own".into(),
+                Role::CheckBox,
+                s.autoplay,
+            )
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.change_profile(|s| s.autoplay = !s.autoplay, w, cx)
+            })),
+        );
+        for seconds in AUTOPLAY_SECONDS {
+            autoplay = autoplay.child(
+                chip(
+                    format!("autoplay-{seconds}"),
+                    format!("after {seconds} s"),
+                    Role::RadioButton,
+                    s.autoplay_seconds == *seconds,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_profile(|s| s.autoplay_seconds = *seconds, w, cx)
+                })),
+            );
+        }
+        let mut text = choices();
+        for size in TEXT_SIZES {
+            text = text.child(
+                chip(
+                    format!("text-size-{size}"),
+                    format!("{size}%"),
+                    Role::RadioButton,
+                    s.text_size == *size,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_profile(|s| s.text_size = *size, w, cx)
+                })),
+            );
+        }
+        section("Home and reading")
+            .child(setting("Genres I like", genres))
+            .child(note(
+                "genres-note",
+                "Recommended favors these, along with what you finish, follow and mark as a \
+                 favorite (F on Home). Suggestions are worked out on this computer from TMDB's \
+                 lists; your history is not sent anywhere.",
+            ))
+            .child(setting("Next episode", autoplay))
+            .child(note(
+                "autoplay-note",
+                "When an episode plays to its end and the next one is in the library, a \
+                 countdown starts it. Escape cancels.",
+            ))
+            .child(setting("Text size", text))
+            .child(note(
+                "text-size-note",
+                "Scales text and spacing on top of the system's own display scaling, as far as \
+                 the window has room: a small window shows less. F1 lists every keyboard \
+                 shortcut.",
+            ))
     }
 
     fn device_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1254,6 +1361,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let playback = self.playback_section(cx);
+        let home = self.home_section(cx);
         let device = self.device_section(cx);
         let torrents = self.torrents_section(cx);
         let following = self.following_section(cx);
@@ -1322,6 +1430,7 @@ impl Shell {
                     .flex_col()
                     .gap_6()
                     .child(playback)
+                    .child(home)
                     .child(device)
                     .child(quality)
                     .child(torrents)

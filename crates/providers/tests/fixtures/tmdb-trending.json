@@ -1,0 +1,9 @@
+{
+ "page": 1,
+ "results": [
+  {"id": 31, "media_type": "movie", "title": "Fixture Romance", "release_date": "2026-02-14", "overview": "A film.", "poster_path": "/r.jpg", "genre_ids": [18, 10749]},
+  {"id": 9, "media_type": "person", "name": "Some Person"},
+  {"id": 32, "media_type": "tv", "name": "Fixture Mystery", "first_air_date": "2025-09-01", "overview": "A show.", "poster_path": null, "genre_ids": [10765, 9648, 10767]}
+ ],
+ "total_pages": 1
+}

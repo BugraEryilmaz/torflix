@@ -17,6 +17,25 @@ pub fn search(http: &Http, key: &str, query: &str) -> Result<Vec<Hit>> {
     Tmdb::new(http, key.to_owned()).search_titles(query)
 }
 
+/// Titles related to a saved movie or series, best first.
+pub fn related(
+    http: &Http,
+    key: &str,
+    kind: TitleKind,
+    tmdb_id: u64,
+) -> Result<Vec<tmdb::Suggested>> {
+    let kind = match kind {
+        TitleKind::Movie => Kind::Movie,
+        TitleKind::Series => Kind::Series,
+    };
+    Tmdb::new(http, key.to_owned()).recommendations(kind, tmdb_id)
+}
+
+/// Movies and series popular this week.
+pub fn popular(http: &Http, key: &str) -> Result<Vec<tmdb::Suggested>> {
+    Tmdb::new(http, key.to_owned()).trending()
+}
+
 /// A title and, for a series, its episodes merged across providers.
 pub fn lookup(
     http: &Http,

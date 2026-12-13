@@ -289,7 +289,7 @@ fn main() {
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(420.), px(480.))),
+                window_min_size: Some(ui::home::MIN_WINDOW),
                 focus: !background,
                 ..Default::default()
             },

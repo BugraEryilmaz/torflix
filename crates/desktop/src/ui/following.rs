@@ -2,7 +2,7 @@
 //! episode is prepared and announced, its readiness, and correcting which
 //! episodes were watched.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{Context, Role, SharedString, Window, div, prelude::*};
 use torflix_core::catalog::TitleKind;
@@ -22,6 +22,35 @@ pub struct Following {
     pub watched: HashSet<Number>,
     /// Its next episode and readiness, when followed.
     pub show: Option<Show>,
+    /// The episode to watch next, followed or not.
+    pub next: Option<Number>,
+    /// Episodes in the library: saved position and duration, milliseconds.
+    pub progress: HashMap<Number, (u64, Option<u64>)>,
+    /// Episodes with a confident source found by background searches.
+    pub found: HashSet<Number>,
+}
+
+impl Following {
+    /// What the active profile's episode list says of one episode.
+    pub fn status(&self, number: Number) -> Option<String> {
+        if self.watched.contains(&number) {
+            return Some("Watched".into());
+        }
+        let mut parts = Vec::new();
+        if self.next == Some(number) {
+            parts.push("Next".to_owned());
+        }
+        match self.progress.get(&number) {
+            Some((position, Some(duration))) if *position > 0 && *duration > 0 => {
+                let percent = (*position as f64 / *duration as f64 * 100.).clamp(1., 99.);
+                parts.push(format!("{percent:.0}% watched"));
+            }
+            Some(_) => parts.push("In the library".into()),
+            None if self.found.contains(&number) => parts.push("Source found".into()),
+            None => {}
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
 }
 
 impl Shell {
@@ -47,10 +76,24 @@ impl Shell {
                     .find(|s| s.follow.catalog == catalog),
                 None => None,
             };
+            let watched = r.watched_episodes(profile, catalog)?;
+            let next = match r.catalog(catalog)? {
+                Some(saved) => {
+                    torflix_core::policy::follow::next_episode(&saved.episodes, &watched)
+                }
+                None => None,
+            };
             Ok(Following {
                 follow,
-                watched: r.watched_episodes(profile, catalog)?,
+                watched,
                 show,
+                next,
+                progress: r
+                    .episode_progress(profile, catalog)?
+                    .into_iter()
+                    .map(|(n, (_, position, duration))| (n, (position, duration)))
+                    .collect(),
+                found: r.finds(catalog)?.into_keys().collect(),
             })
         });
         cx.spawn(async move |this, cx| {
@@ -99,6 +142,8 @@ impl Shell {
                     shell.background(BackgroundCommand::Reconcile);
                     shell.load_following(cx);
                     shell.refresh(None, window, cx);
+                    // Follows and finished series seed suggestions.
+                    shell.refresh_suggestions(window, cx);
                 }
                 Err(e) => shell.report(format!("Not saved: {e:#}"), cx),
             });

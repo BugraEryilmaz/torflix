@@ -25,7 +25,7 @@ use crate::subtitles;
 use crate::torrents;
 use crate::ui::captions::{Captions, Prepared};
 use crate::ui::home::{AfterStop, Page, Shell};
-use crate::ui::library::Source;
+use crate::ui::library::{Source, Work};
 use crate::ui::switching::Switcher;
 
 /// Free space is checked this often while a torrent plays.
@@ -139,6 +139,7 @@ impl Shell {
             volume: self.settings.volume,
             fill: self.settings.framing == torflix_core::Framing::Fill,
             subtitle_lift: self.settings.subtitle_lift,
+            subtitle_size: self.settings.subtitle_size,
             audio_languages: audio_tags(&self.settings, None),
             hardware_decoding: self.device.hardware_decoding,
             subtitle_files: Vec::new(),
@@ -157,16 +158,34 @@ impl Shell {
         let Some(work) = self.shelves.get(shelf).and_then(|s| s.works.get(item)) else {
             return;
         };
+        let work = work.clone();
+        self.play_card(&work, window, cx);
+    }
+
+    /// Play a card, or open its title page when it has no source yet.
+    pub(crate) fn play_card(&mut self, work: &Work, window: &mut Window, cx: &mut Context<Self>) {
+        if work.source.is_none()
+            && let Some(open) = work.open.clone()
+        {
+            self.open_card(open, window, cx);
+            return;
+        }
         if self.session.is_some() {
             self.notice = "Stop the current title before playing another".into();
             self.show_controls(window, cx);
             return;
         }
+        self.autoplay = None;
         let Some(source) = work.source.clone() else {
             self.notice = format!("“{}” is a sample card with no source", work.title).into();
             cx.notify();
             return;
         };
+        #[cfg(test)]
+        if let Some(actions) = self.fake_player.clone() {
+            self.play_fake(work, actions, window, cx);
+            return;
+        }
         let host = match &self.video {
             Ok(host) => host.id(),
             Err(error) => {
@@ -328,6 +347,35 @@ impl Shell {
             switcher,
             captions: Captions::new(&self.settings),
         });
+        self.after_stop = AfterStop::Return;
+        self.notice = SharedString::default();
+        self.show_controls(window, cx);
+    }
+
+    /// Start a session with no libmpv behind it: history is read as a real
+    /// one reads it, and the test plays it with snapshots.
+    #[cfg(test)]
+    fn play_fake(
+        &mut self,
+        work: &Work,
+        actions: mpsc::Sender<Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut session = Session::fake(work.id, &work.title, actions);
+        if let (Some(id), Some(profile)) = (work.work, self.profile.as_ref().map(|p| p.id)) {
+            let progress = self
+                .store
+                .run_blocking(move |r| r.start_playback(profile, id))
+                .expect("history");
+            session.saving = Some(Saving {
+                profile,
+                work: id,
+                revision: Some(progress.revision),
+            });
+            session.state.time = Some(progress.resume_at());
+        }
+        self.session = Some(session);
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
         self.show_controls(window, cx);
@@ -527,7 +575,7 @@ impl Shell {
                 };
                 // A switch target still opening stops, and releases the engine.
                 session.switcher.cancel.cancel();
-                if let Err(error) = result {
+                if let Err(error) = &result {
                     log::warn!("Playback failed: {error}");
                     if self.quit_after_play {
                         // Report failure to scripts, as the earlier probes did.
@@ -558,6 +606,11 @@ impl Shell {
                     self.select(shelf, item, window, cx);
                 }
                 let card = session.card;
+                // A title that played to its end offers what comes next.
+                let finished = match (&result, &session.saving) {
+                    (Ok(End::Natural), Some(saving)) => Some(saving.work),
+                    _ => None,
+                };
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(saved) = last {
                         saved.await;
@@ -569,7 +622,14 @@ impl Shell {
                     let _ = this.update_in(cx, |shell, window, cx| match after {
                         AfterStop::Quit => shell.shutdown(cx),
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
-                        AfterStop::Return => shell.refresh(Some(card), window, cx),
+                        AfterStop::Return => {
+                            shell.refresh(Some(card), window, cx);
+                            if let Some(work) = finished {
+                                shell.offer_next(work, window, cx);
+                                // A finished title seeds suggestions.
+                                shell.refresh_suggestions(window, cx);
+                            }
+                        }
                     });
                 })
                 .detach();

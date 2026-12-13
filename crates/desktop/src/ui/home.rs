@@ -56,10 +56,17 @@ actions!(
         DownloadSelected,
         ShowDownloads,
         ShowActivity,
+        ShowDetails,
+        ToggleFavorite,
+        DismissSelected,
+        UndoDismiss,
+        ShowShortcuts,
+        CancelAutoplay,
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
+    crate::ui::welcome::bind_keys(cx);
     let home = Some("Home");
     cx.bind_keys([
         KeyBinding::new("left", SelectLeft, home),
@@ -83,6 +90,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("w", DownloadSelected, home),
         KeyBinding::new("g", ShowDownloads, home),
         KeyBinding::new("a", ShowActivity, home),
+        KeyBinding::new("t", ShowDetails, home),
+        KeyBinding::new("f", ToggleFavorite, home),
+        KeyBinding::new("x", DismissSelected, home),
+        KeyBinding::new("u", UndoDismiss, home),
+        KeyBinding::new("escape", CancelAutoplay, home),
+        // Help from every page but text fields, which keep "?" as text.
+        KeyBinding::new("f1", ShowShortcuts, None),
+        KeyBinding::new("?", ShowShortcuts, home),
+        KeyBinding::new("shift-/", ShowShortcuts, home),
     ]);
 }
 
@@ -146,6 +162,8 @@ pub enum Page {
     Downloads,
     /// Followed series, background work and disk space.
     Activity,
+    /// Every keyboard shortcut.
+    Shortcuts,
 }
 
 /// Long-lived services the window uses.
@@ -231,10 +249,15 @@ pub(crate) fn load_active(r: &torflix_store::Repo, profile: Profile) -> anyhow::
 }
 
 pub(crate) fn load_saved(r: &torflix_store::Repo, profile: ProfileId) -> anyhow::Result<Saved> {
-    Ok(Saved {
+    let mut saved = Saved {
         continuing: r.continue_watching(profile, CONTINUING)?,
         library: r.library(profile)?,
-    })
+        titles: r.work_titles()?,
+        ..Default::default()
+    };
+    let settings = r.profile_settings(profile)?;
+    crate::ui::suggestions::load(r, profile, &settings, &mut saved, torflix_store::now_ms())?;
+    Ok(saved)
 }
 
 /// Scrolls the large shelf every frame and reports frame pacing.
@@ -301,6 +324,26 @@ pub struct Shell {
     pub(crate) activity: crate::ui::activity::ActivityPage,
     /// The tray icon, whose menu shows whether background work is paused.
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
+    /// Suggestions are being fetched.
+    pub(crate) suggesting: bool,
+    /// Seeds changed while suggestions were being fetched.
+    pub(crate) suggest_again: bool,
+    /// The active profile's favorites.
+    pub(crate) favorites: std::collections::HashSet<torflix_core::policy::suggest::Key>,
+    /// Suggestions dismissed this session, last first out, for U.
+    pub(crate) dismissed: Vec<torflix_store::TitleRef>,
+    /// Home's suggestions, which Discover lists before a search.
+    pub(crate) suggested: Vec<Work>,
+    /// A new profile is choosing what it likes.
+    pub(crate) welcome: Option<crate::ui::welcome::Welcome>,
+    /// The next episode's countdown, or its offer.
+    pub(crate) autoplay: Option<crate::ui::autoplay::Countdown>,
+    /// The page the shortcuts page returns to.
+    pub(crate) help_return: Page,
+    pub(crate) help_focus: FocusHandle,
+    /// Plays sessions with no libmpv behind them, for tests.
+    #[cfg(test)]
+    pub(crate) fake_player: Option<std::sync::mpsc::Sender<torflix_player::Action>>,
 }
 
 impl Shell {
@@ -331,7 +374,14 @@ impl Shell {
             current: 0,
             page: Page::Profiles,
             session: None,
-            posters: Posters::new(artwork_delay),
+            posters: {
+                let mut posters =
+                    Posters::new(artwork_delay).with_artwork(paths.cache.join("artwork"));
+                if credentials.get(crate::ui::settings::TMDB).is_some() {
+                    posters.set_fetch(Some(http.clone()));
+                }
+                posters
+            },
             notice: SharedString::default(),
             player_focus: cx.focus_handle(),
             video,
@@ -368,6 +418,17 @@ impl Shell {
             live,
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
+            suggesting: false,
+            suggest_again: false,
+            favorites: Default::default(),
+            dismissed: Vec::new(),
+            suggested: Vec::new(),
+            welcome: None,
+            autoplay: None,
+            help_return: Page::Home,
+            help_focus: cx.focus_handle(),
+            #[cfg(test)]
+            fake_player: None,
         };
         match start.active {
             Some(active) => shell.apply_active(active, None, window, cx),
@@ -389,7 +450,10 @@ impl Shell {
                 let applied = this.update_in(cx, |shell, window, cx| match event {
                     BackgroundEvent::Changed => shell.background_changed(window, cx),
                     BackgroundEvent::Library(_) => {
-                        shell.refresh(None, window, cx);
+                        // Home refreshes as part of the change.
+                        if shell.page != Page::Home {
+                            shell.refresh(None, window, cx);
+                        }
                         shell.background_changed(window, cx);
                     }
                     BackgroundEvent::Progress {
@@ -463,6 +527,11 @@ impl Shell {
             let shelf = self.shelves.get(self.current)?;
             shelf.works.get(shelf.selected).map(|w| w.id)
         });
+        // A refresh while the viewer chooses genres leaves focus there.
+        let welcoming = self
+            .welcome
+            .as_ref()
+            .is_some_and(|w| w.focus.is_focused(window));
         self.shelves = data
             .into_iter()
             .enumerate()
@@ -486,6 +555,9 @@ impl Shell {
             self.current = shelf;
             self.shelves[shelf].selected = item;
         }
+        if welcoming {
+            self.focus_welcome(window, cx);
+        }
         cx.notify();
     }
 
@@ -502,7 +574,7 @@ impl Shell {
         Some(&mut self.shelves[shelf].works[item])
     }
 
-    fn focus_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(shelf) = self.shelves.get(self.current) {
             shelf.focus.focus(window, cx);
         }
@@ -522,11 +594,65 @@ impl Shell {
         if let Some(background) = &self.background {
             background.set_profile(Some(active.profile.id));
         }
+        let switched = self.profile.as_ref().map(|p| p.id) != Some(active.profile.id);
         self.profile = Some(active.profile);
         self.page = Page::Home;
-        let data = library::shelves(&active.saved, self.samples);
-        self.set_shelves(data, select, window, cx);
+        if switched {
+            self.dismissed.clear();
+            self.autoplay = None;
+            // Another profile's genre choice and title page are not this one's.
+            self.welcome = None;
+            self.discover.title = None;
+            // Lookups and searches started for the other profile are dropped.
+            self.discover.generation += 1;
+            self.discover.search_generation += 1;
+            self.discover.searching = false;
+            self.discover.status = SharedString::default();
+        }
+        self.apply_saved(&active.saved, select, window, cx);
         self.focus_shelf(window, cx);
+        if self.welcome.is_some() {
+            self.focus_welcome(window, cx);
+        }
+        self.load_favorite(cx);
+        self.refresh_suggestions(window, cx);
+    }
+
+    /// Show what was loaded for the active profile.
+    fn apply_saved(
+        &mut self,
+        saved: &Saved,
+        select: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.suggested = saved.recommended.clone();
+        // Generated sample shelves are for layout checks, not a profile.
+        match (saved.fresh && self.samples == 0, &self.welcome) {
+            (true, None) => self.welcome = Some(crate::ui::welcome::Welcome::new(cx)),
+            (false, Some(_)) => self.welcome = None,
+            _ => {}
+        }
+        let data = library::shelves(saved, self.samples);
+        self.set_shelves(data, select, window, cx);
+        // The playing title's card shows live progress, not its last
+        // checkpoint.
+        if let Some(session) = &self.session {
+            let (card, time, duration) = (session.card, session.state.time, session.state.duration);
+            for work in self
+                .shelves
+                .iter_mut()
+                .flat_map(|s| s.works.iter_mut())
+                .filter(|w| w.id == card)
+            {
+                if let Some(time) = time {
+                    work.played = time;
+                }
+                if duration.is_some() {
+                    work.duration = duration;
+                }
+            }
+        }
     }
 
     /// Reload Home from the database, then select `card` if given.
@@ -545,8 +671,7 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match saved {
                 // The profile may have changed while this was loading.
                 Ok(saved) if shell.profile.as_ref().map(|p| p.id) == Some(profile) => {
-                    let data = library::shelves(&saved, shell.samples);
-                    shell.set_shelves(data, card, window, cx);
+                    shell.apply_saved(&saved, card, window, cx);
                 }
                 Ok(_) => {}
                 Err(e) => shell.report(format!("Cannot load the library: {e:#}"), cx),
@@ -655,6 +780,18 @@ impl Shell {
         self.play(shelf, item, window, cx);
     }
 
+    /// Enter on Home: play the card, or open its title page.
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.autoplay.is_some() {
+            self.autoplay_now(window, cx);
+            return;
+        }
+        if let Some(shelf) = self.shelves.get(self.current) {
+            let item = shelf.selected;
+            self.play(self.current, item, window, cx)
+        }
+    }
+
     pub(crate) fn selected_work(&self) -> Option<&Work> {
         let shelf = self.shelves.get(self.current)?;
         shelf.works.get(shelf.selected)
@@ -688,7 +825,9 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match marked {
                 Ok(_) => {
                     shell.background(BackgroundCommand::Reconcile);
-                    shell.refresh(Some(card), window, cx)
+                    shell.refresh(Some(card), window, cx);
+                    // A finished title seeds suggestions.
+                    shell.refresh_suggestions(window, cx);
                 }
                 Err(e) => shell.report(format!("Cannot save the watched state: {e:#}"), cx),
             });
@@ -770,10 +909,16 @@ impl Shell {
             return;
         }
         self.page = Page::Home;
+        self.refresh_suggestions(window, cx);
         let selected = self.shelves.get(self.current).map(|s| s.selected);
         match selected {
             Some(item) => self.select(self.current, item, window, cx),
             None => cx.notify(),
+        }
+        // Episodes may have aired or been found while Home was hidden. While
+        // a title plays, its card shows live progress instead.
+        if self.session.is_none() {
+            self.refresh(None, window, cx);
         }
     }
 
@@ -788,6 +933,7 @@ impl Shell {
             Page::Discover => self.discover.focus.focus(window, cx),
             Page::Downloads => self.downloads.focus.focus(window, cx),
             Page::Activity => self.activity.focus.focus(window, cx),
+            Page::Shortcuts => self.help_focus.focus(window, cx),
         }
         cx.notify();
     }
@@ -977,7 +1123,9 @@ impl Shell {
         let mut cards = Vec::with_capacity(last.saturating_sub(first));
         for item in first..last {
             let work = self.shelves[index].works[item].clone();
-            let poster = self.posters.get(work.id, poster_w, poster_h, cx);
+            let poster = self
+                .posters
+                .get(work.id, work.artwork.as_deref(), poster_w, poster_h, cx);
             let selected = self.shelves[index].selected == item;
             cards.push(
                 div()
@@ -1109,6 +1257,8 @@ impl Shell {
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let header = self.header(cx);
+        let welcome = self.welcome_view(window, cx);
+        let countdown = self.autoplay_view(cx);
         let shelves: Vec<_> = (0..self.shelves.len())
             .map(|i| self.shelf(i, window, cx))
             .collect();
@@ -1130,12 +1280,7 @@ impl Shell {
             .on_action(cx.listener(|this, _: &SelectLast, w, cx| {
                 this.select(this.current, usize::MAX, w, cx)
             }))
-            .on_action(cx.listener(|this, _: &PlaySelected, w, cx| {
-                if let Some(shelf) = this.shelves.get(this.current) {
-                    let item = shelf.selected;
-                    this.play(this.current, item, w, cx)
-                }
-            }))
+            .on_action(cx.listener(|this, _: &PlaySelected, w, cx| this.enter(w, cx)))
             .on_action(cx.listener(|this, _: &FocusNext, w, cx| {
                 if this.shelves.is_empty() {
                     return;
@@ -1145,6 +1290,11 @@ impl Shell {
             }))
             .on_action(cx.listener(|this, _: &FocusPrevious, w, cx| {
                 if this.shelves.is_empty() {
+                    return;
+                }
+                // Back from the first shelf reaches the welcome above it.
+                if this.current == 0 && this.welcome.is_some() {
+                    this.focus_welcome(w, cx);
                     return;
                 }
                 let next = (this.current + this.shelves.len() - 1) % this.shelves.len();
@@ -1161,6 +1311,11 @@ impl Shell {
             .on_action(cx.listener(|this, _: &DownloadSelected, _, cx| this.download_selected(cx)))
             .on_action(cx.listener(|this, _: &ShowDownloads, w, cx| this.show_downloads(w, cx)))
             .on_action(cx.listener(|this, _: &ShowActivity, w, cx| this.show_activity(w, cx)))
+            .on_action(cx.listener(|this, _: &ShowDetails, w, cx| this.details_selected(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFavorite, w, cx| this.favorite_selected(w, cx)))
+            .on_action(cx.listener(|this, _: &DismissSelected, w, cx| this.dismiss_selected(w, cx)))
+            .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
+            .on_action(cx.listener(|this, _: &CancelAutoplay, _, cx| this.cancel_autoplay(cx)))
             .child(header)
             .child(
                 div()
@@ -1173,6 +1328,8 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_6()
+                    .children(welcome)
+                    .children(countdown)
                     .children(shelves),
             )
     }
@@ -1236,6 +1393,10 @@ impl Render for Shell {
         if let Some(i) = self.shelves.iter().position(|s| s.focus.is_focused(window)) {
             self.current = i;
         }
+        // The next episode's offer lapses once the viewer leaves Home.
+        if self.page != Page::Home && self.autoplay.take().is_some() {
+            self.notice = SharedString::default();
+        }
         let page = match self.page {
             Page::Home => self.home(window, cx).into_any_element(),
             Page::Player => self.player(window, cx),
@@ -1245,7 +1406,12 @@ impl Render for Shell {
             Page::Discover => self.discover_view(window, cx),
             Page::Downloads => self.downloads_view(window, cx),
             Page::Activity => self.activity_view(window, cx),
+            Page::Shortcuts => self.shortcuts_view(window, cx),
         };
+        let rem = rem_size(self.settings.text_size, window.viewport_size());
+        if window.rem_size() != rem {
+            window.set_rem_size(rem);
+        }
         if self.page != Page::Player
             && let Ok(host) = &self.video
         {
@@ -1257,9 +1423,25 @@ impl Render for Shell {
             .size_full()
             .bg(rgb(0x100f1c))
             .text_color(rgb(0xf6f5ff))
+            .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| this.show_shortcuts(w, cx)))
             .child(page)
     }
 }
+
+/// Interface text and spacing follow the profile's text size as far as the
+/// window has room: the smallest window holds everything at 100%, and a
+/// window twice its size holds 200%.
+fn rem_size(text_size: u8, viewport: gpui::Size<gpui::Pixels>) -> gpui::Pixels {
+    let wanted = 16. * f32::from(text_size) / 100.;
+    let room = 16. * (viewport.width / MIN_WINDOW.width).min(viewport.height / MIN_WINDOW.height);
+    px(wanted.min(room).max(16.))
+}
+
+/// The smallest window the interface is laid out for.
+pub const MIN_WINDOW: gpui::Size<gpui::Pixels> = gpui::Size {
+    width: px(420.),
+    height: px(480.),
+};
 
 pub fn button_style(active: bool) -> gpui::Div {
     div()

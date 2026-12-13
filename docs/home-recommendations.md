@@ -1,0 +1,91 @@
+# Stage 6 Home, recommendations and usability
+
+This is stage 6 of the [roadmap](roadmap.md#6-home-recommendations-and-usability). Home now shows what each profile should watch next, what just became available, what airs soon and what it might like, with the reason for each suggestion. A new profile is asked which genres it likes. The next episode starts after a countdown that can be cancelled. Everything is reachable from the keyboard and labelled for screen readers, and text and subtitles can be made larger. It builds on [following](following-preparation.md) from stage 5 and [Discover](catalog-sources.md) from stage 3.
+
+Home reads only the database, so it works offline. It reloads when background work finds or schedules an episode and when the viewer returns to it. Only a title that is suggested but not saved on this computer needs TMDB to open.
+
+## Home
+
+Shelves appear in this order, and only when they have cards. Library is always shown.
+
+- **Continue Watching**: titles started and not finished, as before.
+- **Up Next**: the next episode of each series the profile has started or follows, once it has aired. An episode in the library plays from its card. Otherwise Enter opens its page at that episode, and the card shows its readiness from stage 5 or **Find sources**. An episode already in Continue Watching is not repeated.
+- **Newly Available**: episodes of followed series that aired in the last 14 days and have a source found, apart from the next one and those already watched. The card names the quality found.
+- **Coming Soon**: next episodes that have not aired yet, soonest first, with their air time.
+- **Recommended**: suggestions, each with its reason.
+- **Favorites**: titles marked with **F**.
+- **Library**: every saved title, as before.
+
+Cards for a catalog title use its cached TMDB poster. A cached poster that no longer decodes is deleted and fetched again once, if TMDB is set up. Without TMDB the card falls back to its generated art.
+
+Keys on Home:
+
+- **Enter** or **Space** plays a card that has a source and opens the title page of one that does not.
+- **T** opens the selected card's title page, at its episode.
+- **F** adds the card's title to Favorites or removes it.
+- **X** dismisses a suggestion. **U** brings back the last one dismissed in this session.
+- **F1** or **?** lists every shortcut.
+
+## Recommendations
+
+Suggestions are built on the computer from three kinds of seed: favorites, titles the profile finished, and series it follows. Finishing counts a watched library title or a watched episode mark. The six strongest seeds are used. A favorite counts more than a finished title, which counts more than a follow, and each seed's weight halves every 60 days.
+
+For each seed, Torflix asks TMDB for related titles every 3 days, and for the week's trending titles once a day. The lists are kept in the `suggestions` table, so Recommended works offline with the last lists fetched. Nothing is fetched without a TMDB token, and a failed fetch keeps the saved lists. TMDB sees which titles the lists are for, as it does for any title page.
+
+Each candidate scores for the seeds that list it, weighted by the seed and by its place in the list, for overlap with the genres the profile likes, and a little for popularity. Favorites, dismissed titles and finished titles are left out. The list is then spread out: each further pick from the same seed or the same main genre counts for less, so one series cannot fill the shelf. Ties break by title so the shelf does not shuffle between refreshes. At most 40 cards are shown.
+
+Each card says why it is there:
+
+- **Because you like** a favorite, **Because you finished** a title or **Because you follow** a series, for related titles.
+- **Popular in** a genre the profile likes, or **Popular now**, for trending titles.
+- **Matches genres you watch**, for anything else.
+
+Favorites and dismissals are kept per profile in `title_feedback` by TMDB identity, so they apply whether or not the title is saved. Discover's results page shows the same suggestions under **Suggested for you** before anything is searched.
+
+## A new profile
+
+A profile that has never played anything and has not seen it yet gets a welcome panel at the top of Home. It lists 18 genres to choose from with the arrows and **Space**. **Done** saves them, and **Skip** or **Escape** continues without. Either way it is not shown again. Until the profile has a history, Recommended shows popular titles in the chosen genres. **Settings › Home and reading › Genres I like** changes the choice later.
+
+## Title pages
+
+- **L** adds the title to Favorites, as does its **Favorite** button.
+- A series' episode list marks the next episode with ▶ and watched ones with ✓, and names each episode's state: **Watched**, **Next · 40% watched**, **In the library** or **Source found**.
+- **Up** and **Down** choose an episode, **[** and **]** change season, **F** finds sources, **B** plays the best one, and **Enter** plays the selected episode from the library or finds sources for it.
+- On the results page, **Down** from the search field moves into the results, **Up** and **Down** choose one and **Enter** opens it.
+
+A search that answers after a newer search started, or after a title was opened, is dropped. A failed search says what failed, that Enter tries again and that saved titles still open from Home.
+
+## The next episode
+
+When an episode plays to its end, Home offers the next one. If it is in the library and **Settings › Home and reading › Next episode** is on, it starts after a countdown of 10 seconds, or 5, 20 or 30. **Enter** starts it at once and **Escape** or **Cancel** stops the countdown, leaving the episode in Up Next. Without a source, the offer waits, and Enter opens the episode's page to find one. Stopping before the end offers nothing, and the offer lapses when the viewer leaves Home.
+
+## Reading and scaling
+
+- **Settings › Playback › Subtitle size** scales subtitles to 75, 100, 125, 150 or 200%, through libmpv's `sub-scale`.
+- **Settings › Home and reading › Text size** scales text and spacing to 100, 125, 150 or 175%, on top of the system's display scaling. The window must have room: the smallest window, 420 by 480, holds 100%, and larger windows hold more, so the controls never run off the window.
+- The shortcuts page lists every key by page. **F1** opens it from anywhere and **Escape** returns.
+- New controls have screen-reader roles and labels: the welcome chips are checkboxes, the countdown is an alert that names its keys, and cards that open a page say so.
+
+## Framing
+
+A crop or zoom set for one picture shape is removed when the decoded frame size changes, for example when a broadcast switches between 4:3 and 16:9. The player says "The picture changed to W × H, so the crop was removed". A crop that would leave nothing to show is ignored rather than applied.
+
+## Migration 6
+
+Migration 6 adds `title_feedback` for favorites and dismissals, and `suggestions` with `suggestion_seeds` for the fetched lists. Profile settings gain `genres`, `started`, `autoplay`, `autoplay_seconds`, `subtitle_size` and `text_size`, with defaults for existing profiles. An existing profile with a history does not see the welcome.
+
+## Evidence and limits
+
+Window tests on GPUI's test platform, with no network:
+
+- A viewer goes from a suggestion to the next episode without a torrent URL: a fresh profile skips the welcome, opens a suggested series from Recommended, picks the first episode, compares two releases and plays the better one, switches to Fill and another audio track, stops at 100 s, resumes from Continue Watching, plays to the end and opens the next episode from the offer, which has no source yet, finds and plays it.
+- Up Next, Newly Available and Coming Soon for two followed series. Enter opens the title page at the episode with its statuses, and T opens a Coming Soon card.
+- Reasons, a suggestion that needs TMDB to open, a saved one that opens offline, dismiss and undo, and a favorite moving to Favorites.
+- The countdown, playing on its own after 10 s, Escape cancelling it, stopping early, and autoplay off waiting for Enter.
+- The player's controls stay inside the window at 175% text in a narrow, 4:3, 21:9 and portrait window. This test failed before text size was limited by the window.
+- A three-hour session keeps its place within one checkpoint, and a slow search answer does not replace a newer one.
+- Unit tests cover the scoring and reasons, atypical season numbering such as year-numbered seasons, gaps and specials, a crop removed when the picture changes shape, stale artwork, the TMDB trending and recommendations parsers, and the store's feedback and suggestion lists.
+
+The real binary was also run on Windows with a seeded data folder. It showed Up Next and Newly Available for a followed series, and the welcome with Recommended for a new profile.
+
+Still open: suggestions fetched live from TMDB in the running app, a screen reader on a real display, and macOS.
