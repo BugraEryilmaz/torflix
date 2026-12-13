@@ -1,0 +1,592 @@
+//! Typed queries over one transaction.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow, bail};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
+use torflix_core::model::{profile_name, title_from_path};
+use torflix_core::policy::watch::{Checkpoint, Reason};
+use torflix_core::{
+    DeviceSettings, Profile, ProfileId, ProfileSettings, Progress, Work, WorkId, WorkKind,
+};
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// Whether a checkpoint was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    Saved,
+    /// An explicit mark happened after this playback began.
+    Stale,
+}
+
+pub struct Repo<'a> {
+    tx: &'a Transaction<'a>,
+}
+
+const WORK_COLUMNS: &str = "w.id, w.title, f.path, f.size";
+const PROGRESS_COLUMNS: &str =
+    "p.position_ms, p.duration_ms, p.watched, p.last_played_ms, p.revision";
+
+fn work(row: &Row, at: usize) -> rusqlite::Result<Work> {
+    Ok(Work {
+        id: WorkId(row.get(at)?),
+        title: row.get(at + 1)?,
+        kind: WorkKind::LocalFile {
+            path: PathBuf::from(row.get::<_, String>(at + 2)?),
+            size: row.get::<_, i64>(at + 3)? as u64,
+        },
+    })
+}
+
+/// Columns may be NULL from a LEFT JOIN, which means no history yet.
+fn progress(row: &Row, at: usize) -> rusqlite::Result<Progress> {
+    Ok(Progress {
+        position_ms: row.get::<_, Option<i64>>(at)?.unwrap_or(0) as u64,
+        duration_ms: row.get::<_, Option<i64>>(at + 1)?.map(|d| d as u64),
+        watched: row.get::<_, Option<bool>>(at + 2)?.unwrap_or(false),
+        last_played_ms: row.get(at + 3)?,
+        revision: row.get::<_, Option<i64>>(at + 4)?.unwrap_or(0),
+    })
+}
+
+fn positive(value: Option<u64>) -> Option<i64> {
+    value.filter(|v| *v > 0).map(|v| v as i64)
+}
+
+impl<'a> Repo<'a> {
+    pub(crate) fn new(tx: &'a Transaction<'a>) -> Self {
+        Self { tx }
+    }
+
+    // Profiles
+
+    pub fn profiles(&self) -> Result<Vec<Profile>> {
+        let mut statement = self
+            .tx
+            .prepare_cached("SELECT id, name FROM profiles ORDER BY created_ms, id")?;
+        let rows = statement.query_map([], |row| {
+            Ok(Profile {
+                id: ProfileId(row.get(0)?),
+                name: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn create_profile(&self, name: &str) -> Result<Profile> {
+        let name = profile_name(name).map_err(|e| anyhow!(e))?;
+        let taken: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM profiles WHERE name = ?1)",
+            [&name],
+            |r| r.get(0),
+        )?;
+        if taken {
+            bail!("A profile named {name} already exists");
+        }
+        self.tx.execute(
+            "INSERT INTO profiles (name, created_ms) VALUES (?1, ?2)",
+            params![name, now_ms()],
+        )?;
+        let id = ProfileId(self.tx.last_insert_rowid());
+        Ok(Profile { id, name })
+    }
+
+    /// Record that this profile is active, for the next launch.
+    pub fn use_profile(&self, id: ProfileId) -> Result<()> {
+        let changed = self.tx.execute(
+            "UPDATE profiles SET last_used_ms = ?2 WHERE id = ?1",
+            params![id.0, now_ms()],
+        )?;
+        if changed == 0 {
+            bail!("That profile no longer exists");
+        }
+        Ok(())
+    }
+
+    pub fn last_used_profile(&self) -> Result<Option<ProfileId>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT id FROM profiles WHERE last_used_ms IS NOT NULL
+                 ORDER BY last_used_ms DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .map(ProfileId))
+    }
+
+    // Settings
+
+    pub fn profile_settings(&self, id: ProfileId) -> Result<ProfileSettings> {
+        let json: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT json FROM profile_settings WHERE profile_id = ?1",
+                [id.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(load(json, "profile"))
+    }
+
+    pub fn save_profile_settings(&self, id: ProfileId, settings: &ProfileSettings) -> Result<()> {
+        settings.validate().map_err(describe)?;
+        self.tx.execute(
+            "INSERT INTO profile_settings (profile_id, json) VALUES (?1, ?2)
+             ON CONFLICT (profile_id) DO UPDATE SET json = excluded.json",
+            params![id.0, serde_json::to_string(settings)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn device_settings(&self) -> Result<DeviceSettings> {
+        let json: Option<String> = self
+            .tx
+            .query_row("SELECT json FROM device_settings WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(load(json, "device"))
+    }
+
+    pub fn save_device_settings(&self, settings: &DeviceSettings) -> Result<()> {
+        settings.validate().map_err(describe)?;
+        self.tx.execute(
+            "INSERT INTO device_settings (id, json) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET json = excluded.json",
+            [serde_json::to_string(settings)?],
+        )?;
+        Ok(())
+    }
+
+    // Works
+
+    /// Add a local file to the library, or return the work already there.
+    pub fn add_local_file(&self, path: &Path, size: u64) -> Result<Work> {
+        let text = path
+            .to_str()
+            .ok_or_else(|| anyhow!("The file's path is not valid Unicode"))?;
+        let existing: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT work_id FROM local_files WHERE path = ?1",
+                [text],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = match existing {
+            Some(id) => {
+                self.tx.execute(
+                    "UPDATE local_files SET size = ?2 WHERE work_id = ?1",
+                    params![id, size as i64],
+                )?;
+                id
+            }
+            None => {
+                self.tx.execute(
+                    "INSERT INTO works (kind, title, created_ms) VALUES ('local', ?1, ?2)",
+                    params![title_from_path(path), now_ms()],
+                )?;
+                let id = self.tx.last_insert_rowid();
+                self.tx.execute(
+                    "INSERT INTO local_files (work_id, path, size) VALUES (?1, ?2, ?3)",
+                    params![id, text, size as i64],
+                )?;
+                id
+            }
+        };
+        self.work(WorkId(id))?
+            .ok_or_else(|| anyhow!("The work was not saved"))
+    }
+
+    pub fn work(&self, id: WorkId) -> Result<Option<Work>> {
+        Ok(self
+            .tx
+            .query_row(
+                &format!(
+                    "SELECT {WORK_COLUMNS} FROM works w JOIN local_files f ON f.work_id = w.id
+                     WHERE w.id = ?1"
+                ),
+                [id.0],
+                |row| work(row, 0),
+            )
+            .optional()?)
+    }
+
+    /// Every work, with this profile's history.
+    pub fn library(&self, profile: ProfileId) -> Result<Vec<(Work, Progress)>> {
+        let mut statement = self.tx.prepare_cached(&format!(
+            "SELECT {WORK_COLUMNS}, {PROGRESS_COLUMNS}
+             FROM works w JOIN local_files f ON f.work_id = w.id
+             LEFT JOIN progress p ON p.work_id = w.id AND p.profile_id = ?1
+             ORDER BY w.title COLLATE NOCASE, w.id"
+        ))?;
+        let rows =
+            statement.query_map([profile.0], |row| Ok((work(row, 0)?, progress(row, 4)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Partly watched works, most recently played first.
+    pub fn continue_watching(
+        &self,
+        profile: ProfileId,
+        limit: usize,
+    ) -> Result<Vec<(Work, Progress)>> {
+        let mut statement = self.tx.prepare_cached(&format!(
+            "SELECT {WORK_COLUMNS}, {PROGRESS_COLUMNS}
+             FROM progress p JOIN works w ON w.id = p.work_id
+             JOIN local_files f ON f.work_id = w.id
+             WHERE p.profile_id = ?1 AND p.position_ms > 0
+             ORDER BY p.last_played_ms DESC, w.id LIMIT ?2"
+        ))?;
+        let rows = statement.query_map(params![profile.0, limit as i64], |row| {
+            Ok((work(row, 0)?, progress(row, 4)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn progress(&self, profile: ProfileId, work: WorkId) -> Result<Progress> {
+        Ok(self
+            .tx
+            .query_row(
+                &format!(
+                    "SELECT {PROGRESS_COLUMNS} FROM progress p
+                     WHERE p.profile_id = ?1 AND p.work_id = ?2"
+                ),
+                [profile.0, work.0],
+                |row| progress(row, 0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    fn event(
+        &self,
+        profile: ProfileId,
+        work: WorkId,
+        kind: &str,
+        position_ms: Option<u64>,
+    ) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO watch_events (profile_id, work_id, kind, position_ms, at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                profile.0,
+                work.0,
+                kind,
+                position_ms.map(|p| p as i64),
+                now_ms()
+            ],
+        )?;
+        Ok(())
+    }
+
+    // Playback
+
+    /// Record the start of playback and return the history it resumes from.
+    /// Its revision must accompany every checkpoint of this playback.
+    pub fn start_playback(&self, profile: ProfileId, work: WorkId) -> Result<Progress> {
+        let progress = self.progress(profile, work)?;
+        self.event(profile, work, "started", Some(progress.position_ms))?;
+        Ok(progress)
+    }
+
+    pub fn checkpoint(
+        &self,
+        profile: ProfileId,
+        work: WorkId,
+        revision: i64,
+        checkpoint: &Checkpoint,
+    ) -> Result<Applied> {
+        if self.progress(profile, work)?.revision != revision {
+            return Ok(Applied::Stale);
+        }
+        let now = now_ms();
+        self.tx.execute(
+            "INSERT INTO progress (profile_id, work_id, position_ms, duration_ms, watched,
+                                   watched_ms, last_played_ms, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, CASE WHEN ?5 THEN ?6 END, ?6, ?7)
+             ON CONFLICT (profile_id, work_id) DO UPDATE SET
+                 position_ms = excluded.position_ms,
+                 duration_ms = coalesce(excluded.duration_ms, duration_ms),
+                 watched = watched OR excluded.watched,
+                 watched_ms = CASE WHEN excluded.watched THEN excluded.last_played_ms
+                                   ELSE watched_ms END,
+                 last_played_ms = excluded.last_played_ms",
+            params![
+                profile.0,
+                work.0,
+                checkpoint.position_ms as i64,
+                positive(checkpoint.duration_ms),
+                checkpoint.completed,
+                now,
+                revision,
+            ],
+        )?;
+        match checkpoint.reason {
+            Reason::Completed => self.event(profile, work, "completed", None)?,
+            Reason::Stopped | Reason::Ended => {
+                self.event(profile, work, "stopped", Some(checkpoint.position_ms))?
+            }
+            Reason::Interval | Reason::Pause | Reason::Seek => {}
+        }
+        Ok(Applied::Saved)
+    }
+
+    /// An explicit watched or unwatched mark. Clears the resume position and
+    /// invalidates checkpoints from playback that began earlier.
+    pub fn mark(&self, profile: ProfileId, work: WorkId, watched: bool) -> Result<Progress> {
+        let now = now_ms();
+        self.tx.execute(
+            "INSERT INTO progress (profile_id, work_id, watched, watched_ms, revision)
+             VALUES (?1, ?2, ?3, CASE WHEN ?3 THEN ?4 END, 1)
+             ON CONFLICT (profile_id, work_id) DO UPDATE SET
+                 position_ms = 0,
+                 watched = excluded.watched,
+                 watched_ms = excluded.watched_ms,
+                 revision = revision + 1",
+            params![profile.0, work.0, watched, now],
+        )?;
+        let kind = if watched {
+            "marked_watched"
+        } else {
+            "marked_unwatched"
+        };
+        self.event(profile, work, kind, None)?;
+        self.progress(profile, work)
+    }
+}
+
+fn describe(invalid: Vec<torflix_core::Invalid>) -> anyhow::Error {
+    let list: Vec<String> = invalid.iter().map(ToString::to_string).collect();
+    anyhow!("Invalid settings: {}", list.join("; "))
+}
+
+/// Parse saved settings, falling back field by field to defaults. A field
+/// of the wrong type or out of range takes its default and is logged.
+fn load<T>(json: Option<String>, scope: &str) -> T
+where
+    T: Default + serde::Serialize + serde::de::DeserializeOwned + Sanitize,
+{
+    use serde_json::Value;
+    let Some(json) = json else {
+        return T::default();
+    };
+    let saved = match serde_json::from_str::<Value>(&json) {
+        Ok(Value::Object(saved)) => saved,
+        _ => {
+            log::warn!("Unreadable {scope} settings, using defaults");
+            return T::default();
+        }
+    };
+    let Ok(Value::Object(mut merged)) = serde_json::to_value(T::default()) else {
+        return T::default();
+    };
+    for (key, value) in saved {
+        let mut trial = merged.clone();
+        trial.insert(key.clone(), value.clone());
+        if serde_json::from_value::<T>(Value::Object(trial)).is_ok() {
+            merged.insert(key, value);
+        } else {
+            log::warn!("Reset unreadable {scope} setting {key}");
+        }
+    }
+    let parsed = serde_json::from_value::<T>(Value::Object(merged)).unwrap_or_default();
+    let (settings, invalid) = parsed.sanitize();
+    for field in invalid {
+        log::warn!("Reset invalid {scope} setting {field}");
+    }
+    settings
+}
+
+trait Sanitize: Sized {
+    fn sanitize(self) -> (Self, Vec<torflix_core::Invalid>);
+}
+
+impl Sanitize for ProfileSettings {
+    fn sanitize(self) -> (Self, Vec<torflix_core::Invalid>) {
+        self.sanitized()
+    }
+}
+
+impl Sanitize for DeviceSettings {
+    fn sanitize(self) -> (Self, Vec<torflix_core::Invalid>) {
+        self.sanitized()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Db;
+    use torflix_core::Framing;
+
+    fn checkpoint(position_ms: u64, completed: bool, reason: Reason) -> Checkpoint {
+        Checkpoint {
+            position_ms,
+            duration_ms: Some(100_000),
+            completed,
+            reason,
+        }
+    }
+
+    #[test]
+    fn profile_names_are_unique_ignoring_case() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let ada = r.create_profile(" Ada ")?;
+            assert_eq!(ada.name, "Ada");
+            assert!(r.create_profile("ada").is_err());
+            assert!(r.create_profile("").is_err());
+            r.create_profile("Grace")?;
+            let names: Vec<_> = r.profiles()?.into_iter().map(|p| p.name).collect();
+            assert_eq!(names, ["Ada", "Grace"]);
+            assert_eq!(r.last_used_profile()?, None);
+            r.use_profile(ada.id)?;
+            assert_eq!(r.last_used_profile()?, Some(ada.id));
+            assert!(r.use_profile(ProfileId(99)).is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn settings_round_trip_and_reject_invalid_values() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let p = r.create_profile("Ada")?;
+            assert_eq!(r.profile_settings(p.id)?, ProfileSettings::default());
+            let settings = ProfileSettings {
+                volume: 35,
+                framing: Framing::Fill,
+                ..Default::default()
+            };
+            r.save_profile_settings(p.id, &settings)?;
+            assert_eq!(r.profile_settings(p.id)?, settings);
+            let bad = ProfileSettings {
+                volume: 101,
+                ..Default::default()
+            };
+            assert!(r.save_profile_settings(p.id, &bad).is_err());
+            assert_eq!(r.profile_settings(p.id)?, settings, "unchanged");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn damaged_settings_fall_back_field_by_field() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let p = r.create_profile("Ada")?;
+            r.tx.execute(
+                "INSERT INTO profile_settings VALUES (?1, '{\"volume\": 300, \"framing\": \"fill\"}')",
+                [p.id.0],
+            )?;
+            let settings = r.profile_settings(p.id)?;
+            assert_eq!((settings.volume, settings.framing), (100, Framing::Fill));
+            r.tx.execute("UPDATE profile_settings SET json = 'not json'", [])?;
+            assert_eq!(r.profile_settings(p.id)?, ProfileSettings::default());
+            r.tx.execute("INSERT INTO device_settings VALUES (1, '{\"cache_limit_mib\": 1}')", [])?;
+            assert_eq!(r.device_settings()?.cache_limit_mib, 2048);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn checkpoints_and_marks() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let p = r.create_profile("Ada")?.id;
+            let w = r.add_local_file(Path::new("/films/Night_Train.mkv"), 10)?;
+            assert_eq!(w.title, "Night Train");
+            assert_eq!(
+                r.add_local_file(Path::new("/films/Night_Train.mkv"), 12)?
+                    .id,
+                w.id
+            );
+            let start = r.start_playback(p, w.id)?;
+            assert_eq!(start, Progress::default());
+            r.checkpoint(p, w.id, 0, &checkpoint(40_000, false, Reason::Interval))?;
+            let cw = r.continue_watching(p, 10)?;
+            assert_eq!(cw.len(), 1);
+            assert_eq!(cw[0].1.position_ms, 40_000);
+            assert!(cw[0].1.last_played_ms.is_some());
+            // Completion resets the resume point and leaves the shelf.
+            r.checkpoint(p, w.id, 0, &checkpoint(0, true, Reason::Completed))?;
+            let progress = r.progress(p, w.id)?;
+            assert!(progress.watched);
+            assert!(r.continue_watching(p, 10)?.is_empty());
+            // A rewatch keeps the watched flag.
+            r.checkpoint(p, w.id, 0, &checkpoint(5_000, false, Reason::Stopped))?;
+            assert!(r.progress(p, w.id)?.watched);
+            assert_eq!(r.continue_watching(p, 10)?.len(), 1);
+            // An explicit mark invalidates the playback that was running.
+            let marked = r.mark(p, w.id, false)?;
+            assert_eq!(
+                (marked.watched, marked.position_ms, marked.revision),
+                (false, 0, 1)
+            );
+            let stale = r.checkpoint(p, w.id, 0, &checkpoint(9_000, false, Reason::Stopped))?;
+            assert_eq!(stale, Applied::Stale);
+            assert_eq!(r.progress(p, w.id)?.position_ms, 0);
+            let fresh = r.checkpoint(p, w.id, 1, &checkpoint(9_000, false, Reason::Stopped))?;
+            assert_eq!(fresh, Applied::Saved);
+            assert!(r.mark(p, w.id, true)?.watched);
+            let kinds: Vec<String> =
+                r.tx.prepare("SELECT kind FROM watch_events ORDER BY id")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                kinds,
+                [
+                    "started",
+                    "completed",
+                    "stopped",
+                    "marked_unwatched",
+                    "stopped",
+                    "marked_watched"
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn history_is_per_profile() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let a = r.create_profile("Ada")?.id;
+            let b = r.create_profile("Grace")?.id;
+            let w = r.add_local_file(Path::new("/x/a.mkv"), 1)?.id;
+            r.checkpoint(a, w, 0, &checkpoint(10_000, false, Reason::Interval))?;
+            assert_eq!(r.progress(b, w)?, Progress::default());
+            let library = r.library(b)?;
+            assert_eq!(library.len(), 1);
+            assert_eq!(library[0].1, Progress::default());
+            assert_eq!(r.library(a)?[0].1.position_ms, 10_000);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_failed_request_rolls_back() {
+        let mut db = Db::open_in_memory().unwrap();
+        let result: Result<()> = db.transaction(|r| {
+            r.create_profile("Ada")?;
+            bail!("interrupted")
+        });
+        assert!(result.is_err());
+        assert!(db.transaction(|r| r.profiles()).unwrap().is_empty());
+    }
+}
