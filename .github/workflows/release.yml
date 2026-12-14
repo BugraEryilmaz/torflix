@@ -15,6 +15,8 @@ on:
       - "crates/release/**"
       - "crates/update/**"
       - "tools/mpv-macos/**"
+      - "tools/windows/**"
+      - ".cargo/config.toml"
       - "crates/sync-server/**"
       - "crates/sync-protocol/**"
       - "tools/sync-server/**"
@@ -134,10 +136,17 @@ jobs:
           key: release-${{ matrix.os }}
 
       - name: Build
+        shell: pwsh
         env:
           TORFLIX_UPDATE_KEYS: ${{ vars.TORFLIX_UPDATE_KEYS }}
           TORFLIX_RELEASE_REPO: ${{ vars.TORFLIX_RELEASE_REPO || github.repository }}
-        run: cargo build --release --locked -p torflix-desktop -p torflix-update -p torflix-release
+        run: |
+          # Either variable, even empty, replaces the rustflags in
+          # .cargo/config.toml, such as the static C runtime on Windows. The
+          # runners inherit their account's environment.
+          Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          cargo build --release --locked -p torflix-desktop -p torflix-update -p torflix-release
+          if ($LASTEXITCODE) { throw "cargo build failed: $LASTEXITCODE" }
 
       - name: Package
         shell: pwsh
@@ -169,6 +178,8 @@ jobs:
           foreach ($file in 'torflix-update-helper.exe', 'libmpv-2.dll', 'torflix-package.json') {
             if (-not (Test-Path (Join-Path $dir "Torflix/$file"))) { throw "$file is missing" }
           }
+          & ./tools/windows/check-imports.ps1 -Paths (Get-ChildItem (Join-Path $dir 'Torflix') -Include *.exe, *.dll -Recurse).FullName
+          if ($LASTEXITCODE) { throw "the package needs the Visual C++ redistributable" }
           Write-Output $text
 
       - name: Smoke test (macOS)
