@@ -311,16 +311,36 @@ pub fn manual(input: &str) -> Option<Candidate> {
     Some(candidate)
 }
 
-/// Download a `.torrent` file, at most 16 MiB, and check it parses. The
-/// URL never appears in the error.
-pub fn fetch_torrent(http: &Http, url: &str) -> Result<Vec<u8>> {
-    let body = http.send_capped("torrent", http.client().get(url), TORRENT_MAX_BYTES)?;
+/// What a torrent link led to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fetched {
+    /// A `.torrent` file that parses.
+    Torrent(Vec<u8>),
+    /// A magnet link the server redirected to.
+    Magnet(String),
+}
+
+/// Download a `.torrent` file, at most 16 MiB, and check it parses. Jackett
+/// and Prowlarr answer a download link for a magnet-only indexer with a
+/// redirect to the magnet, which is returned instead. The URL never appears
+/// in the error.
+pub fn fetch_torrent(http: &Http, url: &str) -> Result<Fetched> {
+    let reply = http.exchange("torrent", http.client().get(url), TORRENT_MAX_BYTES)?;
+    if (300..400).contains(&reply.status)
+        && let Some(magnet) = reply.location.as_ref().filter(|l| {
+            l.get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
+        })
+    {
+        return Ok(Fetched::Magnet(format!("magnet:{}", &magnet[7..])));
+    }
+    let body = crate::classify("torrent", reply)?;
     crate::metainfo::Metainfo::parse(&body).map_err(|e| Error {
         provider: "torrent",
         failure: Failure::Parse(format!("not a torrent file: {e}")),
         body: String::new(),
     })?;
-    Ok(body)
+    Ok(Fetched::Torrent(body))
 }
 
 fn query_value(url: &str, key: &str) -> Option<String> {
@@ -907,7 +927,11 @@ mod tests {
             _ => (404, Vec::new(), Vec::new()),
         });
         let http = Http::new(None).unwrap();
-        let bytes = fetch_torrent(&http, &format!("{base}/ok.torrent?passkey=secret")).unwrap();
+        let Fetched::Torrent(bytes) =
+            fetch_torrent(&http, &format!("{base}/ok.torrent?passkey=secret")).unwrap()
+        else {
+            panic!("not a torrent");
+        };
         assert!(bytes.starts_with(b"d4:info"));
         for path in ["/big.torrent", "/sneaky.torrent", "/page.torrent"] {
             let url = format!("{base}{path}?passkey=secret");
@@ -921,6 +945,32 @@ mod tests {
                 Failure::Parse(_)
             ));
         }
+    }
+
+    #[test]
+    fn a_download_link_redirecting_to_a_magnet_yields_the_magnet() {
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&dn=The.Flash.S01E01&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce",
+            "a".repeat(40)
+        );
+        let location = magnet.clone();
+        let base = serve(move |path, _| match path.split('?').next().unwrap() {
+            "/dl/tpb/" => (302, vec![format!("Location: {location}")], Vec::new()),
+            "/dl/hop/" => (301, vec!["Location: /dl/tpb/?file=x".into()], Vec::new()),
+            "/dl/away/" => (302, vec!["Location: ftp://example/x".into()], Vec::new()),
+            _ => (404, Vec::new(), Vec::new()),
+        });
+        let http = Http::new(None).unwrap();
+        for path in ["/dl/tpb/?jackett_apikey=s&file=x", "/dl/hop/?file=x"] {
+            let fetched = fetch_torrent(&http, &format!("{base}{path}")).unwrap();
+            assert_eq!(fetched, Fetched::Magnet(magnet.clone()), "{path}");
+        }
+        assert!(matches!(
+            fetch_torrent(&http, &format!("{base}/dl/away/"))
+                .unwrap_err()
+                .failure,
+            Failure::Status(302)
+        ));
     }
 
     #[test]

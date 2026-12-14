@@ -18,7 +18,7 @@ use torflix_core::policy::release::{Candidate, Locator, Preferences, Verified, W
 use torflix_core::{DeviceSettings, ProfileSettings};
 use torflix_player::Source;
 use torflix_providers::Http;
-use torflix_providers::search::{Endpoint, FeedSource, Request, Sources};
+use torflix_providers::search::{Endpoint, FeedSource, Fetched, Request, Sources};
 use torflix_store::{NewSource, NewTorrent};
 use torflix_torrent::{Cache, Cancel, Engine, Metainfo};
 
@@ -233,9 +233,11 @@ pub fn resolve(
         let found = match locator {
             Locator::Magnet(link) => torrents::resolve(link, config, device, cancel),
             Locator::File(path) => torrents::resolve(path, config, device, cancel),
-            Locator::Torrent(url) => torflix_providers::search::fetch_torrent(http, url)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| torrents::read(&bytes, config, device)),
+            Locator::Torrent(url) => match torflix_providers::search::fetch_torrent(http, url) {
+                Ok(Fetched::Torrent(bytes)) => torrents::read(&bytes, config, device),
+                Ok(Fetched::Magnet(link)) => torrents::resolve(&link, config, device, cancel),
+                Err(e) => Err(e.to_string()),
+            },
         };
         match found {
             Ok(metainfo) => {
