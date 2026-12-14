@@ -218,7 +218,12 @@ impl Http {
 
     /// Execute one request and record it. Fails only without a response,
     /// or with a body over `max` bytes.
-    fn exchange(&self, provider: &'static str, request: RequestBuilder, max: u64) -> Result<Reply> {
+    pub(crate) fn exchange(
+        &self,
+        provider: &'static str,
+        request: RequestBuilder,
+        max: u64,
+    ) -> Result<Reply> {
         let error = |failure, body: String| Error {
             provider,
             failure,
@@ -267,6 +272,7 @@ impl Http {
         let retry_after = header("retry-after").and_then(|v| v.parse().ok());
         let etag = header("etag");
         let modified = header("last-modified");
+        let location = header("location");
         let too_large = || {
             error(
                 Failure::Parse(format!("the response is larger than {max} bytes")),
@@ -309,6 +315,7 @@ impl Http {
             retry_after,
             etag,
             modified,
+            location,
         })
     }
 
@@ -329,6 +336,7 @@ pub(crate) struct Reply {
     pub(crate) retry_after: Option<u64>,
     etag: Option<String>,
     modified: Option<String>,
+    pub(crate) location: Option<String>,
 }
 
 /// A changed response to a conditional request.
@@ -338,7 +346,7 @@ pub struct Conditional {
     pub modified: Option<String>,
 }
 
-fn classify(provider: &'static str, reply: Reply) -> Result<Vec<u8>> {
+pub(crate) fn classify(provider: &'static str, reply: Reply) -> Result<Vec<u8>> {
     let failure = match reply.status {
         200..=299 => return Ok(reply.body),
         401 | 403 => Failure::Unauthorized,
