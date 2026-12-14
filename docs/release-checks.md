@@ -32,7 +32,7 @@ Every log line passes through the redactor (`platform/redact.rs`), which removes
 
 ## Packaging
 
-Stage 8, in its own pull request, builds the Windows and macOS packages on the runners (see the [update design](updates.md)) and smoke-tests each one before publishing: it is unpacked into an empty folder and started with `--version` with no development libraries reachable. On macOS the test also verifies the ad-hoc signature, checks with `otool` that nothing loads from outside the bundle, and checks that MoltenVK is bundled.
+Stage 8, in its own pull request, builds the Windows and macOS packages on the runners (see the [update design](updates.md)) and smoke-tests each one before publishing: it is unpacked into an empty folder and started with `--version` with no development libraries reachable. On macOS the test also verifies the ad-hoc signature, checks with `otool` that every non-system library resolves inside the bundle, and checks that MoltenVK is bundled.
 
 ## Licences and redistribution
 
@@ -64,8 +64,8 @@ None of them is GPL. To list them with their licences:
 
 ```sh
 for target in x86_64-pc-windows-msvc aarch64-apple-darwin; do
-  cargo tree --locked -e normal --target "$target" -p torflix-desktop --prefix none --format "{p} {l}"
-done | grep -v -e '^torflix-' -e '(proc-macro)' | sed 's/ (\*)$//' | sort -u
+  cargo tree --locked -e normal,no-proc-macro --target "$target" -p torflix-desktop --prefix none --format "{p} {l}"
+done | grep -v '^torflix-' | sed 's/ (\*)$//' | sort -u
 ```
 
 A release should carry a notices file built from that list, together with the native libraries' licences. Producing one automatically (for example with `cargo about`) is still to do.

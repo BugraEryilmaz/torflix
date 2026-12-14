@@ -73,15 +73,16 @@ fn path_end(s: &str) -> usize {
 /// whether the value is quoted.
 fn separator(after: &str) -> Option<(usize, bool)> {
     let b = after.as_bytes();
+    let blank = |c: Option<&u8>| c.is_some_and(u8::is_ascii_whitespace);
     let mut i = usize::from(b.first() == Some(&b'"'));
-    while b.get(i) == Some(&b' ') {
+    while blank(b.get(i)) {
         i += 1;
     }
     if !matches!(b.get(i), Some(b'=' | b':')) {
         return None;
     }
     i += 1;
-    while b.get(i) == Some(&b' ') {
+    while blank(b.get(i)) {
         i += 1;
     }
     let quoted = b.get(i) == Some(&b'"');
@@ -338,6 +339,10 @@ mod tests {
             r#"{"password":"<redacted>","n":1}"#
         );
         assert_eq!(text(r#"{"token":"eyJ abc"#), r#"{"token":"<redacted>"#);
+        assert_eq!(
+            text("{\"secret\"\t:\n \"a b\"}"),
+            "{\"secret\"\t:\n \"<redacted>\"}"
+        );
     }
 
     #[test]
