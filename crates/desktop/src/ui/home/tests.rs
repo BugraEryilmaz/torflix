@@ -2273,7 +2273,7 @@ fn settings_show_what_the_updater_is_doing(cx: &mut TestAppContext) {
     let tree = a11y(cx);
     assert!(
         tree.contains(
-            "Torflix 9.9.9 is downloaded and checked. It installs when you quit Torflix."
+            "Torflix 9.9.9 is downloaded and checked. Restart to install it, or Torflix offers it the next time it starts."
         ),
         "{tree}"
     );
@@ -2289,6 +2289,61 @@ fn settings_show_what_the_updater_is_doing(cx: &mut TestAppContext) {
         .run_blocking(|r| r.device_settings())
         .unwrap();
     assert_eq!(saved.updates, torflix_core::UpdateMode::Manual);
+}
+
+fn staged(version: &str) -> crate::updates::Status {
+    crate::updates::Status::Ready(torflix_update::Staged {
+        version: version.into(),
+        notes: String::new(),
+        path: "unused".into(),
+        size: 1,
+        sha256: String::new(),
+    })
+}
+
+#[gpui::test]
+fn an_update_waiting_at_start_is_offered_until_installed_or_skipped(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+
+    // Downloaded during this session: Settings has it, Home stays quiet.
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.8"), false, cx));
+    let tree = a11y(cx);
+    assert!(!tree.contains("ready to install"), "{tree}");
+
+    // Waiting when Torflix started: offered on Home.
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    let tree = a11y(cx);
+    assert!(tree.contains("Torflix 9.9.9 is ready to install"), "{tree}");
+    assert!(tree.contains("Install and restart"), "{tree}");
+
+    click(cx, "update-offer-skip");
+    let tree = a11y(cx);
+    assert!(!tree.contains("ready to install"), "skipped: {tree}");
+    shell.read_with(cx, |s, _| {
+        assert!(!s.restart_after_quit);
+        assert!(
+            matches!(s.update, crate::updates::Status::Ready(_)),
+            "still in Settings"
+        );
+    });
+
+    // Installing quits to restart into the new version.
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    click(cx, "update-offer-install");
+    shell.read_with(cx, |s, _| assert!(s.restart_after_quit));
+}
+
+#[gpui::test]
+fn the_offer_lapses_when_the_update_is_gone(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    assert!(a11y(cx).contains("ready to install"));
+    shell.update(cx, |s, cx| {
+        s.update_status(crate::updates::Status::Idle { checked_ms: None }, false, cx)
+    });
+    assert!(!a11y(cx).contains("ready to install"));
 }
 
 mod sync;

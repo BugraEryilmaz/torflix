@@ -68,7 +68,7 @@ pub enum Status {
         done: u64,
         total: u64,
     },
-    /// Installs when Torflix quits.
+    /// Downloaded and checked; installs when the viewer chooses to.
     Ready(Staged),
 }
 

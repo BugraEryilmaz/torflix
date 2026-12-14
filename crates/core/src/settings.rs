@@ -624,7 +624,8 @@ pub struct DeviceSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateMode {
-    /// Check daily and download in the background; install on quit.
+    /// Check daily and download in the background; install when the viewer
+    /// chooses to.
     #[default]
     Automatic,
     /// Check daily, and download only when the viewer asks.

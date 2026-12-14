@@ -1,10 +1,11 @@
 //! Settings › Updates: the running version, how new ones arrive, and what
 //! the updater is doing.
 
-use gpui::{Context, Role, SharedString, div, prelude::*};
+use gpui::{Context, FontWeight, Role, SharedString, div, prelude::*, rgb};
 use torflix_core::UpdateMode;
 use torflix_update::now_ms;
 
+use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{Shell, button_style};
 use crate::ui::settings::{chip, choices, note, section, setting};
 use crate::updates::{Status, VERSION};
@@ -48,13 +49,80 @@ pub(crate) fn describe(status: &Status) -> String {
             done * 100 / (*total).max(1)
         ),
         Status::Ready(staged) => format!(
-            "Torflix {} is downloaded and checked. It installs when you quit Torflix.",
+            "Torflix {} is downloaded and checked. Restart to install it, or Torflix offers it the next time it starts.",
             staged.version
         ),
     }
 }
 
 impl Shell {
+    /// Offers the version that was waiting when Torflix started.
+    pub(crate) fn update_offer_view(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let version = self.update_offer.clone()?;
+        if !matches!(self.update, Status::Ready(_)) {
+            return None;
+        }
+        let line = format!("Torflix {version} is ready to install");
+        Some(
+            div()
+                .id("update-offer")
+                .role(Role::Alert)
+                .aria_label(SharedString::from(format!(
+                    "{line}. Installing restarts Torflix."
+                )))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(0x1f1d33))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(line))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child("Installing restarts Torflix."),
+                        ),
+                )
+                .child(
+                    button_style(true)
+                        .id("update-offer-install")
+                        .debug_selector(|| "update-offer-install".into())
+                        .role(Role::Button)
+                        .aria_label("Install and restart")
+                        .child("Install and restart")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.restart_after_quit = true;
+                            this.quit(cx);
+                        })),
+                )
+                .child(
+                    button_style(false)
+                        .id("update-offer-skip")
+                        .debug_selector(|| "update-offer-skip".into())
+                        .role(Role::Button)
+                        .aria_label("Skip this update for now")
+                        .child("Skip")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_offer = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
     pub(crate) fn updates_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mode = self.device.updates;
         let available = self.updater.is_some();
@@ -157,8 +225,8 @@ impl Shell {
         section.child(note(
             "updates-note",
             "Torflix looks for new versions on GitHub once a day, and only installs one signed \
-             with its release key. Downloads give way to playback. A new version installs when \
-             you quit Torflix, never while it runs or hides in the tray. The previous version \
+             with its release key. Downloads give way to playback. A new version installs only \
+             when you choose Restart to update, or Install and restart when Torflix starts. The previous version \
              is kept until the new one has started, and is put back if it fails to.",
         ))
     }
