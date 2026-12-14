@@ -67,6 +67,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     crate::ui::welcome::bind_keys(cx);
+    crate::ui::update_settings::bind_keys(cx);
     let home = Some("Home");
     cx.bind_keys([
         KeyBinding::new("left", SelectLeft, home),
@@ -335,6 +336,8 @@ pub struct Shell {
     /// A version downloaded before this start, offered on Home until the
     /// viewer installs or skips it.
     pub(crate) update_offer: Option<String>,
+    /// The offer's place in Tab order, before the welcome and the shelves.
+    pub(crate) update_offer_focus: FocusHandle,
     pub(crate) activity: crate::ui::activity::ActivityPage,
     /// The tray icon, whose menu shows whether background work is paused.
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
@@ -444,6 +447,7 @@ impl Shell {
             update,
             restart_after_quit: false,
             update_offer: None,
+            update_offer_focus: cx.focus_handle().tab_stop(true).tab_index(-2),
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
             suggesting: false,
@@ -1415,7 +1419,7 @@ impl Shell {
         let header = self.header(cx);
         let welcome = self.welcome_view(window, cx);
         let countdown = self.autoplay_view(cx);
-        let offer = self.update_offer_view(cx);
+        let offer = self.update_offer_view(window, cx);
         let shelves: Vec<_> = (0..self.shelves.len())
             .map(|i| self.shelf(i, window, cx))
             .collect();
@@ -1449,9 +1453,14 @@ impl Shell {
                 if this.shelves.is_empty() {
                     return;
                 }
-                // Back from the first shelf reaches the welcome above it.
+                // Back from the first shelf reaches the welcome or the
+                // update offer above it.
                 if this.current == 0 && this.welcome.is_some() {
                     this.focus_welcome(w, cx);
+                    return;
+                }
+                if this.current == 0 && this.update_offer.is_some() {
+                    this.update_offer_focus.focus(w, cx);
                     return;
                 }
                 let next = (this.current + this.shelves.len() - 1) % this.shelves.len();
@@ -1474,6 +1483,8 @@ impl Shell {
             .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &CancelAutoplay, _, cx| this.cancel_autoplay(cx)))
             .child(header)
+            // Outside the scroller, whose children line up with the shelves.
+            .children(offer.map(|offer| div().px_6().pb_6().child(offer)))
             .child(
                 div()
                     .id("shelves")
@@ -1485,7 +1496,6 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_6()
-                    .children(offer)
                     .children(welcome)
                     .children(countdown)
                     .children(shelves),

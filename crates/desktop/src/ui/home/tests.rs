@@ -2347,3 +2347,40 @@ fn the_offer_lapses_when_the_update_is_gone(cx: &mut TestAppContext) {
 }
 
 mod sync;
+
+#[gpui::test]
+fn the_update_offer_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    cx.run_until_parked();
+    let offer_focused = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| shell.read(cx).update_offer_focus.is_focused(window))
+    };
+    assert_eq!(focused(&shell, cx), Some(0));
+
+    // Back from the first shelf reaches the offer; Tab returns to the shelf.
+    cx.simulate_keystrokes("shift-tab");
+    assert!(offer_focused(&shell, cx));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(&shell, cx), Some(0));
+
+    // Escape skips and gives focus back to the shelves.
+    cx.simulate_keystrokes("shift-tab escape");
+    assert_eq!(focused(&shell, cx), Some(0));
+    shell.read_with(cx, |s, _| {
+        assert!(s.update_offer.is_none());
+        assert!(!s.restart_after_quit);
+    });
+    // Without the offer, back from the first shelf wraps to the last.
+    cx.simulate_keystrokes("shift-tab");
+    assert_ne!(focused(&shell, cx), Some(0));
+}
+
+#[gpui::test]
+fn enter_on_the_update_offer_installs(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-tab enter");
+    shell.read_with(cx, |s, _| assert!(s.restart_after_quit));
+}
