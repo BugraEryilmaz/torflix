@@ -36,7 +36,7 @@ The [`torflix-update`](../crates/update) crate does the work:
 Download the installer for your computer from the [latest release](https://github.com/BugraEryilmaz/torflix/releases/latest). Releases are not code-signed yet, so the system warns the first time.
 
 - **Windows.** Run `torflix-<version>-windows-x86_64-setup.exe`. If SmartScreen says it protected your PC, choose **More info**, then **Run anyway**. The installer needs no administrator rights: it installs for your account in `%LOCALAPPDATA%\Programs\Torflix`, adds Torflix to the Start menu, and lists it under Settings › Apps for uninstalling. Uninstalling keeps your profiles and history.
-- **macOS.** Open `torflix-<version>-macos-aarch64.dmg` and drag Torflix to Applications. On first start macOS says it cannot verify Torflix: choose **Done**, then open System Settings › Privacy & Security and choose **Open Anyway** next to the Torflix message, and confirm.
+- **macOS.** Open `torflix-<version>-macos-aarch64.dmg` and drag Torflix to Applications. Torflix updates itself by replacing its app, so it needs to be able to write where it is: a standard (non-administrator) account should drag it to the Applications folder in its home folder (`~/Applications`) instead. On first start macOS says it cannot verify Torflix: choose **Done**, then open System Settings › Privacy & Security and choose **Open Anyway** next to the Torflix message, and confirm.
 
 The `.zip` and `.tar.gz` packages are the same app without an installer; Torflix updates itself from them.
 
