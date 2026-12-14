@@ -143,10 +143,31 @@ impl Shell {
     }
 
     fn shortcuts_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(event.keystroke.key.as_str(), "escape" | "backspace") {
+        let key = event.keystroke.key.as_str();
+        if matches!(key, "escape" | "backspace") {
             cx.stop_propagation();
             self.leave_shortcuts(window, cx);
+            return;
         }
+        // The page scrolls from the keyboard as a reading page does.
+        let scroll = &self.help_scroll;
+        let line = window.rem_size() * 3.;
+        let page = scroll.bounds().size.height - line;
+        let max = scroll.max_offset().y;
+        let mut offset = scroll.offset();
+        offset.y = match key {
+            "down" => offset.y - line,
+            "up" => offset.y + line,
+            "pagedown" | "space" => offset.y - page,
+            "pageup" => offset.y + page,
+            "home" => px(0.),
+            "end" => -max,
+            _ => return,
+        }
+        .clamp(-max, px(0.));
+        cx.stop_propagation();
+        scroll.set_offset(offset);
+        cx.notify();
     }
 
     pub(crate) fn shortcuts_view(
@@ -205,6 +226,8 @@ impl Shell {
             .child(
                 div()
                     .id("shortcuts-scroll")
+                    .debug_selector(|| "shortcuts-scroll".into())
+                    .track_scroll(&self.help_scroll)
                     .flex_1()
                     .overflow_y_scroll()
                     .p_6()

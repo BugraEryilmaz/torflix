@@ -119,8 +119,11 @@ pub struct SourceSearch {
     /// ranks first. None while the keys move between episodes instead.
     pub cursor: Option<usize>,
     started: Instant,
-    /// Torznab and feed labels, most trusted first, when the search began.
+    /// Torznab and feed labels, most trusted first: as when the search
+    /// began, or as since reordered in Settings.
     trusted: Vec<String>,
+    /// What this computer can show, as last ranked for.
+    capability: Capability,
 }
 
 /// The source cursor on whichever row ranks first.
@@ -216,16 +219,22 @@ pub struct DiscoverPage {
     /// The library title playing on activation, so a saved source that
     /// fails to open can fall back to the best release.
     pub direct: Option<u64>,
+    /// The query of the search on its way, and of the results shown: the
+    /// heading names what was searched, not what is typed since.
+    asking: String,
+    searched: String,
 }
 
 /// A list row to bring into view once the list is laid out.
 #[derive(Clone, Default)]
-struct Rows(std::rc::Rc<std::cell::RefCell<Option<(usize, ScrollHandle)>>>);
+pub(crate) struct Rows(std::rc::Rc<std::cell::RefCell<Option<(usize, ScrollHandle)>>>);
 
 impl Rows {
     /// Listens for the list's layout and scrolls just enough to show the
     /// row asked for, if any.
-    fn record(&self) -> impl Fn(Vec<gpui::Bounds<gpui::Pixels>>, &mut Window, &mut App) + 'static {
+    pub(crate) fn record(
+        &self,
+    ) -> impl Fn(Vec<gpui::Bounds<gpui::Pixels>>, &mut Window, &mut App) + 'static {
         let pending = self.0.clone();
         move |rows, window, cx| {
             let Some((index, scroll)) = pending.borrow_mut().take() else {
@@ -254,7 +263,7 @@ impl Rows {
     }
 
     /// Show row `index` after the next layout, which may list other rows.
-    fn reveal(&self, scroll: &ScrollHandle, index: usize, _window: &mut Window) {
+    pub(crate) fn reveal(&self, scroll: &ScrollHandle, index: usize, _window: &mut Window) {
         *self.0.borrow_mut() = Some((index, scroll.clone()));
     }
 }
@@ -279,6 +288,8 @@ impl DiscoverPage {
             choosing: false,
             play_epoch: 0,
             open_epoch: 0,
+            asking: String::new(),
+            searched: String::new(),
             direct: None,
             generation: 0,
             search_generation: 0,
@@ -393,6 +404,7 @@ impl Shell {
         self.discover.generation += 1;
         let generation = self.discover.generation;
         self.discover.searching = true;
+        self.discover.asking = query.clone();
         self.discover.status = "Searching TMDB".into();
         let http = self.http.clone();
         let (send, receive) = async_channel::bounded(1);
@@ -431,6 +443,7 @@ impl Shell {
                     SharedString::default()
                 };
                 self.discover.hits = hits;
+                self.discover.searched = std::mem::take(&mut self.discover.asking);
                 self.discover.selected = 0;
                 self.discover
                     .results_scroll
@@ -482,7 +495,7 @@ impl Shell {
         // The title opens only where, and while, it was asked for.
         let from = self.page;
         let epoch = self.discover.open_epoch;
-        self.discover.status = format!("Opening “{}”", hit.name).into();
+        self.discover.status = format!("Opening “{}” · Esc to stop", hit.name).into();
         let (http, store) = (self.http.clone(), self.store.clone());
         let artwork = self.paths.cache.join("artwork");
         let (send, receive) = async_channel::bounded(1);
@@ -831,13 +844,26 @@ impl Shell {
         let want = sources::want(&view.catalog.title);
         if let Some(search) = view.search.as_mut() {
             prefs.trusted = search.trusted.clone();
+            search.capability = capability;
             search.ranked = rank(&search.candidates, &prefs, &capability, &want);
         }
+    }
+
+    /// The viewer reordered the indexers: sources already found rank by
+    /// the new order straight away.
+    pub(crate) fn trust_changed(&mut self, saved: &sources::Saved) {
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+            return;
+        };
+        search.trusted = sources::trusted(saved);
+        let capability = search.capability;
+        self.rerank(capability);
     }
 
     /// Ask every enabled provider for sources of the selected movie or
     /// episode. Results appear as each provider answers.
     pub fn find_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let capability = self.capability(window, cx);
         let Some(view) = self.discover.title.as_mut() else {
             return;
         };
@@ -882,6 +908,7 @@ impl Shell {
             cursor: None,
             started: Instant::now(),
             trusted: sources::trusted(&saved),
+            capability,
         });
         self.discover.search_generation += 1;
         if none {
@@ -1508,6 +1535,12 @@ impl Shell {
                 _ => {}
             }
         }
+        if key == "escape" && self.page == Page::Discover && self.result_opening() {
+            // Stop the result on its way and stay on the results.
+            self.drop_opening();
+            cx.notify();
+            return;
+        }
         if key == "escape" && self.page == Page::Title && self.starting() {
             // Stop what is starting and stay on the title.
             self.cancel_autoplay_start(cx);
@@ -1553,11 +1586,7 @@ impl Shell {
             }
             if self.discover.selected != selected {
                 // Another result chosen: one still opening is not shown.
-                self.discover.open_epoch += 1;
-                if self.notice.starts_with("Opening") {
-                    self.notice = SharedString::default();
-                }
-                self.discover.status = SharedString::default();
+                self.drop_opening();
             }
             self.discover.result_rows.reveal(
                 &self.discover.results_scroll,
@@ -1724,6 +1753,23 @@ impl Shell {
         true
     }
 
+    /// Forget a result that is still opening: its reply is dropped when it
+    /// comes, and nothing says it is on its way.
+    pub(crate) fn drop_opening(&mut self) {
+        self.discover.open_epoch += 1;
+        if self.notice.starts_with("Opening") {
+            self.notice = SharedString::default();
+        }
+        if self.discover.status.starts_with("Opening") {
+            self.discover.status = SharedString::default();
+        }
+    }
+
+    /// Whether a result is on its way to its page.
+    pub(crate) fn result_opening(&self) -> bool {
+        self.discover.status.starts_with("Opening")
+    }
+
     /// Search results, or before a search the profile's suggestions.
     fn results_count(&self) -> usize {
         if self.discover.hits.is_empty() {
@@ -1742,6 +1788,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Only the latest request opens.
+        self.drop_opening();
         self.discover.selected = index;
         if !self.discover.hits.is_empty() {
             self.open_hit(index, play, window, cx);
@@ -1762,6 +1810,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.discover.selected != index {
+            self.drop_opening();
+        }
         self.discover.selected = index;
         let movie = if self.discover.hits.is_empty() {
             self.suggested
@@ -2010,10 +2061,13 @@ impl Shell {
         let heading = if suggesting {
             "Suggested for you".to_owned()
         } else {
+            let searched = match self.discover.searched.as_str() {
+                "" => self.discover.query.text.trim(),
+                searched => searched,
+            };
             format!(
-                "{count} result{} for “{}”",
+                "{count} result{} for “{searched}”",
                 if count == 1 { "" } else { "s" },
-                self.discover.query.text.trim()
             )
         };
         let selected = self.discover.selected.min(count.saturating_sub(1));
@@ -2257,6 +2311,17 @@ impl Shell {
             .filter(|e| e.season == season)
             .filter_map(|e| Some((e.season, e.number?)))
             .all(|n| view.following.watched.contains(&n));
+        // Only offered when it would mark something.
+        let through = episode.number.map(|n| (season, n));
+        let through_changes = through.is_some_and(|through| {
+            view.catalog
+                .episodes
+                .iter()
+                .filter(|e| e.season > 0)
+                .filter_map(|e| Some((e.season, e.number?)))
+                .filter(|n| *n <= through)
+                .any(|n| !view.following.watched.contains(&n))
+        });
         let season_name = if season == 0 {
             "specials".to_owned()
         } else {
@@ -2281,7 +2346,7 @@ impl Shell {
                     Command::EpisodeWatched(index, true),
                 )
             });
-            if season > 0 {
+            if season > 0 && through_changes {
                 items.push(MenuItem::new(
                     "Mark watched up to here",
                     None,
@@ -2466,7 +2531,7 @@ impl Shell {
             })
             .child(
                 style::button("title-sources", "Choose a source", false)
-                    .aria_keyshortcuts("F")
+                    .aria_keyshortcuts("S")
                     .on_click(cx.listener(move |this, _, w, cx| {
                         let series = this
                             .discover
@@ -2475,7 +2540,8 @@ impl Shell {
                             .is_some_and(|t| t.catalog.title.kind == TitleKind::Series);
                         match (series, this.episode_to_play()) {
                             (true, Some(index)) => this.choose_episode_source(index, w, cx),
-                            _ => this.find_sources(w, cx),
+                            // As S: the sources, with the keys on the first.
+                            _ => this.choose_source(w, cx),
                         }
                     })),
             );
@@ -3287,11 +3353,9 @@ fn source_row(
         })
         .when(!reasons.is_empty(), |row| {
             row.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .line_clamp(2)
-                    .child(reasons),
+                // At most five short reasons: shown whole, so the trust
+                // reason is never cut off at a large text size.
+                div().text_xs().text_color(rgb(MUTED)).child(reasons),
             )
         })
 }

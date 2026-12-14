@@ -188,6 +188,8 @@ impl Shell {
         self.settings_page.sources.order.swap(index, to);
         let label = saved.torznab[to].label.clone();
         if self.save_sources(saved) {
+            let saved = self.settings_page.sources.saved.clone();
+            self.trust_changed(&saved);
             self.settings_page.sources.status = format!(
                 "{label} is now number {} of {}",
                 to + 1,

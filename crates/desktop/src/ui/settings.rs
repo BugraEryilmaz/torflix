@@ -356,7 +356,7 @@ impl Shell {
     fn settings_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "escape" | "backspace" => self.go_back(window, cx),
-            "h" => self.show_home(window, cx),
+            "h" => self.show_home_fresh(window, cx),
             "i" => self.focus_indexer_order(window, cx),
             _ => {}
         }

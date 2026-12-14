@@ -370,6 +370,8 @@ pub struct Shell {
     /// The next episode's countdown, or its offer.
     pub(crate) autoplay: Option<crate::ui::autoplay::Countdown>,
     pub(crate) help_focus: FocusHandle,
+    /// The shortcuts page's scroll, for the arrow and page keys.
+    pub(crate) help_scroll: gpui::ScrollHandle,
     /// Plays sessions with no libmpv behind them, for tests.
     #[cfg(test)]
     pub(crate) fake_player: Option<std::sync::mpsc::Sender<torflix_player::Action>>,
@@ -474,6 +476,7 @@ impl Shell {
             welcome: None,
             autoplay: None,
             help_focus: cx.focus_handle(),
+            help_scroll: gpui::ScrollHandle::new(),
             #[cfg(test)]
             fake_player: None,
         };
@@ -1108,6 +1111,20 @@ impl Shell {
         cx.notify();
     }
 
+    /// Home as a new visit, from its tab or H: the first card of the first
+    /// shelf, the page at the top. Back keeps the place instead.
+    pub fn show_home_fresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Home {
+            self.current = 0;
+            for shelf in &mut self.shelves {
+                shelf.selected = 0;
+                shelf.scroll.set_offset(gpui::Point::default());
+            }
+            self.page_scroll.set_offset(gpui::Point::default());
+        }
+        self.show_home(window, cx);
+    }
+
     pub fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile.is_none() {
             self.show_profiles(window, cx);
@@ -1436,7 +1453,15 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ToggleFavorite, w, cx| this.favorite_selected(w, cx)))
             .on_action(cx.listener(|this, _: &DismissSelected, w, cx| this.dismiss_selected(w, cx)))
             .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
-            .on_action(cx.listener(|this, _: &CancelAutoplay, _, cx| this.cancel_autoplay(cx)))
+            .on_action(cx.listener(|this, _: &CancelAutoplay, _, cx| {
+                if this.result_opening() {
+                    // Stop a title on its way to its page.
+                    this.drop_opening();
+                    cx.notify();
+                } else {
+                    this.cancel_autoplay(cx)
+                }
+            }))
             .child(header)
             // Outside the scroller, whose children line up with the shelves.
             .children(offer.map(|offer| div().px_6().pb_6().child(offer)))

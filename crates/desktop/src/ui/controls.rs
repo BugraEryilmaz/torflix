@@ -63,6 +63,11 @@ pub struct Chrome {
     /// The panel option Up and Down last moved to. None until they are
     /// used, when the current option is the starting point.
     pub panel_cursor: Option<usize>,
+    /// How many times the pointer was hidden, for tests.
+    pub cursor_hides: usize,
+    /// The open panel's scroll, so the keyed option stays in view.
+    pub panel_scroll: gpui::ScrollHandle,
+    pub panel_rows: crate::ui::discover::Rows,
 }
 
 /// What choosing a panel option does.
@@ -85,9 +90,11 @@ pub(crate) fn panel_frame(
     id: &'static str,
     title: &'static str,
     width: f32,
+    scroll: &gpui::ScrollHandle,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .track_scroll(scroll)
         .role(Role::Region)
         .aria_label(title)
         .w(px(width))
@@ -141,10 +148,23 @@ impl Shell {
         active: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        // Fit and Fill are a choice of two: the chosen one says so.
+        let choice = matches!(action, Action::Fit | Action::Fill);
         button_style(active)
             .id(SharedString::from(format!("{action:?}")))
             .debug_selector(move || format!("{action:?}"))
-            .role(Role::Button)
+            .role(if choice {
+                Role::RadioButton
+            } else {
+                Role::Button
+            })
+            .when(choice, |b| {
+                b.aria_toggled(if active {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+            })
             .aria_label(SharedString::from(description.to_owned()))
             .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
             .child(name.to_owned())
@@ -255,17 +275,20 @@ impl Shell {
         self.arm_cursor_timer(window, cx);
     }
 
-    /// Hide the pointer after a quiet spell, if the player is fullscreen
-    /// by then and nothing on screen wants it.
+    /// Hide the pointer after a quiet spell, if the player is still
+    /// fullscreen by then.
     fn arm_cursor_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chrome.cursor_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CURSOR_TIMEOUT).await;
             let _ = this.update_in(cx, |shell, window, _| {
+                // Over the bar and panels too: three quiet seconds hide it
+                // anywhere, and the next movement brings it back. Not while
+                // a button is held on the seek bar.
                 let idle = window.is_fullscreen()
-                    && !shell.chrome.pointer_in_bar
-                    && shell.panel.is_none()
+                    && shell.chrome.scrub.is_none()
                     && shell.page == crate::ui::home::Page::Player;
                 if idle {
+                    shell.chrome.cursor_hides += 1;
                     crate::platform::cursor::hide_until_moved();
                 }
                 shell.chrome.cursor_task = None;
@@ -365,11 +388,22 @@ impl Shell {
             .panel_cursor
             .unwrap_or_else(|| options.iter().position(|(_, on)| *on).unwrap_or(0))
             .min(last);
+        let reveal = |this: &mut Self, to: usize, window: &mut Window| {
+            this.chrome.panel_cursor = Some(to);
+            if to == 0 {
+                // The first option: the panel's heading shows with it.
+                this.chrome.panel_scroll.set_offset(Point::default());
+            } else {
+                this.chrome
+                    .panel_rows
+                    .reveal(&this.chrome.panel_scroll, to, window);
+            }
+        };
         match key {
-            "up" => self.chrome.panel_cursor = Some(at.saturating_sub(1)),
-            "down" => self.chrome.panel_cursor = Some((at + 1).min(last)),
-            "home" => self.chrome.panel_cursor = Some(0),
-            "end" => self.chrome.panel_cursor = Some(last),
+            "up" => reveal(self, at.saturating_sub(1), window),
+            "down" => reveal(self, (at + 1).min(last), window),
+            "home" => reveal(self, 0, window),
+            "end" => reveal(self, last, window),
             "enter" => {
                 self.chrome.panel_cursor = Some(at);
                 match options[at] {
@@ -819,7 +853,12 @@ impl Shell {
             .child(label(&format!("Subtitle lift  {}%", f.subtitle_lift)))
             .child(button("Up", "Raise subtitles", Action::Subtitle(5)))
             .child(button("Down", "Lower subtitles", Action::Subtitle(-5)));
-        panel_frame("details-panel", "Framing and diagnostics", 380.)
+        panel_frame(
+            "details-panel",
+            "Framing and diagnostics",
+            380.,
+            &self.chrome.panel_scroll,
+        )
             .child(
                 row()
                     .justify_between()
@@ -882,6 +921,7 @@ impl Shell {
                 .child(text)
         };
         let mut list = div()
+            .on_children_prepainted(self.chrome.panel_rows.record())
             .id(SharedString::from(format!("{id}-list")))
             .role(Role::RadioGroup)
             .aria_label(title)
@@ -923,7 +963,7 @@ impl Shell {
         }
         let series = self.series_section(kind, cx);
         let more = (kind == TrackKind::Subtitle).then(|| self.captions_section(cx));
-        panel_frame(id, title, 340.)
+        panel_frame(id, title, 340., &self.chrome.panel_scroll)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(list)
             .child(div().text_xs().text_color(rgb(MUTED)).child(PANEL_KEYS))

@@ -422,6 +422,16 @@ fn the_mouse_over_the_video_reaches_the_player(cx: &mut TestAppContext) {
         modifiers: Modifiers::default(),
     });
     assert!(bar(&shell, cx), "the bottom of the page shows the bar");
+    // Resting over the bar in fullscreen, the pointer still hides after
+    // three quiet seconds; the bar stays while the pointer is there.
+    let hides = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.chrome.cursor_hides)
+    };
+    let before = hides(&shell, cx);
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    assert_eq!(hides(&shell, cx), before + 1);
+    assert!(bar(&shell, cx));
     cx.simulate_event(MouseMoveEvent {
         position: point(px(240.), px(220.)),
         pressed_button: None,
@@ -934,6 +944,68 @@ fn the_profile_track_policy_applies_once(cx: &mut TestAppContext) {
         sent.try_iter().collect::<Vec<_>>(),
         [Action::Audio(1), Action::Subtitles(2)]
     );
+}
+
+#[gpui::test]
+fn the_keyed_panel_option_scrolls_into_view(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let _sent = fake_session(&shell, cx);
+    cx.simulate_resize(size(px(900.), px(420.)));
+    let tracks: Vec<Track> = (1..=30)
+        .map(|id| Track {
+            id,
+            kind: TrackKind::Subtitle,
+            language: Some("eng".into()),
+            ..Default::default()
+        })
+        .collect();
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(
+            Event::Snapshot(Box::new(Snapshot {
+                tracks,
+                duration: Some(1500.),
+                ..Default::default()
+            })),
+            window,
+            cx,
+        )
+    });
+    cx.simulate_keystrokes("v");
+    cx.run_until_parked();
+    let offset = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.chrome.panel_scroll.offset().y)
+    };
+    assert_eq!(offset(&shell, cx), px(0.));
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert!(offset(&shell, cx) < px(0.), "the last option is shown");
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert_eq!(offset(&shell, cx), px(0.), "and the first again");
+}
+
+#[gpui::test]
+fn the_shortcuts_page_scrolls_from_the_keyboard(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_resize(size(px(900.), px(480.)));
+    shell.update_in(cx, |s, window, cx| s.show_shortcuts(window, cx));
+    cx.run_until_parked();
+    let offset = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.help_scroll.offset().y)
+    };
+    cx.simulate_keystrokes("pagedown");
+    let paged = offset(&shell, cx);
+    assert!(paged < px(0.), "{paged:?}");
+    cx.simulate_keystrokes("down");
+    assert!(offset(&shell, cx) < paged);
+    cx.simulate_keystrokes("end");
+    let end = offset(&shell, cx);
+    let max = shell.read_with(cx, |s, _| s.help_scroll.max_offset().y);
+    assert_eq!(end, -max);
+    cx.simulate_keystrokes("home");
+    assert_eq!(offset(&shell, cx), px(0.));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert_ne!(s.page, Page::Shortcuts));
 }
 
 #[gpui::test]
@@ -2055,6 +2127,21 @@ fn a_missing_local_file_says_how_to_fix_it(cx: &mut TestAppContext) {
         let view = s.discover.title.as_ref().unwrap();
         assert!(!view.autoplay, "no torrent is tried for a file's title");
     });
+    // The whole remedy shows: a line of its own under the bar, inside the
+    // window, wrapping rather than cut, even in a narrow window.
+    cx.simulate_resize(size(px(600.), px(430.)));
+    cx.run_until_parked();
+    let line = cx
+        .debug_bounds("notice-line")
+        .expect("the notice has its own line");
+    assert!(line.right() <= px(600.), "{line:?}");
+    cx.simulate_accessibility_activation();
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Correct (E on Home)"),
+        "the status says the remedy"
+    );
+    assert!(line.size.height > px(30.), "it wraps: {line:?}");
 }
 
 #[gpui::test]
@@ -2082,6 +2169,86 @@ fn a_title_still_opening_is_dropped_after_a_trip_away(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.open_card(open, false, window, cx));
     cx.run_until_parked();
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+}
+
+#[gpui::test]
+fn right_clicking_another_result_drops_the_one_opening(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let open = crate::ui::library::Open {
+        title: torflix_store::TitleRef::of_catalog(&saved.title).unwrap(),
+        catalog: Some(saved.id),
+        episode: None,
+    };
+    cx.simulate_keystrokes("d");
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        s.suggested = (0..2)
+            .map(|i| crate::ui::library::Work::opening(i, "Film", "Movie".into(), open.clone()))
+            .collect();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let second = shell.read_with(cx, |s, _| {
+        s.card_bounds.borrow()[&crate::ui::menu::result_key(1)].center()
+    });
+    // Play the first, then right-click the second before the first opens.
+    shell.update_in(cx, |s, window, cx| s.activate_result(0, true, window, cx));
+    assert!(shell.read_with(cx, |s, _| s.result_opening()));
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: second,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Right,
+        position: second,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Discover, "the first result does not open");
+        assert_eq!(s.discover.selected, 1);
+        assert!(s.menu.is_some(), "the second result's menu is open");
+        assert!(!s.result_opening());
+        assert!(!s.notice.starts_with("Opening"), "{}", s.notice);
+    });
+    // Escape closes the menu; a new open can be stopped with Escape too.
+    cx.simulate_keystrokes("escape");
+    shell.update_in(cx, |s, window, cx| s.activate_result(0, true, window, cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Discover, "Escape stopped it");
+        assert!(s.discover.title.is_none());
+    });
+}
+
+#[gpui::test]
+fn home_entered_fresh_starts_at_the_top_and_back_keeps_the_place(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let place = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| (s.current, s.shelves[s.current].selected))
+    };
+    cx.simulate_keystrokes("down right right");
+    let deep = place(&shell, cx);
+    assert_ne!(deep, (0, 0));
+    // Settings and Back: the same card.
+    cx.simulate_keystrokes("s");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Settings));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
+    assert_eq!(place(&shell, cx), deep, "Back keeps the place");
+    // Settings, then H: a new visit from the top.
+    cx.simulate_keystrokes("s");
+    shell.update_in(cx, |s, window, cx| s.settings_page.focus.focus(window, cx));
+    cx.simulate_keystrokes("h");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
+    assert_eq!(place(&shell, cx), (0, 0), "a new visit starts at the top");
 }
 
 #[gpui::test]
@@ -2580,6 +2747,73 @@ fn indexers_are_ordered_by_trust_in_settings(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Settings));
     let focused = cx.update(|window, cx| shell.read(cx).settings_page.focus.is_focused(window));
     assert!(focused);
+}
+
+#[gpui::test]
+fn reordering_indexers_reranks_sources_already_found(cx: &mut TestAppContext) {
+    use torflix_core::policy::release::Confidence;
+    use torflix_providers::search::Event as SearchEvent;
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        s.find_sources(window, cx);
+        for (host, hash, seeders) in [("aaa", 'a', 60), ("bbb", 'b', 50)] {
+            let mut found = candidate(
+                "Sprite.Fright.2021.1080p.WEB-DL.x264",
+                hash,
+                "torznab",
+                seeders,
+                Confidence::High,
+            );
+            found.provenance[0].host = format!("{host}.example");
+            s.apply_search(
+                SearchEvent::Results {
+                    provider: format!("torznab:{host}.example"),
+                    candidates: vec![found],
+                    elapsed: Duration::from_millis(100),
+                },
+                window,
+                cx,
+            );
+        }
+    });
+    let first = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+            let top = &search.ranked[0];
+            (
+                search.candidates[top.index].provenance[0].host.clone(),
+                top.reasons.join(" · "),
+            )
+        })
+    };
+    assert_eq!(
+        first(&shell, cx).0,
+        "aaa.example",
+        "more seeders, no trust order yet"
+    );
+    // Settings lists aaa then bbb; moving bbb up reranks the open list.
+    shell.update(cx, |s, cx| {
+        s.settings_page.sources.saved = crate::sources::Saved {
+            torznab: ["aaa.example", "bbb.example"]
+                .map(|label| crate::sources::SavedEndpoint {
+                    label: label.into(),
+                    url: format!("http://127.0.0.1:9117/{label}/torznab"),
+                    key: None,
+                })
+                .to_vec(),
+            feeds: Vec::new(),
+        };
+        s.settings_page.sources.order = (0..2).map(|_| cx.focus_handle()).collect();
+        s.move_torznab(1, -1, cx);
+    });
+    let (provider, reasons) = first(&shell, cx);
+    assert_eq!(provider, "bbb.example");
+    assert!(reasons.contains("your most trusted indexer"), "{reasons}");
 }
 
 #[gpui::test]

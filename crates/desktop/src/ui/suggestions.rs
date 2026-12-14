@@ -451,8 +451,8 @@ impl Shell {
         // A title search still running is superseded.
         self.discover.generation += 1;
         self.discover.searching = false;
-        self.discover.status = format!("Opening “{}”", open.title.name).into();
-        self.notice = format!("Opening “{}”…", open.title.name).into();
+        self.discover.status = format!("Opening “{}” · Esc to stop", open.title.name).into();
+        self.notice = format!("Opening “{}”… Esc stops", open.title.name).into();
         cx.notify();
         let generation = self.discover.generation;
         // The title opens only where, and while, it was asked for.

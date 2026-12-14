@@ -15,6 +15,8 @@ use crate::ui::style;
 
 /// Narrower than this, in rems, the top bar turns compact.
 const COMPACT_REMS: f32 = 52.;
+/// Notices longer than this, in characters, take their own line.
+const NOTICE_INLINE: usize = 60;
 
 impl Shell {
     /// Make `page` current. A page already in the history cuts it back to
@@ -191,7 +193,11 @@ impl Shell {
             .as_ref()
             .and_then(|m| m.items.first())
             .is_some_and(|i| matches!(i.command, Command::AddFiles));
-        div()
+        // A long notice gets a line of its own under the bar, where it can
+        // wrap, rather than an ellipsis before its remedy.
+        let long = self.notice.chars().count() > NOTICE_INLINE || compact;
+        let notice = self.notice.clone();
+        let bar = div()
             .id("top-bar")
             .role(Role::Navigation)
             .aria_label("Pages")
@@ -227,7 +233,7 @@ impl Shell {
                     .gap_1()
                     .child(
                         tab("tab-home", "Home", "H", Page::Home)
-                            .on_click(cx.listener(|this, _, w, cx| this.show_home(w, cx))),
+                            .on_click(cx.listener(|this, _, w, cx| this.show_home_fresh(w, cx))),
                     )
                     .child(
                         tab("tab-discover", "Discover", "D", Page::Discover)
@@ -257,7 +263,7 @@ impl Shell {
                     .truncate()
                     .text_sm()
                     .text_color(rgb(style::WARNING))
-                    .child(self.notice.clone()),
+                    .when(!long, |slot| slot.child(self.notice.clone())),
             )
             .when_some(playing, |bar, playing| {
                 bar.child(
@@ -324,7 +330,29 @@ impl Shell {
                 .truncate()
                 .text_sm()
                 .on_click(cx.listener(|this, _, window, cx| this.show_profiles(window, cx))),
-            )
+            );
+        div()
+            .id("header")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(bar)
+            .when(long && !notice.is_empty(), |header| {
+                header.child(
+                    div()
+                        .id("notice-line")
+                        .debug_selector(|| "notice-line".into())
+                        .role(Role::Status)
+                        .aria_label(notice.clone())
+                        .w_full()
+                        .px_6()
+                        .py_2()
+                        .bg(rgb(style::ROW))
+                        .text_sm()
+                        .text_color(rgb(style::WARNING))
+                        .child(notice),
+                )
+            })
     }
 
     fn add_menu(

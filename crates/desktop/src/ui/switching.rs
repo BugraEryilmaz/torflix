@@ -428,6 +428,7 @@ impl Shell {
         let busy = switcher.pending.is_some();
         let cursor = self.chrome.panel_cursor;
         let mut list = div()
+            .on_children_prepainted(self.chrome.panel_rows.record())
             .id("sources-list")
             .role(Role::RadioGroup)
             .aria_label("Sources")
@@ -520,31 +521,34 @@ impl Shell {
                         ),
                 )
         });
-        crate::ui::controls::panel_frame("sources-panel", "Sources", 360.)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
-            .child(
+        crate::ui::controls::panel_frame(
+            "sources-panel",
+            "Sources",
+            360.,
+            &self.chrome.panel_scroll,
+        )
+        .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
+        .child(div().text_color(rgb(MUTED)).child(
+            "Another encode of the same cut continues at this moment, paused or playing as now.",
+        ))
+        .child(list)
+        .when(!switcher.sources.is_empty(), |panel| {
+            panel.child(
                 div()
+                    .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("Another encode of the same cut continues at this moment, paused or playing as now."),
+                    .child(crate::ui::controls::PANEL_KEYS),
             )
-            .child(list)
-            .when(!switcher.sources.is_empty(), |panel| {
-                panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(crate::ui::controls::PANEL_KEYS),
-                )
-            })
-            .children(confirm)
-            .child(
-                div()
-                    .id("switch-status")
-                    .role(Role::Status)
-                    .aria_label(switcher.status.clone())
-                    .text_color(rgb(0xff956b))
-                    .child(switcher.status.clone()),
-            )
+        })
+        .children(confirm)
+        .child(
+            div()
+                .id("switch-status")
+                .role(Role::Status)
+                .aria_label(switcher.status.clone())
+                .text_color(rgb(0xff956b))
+                .child(switcher.status.clone()),
+        )
     }
 }
 
