@@ -7689,7 +7689,6 @@ dependencies = [
  "resvg 0.45.1",
  "semver",
  "serde_json",
- "tempfile",
  "torflix-update",
 ]
 

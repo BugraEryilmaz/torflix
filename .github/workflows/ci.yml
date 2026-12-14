@@ -43,7 +43,13 @@ jobs:
       - name: macOS libmpv
         if: runner.os == 'macOS'
         run: |
-          brew list --versions mpv >/dev/null || brew install mpv
+          if ! brew list --versions mpv >/dev/null; then
+            brew install mpv
+          elif ! "$(brew --prefix mpv)/bin/mpv" --version >/dev/null 2>&1; then
+            # A dependency was upgraded under the installed mpv, so it no
+            # longer loads. Get the build that matches it.
+            brew upgrade mpv || brew reinstall mpv
+          fi
           echo "LIBRARY_PATH=$(brew --prefix mpv)/lib" >> "$GITHUB_ENV"
 
       # The tested development archive from docs/playback-probe.md. Rust's raw
