@@ -22,7 +22,7 @@ use crate::Config;
 use crate::background::{Background, Command as BackgroundCommand, Event as BackgroundEvent, Live};
 use crate::platform::credentials::Credentials;
 use crate::platform::paths::Paths;
-use crate::ui::card::{ACCENT, CARD_HEIGHT, CARD_WIDTH, GAP, MUTED, PosterCard, STRIDE, SURFACE};
+use crate::ui::card::{ACCENT, CARD_WIDTH, GAP, MUTED, PosterCard, STRIDE, SURFACE};
 use crate::ui::discover::DiscoverPage;
 use crate::ui::downloads::DownloadsPage;
 use crate::ui::import::ImportPage;
@@ -1330,7 +1330,7 @@ impl Shell {
                     .aria_orientation(Orientation::Horizontal)
                     .relative()
                     .w_full()
-                    .h(px(CARD_HEIGHT))
+                    .h(crate::ui::card::card_height(window.rem_size()))
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&shelf.scroll)
@@ -1516,8 +1516,9 @@ impl Render for Shell {
         if let Some(i) = self.shelves.iter().position(|s| s.focus.is_focused(window)) {
             self.current = i;
         }
-        // The next episode's offer lapses once the viewer leaves Home.
-        if self.page != Page::Home && self.autoplay.take().is_some() {
+        // The next episode's offer lapses once the viewer leaves Home, or
+        // the page of the series it belongs to.
+        if !self.countdown_belongs_here() && self.autoplay.take().is_some() {
             self.notice = SharedString::default();
         }
         let page = match self.page {

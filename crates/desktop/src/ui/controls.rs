@@ -30,8 +30,13 @@ use crate::ui::style;
 const BAR_TIMEOUT: Duration = Duration::from_secs(3);
 /// In fullscreen the pointer hides after this long without moving.
 const CURSOR_TIMEOUT: Duration = Duration::from_secs(3);
-/// The bottom of the page that shows the bar when the pointer is in it.
+/// The bottom of the page that shows the bar when the pointer is in it, at
+/// 100% text. It grows with the text size, as the bar does.
 pub const BAR_ZONE: f32 = 150.;
+
+fn bar_zone(window: &Window) -> Pixels {
+    window.rem_size() * (BAR_ZONE / 16.)
+}
 
 /// The side panel over the video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,9 +186,18 @@ impl Shell {
         self.activity(window, cx);
     }
 
+    /// Playback has not reported a length yet: the stream is still
+    /// opening, so Stop stays in reach and the page says what is happening.
+    pub(crate) fn opening(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.state.duration.is_none())
+    }
+
     pub(crate) fn bar_visible(&self, _window: &Window, cx: &App) -> bool {
         let now = cx.background_executor().now();
         self.panel.is_some()
+            || self.opening()
             || self.chrome.pointer_in_bar
             || self.chrome.scrub.is_some()
             || self.bar_until.is_some_and(|until| now < until)
@@ -505,6 +519,23 @@ impl Shell {
             .aria_min_numeric_value(0.)
             .aria_max_numeric_value(100.)
             .aria_keyshortcuts("Left Right Shift+Left Shift+Right PageUp PageDown Home")
+            // Assistive technology adjusts it as the arrow keys do.
+            .on_a11y_action(gpui::accesskit::Action::Increment, {
+                let shell = shell.clone();
+                move |_, window, cx| {
+                    shell
+                        .update(cx, |this, cx| this.perform(Action::Seek(10), window, cx))
+                        .ok();
+                }
+            })
+            .on_a11y_action(gpui::accesskit::Action::Decrement, {
+                let shell = shell.clone();
+                move |_, window, cx| {
+                    shell
+                        .update(cx, |this, cx| this.perform(Action::Seek(-10), window, cx))
+                        .ok();
+                }
+            })
             .relative()
             .w_full()
             .h(px(20.))
@@ -588,8 +619,10 @@ impl Shell {
                             }
                         });
                         let released = shell.clone();
-                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Capture {
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            // The button that started the drag ends it.
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
                                 let _ = released.update(cx, |s, cx| s.scrub_end(cx));
                             }
                         });
@@ -915,6 +948,7 @@ impl Shell {
                 .into_any_element(),
         };
         let bar = self.bar_visible(window, cx).then(|| self.bar(window, cx));
+        let zone = bar_zone(window);
         let panel = match self.panel {
             Some(Panel::Details) => Some(self.details_panel(cx).into_any_element()),
             Some(Panel::Audio) => Some(self.tracks_panel(TrackKind::Audio, cx).into_any_element()),
@@ -974,7 +1008,7 @@ impl Shell {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .h(px(BAR_ZONE))
+                    .h(zone)
                     .flex()
                     .flex_col()
                     .justify_end()
@@ -992,13 +1026,51 @@ impl Shell {
                     }))
                     .children(bar),
             )
+            // Above the middle, clear of a video error shown there.
+            .when(self.opening(), |page| {
+                page.child(
+                    div()
+                        .absolute()
+                        .top(px(64.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("player-opening")
+                                .debug_selector(|| "player-opening".into())
+                                .role(Role::Status)
+                                .aria_label(SharedString::from(format!("Opening {title}")))
+                                .px_5()
+                                .py_3()
+                                .rounded_lg()
+                                .bg(rgba(0x100f1ccc))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("Opening {title}…")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("Q or ■ Stop to give up"),
+                                ),
+                        ),
+                )
+            })
             .children(panel.map(|panel| {
                 div()
                     .id("panel-layer")
                     .absolute()
                     .top_3()
                     .right_3()
-                    .bottom(px(BAR_ZONE + 4.))
+                    .bottom(zone + px(4.))
                     .rounded_lg()
                     .overflow_hidden()
                     .border_1()

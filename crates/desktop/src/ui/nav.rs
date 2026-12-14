@@ -24,6 +24,8 @@ impl Shell {
         if page == self.page {
             return;
         }
+        // A title still opening belongs to the page it was asked on.
+        self.discover.open_epoch += 1;
         if self.page == Page::Title && page != Page::Player {
             // A play request belongs to the title page it was made on:
             // leaving it any way but into the player drops the request.
@@ -184,6 +186,11 @@ impl Shell {
             .as_ref()
             .map(|p| p.name.clone())
             .unwrap_or_default();
+        let add_open = self
+            .menu
+            .as_ref()
+            .and_then(|m| m.items.first())
+            .is_some_and(|i| matches!(i.command, Command::AddFiles));
         div()
             .id("top-bar")
             .role(Role::Navigation)
@@ -279,8 +286,16 @@ impl Shell {
             .child(
                 style::button("add-menu", if compact { "+" } else { "+ Add" }, false)
                     .aria_label("Add files or a torrent")
+                    .aria_expanded(add_open)
                     .debug_selector(|| "add-menu".into())
                     .text_sm()
+                    // Activated from the keyboard or assistive technology,
+                    // where no mouse button went down.
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        if !matches!(event, gpui::ClickEvent::Mouse(_)) {
+                            this.add_menu(event.position(), window, cx)
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {

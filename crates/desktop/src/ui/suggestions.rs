@@ -455,13 +455,14 @@ impl Shell {
         self.notice = format!("Opening “{}”…", open.title.name).into();
         cx.notify();
         let generation = self.discover.generation;
-        // The title opens only where it was asked for.
+        // The title opens only where, and while, it was asked for.
         let from = self.page;
+        let epoch = self.discover.open_epoch;
         cx.spawn_in(window, async move |this, cx| {
             let found = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match found {
                 _ if shell.discover.generation != generation => {}
-                _ if shell.page != from => {
+                _ if shell.page != from || shell.discover.open_epoch != epoch => {
                     shell.discover.status = SharedString::default();
                     shell.discover.choosing = false;
                     if shell.notice.starts_with("Opening") {

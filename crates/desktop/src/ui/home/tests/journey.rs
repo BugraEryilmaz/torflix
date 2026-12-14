@@ -609,6 +609,49 @@ fn a_viewer_goes_from_a_suggestion_to_the_next_episode(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn an_episode_finished_from_its_page_offers_the_next_there(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    find_and_save(&shell, cx, 1, 0);
+    assert!(playing(&shell, cx).is_some(), "the first episode plays");
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    // Back on the series page, which offers the next episode.
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next episode · no source yet: Coastline · S1 E2 · Lies"),
+        "{tree}"
+    );
+    // Escape declines it and stays on the page.
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| {
+        assert!(s.autoplay.is_none());
+        assert_eq!(s.page, Page::Title);
+    });
+}
+
+#[gpui::test]
 fn shortcuts_and_large_text_fit_any_window_shape(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 50);
     cx.simulate_accessibility_activation();

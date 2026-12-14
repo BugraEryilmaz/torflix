@@ -166,7 +166,8 @@ pub(crate) fn setting(name: &'static str, control: impl IntoElement) -> gpui::St
         .flex_wrap()
         .items_center()
         .gap_3()
-        .child(div().w(px(190.)).flex_none().child(name))
+        // In rems, so a larger text size keeps each label on one line.
+        .child(div().w(gpui::rems(11.875)).flex_none().child(name))
         .child(control)
 }
 

@@ -633,9 +633,9 @@ impl Shell {
                 if let Err(error) = &result
                     && unplayed
                     && after == AfterStop::Return
-                    && self.saved_source_failed(card, &error.to_string(), window, cx)
                 {
-                    self.notice = SharedString::default();
+                    // The title page takes it from here.
+                    self.saved_source_failed(card, &error.to_string(), window, cx);
                 }
                 if self.discover.direct == Some(card) {
                     // It played: a later failure is not a failed start.

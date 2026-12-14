@@ -69,6 +69,8 @@ pub enum Adding {
     ChoosingFile {
         metainfo: Arc<Metainfo>,
         videos: Vec<usize>,
+        /// The file Up and Down moved to, as a place in `videos`.
+        at: usize,
     },
     Checking,
     Saving,
@@ -112,12 +114,29 @@ pub struct SourceSearch {
     /// move while it runs, so it is found again by `same_release`.
     pub adding: Option<(Candidate, bool, Adding, Cancel)>,
     pub status: SharedString,
-    /// The row chosen with the keyboard, as a place in `ranked`. None
-    /// while the keys move between episodes instead.
+    /// The release chosen with the keyboard, by candidate index, so it
+    /// stays chosen as rows move. `FIRST_ROW` stands for whichever row
+    /// ranks first. None while the keys move between episodes instead.
     pub cursor: Option<usize>,
     started: Instant,
     /// Torznab and feed labels, most trusted first, when the search began.
     trusted: Vec<String>,
+}
+
+/// The source cursor on whichever row ranks first.
+const FIRST_ROW: usize = usize::MAX;
+
+impl SourceSearch {
+    /// Where the keyboard's release is in the ranked list.
+    pub fn cursor_at(&self) -> Option<usize> {
+        let chosen = self.cursor?;
+        Some(
+            self.ranked
+                .iter()
+                .position(|r| r.index == chosen)
+                .unwrap_or(0),
+        )
+    }
 }
 
 pub struct TitleView {
@@ -191,6 +210,9 @@ pub struct DiscoverPage {
     /// Bumped whenever a play request is dropped: a library lookup that
     /// was asked for before then does not play.
     pub play_epoch: u64,
+    /// Bumped by every move to another page or result: a title still
+    /// being opened before then is not shown.
+    pub open_epoch: u64,
     /// The library title playing on activation, so a saved source that
     /// fails to open can fall back to the best release.
     pub direct: Option<u64>,
@@ -256,6 +278,7 @@ impl DiscoverPage {
             source_rows: Rows::default(),
             choosing: false,
             play_epoch: 0,
+            open_epoch: 0,
             direct: None,
             generation: 0,
             search_generation: 0,
@@ -456,8 +479,9 @@ impl Shell {
         self.discover.generation += 1;
         self.discover.searching = false;
         let generation = self.discover.generation;
-        // The title opens only where it was asked for.
+        // The title opens only where, and while, it was asked for.
         let from = self.page;
+        let epoch = self.discover.open_epoch;
         self.discover.status = format!("Opening “{}”", hit.name).into();
         let (http, store) = (self.http.clone(), self.store.clone());
         let artwork = self.paths.cache.join("artwork");
@@ -513,7 +537,7 @@ impl Shell {
                 if shell.discover.generation != generation {
                     return;
                 }
-                if shell.page != from {
+                if shell.page != from || shell.discover.open_epoch != epoch {
                     shell.discover.status = SharedString::default();
                     if shell.notice.starts_with("Opening") {
                         shell.notice = SharedString::default();
@@ -662,9 +686,24 @@ impl Shell {
         let Some(view) = self.discover.title.as_mut() else {
             return false;
         };
-        if !view.searchable() || view.work.as_ref().map(|w| w.id.0 as u64) != Some(card) {
+        let Some(work) = view.work.as_ref().filter(|w| w.id.0 as u64 == card) else {
+            return false;
+        };
+        if let torflix_core::WorkKind::LocalFile { path, .. } = &work.kind {
+            // A file's title takes no torrent sources: say how to fix it.
+            self.notice = format!(
+                "“{}” did not play: {error}. If the file moved, Correct (E on Home) points \
+                 it at the new place.",
+                path.display()
+            )
+            .into();
+            cx.notify();
+            return true;
+        }
+        if !view.searchable() {
             return false;
         }
+        self.notice = SharedString::default();
         view.autoplay = true;
         view.tries = AUTOPLAY_TRIES;
         let status: SharedString =
@@ -1128,6 +1167,7 @@ impl Shell {
                         adding.2 = Adding::ChoosingFile {
                             metainfo: Arc::new(metainfo),
                             videos: found,
+                            at: 0,
                         };
                     }
                     cx.notify();
@@ -1455,14 +1495,28 @@ impl Shell {
 
     fn discover_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if self.page == Page::Title && self.autoplay.is_some() {
+            match key {
+                "escape" => {
+                    self.cancel_autoplay(cx);
+                    return;
+                }
+                "enter" => {
+                    self.autoplay_now(window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key == "escape" && self.page == Page::Title && self.starting() {
             // Stop what is starting and stay on the title.
             self.cancel_autoplay_start(cx);
             return;
         }
         if matches!(key, "escape" | "backspace") {
-            // Out of the source list first, then off the page.
-            if self.page == Page::Title && self.leave_source_list() {
+            // Escape leaves the source list first; Backspace is Back, as
+            // the button at the top.
+            if key == "escape" && self.page == Page::Title && self.leave_source_list() {
                 cx.notify();
                 return;
             }
@@ -1470,6 +1524,10 @@ impl Shell {
             return;
         }
         if event.keystroke.modifiers.modified() {
+            return;
+        }
+        if self.page == Page::Title && self.file_key(key, window, cx) {
+            cx.notify();
             return;
         }
         if self.page == Page::Title && self.source_key(key, window, cx) {
@@ -1492,6 +1550,14 @@ impl Shell {
                 "t" => self.activate_result(selected, false, window, cx),
                 "/" => self.discover.query.focus.focus(window, cx),
                 _ => return,
+            }
+            if self.discover.selected != selected {
+                // Another result chosen: one still opening is not shown.
+                self.discover.open_epoch += 1;
+                if self.notice.starts_with("Opening") {
+                    self.notice = SharedString::default();
+                }
+                self.discover.status = SharedString::default();
             }
             self.discover.result_rows.reveal(
                 &self.discover.results_scroll,
@@ -1546,6 +1612,32 @@ impl Shell {
         })
     }
 
+    /// Up, Down and Enter while the viewer is asked which file of a
+    /// torrent holds the title. False when no file is being chosen.
+    fn file_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+            return false;
+        };
+        let Some((_, _, Adding::ChoosingFile { videos, at, .. }, _)) = search.adding.as_mut()
+        else {
+            return false;
+        };
+        let last = videos.len().saturating_sub(1);
+        match key {
+            "down" => *at = (*at + 1).min(last),
+            "up" => *at = at.saturating_sub(1),
+            "home" => *at = 0,
+            "end" => *at = last,
+            "enter" => {
+                if let Some(&file) = videos.get(*at) {
+                    self.choose_candidate_file(file, window, cx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Move the keys into the source list, on its best row.
     fn enter_source_list(&mut self, window: &mut Window) {
         let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
@@ -1554,7 +1646,7 @@ impl Shell {
         if search.ranked.is_empty() {
             return;
         }
-        search.cursor = Some(0);
+        search.cursor = Some(search.ranked[0].index);
         self.discover
             .source_rows
             .reveal(&self.discover.title_scroll, 0, window);
@@ -1580,7 +1672,7 @@ impl Shell {
         let Some(search) = view.search.as_mut() else {
             return false;
         };
-        let Some(at) = search.cursor else {
+        let Some(at) = search.cursor_at() else {
             return false;
         };
         // As the row's buttons: not while another source is starting.
@@ -1624,7 +1716,7 @@ impl Shell {
             if to >= SHOWN {
                 search.show_all = true;
             }
-            search.cursor = Some(to);
+            search.cursor = search.ranked.get(to).map(|r| r.index).or(search.cursor);
             self.discover
                 .source_rows
                 .reveal(&self.discover.title_scroll, to, window);
@@ -1839,9 +1931,11 @@ impl Shell {
                     TitleKind::Movie => "Movie".to_owned(),
                     TitleKind::Series => "Series".to_owned(),
                 }];
-                if let Some(year) = hit.year {
-                    detail.push(year.to_string());
-                }
+                // Same-named results tell apart by year, beside the name.
+                let name = match hit.year {
+                    Some(year) => format!("{} ({year})", hit.name),
+                    None => hit.name.clone(),
+                };
                 if self.favorites.contains(&(kind, hit.id)) {
                     detail.push("★ Favorite".into());
                 }
@@ -1858,7 +1952,7 @@ impl Shell {
                 let id = (1 << 60) | (u64::from(kind == TitleKind::Series) << 59) | hit.id;
                 crate::ui::library::Work::opening(
                     id,
-                    &hit.name,
+                    &name,
                     detail.join(" · "),
                     crate::ui::library::Open {
                         title,
@@ -2110,7 +2204,7 @@ impl Shell {
             self.find_sources(window, cx);
         }
         if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
-            search.cursor = Some(0);
+            search.cursor = Some(search.ranked.first().map_or(FIRST_ROW, |r| r.index));
         }
         self.reveal_sources();
         cx.notify();
@@ -2299,6 +2393,8 @@ impl Shell {
     fn title_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let region = self.settings.region.clone();
         let banner = self.starting_banner(cx);
+        // The next episode, after one finished from this page.
+        let countdown = self.autoplay_view(cx).map(|c| c.into_any_element());
         let to_play = self.episode_to_play();
         let view = self.discover.title.as_ref().expect("a title");
         let t = &view.catalog.title;
@@ -2356,14 +2452,18 @@ impl Shell {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(
+            .child(if busy {
+                style::unavailable(
+                    "title-play",
+                    &play_label,
+                    "Unavailable while a source is starting",
+                )
+            } else {
                 style::button("title-play", &play_label, true)
                     .aria_label(SharedString::from(play_description))
                     .aria_keyshortcuts("Enter")
-                    .when(!busy, |b| {
-                        b.on_click(cx.listener(|this, _, w, cx| this.play_title(w, cx)))
-                    }),
-            )
+                    .on_click(cx.listener(|this, _, w, cx| this.play_title(w, cx)))
+            })
             .child(
                 style::button("title-sources", "Choose a source", false)
                     .aria_keyshortcuts("F")
@@ -2461,6 +2561,7 @@ impl Shell {
             .flex_col()
             .gap_5()
             .pb_6()
+            .children(countdown)
             .children(banner)
             .child(div().flex().flex_wrap().gap_6().child(poster).child(about));
         let mut parts = vec![top.into_any_element()];
@@ -2756,6 +2857,7 @@ impl Shell {
             );
         }
         let has_best = automatic(&search.ranked).is_some();
+        let focused_page = self.discover.focus.is_focused(window);
         let busy = search.adding.is_some();
         group = group
             .child(providers)
@@ -2813,10 +2915,24 @@ impl Shell {
                         .child(search.status.clone()),
                 )
             });
-        if let Some((_, _, Adding::ChoosingFile { metainfo, videos }, _)) = &search.adding {
-            let mut files = choices().flex_col().items_start();
-            for &index in videos {
+        if let Some((
+            _,
+            _,
+            Adding::ChoosingFile {
+                metainfo,
+                videos,
+                at,
+            },
+            _,
+        )) = &search.adding
+        {
+            let mut files = choices().flex_col().items_start().child(note(
+                "candidate-file-keys",
+                "↑ ↓ to move · Enter to choose · Esc to stop",
+            ));
+            for (place, &index) in videos.iter().enumerate() {
                 let file = &metainfo.files[index];
+                let keyed = place == *at;
                 files = files.child(
                     chip(
                         format!("candidate-file-{index}"),
@@ -2824,14 +2940,16 @@ impl Shell {
                         Role::Button,
                         false,
                     )
+                    .aria_selected(keyed)
+                    .when(keyed && focused_page, |c| c.border_color(rgb(style::FOCUS)))
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.choose_candidate_file(index, w, cx)),
                     ),
                 );
             }
-            group = group.child(setting("Which file?", files));
+            group = group.child(setting("Which file?", files).items_start());
         }
-        let focused = self.discover.focus.is_focused(window);
+        let focused = focused_page;
         let mut rows = div()
             .on_children_prepainted(self.discover.source_rows.record())
             .id("source-list")
@@ -2843,15 +2961,18 @@ impl Shell {
             .gap_2();
         let shown = if search.show_all { usize::MAX } else { SHOWN };
         let best = automatic(&search.ranked).map(|r| r.index);
+        let chosen = search.cursor_at();
+        // Too narrow for the fact columns: they flow as one line instead.
+        let narrow = window.viewport_size().width / window.rem_size() < 52.;
         for (at, ranked) in search.ranked.iter().take(shown).enumerate() {
             let candidate = &search.candidates[ranked.index];
             let top = best == Some(ranked.index);
-            let cursor = match search.cursor {
+            let cursor = match chosen {
                 Some(c) if c == at && focused => Cursor::Focused,
                 Some(c) if c == at => Cursor::Chosen,
                 _ => Cursor::None,
             };
-            rows = rows.child(source_row(ranked, candidate, top, busy, cursor, cx));
+            rows = rows.child(source_row(ranked, candidate, top, busy, cursor, narrow, cx));
         }
         group = group.child(rows);
         if search.ranked.len() > SHOWN && !search.show_all {
@@ -3002,6 +3123,7 @@ fn source_row(
     best: bool,
     busy: bool,
     cursor: Cursor,
+    narrow: bool,
     cx: &mut Context<Shell>,
 ) -> impl IntoElement + use<> {
     let index = ranked.index;
@@ -3030,13 +3152,19 @@ fn source_row(
     // The columns already show the seeders.
     let reasons: Vec<String> = match &ranked.tier {
         Tier::Rejected(why) => vec![why.clone()],
-        _ => ranked
-            .reasons
-            .iter()
-            .filter(|r| !r.ends_with("seeders reported"))
-            .take(5)
-            .cloned()
-            .collect(),
+        _ => {
+            // The indexer's place in the viewer's trust order always shows.
+            let trusted = |r: &String| r.starts_with("From ") && r.contains("trust");
+            let mut shown: Vec<String> = ranked
+                .reasons
+                .iter()
+                .filter(|r| !r.ends_with("seeders reported") && !trusted(r))
+                .take(4)
+                .cloned()
+                .collect();
+            shown.extend(ranked.reasons.iter().find(|r| trusted(r)).cloned());
+            shown
+        }
     };
     let reasons = reasons.join(" · ");
     let label = format!(
@@ -3126,30 +3254,37 @@ fn source_row(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(280.))
+                        .min_w(px(if narrow { 200. } else { 280. }))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .line_clamp(2)
+                        // The chosen row shows the whole name.
+                        .when(cursor == Cursor::None, |name| {
+                            name.line_clamp(2).text_ellipsis()
+                        })
                         .child(candidate.name.clone()),
                 )
                 .child(style::badge(badge, color).mt_1())
                 .child(actions),
         )
-        // The facts keep their columns; the actions move to a line of their
-        // own when the window is narrow.
-        .child(
+        // The facts keep their columns while they fit; a narrow window
+        // gives quality its own line and the rest one line below.
+        .child(if narrow {
+            div().w_full().text_sm().child(quality).child(
+                div()
+                    .text_color(rgb(MUTED))
+                    .child(format!("{size} · {seeders} · {from}")),
+            )
+        } else {
             div()
                 .w_full()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap_x_4()
-                .gap_y_2()
                 .text_sm()
                 .child(column(260., quality))
                 .child(column(80., size).text_color(rgb(MUTED)))
                 .child(column(110., seeders).text_color(rgb(MUTED)))
-                .child(column(150., from).text_color(rgb(MUTED))),
-        )
+                .child(column(150., from).text_color(rgb(MUTED)))
+        })
         .when(!reasons.is_empty(), |row| {
             row.child(
                 div()

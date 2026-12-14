@@ -251,6 +251,15 @@ fn player_keys_reach_libmpv_and_fullscreen_belongs_to_the_window(cx: &mut TestAp
         cx.update(|window, cx| shell.read(cx).bar_visible(window, cx))
     };
     assert!(bar(&shell, cx));
+    // Until the stream reports a length it is still opening: Stop stays in
+    // reach and the page says so.
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    assert!(bar(&shell, cx), "the bar stays while opening");
+    assert!(cx.debug_bounds("player-opening").is_some());
+    snapshot(&shell, cx, 0., 0., 1500.);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("player-opening").is_none());
     cx.executor().advance_clock(Duration::from_secs(4));
     cx.run_until_parked();
     assert!(!bar(&shell, cx), "the bar hides after a quiet spell");
@@ -393,6 +402,7 @@ fn the_mouse_over_the_video_reaches_the_player(cx: &mut TestAppContext) {
         cx.update(|window, _| window.is_fullscreen()),
         "double click"
     );
+    snapshot(&shell, cx, 0., 0., 1500.);
     cx.executor().advance_clock(Duration::from_secs(4));
     cx.run_until_parked();
     let bar = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
@@ -1828,7 +1838,7 @@ fn the_source_list_is_reached_and_used_from_the_keys(cx: &mut TestAppContext) {
                 .search
                 .as_ref()
                 .unwrap()
-                .cursor
+                .cursor_at()
         })
     };
     cx.simulate_keystrokes("s");
@@ -1838,6 +1848,39 @@ fn the_source_list_is_reached_and_used_from_the_keys(cx: &mut TestAppContext) {
     assert!(tree.contains("Sources, best first"), "{tree}");
     cx.simulate_keystrokes("down down");
     assert_eq!(cursor(&shell, cx), Some(1), "the last row holds");
+    // A release that arrives and ranks first does not move the choice.
+    let chosen = shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        search.ranked[1].index
+    });
+    shell.update_in(cx, |s, window, cx| {
+        use torflix_core::policy::release::Confidence;
+        use torflix_providers::search::Event as SearchEvent;
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "torznab".into(),
+                candidates: vec![candidate(
+                    "Sprite.Fright.2021.2160p.WEB",
+                    'z',
+                    "torznab",
+                    500,
+                    Confidence::High,
+                )],
+                elapsed: Duration::from_millis(100),
+            },
+            window,
+            cx,
+        );
+    });
+    shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        let at = search.cursor_at().unwrap();
+        assert_eq!(
+            search.ranked[at].index, chosen,
+            "the same release stays chosen"
+        );
+        assert_eq!(at, 2);
+    });
     // Enter acts on the chosen row: here it asks to allow torrents first.
     cx.simulate_keystrokes("enter");
     shell.read_with(cx, |s, _| {
@@ -1883,8 +1926,18 @@ fn a_source_being_checked_blocks_the_play_keys(cx: &mut TestAppContext) {
         })
     };
     assert!(choosing(&shell, cx));
-    cx.simulate_keystrokes("b s enter a");
+    cx.simulate_keystrokes("b s a");
     assert!(choosing(&shell, cx), "the file choice is still open");
+    // Down moves to the second file; the arrows stay within the list.
+    cx.simulate_keystrokes("down down");
+    shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        let Some((_, _, crate::ui::discover::Adding::ChoosingFile { at, .. }, _)) = &search.adding
+        else {
+            panic!("choosing a file");
+        };
+        assert_eq!(*at, 1);
+    });
     cx.simulate_accessibility_activation();
     let tree = a11y(cx);
     assert!(tree.contains("Unavailable while"), "{tree}");
@@ -1963,6 +2016,72 @@ fn a_saved_source_that_fails_to_open_falls_back_to_the_best_release(cx: &mut Tes
     shell.read_with(cx, |s, _| {
         assert!(s.notice.contains("Playback failed"), "{}", s.notice)
     });
+}
+
+#[gpui::test]
+fn a_missing_local_file_says_how_to_fix_it(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let id = saved.id;
+    store
+        .run_blocking(move |r| {
+            let work = r
+                .add_local_file(std::path::Path::new("/films/Sprite_Fright.mkv"), 1)?
+                .id;
+            r.link_work(
+                work,
+                &torflix_store::CatalogLink { id, episode: None },
+                "Sprite Fright",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let (actions, _sent) = std::sync::mpsc::channel();
+    shell.update(cx, |s, _| s.fake_player = Some(actions));
+    // A click on the film plays the file it is linked to.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, true, window, cx)
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.session.is_some(), "the file opens first");
+        s.handle(Event::Ended(Err("No such file".into())), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(s.notice.contains("Sprite_Fright.mkv"), "{}", s.notice);
+        assert!(s.notice.contains("Correct (E on Home)"), "{}", s.notice);
+        let view = s.discover.title.as_ref().unwrap();
+        assert!(!view.autoplay, "no torrent is tried for a file's title");
+    });
+}
+
+#[gpui::test]
+fn a_title_still_opening_is_dropped_after_a_trip_away(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let open = crate::ui::library::Open {
+        title: torflix_store::TitleRef::of_catalog(&saved.title).unwrap(),
+        catalog: Some(saved.id),
+        episode: None,
+    };
+    // Asked to play from Home, then Discover and back before it opens.
+    shell.update_in(cx, |s, window, cx| {
+        s.open_card(open.clone(), true, window, cx);
+        s.show_discover(window, cx);
+        s.show_home(window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert!(s.discover.title.is_none(), "the old request does not open");
+        assert!(!s.notice.starts_with("Opening"), "{}", s.notice);
+    });
+    // Asked again and left alone, it opens.
+    shell.update_in(cx, |s, window, cx| s.open_card(open, false, window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
 }
 
 #[gpui::test]

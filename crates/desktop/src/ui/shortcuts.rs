@@ -173,7 +173,7 @@ impl Shell {
                         .gap_3()
                         .child(
                             div()
-                                .w(px(150.))
+                                .w(gpui::rems(9.375))
                                 .flex_none()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(*key),

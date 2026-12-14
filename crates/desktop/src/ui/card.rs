@@ -10,7 +10,11 @@ use crate::ui::poster::Poster;
 
 pub const CARD_WIDTH: f32 = 168.;
 pub const POSTER_HEIGHT: f32 = 252.;
-pub const CARD_HEIGHT: f32 = POSTER_HEIGHT + 70.;
+/// The poster keeps its size; the two title lines and the detail under it
+/// grow with the interface text size.
+pub fn card_height(rem: gpui::Pixels) -> gpui::Pixels {
+    px(POSTER_HEIGHT) + rem * (70. / 16.)
+}
 pub const GAP: f32 = 16.;
 pub const STRIDE: f32 = CARD_WIDTH + GAP;
 
@@ -109,7 +113,8 @@ fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
 }
 
 impl RenderOnce for PosterCard {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let rem = window.rem_size();
         let ring = match (self.selected, self.focused) {
             (true, true) => rgb(ACCENT),
             (true, false) => rgb(0x8a88a6),
@@ -135,7 +140,7 @@ impl RenderOnce for PosterCard {
             .aria_size_of_set(self.count)
             .when(self.selected, |card| card.aria_active_descendant())
             .w(px(CARD_WIDTH))
-            .h(px(CARD_HEIGHT))
+            .h(card_height(rem))
             .flex()
             .flex_col()
             .gap_2()
@@ -144,6 +149,7 @@ impl RenderOnce for PosterCard {
             .relative()
             .child(
                 div()
+                    .id("poster")
                     .relative()
                     .w_full()
                     .h(px(POSTER_HEIGHT))
@@ -155,6 +161,8 @@ impl RenderOnce for PosterCard {
                     .when(!selected, |frame| {
                         frame.group_hover(group.clone(), |s| s.border_color(rgb(0x5d5b78)))
                     })
+                    // Pressed: the poster dims under the pointer.
+                    .group_active(group.clone(), |s| s.opacity(0.8))
                     .child(art)
                     .when(self.work.watched, |frame| {
                         frame.child(
@@ -186,9 +194,9 @@ impl RenderOnce for PosterCard {
             .child(
                 // Two lines, then an ellipsis. The full title is the accessible name.
                 div()
-                    .h(px(36.))
+                    .h(rem * 2.25)
                     .text_sm()
-                    .line_height(px(18.))
+                    .line_height(rem * 1.125)
                     .w_full()
                     .line_clamp(2)
                     .text_ellipsis()
