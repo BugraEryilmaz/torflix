@@ -93,11 +93,7 @@ pub struct Updater {
 /// The arguments that start Torflix with the data folder it is using now.
 pub fn relaunch_args(data_dir: Option<&Path>) -> Vec<String> {
     match data_dir {
-        Some(dir) => {
-            // The helper starts Torflix again from another folder.
-            let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-            vec!["--data-dir".into(), dir.to_string_lossy().into_owned()]
-        }
+        Some(dir) => vec!["--data-dir".into(), dir.to_string_lossy().into_owned()],
         None => Vec::new(),
     }
 }

@@ -1,6 +1,6 @@
 # Stage 8 CI/CD and automatic desktop updates
 
-This is stage 8 of the [roadmap](roadmap.md#8-cicd-and-automatic-desktop-updates). It follows the [release and update design](updates.md). A version tag builds both desktop packages on the self-hosted runners, signs an update manifest and publishes a stable GitHub Release. An installed Torflix finds the new version, downloads it in the background and installs it when the viewer quits. A version that fails to start is rolled back with its database.
+This is stage 8 of the [roadmap](roadmap.md#8-cicd-and-automatic-desktop-updates). It follows the [release and update design](updates.md). A version tag builds both desktop packages on the self-hosted runners, signs an update manifest and publishes a stable GitHub Release. An installed Torflix finds the new version, downloads it in the background and installs it when the viewer quits. A version that fails to start after it has begun counting its starts is rolled back with its database (see Recover below).
 
 ## Decisions
 

@@ -210,7 +210,10 @@ fn main() {
         eprintln!("{error}\n{USAGE}");
         std::process::exit(2);
     });
-    let paths = match &args.data {
+    // Absolute, so the update helper finds it from its own folder.
+    let data_root = (args.data.as_deref())
+        .map(|root| std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()));
+    let paths = match &data_root {
         Some(root) => Paths::under(root),
         None => Paths::system().unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -235,7 +238,7 @@ fn main() {
     };
     // A new version counts its starts until it is confirmed below, and is
     // rolled back if it keeps failing.
-    let relaunch = updates::relaunch_args(args.data.as_deref());
+    let relaunch = updates::relaunch_args(data_root.as_deref());
     let on_trial = updates::startup(&paths, &relaunch);
     let db = Db::open(&paths.database()).unwrap_or_else(|e| {
         log::error!("{e:#}");

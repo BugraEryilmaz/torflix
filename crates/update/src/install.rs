@@ -351,12 +351,6 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
 /// Copy the helper out of the application folder, write the plan beside it
 /// and start it. Torflix should exit soon after.
 pub fn launch(helper_source: &Path, plan: &Plan) -> Result<()> {
-    // The helper works from its own folder: on Windows a process's current
-    // folder cannot be renamed, and Torflix's may be the application folder.
-    let plan = &Plan {
-        data_dir: std::path::absolute(&plan.data_dir)?,
-        ..plan.clone()
-    };
     let dir = plan.data_dir.join("updates").join("helper");
     fs::create_dir_all(&dir)?;
     let helper = dir.join(HELPER);
@@ -366,6 +360,8 @@ pub fn launch(helper_source: &Path, plan: &Plan) -> Result<()> {
         &plan_path,
         serde_json::to_vec_pretty(plan).expect("a plan serializes"),
     )?;
+    // The helper works from its own folder: on Windows a process's current
+    // folder cannot be renamed, and Torflix's may be the application folder.
     spawn_detached(Command::new(&helper).arg(&plan_path).current_dir(&dir))?;
     Ok(())
 }
@@ -482,10 +478,13 @@ fn install(plan: &Plan, package: &Path, size: u64, sha256: &str, version: &str) 
     state.staged = None;
     // Without the record, nothing would roll back a version that fails.
     if let Err(e) = state.save(&updates) {
-        if rename(&plan.install_dir, &new).is_ok() {
-            let _ = rename(&previous, &plan.install_dir);
+        match rename(&plan.install_dir, &new).and_then(|()| rename(&previous, &plan.install_dir)) {
+            Ok(()) => remove(&new),
+            Err(undo) => log_line(
+                &plan.data_dir,
+                &format!("cannot undo the install, both versions are kept: {undo}"),
+            ),
         }
-        remove(&new);
         return Err(e);
     }
     let _ = fs::remove_file(package);
@@ -526,6 +525,11 @@ fn restore(plan: &Plan, version: &str) -> Result<()> {
     if !pending.previous.is_dir() {
         return Err(Error::Io("the previous version is gone".into()));
     }
+    // Never offer this version again, even if the rollback stops halfway.
+    if !state.failed.iter().any(|v| v == version) {
+        state.failed.push(version.to_owned());
+    }
+    state.save(&updates)?;
     // Copy the database backup first, so a failed copy changes nothing.
     let db = plan.data_dir.join("torflix.db");
     let restoring = plan.data_dir.join("torflix.db.restoring");
@@ -545,18 +549,34 @@ fn restore(plan: &Plan, version: &str) -> Result<()> {
         return Err(e.into());
     }
     if let Some(backup) = backup {
-        for suffix in ["-wal", "-shm"] {
+        // The migrated database's journal goes aside with it, and both come
+        // back with the failed version if the backup cannot take its place.
+        let sides = ["-wal", "-shm"].map(|suffix| {
             let mut side = db.clone().into_os_string();
             side.push(suffix);
-            let _ = fs::remove_file(PathBuf::from(side));
+            let mut aside = side.clone();
+            aside.push(".failed");
+            (PathBuf::from(side), PathBuf::from(aside))
+        });
+        for (side, aside) in &sides {
+            let _ = fs::rename(side, aside);
         }
-        fs::rename(&restoring, &db)?;
+        if let Err(e) = fs::rename(&restoring, &db) {
+            for (side, aside) in &sides {
+                let _ = fs::rename(aside, side);
+            }
+            let _ = fs::remove_file(&restoring);
+            if rename(&plan.install_dir, &pending.previous).is_ok() {
+                let _ = rename(&failed, &plan.install_dir);
+            }
+            return Err(e.into());
+        }
+        for (_, aside) in &sides {
+            let _ = fs::remove_file(aside);
+        }
         log_line(&plan.data_dir, &format!("restored {}", backup.display()));
     }
     state.pending = None;
-    if !state.failed.iter().any(|v| v == version) {
-        state.failed.push(version.to_owned());
-    }
     state.save(&updates)?;
     remove(&failed);
     Ok(())
