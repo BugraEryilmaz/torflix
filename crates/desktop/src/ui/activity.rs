@@ -343,7 +343,7 @@ impl Shell {
 
     pub(crate) fn activity_view(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let page = &self.activity;
@@ -568,7 +568,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.nav_bar(cx))
+            .child(self.nav_bar(window, cx))
             .child(self.page_header("activity", "Activity".into(), SharedString::default(), cx))
             .child(
                 div()

@@ -421,6 +421,28 @@ fn the_mouse_over_the_video_reaches_the_player(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_keys_seek_by_a_minute_and_by_a_tenth(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let sent = fake_session(&shell, cx);
+    snapshot(&shell, cx, 1., 600., 3600.);
+    shell.update_in(cx, |s, window, cx| s.player_focus.focus(window, cx));
+    let _ = sent.try_iter().count();
+    cx.simulate_keystrokes("shift-right shift-left");
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::Seek(60), Action::Seek(-60)]
+    );
+    // A tenth of an hour from ten minutes in, and clamped at the start.
+    cx.simulate_keystrokes("pagedown");
+    snapshot(&shell, cx, 2., 120., 3600.);
+    cx.simulate_keystrokes("pageup");
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SeekTo(960_000), Action::SeekTo(0)]
+    );
+}
+
+#[gpui::test]
 fn the_seek_bar_jumps_and_drags_anywhere_in_the_file(cx: &mut TestAppContext) {
     use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
 
@@ -738,8 +760,30 @@ fn back_returns_to_the_page_a_title_was_opened_from(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     assert_eq!(page(&shell, cx), Page::Home);
 
-    // Opened from Discover, Back returns to Discover, then Home.
-    shell.update_in(cx, |s, window, cx| s.show_discover(window, cx));
+    // Opened from Discover, Back returns to Discover as it was left, then
+    // Home.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_discover(window, cx);
+        s.discover.hits = (0..40)
+            .map(|i| torflix_providers::tmdb::Hit {
+                id: i,
+                kind: torflix_providers::Kind::Movie,
+                name: format!("Film {i}"),
+                year: None,
+                overview: String::new(),
+                poster: None,
+            })
+            .collect();
+    });
+    cx.simulate_accessibility_activation();
+    let _ = a11y(cx);
+    shell.update_in(cx, |s, _, _| {
+        s.discover
+            .results_scroll
+            .set_offset(gpui::point(px(0.), px(-300.)));
+        s.discover.selected = 3;
+    });
+    let _ = a11y(cx);
     let again = saved.clone();
     shell.update_in(cx, |s, window, cx| {
         s.show_title(again, None, false, window, cx)
@@ -748,6 +792,10 @@ fn back_returns_to_the_page_a_title_was_opened_from(cx: &mut TestAppContext) {
     assert!(a11y(cx).contains("Back to Discover"));
     click(cx, "discover-back");
     assert_eq!(page(&shell, cx), Page::Discover);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.discover.results_scroll.offset().y, px(-300.));
+        assert_eq!(s.discover.selected, 3);
+    });
     shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
     assert_eq!(page(&shell, cx), Page::Home);
 
@@ -788,6 +836,8 @@ fn the_card_menu_takes_a_title_out_of_continue_watching(cx: &mut TestAppContext)
     assert!(tree.contains("Resume"), "{tree}");
     assert!(tree.contains("Mark watched"), "{tree}");
     assert!(tree.contains("Remove from Continue Watching"), "{tree}");
+    // A local file is already on this computer.
+    assert!(!tree.contains("Download for offline"), "{tree}");
     cx.simulate_keystrokes("escape");
     shell.read_with(cx, |s, _| assert!(s.menu.is_none()));
     assert_eq!(focused(&shell, cx), Some(0), "focus returns to the card");
@@ -1838,6 +1888,134 @@ fn a_source_being_checked_blocks_the_play_keys(cx: &mut TestAppContext) {
     cx.simulate_accessibility_activation();
     let tree = a11y(cx);
     assert!(tree.contains("Unavailable while"), "{tree}");
+}
+
+/// The film saved to the library from its best source, played once and
+/// stopped, so it is back on its title page with a saved source.
+fn film_in_library(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Shell>,
+    &mut VisualTestContext,
+    std::sync::mpsc::Receiver<Action>,
+) {
+    let (shell, cx, sent) = film_with_sources(cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.checked(0, film_file('a'), 0, window, cx)
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.session.is_some());
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(s.discover.title.as_ref().unwrap().work.is_some());
+    });
+    (shell, cx, sent)
+}
+
+#[gpui::test]
+fn a_library_play_left_behind_does_not_start(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_in_library(cx);
+    // Play asks the library for the saved source; Home is opened before
+    // it answers.
+    shell.update_in(cx, |s, window, cx| {
+        s.play_title(window, cx);
+        s.show_home(window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert!(s.session.is_none(), "nothing plays behind Home");
+    });
+}
+
+#[gpui::test]
+fn a_saved_source_that_fails_to_open_falls_back_to_the_best_release(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_in_library(cx);
+    shell.update_in(cx, |s, window, cx| s.play_title(window, cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.session.is_some(), "the saved source opens first");
+        s.handle(Event::Ended(Err("The file is missing".into())), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(!s.notice.contains("Playback failed"), "{}", s.notice);
+        // It went on to the best release, which here asks to allow
+        // torrent transfers first.
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        assert!(search.status.contains("See Peers"), "{}", search.status);
+    });
+    // A source that played and then failed is reported as before.
+    shell.update_in(cx, |s, window, cx| {
+        s.discover.title.as_mut().unwrap().search = None;
+        s.play_title(window, cx);
+    });
+    cx.run_until_parked();
+    snapshot(&shell, cx, 1., 30., 600.);
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Err("The swarm left".into())), window, cx)
+    });
+    shell.read_with(cx, |s, _| {
+        assert!(s.notice.contains("Playback failed"), "{}", s.notice)
+    });
+}
+
+#[gpui::test]
+fn discover_entered_fresh_starts_at_the_top(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_keystrokes("d");
+    shell.update_in(cx, |s, _, cx| {
+        s.discover
+            .results_scroll
+            .set_offset(gpui::point(px(0.), px(-400.)));
+        s.discover.selected = 5;
+        cx.notify();
+    });
+    cx.simulate_keystrokes("escape d");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Discover);
+        assert_eq!(s.discover.results_scroll.offset().y, px(0.));
+        assert_eq!(s.discover.selected, 0);
+    });
+}
+
+#[gpui::test]
+fn the_top_bar_keeps_its_buttons_in_a_narrow_window(cx: &mut TestAppContext) {
+    let (_shell, cx) = open(cx, 0);
+    cx.simulate_resize(size(px(600.), px(430.)));
+    cx.run_until_parked();
+    for id in ["add-menu", "profile", "tab-settings"] {
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} is laid out"));
+        assert!(
+            bounds.right() <= px(600.),
+            "{id} ends at {:?}",
+            bounds.right()
+        );
+    }
+}
+
+#[gpui::test]
+fn escape_stops_a_start_and_stays_on_the_title(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_with_sources(cx);
+    shell.update_in(cx, |s, window, cx| s.discover.focus.focus(window, cx));
+    // Playing on activation is under way.
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        let view = s.discover.title.as_ref().unwrap();
+        assert!(!view.autoplay);
+        assert!(view.search.as_ref().unwrap().status.contains("Stopped"));
+    });
+    // With nothing starting, Escape goes back.
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert_ne!(s.page, Page::Title));
 }
 
 #[gpui::test]

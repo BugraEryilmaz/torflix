@@ -1388,7 +1388,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.nav_bar(cx))
+            .child(self.nav_bar(window, cx))
             .child(self.page_header("settings", "Settings".into(), SharedString::default(), cx))
             .child(
                 div()

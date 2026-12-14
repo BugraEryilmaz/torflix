@@ -1365,7 +1365,7 @@ impl Shell {
     }
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let header = self.nav_bar(cx);
+        let header = self.nav_bar(window, cx);
         let welcome = self.welcome_view(window, cx);
         let countdown = self.autoplay_view(cx);
         let offer = self.update_offer_view(window, cx);

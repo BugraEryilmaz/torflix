@@ -605,6 +605,10 @@ impl Shell {
                 if window.is_fullscreen() {
                     window.toggle_fullscreen();
                 }
+                // Played on activation and never showed a frame: the title
+                // page tries the best release instead.
+                // The player reports a duration once the file is open.
+                let unplayed = session.state.duration.is_none();
                 let after = if self.quitting || self.quit_after_play {
                     AfterStop::Quit
                 } else {
@@ -626,6 +630,17 @@ impl Shell {
                     self.restore_focus(window, cx);
                 }
                 let card = session.card;
+                if let Err(error) = &result
+                    && unplayed
+                    && after == AfterStop::Return
+                    && self.saved_source_failed(card, &error.to_string(), window, cx)
+                {
+                    self.notice = SharedString::default();
+                }
+                if self.discover.direct == Some(card) {
+                    // It played: a later failure is not a failed start.
+                    self.discover.direct = None;
+                }
                 // A title that played to its end offers what comes next.
                 let finished = match (&result, &session.saving) {
                     (Ok(End::Natural), Some(saving)) => Some(saving.work),

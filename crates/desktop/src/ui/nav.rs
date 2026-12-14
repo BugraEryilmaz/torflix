@@ -13,6 +13,9 @@ use crate::ui::home::{Page, Shell};
 use crate::ui::menu::{Command, MenuItem};
 use crate::ui::style;
 
+/// Narrower than this, in rems, the top bar turns compact.
+const COMPACT_REMS: f32 = 52.;
+
 impl Shell {
     /// Make `page` current. A page already in the history cuts it back to
     /// there, so a page is never twice in it and Home leaves nothing behind.
@@ -125,20 +128,34 @@ impl Shell {
     }
 
     /// The bar at the top of every page but the player's.
-    pub(crate) fn nav_bar(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    ///
+    /// Below this width, in rems, the bar drops its wordmark and labels.
+    pub(crate) fn nav_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        // Too narrow for every label: the wordmark goes and the buttons on
+        // the right keep only their symbols.
+        let compact = window.viewport_size().width / window.rem_size() < COMPACT_REMS;
+        // A title page belongs to the tab it was opened from.
         let current = match self.page {
-            Page::Title => Page::Discover,
+            Page::Title => match self.back_target() {
+                Page::Home => Page::Home,
+                _ => Page::Discover,
+            },
             page => page,
         };
         let tab = |id: &'static str, text: &'static str, key: &'static str, page: Page| {
             let active = current == page;
             div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .role(Role::Tab)
                 .aria_label(text)
                 .aria_selected(active)
                 .aria_keyshortcuts(key)
-                .px_3()
+                .px(px(if compact { 8. } else { 12. }))
                 .py(px(6.))
                 .rounded_md()
                 .cursor_pointer()
@@ -175,22 +192,24 @@ impl Shell {
             .flex_none()
             .items_center()
             .gap_1()
-            .px_6()
+            .px(px(if compact { 12. } else { 24. }))
             .py_3()
             .border_b_1()
             .border_color(rgb(SURFACE))
-            .child(
-                div()
-                    .id("brand")
-                    .role(Role::Heading)
-                    .aria_level(1)
-                    .aria_label("Torflix")
-                    .mr_4()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(ACCENT))
-                    .child("Torflix"),
-            )
+            .when(!compact, |bar| {
+                bar.child(
+                    div()
+                        .id("brand")
+                        .role(Role::Heading)
+                        .aria_level(1)
+                        .aria_label("Torflix")
+                        .mr_4()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ACCENT))
+                        .child("Torflix"),
+                )
+            })
             .child(
                 div()
                     .id("tabs")
@@ -258,8 +277,9 @@ impl Shell {
                 )
             })
             .child(
-                style::button("add-menu", "+ Add", false)
+                style::button("add-menu", if compact { "+" } else { "+ Add" }, false)
                     .aria_label("Add files or a torrent")
+                    .debug_selector(|| "add-menu".into())
                     .text_sm()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -270,16 +290,25 @@ impl Shell {
                     ),
             )
             .child(
-                style::button("profile", &format!("👤 {profile}"), false)
-                    .aria_label(SharedString::from(format!(
-                        "Profile {profile}. Switch profile"
-                    )))
-                    .aria_keyshortcuts("P")
-                    .ml_1()
-                    .max_w(px(200.))
-                    .truncate()
-                    .text_sm()
-                    .on_click(cx.listener(|this, _, window, cx| this.show_profiles(window, cx))),
+                style::button(
+                    "profile",
+                    &if compact {
+                        "👤".to_owned()
+                    } else {
+                        format!("👤 {profile}")
+                    },
+                    false,
+                )
+                .aria_label(SharedString::from(format!(
+                    "Profile {profile}. Switch profile"
+                )))
+                .aria_keyshortcuts("P")
+                .debug_selector(|| "profile".into())
+                .ml_1()
+                .max_w(px(200.))
+                .truncate()
+                .text_sm()
+                .on_click(cx.listener(|this, _, window, cx| this.show_profiles(window, cx))),
             )
     }
 

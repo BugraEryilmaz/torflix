@@ -676,19 +676,20 @@ impl Shell {
                         .text_color(rgb(0xff956b))
                         .child(self.import.status.clone()),
                 );
-                return self.import_frame(heading, body, cx);
+                return self.import_frame(heading, body, window, cx);
             }
         }
         let source = self.source_section(window, cx);
         let disclosure = self.disclosure_section(cx);
         body = body.child(source).child(disclosure);
-        self.import_frame(heading, body, cx)
+        self.import_frame(heading, body, window, cx)
     }
 
     fn import_frame(
         &mut self,
         heading: SharedString,
         body: gpui::Div,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -701,7 +702,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.nav_bar(cx))
+            .child(self.nav_bar(window, cx))
             .child(self.page_header("import", heading.clone(), SharedString::default(), cx))
             .child(
                 div()

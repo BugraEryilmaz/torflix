@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::ui::card::MUTED;
 use crate::ui::home::{Page, Shell};
-use crate::ui::library::Work;
+use crate::ui::library::{Source, Work};
 use crate::ui::style;
 
 /// What a menu item does.
@@ -31,6 +31,7 @@ pub enum Command {
     PlayResult(usize),
     OpenResult(usize),
     ChooseResultSource(usize),
+    ChooseCardSource(u64),
     /// Episodes of the open series, by index into its catalog episodes.
     PlayEpisode(usize),
     EpisodeWatched(usize, bool),
@@ -88,6 +89,11 @@ pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
     }
     if work.open.is_some() && !series_page {
         items.push(MenuItem::new("Details", Some("T"), Command::Details(card)));
+        items.push(MenuItem::new(
+            "Choose a source…",
+            None,
+            Command::ChooseCardSource(card),
+        ));
     }
     if work.work.is_some() {
         items.push(if work.watched {
@@ -121,12 +127,15 @@ pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
             Command::Dismiss(card),
         ));
     }
-    if work.work.is_some() && work.source.is_some() {
+    // A local file is already offline.
+    if work.work.is_some() && matches!(work.source, Some(Source::Torrent { .. })) {
         items.push(MenuItem::new(
             "Download for offline",
             Some("W"),
             Command::Download(card),
         ));
+    }
+    if work.work.is_some() && work.source.is_some() {
         items.push(MenuItem::new(
             "Correct title or source…",
             Some("E"),
@@ -248,6 +257,10 @@ impl Shell {
             Command::PlayResult(index) => self.activate_result(index, true, window, cx),
             Command::OpenResult(index) => self.activate_result(index, false, window, cx),
             Command::ChooseResultSource(index) => self.choose_result_source(index, window, cx),
+            Command::ChooseCardSource(card) => match self.card(card).and_then(|w| w.open) {
+                Some(open) => self.choose_card_source(open, window, cx),
+                None => self.report("This title has no page".into(), cx),
+            },
             Command::PlayEpisode(index) => self.play_episode(index, window, cx),
             Command::EpisodeWatched(index, watched) => {
                 self.mark_episode(index, watched, window, cx)

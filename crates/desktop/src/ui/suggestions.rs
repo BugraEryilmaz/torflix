@@ -455,10 +455,20 @@ impl Shell {
         self.notice = format!("Opening “{}”…", open.title.name).into();
         cx.notify();
         let generation = self.discover.generation;
+        // The title opens only where it was asked for.
+        let from = self.page;
         cx.spawn_in(window, async move |this, cx| {
             let found = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match found {
                 _ if shell.discover.generation != generation => {}
+                _ if shell.page != from => {
+                    shell.discover.status = SharedString::default();
+                    shell.discover.choosing = false;
+                    if shell.notice.starts_with("Opening") {
+                        shell.notice = SharedString::default();
+                    }
+                    cx.notify();
+                }
                 Ok(Some(catalog)) => {
                     let poster = catalog
                         .title
@@ -482,6 +492,9 @@ impl Shell {
                             shell.play_episode(index, window, cx);
                         } else {
                             shell.select_episode(index, window, cx);
+                            if std::mem::take(&mut shell.discover.choosing) {
+                                shell.choose_source(window, cx);
+                            }
                         }
                     }
                 }

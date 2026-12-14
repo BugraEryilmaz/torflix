@@ -676,7 +676,7 @@ impl Shell {
 
     pub(crate) fn downloads_view(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let me = self.profile.as_ref().map(|p| p.id);
@@ -719,7 +719,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.nav_bar(cx))
+            .child(self.nav_bar(window, cx))
             .child(self.page_header("downloads", "Downloads".into(), SharedString::default(), cx))
             .child(
                 div()

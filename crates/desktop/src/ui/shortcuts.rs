@@ -42,6 +42,8 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Space", "Pause or play"),
             ("Left, Right", "Back or forward 10 seconds"),
+            ("Shift+Left, Shift+Right", "Back or forward a minute"),
+            ("Page Up, Page Down", "Back or forward a tenth of the film"),
             ("Home", "Back to the start"),
             ("F", "Fullscreen"),
             ("Escape", "Leave fullscreen, close a panel, or go back"),
@@ -94,7 +96,11 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Play the source, or add it to the library",
             ),
             ("L", "Add to Favorites, or remove"),
-            ("Escape or Backspace", "Out of the source list, then back"),
+            (
+                "Escape",
+                "Stop a source that is starting; else out of the source list, then back",
+            ),
+            ("Backspace", "Back"),
         ],
     ),
     (
@@ -145,7 +151,7 @@ impl Shell {
 
     pub(crate) fn shortcuts_view(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut groups = div().flex().flex_wrap().gap_6().items_start();
@@ -188,7 +194,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.nav_bar(cx))
+            .child(self.nav_bar(window, cx))
             .child(self.page_header(
                 "shortcuts",
                 "Keyboard shortcuts".into(),

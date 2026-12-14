@@ -153,7 +153,7 @@ impl TitleView {
     }
 
     /// Sources can be searched for a movie, or a numbered episode.
-    fn searchable(&self) -> bool {
+    pub(crate) fn searchable(&self) -> bool {
         match self.catalog.title.kind {
             TitleKind::Movie => true,
             TitleKind::Series => self.selected_episode().is_some_and(|e| e.number.is_some()),
@@ -165,7 +165,7 @@ pub struct DiscoverPage {
     pub focus: FocusHandle,
     /// The results and the title page scroll apart, so Back finds the
     /// results where they were left.
-    results_scroll: ScrollHandle,
+    pub(crate) results_scroll: ScrollHandle,
     title_scroll: ScrollHandle,
     pub query: Field,
     pub manual: Field,
@@ -188,6 +188,12 @@ pub struct DiscoverPage {
     source_rows: Rows,
     /// The title being opened was asked for to choose its source.
     pub choosing: bool,
+    /// Bumped whenever a play request is dropped: a library lookup that
+    /// was asked for before then does not play.
+    pub play_epoch: u64,
+    /// The library title playing on activation, so a saved source that
+    /// fails to open can fall back to the best release.
+    pub direct: Option<u64>,
 }
 
 /// A list row to bring into view once the list is laid out.
@@ -249,6 +255,8 @@ impl DiscoverPage {
             episode_rows: Rows::default(),
             source_rows: Rows::default(),
             choosing: false,
+            play_epoch: 0,
+            direct: None,
             generation: 0,
             search_generation: 0,
         }
@@ -258,6 +266,8 @@ impl DiscoverPage {
     /// to play once sources arrive.
     pub(crate) fn stop_playing_on_activation(&mut self) {
         self.cancel_adding();
+        self.play_epoch += 1;
+        self.direct = None;
         if let Some(view) = self.title.as_mut() {
             view.autoplay = false;
             view.tries = 0;
@@ -265,6 +275,7 @@ impl DiscoverPage {
     }
 
     pub(crate) fn cancel_adding(&mut self) {
+        self.play_epoch += 1;
         if let Some(search) = self.title.as_mut().and_then(|t| t.search.as_mut())
             && let Some((_, _, _, cancel)) = search.adding.take()
         {
@@ -321,6 +332,13 @@ impl Shell {
     pub fn show_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile.is_none() {
             return;
+        }
+        if self.page != Page::Discover {
+            // Entered fresh, not through Back: from the top.
+            self.discover
+                .results_scroll
+                .set_offset(gpui::Point::default());
+            self.discover.selected = 0;
         }
         self.navigate(Page::Discover);
         // Typing searches at once; Down reaches the results.
@@ -438,6 +456,8 @@ impl Shell {
         self.discover.generation += 1;
         self.discover.searching = false;
         let generation = self.discover.generation;
+        // The title opens only where it was asked for.
+        let from = self.page;
         self.discover.status = format!("Opening “{}”", hit.name).into();
         let (http, store) = (self.http.clone(), self.store.clone());
         let artwork = self.paths.cache.join("artwork");
@@ -491,6 +511,14 @@ impl Shell {
             };
             let _ = this.update_in(cx, |shell, window, cx| {
                 if shell.discover.generation != generation {
+                    return;
+                }
+                if shell.page != from {
+                    shell.discover.status = SharedString::default();
+                    if shell.notice.starts_with("Opening") {
+                        shell.notice = SharedString::default();
+                    }
+                    cx.notify();
                     return;
                 }
                 match saved {
@@ -553,7 +581,11 @@ impl Shell {
         self.discover.focus.focus(window, cx);
         self.load_work(window, cx);
         self.load_following(cx);
-        if std::mem::take(&mut self.discover.choosing) && !play {
+        // A series waits for its episode to be chosen first.
+        if self.discover.title.as_ref().is_some_and(|t| t.searchable())
+            && std::mem::take(&mut self.discover.choosing)
+            && !play
+        {
             self.choose_source(window, cx);
         }
         cx.notify();
@@ -606,11 +638,48 @@ impl Shell {
             let card = work.id.0 as u64;
             view.autoplay = false;
             self.play_saved(card, window, cx);
+            self.discover.direct = Some(card);
             return;
         }
         if view.search.is_none() {
             self.find_sources(window, cx);
         }
+    }
+
+    /// The library source that played on activation failed before it
+    /// showed anything: try the best release instead, as if the title were
+    /// not in the library. False when the failure is not one of these.
+    pub(crate) fn saved_source_failed(
+        &mut self,
+        card: u64,
+        error: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.discover.direct.take() != Some(card) || self.page != Page::Title {
+            return false;
+        }
+        let Some(view) = self.discover.title.as_mut() else {
+            return false;
+        };
+        if !view.searchable() || view.work.as_ref().map(|w| w.id.0 as u64) != Some(card) {
+            return false;
+        }
+        view.autoplay = true;
+        view.tries = AUTOPLAY_TRIES;
+        let status: SharedString =
+            format!("The saved source did not play ({error}). Trying the best release instead.")
+                .into();
+        if view.search.is_none() {
+            self.find_sources(window, cx);
+        }
+        if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
+            search.status = status;
+        }
+        self.reveal_sources();
+        self.autoplay_check(window, cx);
+        cx.notify();
+        true
     }
 
     /// Playing on activation, as sources arrive: play the best one once it
@@ -1353,6 +1422,10 @@ impl Shell {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
+        // It plays only for the title and episode it was asked for, if
+        // nothing dropped the request meanwhile.
+        let epoch = self.discover.play_epoch;
+        let link = self.discover.title.as_ref().map(|t| t.link());
         let reply = self
             .store
             .run(move |r| crate::ui::home::load_saved(r, profile));
@@ -1362,6 +1435,13 @@ impl Shell {
                 Ok(saved) => {
                     let data = crate::ui::library::shelves(&saved, shell.samples);
                     shell.set_shelves(data, Some(card), window, cx);
+                    let wanted = shell.discover.play_epoch == epoch
+                        && shell.page == Page::Title
+                        && shell.discover.title.as_ref().map(|t| t.link()) == link;
+                    if !wanted {
+                        cx.notify();
+                        return;
+                    }
                     match shell.find(card) {
                         Some((shelf, item)) => shell.play(shelf, item, window, cx),
                         None => shell.report("The new title is not in the library".into(), cx),
@@ -1375,6 +1455,11 @@ impl Shell {
 
     fn discover_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if key == "escape" && self.page == Page::Title && self.starting() {
+            // Stop what is starting and stay on the title.
+            self.cancel_autoplay_start(cx);
+            return;
+        }
         if matches!(key, "escape" | "backspace") {
             // Out of the source list first, then off the page.
             if self.page == Page::Title && self.leave_source_list() {
@@ -1452,6 +1537,13 @@ impl Shell {
             _ => return,
         }
         cx.notify();
+    }
+
+    /// A play on activation or a source being added is under way.
+    fn starting(&self) -> bool {
+        self.discover.title.as_ref().is_some_and(|view| {
+            view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some())
+        })
     }
 
     /// Move the keys into the source list, on its best row.
@@ -2025,6 +2117,17 @@ impl Shell {
     }
 
     /// Open result `index` to choose one of its sources.
+    /// Open a Home card's title page to choose one of its sources.
+    pub(crate) fn choose_card_source(
+        &mut self,
+        open: crate::ui::library::Open,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.discover.choosing = true;
+        self.open_card(open, false, window, cx);
+    }
+
     pub(crate) fn choose_result_source(
         &mut self,
         index: usize,
@@ -2183,7 +2286,9 @@ impl Shell {
                         .child(div().text_sm().text_color(rgb(MUTED)).child(step)),
                 )
                 .child(
-                    style::button("starting-choose", "Choose a source", false)
+                    style::button("starting-choose", "Stop · Esc", false)
+                        .aria_label("Stop and choose a source")
+                        .aria_keyshortcuts("Escape")
                         .text_sm()
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_autoplay_start(cx))),
                 )
@@ -2682,6 +2787,7 @@ impl Shell {
                                 .id("cancel-adding")
                                 .role(Role::Button)
                                 .aria_label("Stop adding this source")
+                                .aria_keyshortcuts("Escape")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.discover.cancel_adding();
                                     if let Some(s) =
@@ -2691,19 +2797,22 @@ impl Shell {
                                     }
                                     cx.notify();
                                 }))
-                                .child("Stop"),
+                                .child("Stop · Esc"),
                         )
                     }),
             )
-            .child(
-                div()
-                    .id("sources-status")
-                    .role(Role::Status)
-                    .aria_label(search.status.clone())
-                    .text_sm()
-                    .text_color(rgb(0xff956b))
-                    .child(search.status.clone()),
-            );
+            // No empty line when there is nothing to say.
+            .when(!search.status.is_empty(), |group| {
+                group.child(
+                    div()
+                        .id("sources-status")
+                        .role(Role::Status)
+                        .aria_label(search.status.clone())
+                        .text_sm()
+                        .text_color(rgb(0xff956b))
+                        .child(search.status.clone()),
+                )
+            });
         if let Some((_, _, Adding::ChoosingFile { metainfo, videos }, _)) = &search.adding {
             let mut files = choices().flex_col().items_start();
             for &index in videos {
@@ -2814,7 +2923,7 @@ impl Shell {
         } else {
             ("Discover".into(), self.results_view(window, cx))
         };
-        let nav = self.nav_bar(cx);
+        let nav = self.nav_bar(window, cx);
         let header = self.page_header(
             "discover",
             heading.clone(),

@@ -161,7 +161,11 @@ impl Shell {
     /// Fullscreen belongs to the app window. Everything else goes to libmpv.
     pub(crate) fn perform(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
-            Action::Fullscreen => window.toggle_fullscreen(),
+            Action::Fullscreen => {
+                window.toggle_fullscreen();
+                // Entering fullscreen starts the quiet spell too.
+                self.arm_cursor_timer(window, cx);
+            }
             Action::Windowed if window.is_fullscreen() => window.toggle_fullscreen(),
             Action::Windowed => {}
             action => {
@@ -234,6 +238,12 @@ impl Shell {
             self.chrome.cursor_task = None;
             return;
         }
+        self.arm_cursor_timer(window, cx);
+    }
+
+    /// Hide the pointer after a quiet spell, if the player is fullscreen
+    /// by then and nothing on screen wants it.
+    fn arm_cursor_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chrome.cursor_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CURSOR_TIMEOUT).await;
             let _ = this.update_in(cx, |shell, window, _| {
@@ -389,6 +399,26 @@ impl Shell {
             "v" => self.toggle_panel(Panel::Subtitles, window, cx),
             "o" => self.toggle_panel(Panel::Sources, window, cx),
             "home" => self.perform(Action::SeekTo(0), window, cx),
+            "left" if event.keystroke.modifiers.shift => {
+                self.perform(Action::Seek(-60), window, cx)
+            }
+            "right" if event.keystroke.modifiers.shift => {
+                self.perform(Action::Seek(60), window, cx)
+            }
+            "pageup" | "pagedown" => {
+                // A tenth of the file at a time.
+                let time = self.session.as_ref().and_then(|s| s.state.time);
+                if let (Some(duration), Some(time)) = (self.duration(), time) {
+                    let step = duration / 10.;
+                    let to = if event.keystroke.key == "pageup" {
+                        time - step
+                    } else {
+                        time + step
+                    };
+                    let ms = (to.clamp(0., duration) * 1000.).round() as u64;
+                    self.perform(Action::SeekTo(ms), window, cx);
+                }
+            }
             key => match shortcut(key) {
                 Some(action) => self.perform(action, window, cx),
                 None => self.activity(window, cx),
@@ -451,11 +481,17 @@ impl Shell {
             .zip(duration)
             .map(|(at, duration)| (at, clock(f64::from(at) * duration)));
         let engaged = self.chrome.scrub.is_some() || self.chrome.hover.is_some();
-        let position = self
-            .session
-            .as_ref()
-            .map(|s| s.state.position.clone())
-            .unwrap_or_default();
+        // While dragging, the slider speaks the time it will seek to.
+        let position = match (self.chrome.scrub, duration) {
+            (Some(at), Some(duration)) => {
+                format!("{} / {}", clock(f64::from(at) * duration), clock(duration))
+            }
+            _ => self
+                .session
+                .as_ref()
+                .map(|s| s.state.position.clone())
+                .unwrap_or_default(),
+        };
         let bounds = self.chrome.seek_bounds.clone();
         let scrubbing = self.chrome.scrub.is_some();
         let shell = cx.entity().downgrade();
@@ -468,7 +504,7 @@ impl Shell {
             .aria_numeric_value(f64::from(shown) * 100.)
             .aria_min_numeric_value(0.)
             .aria_max_numeric_value(100.)
-            .aria_keyshortcuts("Left Right Home")
+            .aria_keyshortcuts("Left Right Shift+Left Shift+Right PageUp PageDown Home")
             .relative()
             .w_full()
             .h(px(20.))
