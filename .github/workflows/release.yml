@@ -1,9 +1,10 @@
 name: Release
 
-# A version tag such as v1.2.3 builds both packages, signs the update
-# manifest and publishes a stable GitHub Release. Pull requests that touch
-# packaging run the same build, package smoke test and a manifest dry run
-# with a throwaway key, and publish nothing. See docs/releasing.md.
+# A version tag such as v1.2.3 builds both packages and the Linux watch-sync
+# server, signs the update manifest and publishes a stable GitHub Release.
+# Pull requests that touch packaging run the same builds, smoke tests and a
+# manifest dry run with a throwaway key, and publish nothing. See
+# docs/desktop-updates.md.
 
 on:
   push:
@@ -14,6 +15,9 @@ on:
       - "crates/release/**"
       - "crates/update/**"
       - "tools/mpv-macos/**"
+      - "crates/sync-server/**"
+      - "crates/sync-protocol/**"
+      - "tools/sync-server/**"
   workflow_dispatch:
 
 permissions:
@@ -197,6 +201,50 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The watch-sync server runs on a Linux server, so it builds on the
+  # self-hosted Linux runner (WSL on the Windows desktop; see docs/ci.md).
+  # A static (musl) binary runs on any x86_64 Linux.
+  sync-server:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # musl-tools is installed on the runner; see docs/ci.md.
+      - name: Rust from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl
+          # One persistent slot beside _temp, outside checkout cleanup.
+          echo "CARGO_BUILD_BUILD_DIR=$(dirname "$RUNNER_TEMP")/torflix-cargo/sync-server" >> "$GITHUB_ENV"
+      - name: Version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/desktop/Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version"
+            exit 1
+          fi
+          echo "TORFLIX_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked -p torflix-sync-server --target x86_64-unknown-linux-musl
+      - name: Package and smoke test
+        run: |
+          name="torflix-sync-$TORFLIX_VERSION-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp target/x86_64-unknown-linux-musl/release/torflix-sync "dist/$name/"
+          # Static, so it runs on any x86_64 Linux, and it opens a fresh data folder.
+          file "dist/$name/torflix-sync" | grep -E 'statically linked|static-pie linked'
+          "dist/$name/torflix-sync" spaces --data "$(mktemp -d)/smoke"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sync-server
+          path: |
+            dist/torflix-sync-*.tar.gz
+            dist/torflix-sync-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   # Sign a manifest over the real packages with a throwaway key and verify
   # it, as a release would, without any release credential.
   dry-run:
@@ -236,7 +284,7 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: package
+    needs: [package, sync-server]
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 30
     # Holds the signing key. Protect it with required reviewers.
@@ -256,6 +304,11 @@ jobs:
           pattern: package-*
           path: dist
           merge-multiple: true
+      # Published beside the packages, outside the signed desktop manifest.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sync-server
+          path: server
       - name: Rust from rust-toolchain.toml
         run: rustup toolchain install
       - uses: ./.github/actions/cargo-cache
@@ -284,11 +337,12 @@ jobs:
           if ($LASTEXITCODE) { throw "manifest failed" }
           cargo run --release --locked -q -p torflix-release -- verify --version $version --dir dist --keys $env:KEYS
           if ($LASTEXITCODE) { throw "verify failed" }
-          $files = Get-ChildItem dist -File | ForEach-Object FullName
+          $assets = @(Get-ChildItem dist, server -File)
+          $files = $assets | ForEach-Object FullName
           gh release create $env:TAG --draft --verify-tag --title "Torflix $version" --generate-notes @files
           if ($LASTEXITCODE) { throw "release create failed" }
           $names = gh release view $env:TAG --json assets -q '.assets[].name'
-          foreach ($file in Get-ChildItem dist -File) {
+          foreach ($file in $assets) {
             if ($names -notcontains $file.Name) { throw "$($file.Name) did not upload" }
           }
           gh release edit $env:TAG --draft=false --latest

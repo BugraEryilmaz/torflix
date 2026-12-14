@@ -1,0 +1,26 @@
+[Unit]
+Description=Torflix watch sync
+After=network.target
+
+[Service]
+User=torflix-sync
+Group=torflix-sync
+ExecStart=/opt/torflix-sync/current/torflix-sync serve --data /var/lib/torflix-sync --listen 127.0.0.1:8650
+Restart=on-failure
+RestartSec=5
+MemoryMax=256M
+StateDirectory=torflix-sync
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -6,8 +6,11 @@ Torflix supports Windows and macOS only. CI runs on pull requests (and by manual
 | --- | --- | --- | --- |
 | `DESKTOP-UO4FDLK` | Windows 11 desktop, RTX 4070 Ti | `self-hosted, Windows, X64` | `C:\torflix-runner` |
 | `ic-parsa-lmc41` | M2 MacBook Air | `self-hosted, macOS, ARM64` | `~/torflix-runner` |
+| `wsl` | Kali Linux in WSL 2 on the Windows desktop | `self-hosted, Linux, X64` | `~/torflix-runner` |
 
-Both run as services under the owner's account, beside the Thiscord runners on the same machines: a Windows service `actions.runner.BugraEryilmaz-torflix.DESKTOP-UO4FDLK` and a launchd agent `actions.runner.BugraEryilmaz-torflix.ic-parsa-lmc41`. Each runner service runs one job at a time.
+The Linux runner only builds the [watch sync server](sync-deploy.md) in the release workflow. Pull request CI stays on Windows and macOS.
+
+They run as services under the owner's account, beside the Thiscord runners on the same machines: a Windows service `actions.runner.BugraEryilmaz-torflix.DESKTOP-UO4FDLK`, a launchd agent `actions.runner.BugraEryilmaz-torflix.ic-parsa-lmc41` and a systemd service `actions.runner.BugraEryilmaz-torflix.wsl`. The Linux runner works only while WSL is running on the desktop. Each runner service runs one job at a time.
 
 Each platform job runs formatting (Windows only), Clippy with warnings denied, the workspace tests and a build, all `--locked`. macOS links Homebrew's upstream libmpv; Windows uses the libmpv development archive from [the playback probe](playback-probe.md), checked by SHA-256 and kept between jobs under `_work/torflix-tools`. Windows' built-in `tar` unpacks the `.7z`, so the runner needs no 7-Zip.
 
@@ -39,5 +42,6 @@ Use the current [actions/runner](https://github.com/actions/runner/releases) rel
 
 - **Windows.** Extract the runner into `C:\torflix-runner`, then from an elevated PowerShell 7 run `pwsh -File C:\torflix-runner\install-service.ps1`. It gets a registration token with `gh`, registers the runner as `%COMPUTERNAME%` with labels `Windows,X64,windows-latest`, and installs the service under the current user, which asks for that account's Windows password. The service needs the user's rustup, Cargo and `gh` on its PATH, which is why it does not run as Network Service.
 - **macOS.** Extract into `~/torflix-runner`, register with `./config.sh --unattended --url https://github.com/BugraEryilmaz/torflix --token <token> --name ic-parsa-lmc41 --labels macOS,ARM64,macos-latest --work _work`, copy `.path` and `.env` from the Thiscord runner so the service sees Homebrew and `~/.cargo/bin`, then `./svc.sh install && ./svc.sh start`. Homebrew `mpv` and `pwsh` must be installed.
+- **Linux (WSL).** Install `musl-tools` and rustup. Extract into `~/torflix-runner`, register from a login shell (so `.path` includes `~/.cargo/bin`) with `./config.sh --unattended --url https://github.com/BugraEryilmaz/torflix --token <token> --name wsl --labels Linux,X64 --work _work`, then `sudo ./svc.sh install "$USER" && sudo ./svc.sh start`. WSL needs `systemd=true` in `/etc/wsl.conf`. The release job keeps its Cargo build directory in `_work/torflix-cargo/sync-server`.
 
 Get the token with `gh api -X POST repos/BugraEryilmaz/torflix/actions/runners/registration-token --jq .token`; it expires after an hour.
