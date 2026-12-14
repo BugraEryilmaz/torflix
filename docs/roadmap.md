@@ -169,6 +169,14 @@ Status: see the [stage 8 guide](desktop-updates.md). The release workflow builds
 - [ ] Record dependency versions, build flags, credits and redistribution requirements before sharing binaries. Review the [mpv build license details](https://github.com/mpv-player/mpv/blob/master/Copyright) and included codec libraries.
 - [ ] Rerun the HDR, zoom, long-playback, switching, cache, offline and profile tests on packaged builds. Document supported output configurations and recovery instructions.
 
-Status: see the [stage 9 guide](release-checks.md). CI is deterministic: the one test that reached the public DHT is now run by hand. The hardening checks found and fixed five bugs: torrent files created outside the cache, a subtitle path from a provider's language, a subtitle-name panic, local files read through a feed's magnet link, and saved sources replaced while the credential store was locked. Log redaction now covers JSON-style secrets and bearer tokens. The guide records the licences of the shipped libraries and crates. Bundling libmpv with FFmpeg makes the packages GPL, and Torflix has no licence yet, so redistribution waits for that decision. Clean-machine launches, platform signing and the packaged-build reruns need the owner.
+Status: see the [stage 9 guide](release-checks.md). CI is deterministic: the one test that reached the public DHT is now run by hand. The hardening checks found and fixed five bugs: torrent files created outside the cache, a subtitle path from a provider's language, a subtitle-name panic, local files read through a feed's magnet link, and saved sources replaced while the credential store was locked. Log redaction now covers JSON-style secrets and bearer tokens. The guide records the licences of the shipped libraries and crates. Bundling libmpv with FFmpeg makes the packages GPL, and Torflix is licensed GPL-3.0-or-later to match. The bundled libraries' notices and source offer are still to do. Clean-machine launches, platform signing and the packaged-build reruns need the owner.
+
+## 10. First-run setup
+
+Torflix expects each viewer to bring their own keys and indexers. A guided setup page should make that easy.
+
+- [ ] Add a setup page that opens on first start and from Settings. It explains which keys Torflix uses and why: a TMDB read access token for the catalog, SubDL and an OpenSubtitles login for subtitles. It links to each sign-up page and checks each key as it is entered.
+- [ ] Guide the viewer through installing Jackett and FlareSolverr on Windows and macOS, adding common indexers such as The Pirate Bay, 1337x and RuTracker, and pasting Jackett's Torznab address and API key into Torflix. Check the endpoint before saving it.
+- [ ] Show what is still missing on Home until setup is complete, and let the viewer skip any step.
 
 **Release criterion** Each supported OS passes the core viewing journey, a signed upgrade and a recovery test, with genuine HDR on a documented capable system, honest SDR fallback elsewhere, and no required Torflix server or paid provider. Record any unsupported formats, hardware combinations and provider gaps.
