@@ -203,6 +203,68 @@ jobs:
           test "$text" = "Torflix $TORFLIX_VERSION" || { echo "Unexpected version: $text"; exit 1; }
           echo "$text"
 
+      # First installs: a per-user installer on Windows and a disk image on
+      # macOS, both holding the package above. Updates keep using the package.
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Inno Setup publishes no checksum; this is its signed 6.7.4 installer.
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
+          $sha = "A549929319F9120716677C685535CA4671E4B937B5FDC87E2585F32D8EB30E8C"
+          $base = if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { Split-Path $env:RUNNER_TEMP -Parent } else { $env:RUNNER_TEMP }
+          $inno = Join-Path $base "torflix-tools/innosetup-6.7.4"
+          if (-not (Test-Path (Join-Path $inno 'ISCC.exe'))) {
+            $setup = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+            Invoke-WebRequest $url -OutFile $setup
+            $hash = (Get-FileHash $setup -Algorithm SHA256).Hash
+            if ($hash -ne $sha) { throw "Inno Setup checksum mismatch: $hash" }
+            # Portable: no uninstall entry or shortcuts on the runner's account.
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/PORTABLE=1', '/CURRENTUSER', "/DIR=`"$inno.partial`"" -Wait -PassThru
+            if ($p.ExitCode) { throw "Inno Setup install failed: $($p.ExitCode)" }
+            Move-Item "$inno.partial" $inno
+          }
+          $source = Join-Path $env:RUNNER_TEMP 'installer-source'
+          Remove-Item $source -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory $source | Out-Null
+          tar -xf (Get-ChildItem dist/torflix-*.zip).FullName -C $source
+          if ($LASTEXITCODE) { throw "unpack failed" }
+          & (Join-Path $inno 'ISCC.exe') /Q "/DAppVersion=$env:TORFLIX_VERSION" "/DSource=$(Join-Path $source 'Torflix')" "/O$(Join-Path (Get-Location) 'installers')" tools/windows/torflix.iss
+          if ($LASTEXITCODE) { throw "ISCC failed: $LASTEXITCODE" }
+          Get-ChildItem installers
+
+      - name: Installer (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -eu
+          stage="$RUNNER_TEMP/dmg"
+          rm -rf "$stage" && mkdir "$stage"
+          tar -xzf dist/torflix-*.tar.gz -C "$stage"
+          ln -s /Applications "$stage/Applications"
+          mkdir -p installers
+          image="installers/torflix-$TORFLIX_VERSION-macos-aarch64.dmg"
+          hdiutil create -volname Torflix -srcfolder "$stage" -ov -format UDZO "$image"
+          # The image opens and holds a working app.
+          mount="$RUNNER_TEMP/dmg-mount"
+          rm -rf "$mount" && mkdir "$mount"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount" -quiet || true' EXIT
+          test -L "$mount/Applications"
+          codesign --verify --deep --strict "$mount/Torflix.app"
+          text=$(env -i PATH=/usr/bin:/bin HOME="$HOME" "$mount/Torflix.app/Contents/MacOS/torflix-desktop" --version)
+          test "$text" = "Torflix $TORFLIX_VERSION" || { echo "Unexpected version: $text"; exit 1; }
+          ls -l installers
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installer-${{ matrix.os }}
+          path: |
+            installers/torflix-*-setup.exe
+            installers/torflix-*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: package-${{ matrix.os }}
@@ -320,6 +382,11 @@ jobs:
         with:
           name: sync-server
           path: server
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: installer-*
+          path: installers
+          merge-multiple: true
       - name: Rust from rust-toolchain.toml
         run: rustup toolchain install
       - uses: ./.github/actions/cargo-cache
@@ -348,7 +415,7 @@ jobs:
           if ($LASTEXITCODE) { throw "manifest failed" }
           cargo run --release --locked -q -p torflix-release -- verify --version $version --dir dist --keys $env:KEYS
           if ($LASTEXITCODE) { throw "verify failed" }
-          $assets = @(Get-ChildItem dist, server -File)
+          $assets = @(Get-ChildItem dist, server, installers -File)
           $files = $assets | ForEach-Object FullName
           gh release create $env:TAG --draft --verify-tag --title "Torflix $version" --generate-notes @files
           if ($LASTEXITCODE) { throw "release create failed" }

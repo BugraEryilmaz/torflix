@@ -31,17 +31,27 @@ The [`torflix-update`](../crates/update) crate does the work:
 - **Install.** When the viewer chooses Install and restart or Restart to update, Torflix quits and, after the database is closed, Torflix copies `torflix-update-helper` to `<data>/updates/helper/` and starts it with a plan. The helper waits for Torflix to exit and checks the package's digest again. It unpacks the package beside the application folder (refusing absolute paths, `..`, links and devices) and checks the package's `torflix-package.json` marker. Then it renames the folder to `<name>.previous` and the new one into place, and renames back if that fails. Only copies installed from a package carry a marker, so a development build is never replaced. Profiles, history, downloads and credentials live outside the application folder.
 - **Recover.** The new version is on trial until it has opened its database and drawn its first frame. That confirms it and deletes the previous version. If it starts twice without confirming, or cannot open its database, the helper puts the previous version back. It also restores the database copy that the new version's migrations took (`torflix.db.v<N>.bak`, the oldest made since the install). The version is then never offered again. The helper logs to `<data>/logs/update.log`. Only the new version can count its own starts, so one that cannot start at all (a library missing on this computer) is not rolled back by itself. The previous version stays in `<name>.previous` until the new one is confirmed: rename it back by hand, or reinstall from the release page. The packaging smoke test exists to keep such a version from being published.
 
+## Installing
+
+Download the installer for your computer from the [latest release](https://github.com/BugraEryilmaz/torflix/releases/latest). Releases are not code-signed yet, so the system warns the first time.
+
+- **Windows.** Run `torflix-<version>-windows-x86_64-setup.exe`. If SmartScreen says it protected your PC, choose **More info**, then **Run anyway**. The installer needs no administrator rights: it installs for your account in `%LOCALAPPDATA%\Programs\Torflix`, adds Torflix to the Start menu, and lists it under Settings › Apps for uninstalling. Uninstalling keeps your profiles and history.
+- **macOS.** Open `torflix-<version>-macos-aarch64.dmg` and drag Torflix to Applications. On first start macOS says it cannot verify Torflix: choose **Done**, then open System Settings › Privacy & Security and choose **Open Anyway** next to the Torflix message, and confirm.
+
+The `.zip` and `.tar.gz` packages are the same app without an installer; Torflix updates itself from them.
+
 ## Releasing
 
 [`.github/workflows/release.yml`](../.github/workflows/release.yml):
 
 1. **Package.** On both runners: check that the tag matches the desktop version. Build in release mode with the trusted keys, and bundle with `torflix-release bundle`. On macOS that builds the [patched libmpv](../tools/mpv-macos/build.sh) once per runner, retrying with the Swift module-map workaround from [the GPUI probe](gpui-probe.md) if the Command Line Tools need it. The bundler copies every non-system library into `Contents/Frameworks`, together with MoltenVK, the Vulkan driver libmpv opens at run time, and its manifest. It rewrites install names and ad-hoc signs the bundle. A packaged app points the Vulkan loader at its own MoltenVK only. Then the package is smoke-tested: it is unpacked into an empty folder and started with `--version`, with no development libraries reachable. On macOS the test also runs `codesign --verify`, checks with `otool` that nothing loads from outside the bundle, and checks that MoltenVK and its manifest are there.
-2. **Sync server.** On the [self-hosted Linux runner](ci.md): build `torflix-sync` statically for `x86_64-unknown-linux-musl`, check that it is static and opens an empty data folder, and package `torflix-sync-<version>-linux-x86_64.tar.gz` with a `.sha256` file. It is published beside the desktop packages but is not in the update manifest. A server [installs it itself](sync-deploy.md#updates).
-3. **Dry run.** On pull requests that touch packaging: sign a manifest over the two real packages with a throwaway key and verify it. Nothing is published.
-4. **Publish.** On a tag, in the protected `release` environment:
+2. **Installers.** Each package is also wrapped for a first install: on Windows a per-user installer built with [Inno Setup](../tools/windows/torflix.iss) (`torflix-<version>-windows-x86_64-setup.exe`), on macOS a disk image with an Applications link (`torflix-<version>-macos-aarch64.dmg`), which is mounted and checked like the package. Installers are published beside the packages but are not in the update manifest; updates keep using the packages.
+3. **Sync server.** On the [self-hosted Linux runner](ci.md): build `torflix-sync` statically for `x86_64-unknown-linux-musl`, check that it is static and opens an empty data folder, and package `torflix-sync-<version>-linux-x86_64.tar.gz` with a `.sha256` file. It is published beside the desktop packages but is not in the update manifest. A server [installs it itself](sync-deploy.md#updates).
+4. **Dry run.** On pull requests that touch packaging: sign a manifest over the two real packages with a throwaway key and verify it. Nothing is published.
+5. **Publish.** On a tag, in the protected `release` environment:
    - Check that the tagged commit is on master and that the version is newer than the latest release.
    - Write and sign `torflix-update.json`, then verify it and every package.
-   - Create a draft release, upload everything, including the sync server, and check that every file arrived.
+   - Create a draft release, upload everything, including the installers and the sync server, and check that every file arrived.
    - Only then publish it as the latest stable release. A failed run leaves the previous release in place.
 
 ### One-time setup
