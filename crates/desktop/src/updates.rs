@@ -131,6 +131,10 @@ impl Updater {
         let keys = trusted_keys()?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let installation = install::installation(&exe).map_err(|e| e.to_string())?;
+        // The data folder would be swapped out with the application.
+        if paths.data.starts_with(&installation.dir) {
+            return Err("Torflix's data folder is inside the application folder, so it cannot update itself. Keep the data elsewhere.".into());
+        }
         let current = Version::parse(VERSION).map_err(|e| e.to_string())?;
         let (commands, receive) = std::sync::mpsc::channel();
         let (send, events) = async_channel::unbounded();

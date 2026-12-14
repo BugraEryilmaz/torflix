@@ -558,10 +558,13 @@ fn restore(plan: &Plan, version: &str) -> Result<()> {
             aside.push(".failed");
             (PathBuf::from(side), PathBuf::from(aside))
         });
-        for (side, aside) in &sides {
-            let _ = fs::rename(side, aside);
-        }
-        if let Err(e) = fs::rename(&restoring, &db) {
+        let moved = sides
+            .iter()
+            .try_for_each(|(side, aside)| match fs::rename(side, aside) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            });
+        if let Err(e) = moved.and_then(|()| fs::rename(&restoring, &db)) {
             for (side, aside) in &sides {
                 let _ = fs::rename(aside, side);
             }
