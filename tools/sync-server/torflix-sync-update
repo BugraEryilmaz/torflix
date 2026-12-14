@@ -65,7 +65,7 @@ fi
 switch() {
     ln -sfn "releases/$1" "$ROOT/current.new"
     mv -T "$ROOT/current.new" "$ROOT/current"
-    systemctl restart "$SERVICE"
+    systemctl restart "$SERVICE" 9>&-
 }
 
 # Without the protocol header the service answers 400.
