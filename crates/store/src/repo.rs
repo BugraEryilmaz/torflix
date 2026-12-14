@@ -586,6 +586,20 @@ impl<'a> Repo<'a> {
         Ok(Applied::Saved)
     }
 
+    /// Forget the resume position and keep the watched state, so the title
+    /// leaves Continue Watching. Checkpoints from playback that began
+    /// earlier are invalidated, as after a mark.
+    pub fn clear_position(&self, profile: ProfileId, work: WorkId) -> Result<Progress> {
+        let watched = self.progress(profile, work)?.watched;
+        self.tx.execute(
+            "UPDATE progress SET position_ms = 0, revision = revision + 1
+             WHERE profile_id = ?1 AND work_id = ?2",
+            params![profile.0, work.0],
+        )?;
+        self.queue_work(profile, work, crate::sync::Pending::Reset { watched })?;
+        self.progress(profile, work)
+    }
+
     /// An explicit watched or unwatched mark. Clears the resume position and
     /// invalidates checkpoints from playback that began earlier.
     pub fn mark(&self, profile: ProfileId, work: WorkId, watched: bool) -> Result<Progress> {
@@ -814,6 +828,27 @@ mod tests {
                     "marked_watched"
                 ]
             );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn clearing_the_position_leaves_continue_watching_and_keeps_watched() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let p = r.create_profile("Ada")?.id;
+            let w = r.add_local_file(Path::new("/films/Test.mkv"), 10)?.id;
+            r.mark(p, w, true)?;
+            r.checkpoint(p, w, 1, &checkpoint(30_000, false, Reason::Stopped))?;
+            assert_eq!(r.continue_watching(p, 10)?.len(), 1);
+            let cleared = r.clear_position(p, w)?;
+            assert_eq!((cleared.position_ms, cleared.watched), (0, true));
+            assert!(r.continue_watching(p, 10)?.is_empty());
+            // Playback that began before the clear cannot bring it back.
+            let stale = r.checkpoint(p, w, 1, &checkpoint(31_000, false, Reason::Stopped))?;
+            assert_eq!(stale, Applied::Stale);
+            assert!(r.continue_watching(p, 10)?.is_empty());
             Ok(())
         })
         .unwrap();

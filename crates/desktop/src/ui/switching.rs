@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use gpui::{Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, rgb};
 use torflix_core::WorkId;
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
 use torflix_player::{Request, Switch, SwitchStatus};
@@ -445,7 +445,6 @@ impl Shell {
                         if on { ", playing" } else { "" }
                     )))
                     .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                    .hover(|s| s.bg(rgb(0xd7471a)).text_color(rgb(0xffffff)))
                     .when(!busy && !on, |b| {
                         b.on_click(cx.listener(move |this, _, window, cx| {
                             this.switch_to(index, false, window, cx)
@@ -510,19 +509,7 @@ impl Shell {
                         ),
                 )
         });
-        div()
-            .id("sources-panel")
-            .role(Role::Region)
-            .aria_label("Sources")
-            .w(px(340.))
-            .h_full()
-            .flex_none()
-            .overflow_y_scroll()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .bg(rgb(0x14131f))
+        crate::ui::controls::panel_frame("sources-panel", "Sources", 360.)
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
             .child(
                 div()

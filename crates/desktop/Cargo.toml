@@ -45,7 +45,7 @@ windows = { version = "0.61", features = [
 keyring = { version = "3.6", features = ["apple-native"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "NSResponder", "NSWindow", "NSScreen", "NSView",
+    "std", "NSCursor", "NSResponder", "NSWindow", "NSScreen", "NSView",
     "objc2-core-foundation", "objc2-quartz-core",
 ] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = [

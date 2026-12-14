@@ -1,0 +1,413 @@
+//! Context menus: right-click on a card or an episode, Shift+F10 or the
+//! Menu key on the selected one, or the top bar's Add button. A menu takes
+//! keyboard focus while open: arrows move, Enter chooses, Escape, Tab or a
+//! click elsewhere closes it.
+
+use gpui::{
+    AnyElement, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString,
+    Window, anchored, deferred, div, prelude::*, px, rgb,
+};
+
+use crate::ui::card::MUTED;
+use crate::ui::home::{Page, Shell};
+use crate::ui::library::Work;
+use crate::ui::style;
+
+/// What a menu item does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    AddFiles,
+    AddTorrent,
+    /// Cards, by card ID.
+    Play(u64),
+    Details(u64),
+    Watched(u64, bool),
+    ClearPosition(u64),
+    Favorite(u64),
+    Dismiss(u64),
+    Download(u64),
+    Correct(u64),
+    /// Discover's results, by position.
+    PlayResult(usize),
+    OpenResult(usize),
+    /// Episodes of the open series, by index into its catalog episodes.
+    PlayEpisode(usize),
+    EpisodeWatched(usize, bool),
+    WatchedThrough(usize),
+    SeasonWatched(u32, bool),
+    ChooseSource(usize),
+}
+
+#[derive(Clone)]
+pub struct MenuItem {
+    pub label: SharedString,
+    pub hint: Option<&'static str>,
+    pub command: Command,
+}
+
+impl MenuItem {
+    pub fn new(
+        label: impl Into<SharedString>,
+        hint: Option<&'static str>,
+        command: Command,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            hint,
+            command,
+        }
+    }
+}
+
+pub struct Menu {
+    pub position: Point<Pixels>,
+    pub items: Vec<MenuItem>,
+    pub selected: usize,
+    pub focus: FocusHandle,
+}
+
+/// What a card offers. Items that cannot apply are left out.
+pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
+    let card = work.id;
+    let mut items = Vec::new();
+    let resumes = work.played > 0. && !work.watched;
+    let series_page = work.source.is_none()
+        && work.open.as_ref().is_some_and(|o| {
+            o.title.kind == torflix_core::catalog::TitleKind::Series && o.episode.is_none()
+        });
+    if work.source.is_some() || work.open.is_some() {
+        let play = if series_page {
+            "Open episodes"
+        } else if resumes {
+            "Resume"
+        } else {
+            "Play"
+        };
+        items.push(MenuItem::new(play, Some("Enter"), Command::Play(card)));
+    }
+    if work.open.is_some() && !series_page {
+        items.push(MenuItem::new("Details", Some("T"), Command::Details(card)));
+    }
+    if work.work.is_some() {
+        items.push(if work.watched {
+            MenuItem::new("Mark unwatched", Some("M"), Command::Watched(card, false))
+        } else {
+            MenuItem::new("Mark watched", Some("M"), Command::Watched(card, true))
+        });
+    }
+    if work.work.is_some() && work.played > 0. {
+        items.push(MenuItem::new(
+            "Remove from Continue Watching",
+            None,
+            Command::ClearPosition(card),
+        ));
+    }
+    if work.open.as_ref().is_some_and(|o| o.title.tmdb_id != 0) {
+        items.push(MenuItem::new(
+            if favorite {
+                "Remove from favorites"
+            } else {
+                "Add to favorites"
+            },
+            Some("F"),
+            Command::Favorite(card),
+        ));
+    }
+    if work.suggestion {
+        items.push(MenuItem::new(
+            "Not interested",
+            Some("X"),
+            Command::Dismiss(card),
+        ));
+    }
+    if work.work.is_some() && work.source.is_some() {
+        items.push(MenuItem::new(
+            "Download for offline",
+            Some("W"),
+            Command::Download(card),
+        ));
+        items.push(MenuItem::new(
+            "Correct title or source…",
+            Some("E"),
+            Command::Correct(card),
+        ));
+    }
+    items
+}
+
+impl Shell {
+    pub(crate) fn open_menu(
+        &mut self,
+        position: Point<Pixels>,
+        items: Vec<MenuItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.menu = Some(Menu {
+            position,
+            items,
+            selected: 0,
+            focus,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// The menu of a Home card, at `position`.
+    pub(crate) fn card_menu(
+        &mut self,
+        card: u64,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((shelf, item)) = self.find(card) {
+            self.select(shelf, item, window, cx);
+        }
+        let Some(work) = self.card(card) else {
+            return;
+        };
+        let favorite = work
+            .open
+            .as_ref()
+            .is_some_and(|o| self.favorites.contains(&o.title.key()));
+        let items = card_items(&work, favorite);
+        self.open_menu(position, items, window, cx);
+    }
+
+    /// A card on Home or among Discover's suggestions.
+    pub(crate) fn card(&self, card: u64) -> Option<Work> {
+        self.find(card)
+            .and_then(|(shelf, item)| self.shelves.get(shelf)?.works.get(item).cloned())
+            .or_else(|| self.suggested.iter().find(|w| w.id == card).cloned())
+    }
+
+    /// Select a Home card, then run an action that works on the selection.
+    fn on_card(
+        &mut self,
+        card: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        match self.find(card) {
+            Some((shelf, item)) => {
+                self.select(shelf, item, window, cx);
+                action(self, window, cx);
+            }
+            None => self.report("That title is no longer on Home".into(), cx),
+        }
+    }
+
+    pub(crate) fn run_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        // Focus goes back where the menu opened before the command moves it.
+        self.restore_focus(window, cx);
+        match command {
+            Command::AddFiles => self.open_file(window, cx),
+            Command::AddTorrent => self.show_import(window, cx),
+            Command::Play(card) => {
+                if let Some(work) = self.card(card) {
+                    self.play_card(&work, window, cx);
+                }
+            }
+            Command::Details(card) => match self.card(card).and_then(|w| w.open) {
+                Some(open) => self.open_card(open, false, window, cx),
+                None => self.report("This title has no page".into(), cx),
+            },
+            Command::Watched(card, watched) => self.set_watched(card, watched, window, cx),
+            Command::ClearPosition(card) => self.clear_position(card, window, cx),
+            Command::Favorite(card) => {
+                if let Some(open) = self.card(card).and_then(|w| w.open) {
+                    let on = !self.favorites.contains(&open.title.key());
+                    self.set_favorite(open.title, on, window, cx);
+                }
+            }
+            Command::Dismiss(card) => self.on_card(card, window, cx, Self::dismiss_selected),
+            Command::Download(card) => {
+                self.on_card(card, window, cx, |this, _, cx| this.download_selected(cx))
+            }
+            Command::Correct(card) => self.on_card(card, window, cx, Self::correct_selected),
+            Command::PlayResult(index) => self.activate_result(index, true, window, cx),
+            Command::OpenResult(index) => self.activate_result(index, false, window, cx),
+            Command::PlayEpisode(index) => self.play_episode(index, window, cx),
+            Command::EpisodeWatched(index, watched) => {
+                self.mark_episode(index, watched, window, cx)
+            }
+            Command::WatchedThrough(index) => self.mark_through(index, window, cx),
+            Command::SeasonWatched(season, watched) => {
+                self.mark_season(season, watched, window, cx)
+            }
+            Command::ChooseSource(index) => self.choose_episode_source(index, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        let count = menu.items.len();
+        match event.keystroke.key.as_str() {
+            "down" => menu.selected = (menu.selected + 1) % count,
+            "up" => menu.selected = (menu.selected + count - 1) % count,
+            "home" => menu.selected = 0,
+            "end" => menu.selected = count - 1,
+            "enter" | "space" => {
+                let command = menu.items[menu.selected].command;
+                self.run_command(command, window, cx);
+            }
+            "escape" | "tab" => self.close_menu(window, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// The open menu, drawn above the page.
+    pub(crate) fn menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let mut list = div()
+            .id("menu")
+            .role(Role::Menu)
+            .aria_label("Actions")
+            .track_focus(&menu.focus)
+            .on_key_down(cx.listener(Self::menu_key))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .min_w(px(220.))
+            .max_w(px(360.))
+            .flex()
+            .flex_col()
+            .p_1()
+            .rounded_lg()
+            .bg(rgb(style::OVERLAY))
+            .border_1()
+            .border_color(rgb(style::HOVER))
+            .shadow_lg()
+            .text_sm();
+        for (i, item) in menu.items.iter().enumerate() {
+            let selected = i == menu.selected;
+            let command = item.command;
+            list =
+                list.child(
+                    div()
+                        .id(("menu-item", i))
+                        .role(Role::MenuItem)
+                        .aria_label(item.label.clone())
+                        .aria_selected(selected)
+                        .when_some(item.hint, |row, hint| row.aria_keyshortcuts(hint))
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .px_3()
+                        .py(px(7.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(selected, |row| row.bg(rgb(style::HOVER)))
+                        .hover(|s| s.bg(rgb(style::HOVER)))
+                        .active(|s| s.bg(rgb(style::PRESSED)))
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            if let Some(menu) = this.menu.as_mut()
+                                && menu.selected != i
+                            {
+                                menu.selected = i;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.run_command(command, window, cx)
+                        }))
+                        .child(div().flex_1().child(item.label.clone()))
+                        .when_some(item.hint, |row, hint| {
+                            row.child(div().text_xs().text_color(rgb(MUTED)).child(hint))
+                        }),
+                );
+        }
+        let position = menu.position;
+        Some(
+            deferred(
+                div()
+                    .id("menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close_menu(window, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, window, cx| this.close_menu(window, cx)),
+                    )
+                    .child(
+                        anchored()
+                            .position(position)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(list),
+                    ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// Shift+F10 or the Menu key: the selected item's menu, beside it.
+    pub(crate) fn menu_for_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = |bounds: Option<gpui::Bounds<Pixels>>| {
+            bounds
+                .map(|b| gpui::point(b.left() + px(24.), b.top() + px(24.)))
+                .unwrap_or_else(|| gpui::point(px(200.), px(200.)))
+        };
+        match self.page {
+            Page::Home => {
+                let Some(work) = self.selected_work().cloned() else {
+                    return;
+                };
+                let position = at(self.card_bounds.borrow().get(&work.id).copied());
+                self.card_menu(work.id, position, window, cx);
+            }
+            Page::Discover => {
+                let index = self.discover.selected;
+                let position = at(self.card_bounds.borrow().get(&result_key(index)).copied());
+                self.result_menu(index, position, window, cx);
+            }
+            Page::Title => {
+                let Some(index) = self.discover.title.as_ref().and_then(|t| t.episode) else {
+                    return;
+                };
+                let position = at(self.card_bounds.borrow().get(&episode_key(index)).copied());
+                self.episode_menu(index, position, window, cx);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where Discover's result `index` was laid out, among the card bounds.
+pub fn result_key(index: usize) -> u64 {
+    (1 << 62) | index as u64
+}
+
+/// Where episode `index` was laid out, among the card bounds.
+pub fn episode_key(index: usize) -> u64 {
+    (1 << 61) | index as u64
+}

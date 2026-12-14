@@ -74,7 +74,7 @@ Every start, stop, completion and mark is recorded in `watch_events`.
 
 ## Tracks
 
-When the player first lists the tracks, the profile's preferences choose them. Audio prefers the first spoken language the file has, then main dialogue over commentary or description, then the default track. In Auto, audio the profile understands gets only forced subtitles, and other audio gets full subtitles in the first subtitle language the file has. Untagged audio counts as understood. Forced only never falls back to full dialogue. Always prefers full subtitles. L and V open the audio and subtitle menus beside the video. Changing the audio there moves Auto subtitles with it, and a subtitle choice, Off included, holds for the rest of the session. [Stage 4](languages-downloads.md#while-a-title-plays) adds series choices, delays, subtitle files and online subtitles.
+When the player first lists the tracks, the profile's preferences choose them. Audio prefers the first spoken language the file has, then main dialogue over commentary or description, then the default track. In Auto, audio the profile understands gets only forced subtitles, and other audio gets full subtitles in the first subtitle language the file has. Untagged audio counts as understood. Forced only never falls back to full dialogue. Always prefers full subtitles. L and V open the audio and subtitle panels over the video. Changing the audio there moves Auto subtitles with it, and a subtitle choice, Off included, holds for the rest of the session. [Stage 4](languages-downloads.md#while-a-title-plays) adds series choices, delays, subtitle files and online subtitles.
 
 ## Credentials
 

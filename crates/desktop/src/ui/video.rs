@@ -4,11 +4,12 @@
 //! SDR renderer. GPUI only lays out the video element and keeps the native
 //! surface on top of it.
 //!
-//! - Windows: a disabled child HWND. GPUI composites its DirectComposition
-//!   visual below child windows, so nothing GPUI draws can cover the video.
-//!   The player keeps its controls beside the video. Because the child is
-//!   disabled, Windows sends its mouse input to the GPUI window, which also
-//!   keeps keyboard focus.
+//! - Windows: a disabled child HWND. The vendored GPUI renderer
+//!   (`vendor/gpui_renderer_d3d11`) composites its DirectComposition visual
+//!   above child windows, and the window is transparent where the player
+//!   page draws nothing, so the controls float over the video. Because the
+//!   child is disabled, Windows sends its mouse input to the GPUI window,
+//!   which also keeps keyboard focus.
 //! - macOS: an `NSView` attached with GPUI's `NativeView`, which composites
 //!   it beneath GPUI content. Upstream libmpv ignores `wid` on macOS and opens
 //!   its own window, so this needs libmpv built with

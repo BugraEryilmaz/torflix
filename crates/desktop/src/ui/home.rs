@@ -62,6 +62,7 @@ actions!(
         UndoDismiss,
         ShowShortcuts,
         CancelAutoplay,
+        OpenMenu,
     ]
 );
 
@@ -96,6 +97,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("x", DismissSelected, home),
         KeyBinding::new("u", UndoDismiss, home),
         KeyBinding::new("escape", CancelAutoplay, home),
+        KeyBinding::new("shift-f10", OpenMenu, None),
+        KeyBinding::new("menu", OpenMenu, None),
         // Help from every page but text fields, which keep "?" as text.
         KeyBinding::new("f1", ShowShortcuts, None),
         KeyBinding::new("?", ShowShortcuts, home),
@@ -157,8 +160,10 @@ pub enum Page {
     Settings,
     /// Adding a torrent, or correcting a saved title.
     Import,
-    /// Catalog search, a title's details and its sources.
+    /// Catalog search and suggestions.
     Discover,
+    /// A movie or series: details, episodes and sources.
+    Title,
     /// Offline downloads.
     Downloads,
     /// Followed series, background work and disk space.
@@ -297,9 +302,18 @@ pub struct Shell {
     pub(crate) video: Result<Rc<video::Host>, String>,
     /// The side panel open on the player page.
     pub(crate) panel: Option<crate::ui::controls::Panel>,
-    /// In fullscreen, the control bar shows until this moment.
+    /// After a key press the control bar shows until this moment.
     pub(crate) bar_until: Option<Instant>,
     pub(crate) bar_task: Option<Task<()>>,
+    /// The player's pointer, seek bar and cursor state.
+    pub(crate) chrome: crate::ui::controls::Chrome,
+    /// Pages to return to, most recent last.
+    pub(crate) history: Vec<Page>,
+    /// The open context menu.
+    pub(crate) menu: Option<crate::ui::menu::Menu>,
+    /// Where cards, results and episodes were last laid out, so a menu
+    /// opened from the keyboard appears beside the selected one.
+    pub(crate) card_bounds: crate::ui::style::Laid,
     page_scroll: ScrollHandle,
     pub(crate) store: Store,
     pub(crate) credentials: Credentials,
@@ -355,8 +369,6 @@ pub struct Shell {
     pub(crate) welcome: Option<crate::ui::welcome::Welcome>,
     /// The next episode's countdown, or its offer.
     pub(crate) autoplay: Option<crate::ui::autoplay::Countdown>,
-    /// The page the shortcuts page returns to.
-    pub(crate) help_return: Page,
     pub(crate) help_focus: FocusHandle,
     /// Plays sessions with no libmpv behind them, for tests.
     #[cfg(test)]
@@ -414,6 +426,10 @@ impl Shell {
             panel: None,
             bar_until: None,
             bar_task: None,
+            chrome: Default::default(),
+            history: Vec::new(),
+            menu: None,
+            card_bounds: Default::default(),
             page_scroll: ScrollHandle::new(),
             store,
             credentials,
@@ -457,7 +473,6 @@ impl Shell {
             suggested: Vec::new(),
             welcome: None,
             autoplay: None,
-            help_return: Page::Home,
             help_focus: cx.focus_handle(),
             #[cfg(test)]
             fake_player: None,
@@ -730,6 +745,7 @@ impl Shell {
         }
         let switched = self.profile.as_ref().map(|p| p.id) != Some(active.profile.id);
         self.profile = Some(active.profile);
+        self.history.clear();
         self.page = Page::Home;
         if switched {
             self.dismissed.clear();
@@ -934,7 +950,22 @@ impl Shell {
 
     /// Mark the selected card watched, or unwatched if it already is.
     pub(crate) fn toggle_watched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(work), Some(profile)) = (self.selected_work(), self.profile.as_ref()) else {
+        let Some(work) = self.selected_work() else {
+            return;
+        };
+        let (card, watched) = (work.id, !work.watched);
+        self.set_watched(card, watched, window, cx);
+    }
+
+    /// Mark a card watched or unwatched.
+    pub(crate) fn set_watched(
+        &mut self,
+        card: u64,
+        watched: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(work), Some(profile)) = (self.card(card), self.profile.as_ref()) else {
             return;
         };
         let Some(id) = work.work else {
@@ -947,7 +978,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let (card, watched, profile) = (work.id, !work.watched, profile.id);
+        let profile = profile.id;
         self.notice = if watched {
             format!("Marked “{}” watched", work.title)
         } else {
@@ -966,6 +997,42 @@ impl Shell {
                     shell.refresh_suggestions(window, cx);
                 }
                 Err(e) => shell.report(format!("Cannot save the watched state: {e:#}"), cx),
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Take a card off Continue Watching: forget where it was stopped and
+    /// keep whether it was watched.
+    pub(crate) fn clear_position(
+        &mut self,
+        card: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(work), Some(profile)) = (self.card(card), self.profile.as_ref()) else {
+            return;
+        };
+        let Some(id) = work.work else {
+            return;
+        };
+        if self.session.as_ref().is_some_and(|s| s.card == card) {
+            self.notice = "Stop playback before removing it from Continue Watching".into();
+            cx.notify();
+            return;
+        }
+        let profile = profile.id;
+        self.notice = format!("Removed “{}” from Continue Watching", work.title).into();
+        let reply = self.store.run(move |r| r.clear_position(profile, id));
+        cx.spawn_in(window, async move |this, cx| {
+            let cleared = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| match cleared {
+                Ok(_) => {
+                    shell.sync_command(crate::sync::Command::Nudge);
+                    shell.refresh(None, window, cx);
+                }
+                Err(e) => shell.report(format!("Cannot change Continue Watching: {e:#}"), cx),
             });
         })
         .detach();
@@ -1033,8 +1100,10 @@ impl Shell {
 
     pub fn show_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_some() {
-            self.page = Page::Player;
+            self.navigate(Page::Player);
             self.player_focus.focus(window, cx);
+            // The bar shows for a moment so the controls can be found.
+            self.activity(window, cx);
         }
         cx.notify();
     }
@@ -1044,7 +1113,7 @@ impl Shell {
             self.show_profiles(window, cx);
             return;
         }
-        self.page = Page::Home;
+        self.navigate(Page::Home);
         self.refresh_suggestions(window, cx);
         let selected = self.shelves.get(self.current).map(|s| s.selected);
         match selected {
@@ -1066,7 +1135,7 @@ impl Shell {
             Page::Profiles => self.picker.focus(window, cx),
             Page::Settings => self.settings_page.focus.focus(window, cx),
             Page::Import => self.import.focus.focus(window, cx),
-            Page::Discover => self.discover.focus.focus(window, cx),
+            Page::Discover | Page::Title => self.discover.focus.focus(window, cx),
             Page::Downloads => self.downloads.focus.focus(window, cx),
             Page::Activity => self.activity.focus.focus(window, cx),
             Page::Shortcuts => self.help_focus.focus(window, cx),
@@ -1132,133 +1201,6 @@ impl Shell {
         .detach();
     }
 
-    fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let playing = self.session.as_ref().map(|session| {
-            format!(
-                "Playing  {}   ·   {}",
-                session.title, session.state.position
-            )
-        });
-        let profile = self
-            .profile
-            .as_ref()
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-        let action = |id: &'static str, label: String, key: &'static str, text: String| {
-            button_style(false)
-                .id(id)
-                .role(Role::Button)
-                .aria_label(SharedString::from(label))
-                .aria_keyshortcuts(key)
-                .hover(|s| s.bg(rgb(0x3a3950)))
-                .text_sm()
-                .flex_none()
-                .child(text)
-        };
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .px_6()
-            .py_4()
-            .child(
-                div()
-                    .id("brand")
-                    .role(Role::Heading)
-                    .aria_level(1)
-                    .aria_label("Torflix Home")
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xff6738))
-                    .child("Torflix"),
-            )
-            .child(
-                div()
-                    .id("notice")
-                    .role(Role::Status)
-                    .aria_label(self.notice.clone())
-                    .flex_1()
-                    .min_w(px(80.))
-                    .truncate()
-                    .text_sm()
-                    .text_color(rgb(0xff956b))
-                    .child(self.notice.clone()),
-            )
-            .when_some(playing, |header, playing| {
-                header.child(
-                    div()
-                        .id("now-playing")
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(format!(
-                            "{playing}. Show playback controls"
-                        )))
-                        .aria_keyshortcuts("C")
-                        .max_w(px(420.))
-                        .truncate()
-                        .rounded_md()
-                        .px_3()
-                        .py_2()
-                        .bg(rgb(0x282837))
-                        .hover(|s| s.bg(rgb(0x3a3950)))
-                        .cursor_pointer()
-                        .text_sm()
-                        .on_click(cx.listener(|this, _, window, cx| this.show_controls(window, cx)))
-                        .child(format!("▶  {playing}   ·   Controls (C)")),
-                )
-            })
-            .child(
-                action(
-                    "discover",
-                    "Discover movies and series".into(),
-                    "D",
-                    "Discover".into(),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.show_discover(window, cx))),
-            )
-            .child(
-                action(
-                    "open-file",
-                    "Add files to the library".into(),
-                    "O",
-                    "Add files".into(),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.open_file(window, cx))),
-            )
-            .child(
-                action(
-                    "add-torrent",
-                    "Add a torrent or magnet link".into(),
-                    "I",
-                    "Add torrent".into(),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.show_import(window, cx))),
-            )
-            .child(
-                action("downloads", "Downloads".into(), "G", "Downloads".into())
-                    .on_click(cx.listener(|this, _, window, cx| this.show_downloads(window, cx))),
-            )
-            .child(
-                action("activity", "Activity".into(), "A", "Activity".into())
-                    .on_click(cx.listener(|this, _, window, cx| this.show_activity(window, cx))),
-            )
-            .child(
-                action("settings", "Settings".into(), "S", "Settings".into())
-                    .on_click(cx.listener(|this, _, window, cx| this.show_settings(window, cx))),
-            )
-            .child(
-                action(
-                    "profile",
-                    format!("Profile {profile}. Switch profile"),
-                    "P",
-                    format!("👤 {profile}"),
-                )
-                .max_w(px(200.))
-                .truncate()
-                .on_click(cx.listener(|this, _, window, cx| this.show_profiles(window, cx))),
-            )
-    }
-
     fn shelf(
         &mut self,
         index: usize,
@@ -1293,12 +1235,19 @@ impl Shell {
                     .top_0()
                     .left(px(item as f32 * STRIDE))
                     .child(
-                        PosterCard::new(("card", work.id as usize), work, poster)
+                        PosterCard::new(("card", work.id as usize), work.clone(), poster)
                             .selected(selected, focused)
                             .position(item, count)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.activate(index, item, window, cx)
-                            })),
+                            }))
+                            .on_menu(cx.listener(
+                                move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.card_menu(work.id, event.position, window, cx)
+                                },
+                            ))
+                            .extra(crate::ui::style::record(&self.card_bounds, work.id)),
                     ),
             );
         }
@@ -1416,7 +1365,7 @@ impl Shell {
     }
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let header = self.header(cx);
+        let header = self.nav_bar(cx);
         let welcome = self.welcome_view(window, cx);
         let countdown = self.autoplay_view(cx);
         let offer = self.update_offer_view(window, cx);
@@ -1577,7 +1526,7 @@ impl Render for Shell {
             Page::Profiles => self.profiles_page(window, cx),
             Page::Settings => self.settings_view(window, cx),
             Page::Import => self.import_view(window, cx),
-            Page::Discover => self.discover_view(window, cx),
+            Page::Discover | Page::Title => self.discover_view(window, cx),
             Page::Downloads => self.downloads_view(window, cx),
             Page::Activity => self.activity_view(window, cx),
             Page::Shortcuts => self.shortcuts_view(window, cx),
@@ -1595,12 +1544,15 @@ impl Render for Shell {
         self.bench_frame(rendered, window, cx);
         // The player leaves the window transparent so the video shows.
         let backdrop = self.page != Page::Player;
+        let menu = self.menu_view(cx);
         div()
             .size_full()
             .when(backdrop, |root| root.bg(rgb(0x100f1c)))
             .text_color(rgb(0xf6f5ff))
             .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| this.show_shortcuts(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenMenu, w, cx| this.menu_for_selection(w, cx)))
             .child(page)
+            .children(menu)
     }
 }
 
@@ -1620,15 +1572,17 @@ pub const MIN_WINDOW: gpui::Size<gpui::Pixels> = gpui::Size {
 };
 
 pub fn button_style(active: bool) -> gpui::Div {
+    use crate::ui::style::{ACCENT_HOVER, HOVER, RAISED};
     div()
         .rounded_md()
         .px_3()
         .py_2()
         .cursor_pointer()
-        .bg(rgb(if active { ACCENT } else { 0x282837 }))
+        .bg(rgb(if active { ACCENT } else { RAISED }))
         .text_color(rgb(if active { 0x100e17 } else { 0xf4f3ff }))
         .border_1()
         .border_color(rgb(SURFACE))
+        .hover(move |s| s.bg(rgb(if active { ACCENT_HOVER } else { HOVER })))
 }
 
 #[cfg(test)]

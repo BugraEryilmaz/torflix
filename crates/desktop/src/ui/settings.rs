@@ -15,7 +15,7 @@ use torflix_core::{DeviceSettings, Framing, ProfileSettings, SubtitleMode};
 use crate::background::Command as BackgroundCommand;
 use crate::platform::credentials::{Credentials, Storage};
 use crate::subtitles::{OPENSUBTITLES_LOGIN, SUBDL, opensubtitles_app_key};
-use crate::ui::card::{ACCENT, MUTED, SURFACE};
+use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::source_settings::SourceFields;
@@ -176,7 +176,6 @@ pub(crate) fn chip(id: String, text: String, role: Role, on: bool) -> gpui::Stat
         .role(role)
         .aria_label(SharedString::from(text.clone()))
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .hover(|s| s.border_color(rgb(ACCENT)))
         .text_sm()
         .child(if role == Role::CheckBox {
             format!("{} {text}", if on { "✓" } else { "○" })
@@ -198,7 +197,7 @@ impl Shell {
         if self.profile.is_none() {
             return;
         }
-        self.page = Page::Settings;
+        self.navigate(Page::Settings);
         self.reload_sources();
         self.reload_sync(window, cx);
         self.settings_page.focus.focus(window, cx);
@@ -347,8 +346,10 @@ impl Shell {
     }
 
     fn settings_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(event.keystroke.key.as_str(), "escape" | "backspace" | "h") {
-            self.show_home(window, cx);
+        match event.keystroke.key.as_str() {
+            "escape" | "backspace" => self.go_back(window, cx),
+            "h" => self.show_home(window, cx),
+            _ => {}
         }
     }
 
@@ -468,7 +469,6 @@ impl Shell {
                         .id(SharedString::from(format!("{prefix}-up-{code}")))
                         .role(Role::Button)
                         .aria_label(SharedString::from(format!("Prefer {name} earlier")))
-                        .hover(|s| s.border_color(rgb(ACCENT)))
                         .text_sm()
                         .child("↑")
                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -497,7 +497,6 @@ impl Shell {
                     .id(SharedString::from(format!("{prefix}-remove-{code}")))
                     .role(Role::Button)
                     .aria_label(SharedString::from(format!("Remove {name}")))
-                    .hover(|s| s.border_color(rgb(ACCENT)))
                     .text_sm()
                     .child("✕")
                     .on_click(cx.listener(move |this, _, w, cx| {
@@ -632,7 +631,6 @@ impl Shell {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(description)
-                .hover(|s| s.border_color(rgb(ACCENT)))
                 .child(text)
         };
         let lift = choices()
@@ -878,7 +876,6 @@ impl Shell {
                     .id("choose-download-folder")
                     .role(Role::Button)
                     .aria_label("Choose the download folder")
-                    .hover(|s| s.border_color(rgb(ACCENT)))
                     .on_click(cx.listener(|this, _, w, cx| this.choose_download_folder(w, cx)))
                     .child("Choose…"),
             )
@@ -888,7 +885,6 @@ impl Shell {
                         .id("default-download-folder")
                         .role(Role::Button)
                         .aria_label("Use the default download folder")
-                        .hover(|s| s.border_color(rgb(ACCENT)))
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.change_device(|d| d.download_folder = None, w, cx)
                         }))
@@ -1384,46 +1380,8 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .px_6()
-                    .py_4()
-                    .border_b_1()
-                    .border_color(rgb(SURFACE))
-                    .child(
-                        button_style(false)
-                            .id("settings-back")
-                            .role(Role::Button)
-                            .aria_label("Back to Home")
-                            .aria_keyshortcuts("Escape")
-                            .on_click(cx.listener(|this, _, w, cx| this.show_home(w, cx)))
-                            .child("‹ Home"),
-                    )
-                    .child(
-                        div()
-                            .id("settings-heading")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .aria_label("Settings")
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Settings"),
-                    )
-                    .child(
-                        div()
-                            .id("settings-notice")
-                            .role(Role::Status)
-                            .aria_label(self.notice.clone())
-                            .flex_1()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgb(0xff956b))
-                            .child(self.notice.clone()),
-                    ),
-            )
+            .child(self.nav_bar(cx))
+            .child(self.page_header("settings", "Settings".into(), SharedString::default(), cx))
             .child(
                 div()
                     .id("settings-scroll")

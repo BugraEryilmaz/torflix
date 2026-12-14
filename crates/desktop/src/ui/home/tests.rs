@@ -404,7 +404,72 @@ fn the_mouse_over_the_video_reaches_the_player(cx: &mut TestAppContext) {
         pressed_button: None,
         modifiers: Modifiers::default(),
     });
-    assert!(bar(&shell, cx), "moving over the video shows the bar");
+    assert!(!bar(&shell, cx), "the middle of the video stays clear");
+    let height = cx.update(|window, _| window.viewport_size().height);
+    cx.simulate_event(MouseMoveEvent {
+        position: point(px(240.), height - px(40.)),
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    });
+    assert!(bar(&shell, cx), "the bottom of the page shows the bar");
+    cx.simulate_event(MouseMoveEvent {
+        position: point(px(240.), px(220.)),
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    });
+    assert!(!bar(&shell, cx), "leaving the bottom hides it again");
+}
+
+#[gpui::test]
+fn the_seek_bar_jumps_and_drags_anywhere_in_the_file(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
+
+    let (shell, cx) = open(cx, 50);
+    let sent = fake_session(&shell, cx);
+    snapshot(&shell, cx, 1., 10., 3600.);
+    cx.run_until_parked();
+    let seek = cx.debug_bounds("seek").expect("the seek bar shows");
+    let at = |fraction: f32| {
+        point(
+            seek.left() + seek.size.width * fraction,
+            seek.top() + seek.size.height / 2.,
+        )
+    };
+    let down = |position| MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    let up = |position| MouseUpEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    };
+    // A click jumps there: three quarters of an hour.
+    cx.simulate_event(down(at(0.75)));
+    cx.simulate_event(up(at(0.75)));
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SeekTo(2_700_000)]
+    );
+
+    // A drag follows the pointer, even off the bar, and seeks once on release.
+    cx.simulate_event(down(at(0.5)));
+    let above = point(at(0.25).x, seek.top() - px(60.));
+    cx.simulate_event(MouseMoveEvent {
+        position: above,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    assert!(sent.try_recv().is_err(), "nothing seeks while dragging");
+    cx.simulate_event(up(above));
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SeekTo(900_000)]
+    );
 }
 
 #[gpui::test]
@@ -655,6 +720,96 @@ fn m_marks_the_selected_title_watched_and_unwatched(cx: &mut TestAppContext) {
     let progress = store.run_blocking(move |r| r.progress(ada, work)).unwrap();
     assert!(!progress.watched);
     assert_eq!(progress.revision, 2);
+}
+
+#[gpui::test]
+fn back_returns_to_the_page_a_title_was_opened_from(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let page =
+        |shell: &Entity<Shell>, cx: &mut VisualTestContext| shell.read_with(cx, |s, _| s.page);
+
+    // Opened from Home, Back returns Home.
+    let again = saved.clone();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(again, None, false, window, cx)
+    });
+    assert_eq!(page(&shell, cx), Page::Title);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(page(&shell, cx), Page::Home);
+
+    // Opened from Discover, Back returns to Discover, then Home.
+    shell.update_in(cx, |s, window, cx| s.show_discover(window, cx));
+    let again = saved.clone();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(again, None, false, window, cx)
+    });
+    cx.simulate_accessibility_activation();
+    assert!(a11y(cx).contains("Back to Discover"));
+    click(cx, "discover-back");
+    assert_eq!(page(&shell, cx), Page::Discover);
+    shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+    assert_eq!(page(&shell, cx), Page::Home);
+
+    // Settings opened from a title page returns to it, by name.
+    let name = saved.title.name.clone();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
+    assert!(a11y(cx).contains(&format!("Back to {name}")));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(page(&shell, cx), Page::Title);
+}
+
+#[gpui::test]
+fn the_card_menu_takes_a_title_out_of_continue_watching(cx: &mut TestAppContext) {
+    let (store, ada, _, work) = two_profiles(None);
+    store
+        .run_blocking(move |r| {
+            r.checkpoint(
+                ada,
+                work,
+                0,
+                &torflix_core::policy::watch::Checkpoint {
+                    position_ms: 30_000,
+                    duration_ms: Some(600_000),
+                    completed: false,
+                    reason: torflix_core::policy::watch::Reason::Stopped,
+                },
+            )
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    // The menu key opens the selected card's menu; arrows and Enter choose.
+    cx.simulate_keystrokes("shift-f10");
+    let tree = a11y(cx);
+    assert!(tree.contains("Resume"), "{tree}");
+    assert!(tree.contains("Mark watched"), "{tree}");
+    assert!(tree.contains("Remove from Continue Watching"), "{tree}");
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert!(s.menu.is_none()));
+    assert_eq!(focused(&shell, cx), Some(0), "focus returns to the card");
+
+    cx.simulate_keystrokes("shift-f10 down down");
+    shell.read_with(cx, |s, _| {
+        let menu = s.menu.as_ref().expect("open");
+        assert_eq!(
+            menu.items[menu.selected].label,
+            "Remove from Continue Watching"
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let titles: Vec<_> = s.shelves.iter().map(|s| s.title).collect();
+        assert_eq!(titles, ["Library"]);
+        assert!(s.menu.is_none());
+    });
+    let progress = store.run_blocking(move |r| r.progress(ada, work)).unwrap();
+    assert_eq!(progress.position_ms, 0);
+    assert!(!progress.watched, "not watched, only set aside");
 }
 
 #[gpui::test]
@@ -1261,7 +1416,9 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
     assert!(a11y(cx).contains("Search movies and series"));
 
-    shell.update_in(cx, |s, window, cx| s.show_title(saved, None, window, cx));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
     cx.run_until_parked();
     let tree = a11y(cx);
     assert!(tree.contains("Sprite Fright (2021)"), "{tree}");
@@ -1388,7 +1545,7 @@ fn an_uncertain_search_does_not_play_on_its_own(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     shell.update_in(cx, |s, window, cx| {
-        s.show_title(saved, None, window, cx);
+        s.show_title(saved, None, false, window, cx);
         s.find_sources(window, cx);
         s.apply_search(
             SearchEvent::Results {
@@ -1441,14 +1598,16 @@ fn a_series_needs_an_episode_and_lists_seasons(cx: &mut TestAppContext) {
     let (store, saved) = catalog_store(series, episodes, None);
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     cx.simulate_accessibility_activation();
-    shell.update_in(cx, |s, window, cx| s.show_title(saved, None, window, cx));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
     cx.run_until_parked();
     let tree = a11y(cx);
     // Season 1 opens first; specials sort last.
     assert!(tree.contains("E1 · Pilot · 2020-01-01"), "{tree}");
     assert!(tree.contains("Specials"));
     assert!(!tree.contains("Return"));
-    assert!(tree.contains("Choose an episode to find sources"));
+    assert!(tree.contains("Choose an episode to find its sources"));
     shell.update_in(cx, |s, window, cx| s.find_sources(window, cx));
     shell.read_with(cx, |s, _| {
         assert!(s.discover.title.as_ref().unwrap().search.is_none());
@@ -1502,7 +1661,9 @@ fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
         .unwrap();
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
-    shell.update_in(cx, |s, window, cx| s.show_title(saved, None, window, cx));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
     let tree = a11y(cx);
     assert!(tree.contains("Follow “Coastline” to hear"), "{tree}");
 
@@ -1520,13 +1681,27 @@ fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
     assert!(tree.contains("Profile default (off)"));
 
     // Watched up to the second episode: the next one has no date yet.
-    shell.update_in(cx, |s, window, cx| s.select_episode(lies, window, cx));
-    click(cx, "mark-up-to");
+    // The right-click menu on an episode marks it, or everything up to it.
+    shell.update_in(cx, |s, window, cx| {
+        s.episode_menu(lies, gpui::point(px(300.), px(300.)), window, cx)
+    });
     let tree = a11y(cx);
-    assert!(tree.contains("✓ E1 · Pilot"), "{tree}");
-    assert!(tree.contains("✓ E2 · Lies"));
+    assert!(tree.contains("Mark watched up to here"), "{tree}");
+    shell.update_in(cx, |s, window, cx| {
+        s.run_command(crate::ui::menu::Command::WatchedThrough(lies), window, cx)
+    });
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("E1 · Pilot · 2020-01-01 · Watched"), "{tree}");
     assert!(tree.contains("Next: S02E01 · No date announced"), "{tree}");
-    click(cx, "mark-episode");
+    shell.update_in(cx, |s, window, cx| {
+        s.run_command(
+            crate::ui::menu::Command::EpisodeWatched(lies, false),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
     assert!(a11y(cx).contains("Next: S01E02 · Aired · looking for a source"));
 
     click(cx, "prepare-on");
@@ -1548,8 +1723,8 @@ fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| assert!(s.device.background_paused));
     assert!(a11y(cx).contains("Resume background work"));
 
-    // Unfollowing from the title page keeps the marks.
-    shell.update_in(cx, |s, window, cx| s.show_discover(window, cx));
+    // Back returns to the title page. Unfollowing there keeps the marks.
+    shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
     click(cx, "follow");
     assert!(follows(&store).is_empty());
     let ada = store.run_blocking(|r| Ok(r.profiles()?[0].id)).unwrap();

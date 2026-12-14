@@ -167,7 +167,7 @@ impl Shell {
         if work.source.is_none()
             && let Some(open) = work.open.clone()
         {
-            self.open_card(open, window, cx);
+            self.open_card(open, true, window, cx);
             return;
         }
         if self.session.is_some() {
@@ -611,15 +611,19 @@ impl Shell {
                     std::mem::replace(&mut self.after_stop, AfterStop::Return)
                 };
                 // Settings or the profile picker stay open if the viewer is there.
+                // Otherwise playback returns to the page it started from.
                 let was_playing = self.page == Page::Player;
                 if was_playing {
-                    self.page = Page::Home;
+                    self.page = self.previous();
                 }
                 if after == AfterStop::Return
                     && was_playing
+                    && self.page == Page::Home
                     && let Some((shelf, item)) = self.find(session.card)
                 {
                     self.select(shelf, item, window, cx);
+                } else if was_playing {
+                    self.restore_focus(window, cx);
                 }
                 let card = session.card;
                 // A title that played to its end offers what comes next.
@@ -640,6 +644,10 @@ impl Shell {
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
                         AfterStop::Return => {
                             shell.refresh(Some(card), window, cx);
+                            // A title page shows the episodes just watched.
+                            if shell.page == Page::Title {
+                                shell.load_following(cx);
+                            }
                             if let Some(work) = finished {
                                 shell.offer_next(work, window, cx);
                                 // A finished title seeds suggestions.

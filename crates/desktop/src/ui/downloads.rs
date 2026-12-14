@@ -13,7 +13,7 @@ use torflix_store::{Download, Released};
 use torflix_torrent::{Cancel, Downloaded};
 
 use crate::downloads::{self, Stopped};
-use crate::ui::card::{ACCENT, MUTED, SURFACE};
+use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::settings::size;
 
@@ -87,7 +87,7 @@ impl Shell {
         if self.profile.is_none() {
             return;
         }
-        self.page = Page::Downloads;
+        self.navigate(Page::Downloads);
         self.downloads.focus.focus(window, cx);
         self.check_downloads(false, cx);
     }
@@ -480,8 +480,10 @@ impl Shell {
     }
 
     fn downloads_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(event.keystroke.key.as_str(), "escape" | "backspace" | "h") {
-            self.show_home(window, cx);
+        match event.keystroke.key.as_str() {
+            "escape" | "backspace" => self.go_back(window, cx),
+            "h" => self.show_home(window, cx),
+            _ => {}
         }
     }
 
@@ -511,7 +513,6 @@ impl Shell {
                 .id(SharedString::from(selector))
                 .role(Role::Button)
                 .aria_label(SharedString::from(description))
-                .hover(|s| s.border_color(rgb(ACCENT)))
                 .text_sm()
                 .child(text)
         };
@@ -718,46 +719,8 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .px_6()
-                    .py_4()
-                    .border_b_1()
-                    .border_color(rgb(SURFACE))
-                    .child(
-                        button_style(false)
-                            .id("downloads-back")
-                            .role(Role::Button)
-                            .aria_label("Back to Home")
-                            .aria_keyshortcuts("Escape")
-                            .on_click(cx.listener(|this, _, w, cx| this.show_home(w, cx)))
-                            .child("‹ Home"),
-                    )
-                    .child(
-                        div()
-                            .id("downloads-heading")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .aria_label("Downloads")
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Downloads"),
-                    )
-                    .child(
-                        div()
-                            .id("downloads-notice")
-                            .role(Role::Status)
-                            .aria_label(self.notice.clone())
-                            .flex_1()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgb(0xff956b))
-                            .child(self.notice.clone()),
-                    ),
-            )
+            .child(self.nav_bar(cx))
+            .child(self.page_header("downloads", "Downloads".into(), SharedString::default(), cx))
             .child(
                 div()
                     .id("downloads-scroll")

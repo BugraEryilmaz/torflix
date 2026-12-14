@@ -425,8 +425,15 @@ impl Shell {
     }
 
     /// Open the title page a card stands for. A saved title opens from the
-    /// database, so it works offline; one only suggested is looked up.
-    pub(crate) fn open_card(&mut self, open: Open, window: &mut Window, cx: &mut Context<Self>) {
+    /// database, so it works offline; one only suggested is looked up. With
+    /// `play`, a movie then plays its best source.
+    pub(crate) fn open_card(
+        &mut self,
+        open: Open,
+        play: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let title = open.title.clone();
         let wanted = open.catalog;
         let reply = self.store.run(move |r| {
@@ -445,6 +452,7 @@ impl Shell {
         self.discover.generation += 1;
         self.discover.searching = false;
         self.discover.status = format!("Opening “{}”", open.title.name).into();
+        self.notice = format!("Opening “{}”…", open.title.name).into();
         cx.notify();
         let generation = self.discover.generation;
         cx.spawn_in(window, async move |this, cx| {
@@ -464,17 +472,22 @@ impl Shell {
                             .position(|e| e.season == season && e.number == Some(number))
                     });
                     shell.discover.status = SharedString::default();
-                    shell.show_title(catalog, poster, window, cx);
+                    shell.show_title(catalog, poster, play, window, cx);
                     if let Some(index) = episode {
                         if let Some(view) = shell.discover.title.as_mut() {
                             view.season = open.episode.map(|(s, _)| s);
                         }
-                        shell.select_episode(index, window, cx);
+                        // An episode's card plays it, as a movie's does.
+                        if play {
+                            shell.play_episode(index, window, cx);
+                        } else {
+                            shell.select_episode(index, window, cx);
+                        }
                     }
                 }
                 Ok(None) => {
                     shell.discover.status = SharedString::default();
-                    shell.open_suggested(&open.title, window, cx)
+                    shell.open_suggested(&open.title, play, window, cx)
                 }
                 Err(e) => {
                     let message = format!("Cannot open it: {e:#}");
@@ -487,7 +500,13 @@ impl Shell {
     }
 
     /// Look up a title that is not saved yet, as a search result opens.
-    fn open_suggested(&mut self, title: &TitleRef, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_suggested(
+        &mut self,
+        title: &TitleRef,
+        play: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.credentials.get(TMDB).is_none() {
             self.report(
                 format!(
@@ -510,10 +529,7 @@ impl Shell {
             overview: title.overview.clone(),
             poster: title.poster.clone(),
         };
-        // The results and suggestions stay as they were for Back.
-        self.discover.title = None;
-        self.show_discover(window, cx);
-        self.look_up(hit, window, cx);
+        self.look_up(hit, play, window, cx);
     }
 
     /// The card selected on Home.
@@ -525,7 +541,7 @@ impl Shell {
     /// T on Home: the selected card's title page.
     pub(crate) fn details_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.selected_open() {
-            Some((open, _)) => self.open_card(open, window, cx),
+            Some((open, _)) => self.open_card(open, false, window, cx),
             None => {
                 self.notice = "This card has no title page. Correct its title with E to link it \
                                to the catalog."

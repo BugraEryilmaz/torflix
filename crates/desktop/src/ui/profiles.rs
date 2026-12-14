@@ -40,7 +40,7 @@ impl Picker {
 
 impl Shell {
     pub fn show_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = Page::Profiles;
+        self.navigate(Page::Profiles);
         self.picker.error = SharedString::default();
         self.picker.selected = self
             .profile
@@ -129,7 +129,7 @@ impl Shell {
             "home" => self.picker.selected = 0,
             "end" => self.picker.selected = count - 1,
             "enter" | "space" => self.choose(self.picker.selected, window, cx),
-            "escape" if self.profile.is_some() => self.show_home(window, cx),
+            "escape" if self.profile.is_some() => self.go_back(window, cx),
             _ => return,
         }
         cx.notify();

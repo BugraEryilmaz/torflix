@@ -6,8 +6,8 @@ use gpui::{
     rgb,
 };
 
-use crate::ui::card::{MUTED, SURFACE};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::card::MUTED;
+use crate::ui::home::{Page, Shell};
 use crate::ui::settings::section;
 
 /// Keys and what they do, by page.
@@ -81,26 +81,13 @@ impl Shell {
             self.leave_shortcuts(window, cx);
             return;
         }
-        self.help_return = self.page;
-        self.page = Page::Shortcuts;
+        self.navigate(Page::Shortcuts);
         self.help_focus.focus(window, cx);
         cx.notify();
     }
 
     fn leave_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = match self.help_return {
-            // The profile picker or a page needing a profile.
-            page if self.profile.is_none() => {
-                let _ = page;
-                Page::Profiles
-            }
-            Page::Player if self.session.is_none() => Page::Home,
-            page => page,
-        };
-        self.restore_focus(window, cx);
-        if self.page == Page::Home {
-            self.show_home(window, cx);
-        }
+        self.go_back(window, cx);
     }
 
     fn shortcuts_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -155,35 +142,13 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .px_6()
-                    .py_4()
-                    .border_b_1()
-                    .border_color(rgb(SURFACE))
-                    .child(
-                        button_style(false)
-                            .id("shortcuts-back")
-                            .role(Role::Button)
-                            .aria_label("Back")
-                            .aria_keyshortcuts("Escape")
-                            .on_click(cx.listener(|this, _, w, cx| this.leave_shortcuts(w, cx)))
-                            .child("‹ Back"),
-                    )
-                    .child(
-                        div()
-                            .id("shortcuts-heading")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .aria_label("Keyboard shortcuts")
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Keyboard shortcuts"),
-                    ),
-            )
+            .child(self.nav_bar(cx))
+            .child(self.page_header(
+                "shortcuts",
+                "Keyboard shortcuts".into(),
+                SharedString::default(),
+                cx,
+            ))
             .child(
                 div()
                     .id("shortcuts-scroll")

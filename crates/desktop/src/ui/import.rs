@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, PathPromptOptions, Role,
-    ScrollHandle, SharedString, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Role, ScrollHandle,
+    SharedString, Window, div, prelude::*, rgb,
 };
 use torflix_core::WorkId;
 use torflix_core::policy::torrent::{sidecars, videos};
@@ -16,7 +16,7 @@ use torflix_store::Imported;
 use torflix_torrent::{Cancel, Metainfo};
 
 use crate::torrents;
-use crate::ui::card::{MUTED, SURFACE};
+use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::settings::{chip, choices, note, section, setting};
@@ -108,7 +108,7 @@ impl Shell {
             return;
         }
         self.import.reset(Target::New);
-        self.page = Page::Import;
+        self.navigate(Page::Import);
         self.import.link.focus.focus(window, cx);
         cx.notify();
     }
@@ -136,7 +136,7 @@ impl Shell {
             ),
         };
         self.import.reset(target);
-        self.page = Page::Import;
+        self.navigate(Page::Import);
         self.import.title.focus.focus(window, cx);
         cx.notify();
     }
@@ -146,7 +146,7 @@ impl Shell {
         if let Some(cancel) = self.import.cancel.take() {
             cancel.cancel();
         }
-        self.show_home(window, cx);
+        self.go_back(window, cx);
     }
 
     /// Resolve a magnet link or a `.torrent` file on a worker.
@@ -701,37 +701,8 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .px_6()
-                    .py_4()
-                    .border_b_1()
-                    .border_color(rgb(SURFACE))
-                    .child(
-                        button_style(false)
-                            .id("import-back")
-                            .role(Role::Button)
-                            .aria_label("Back to Home")
-                            .aria_keyshortcuts("Escape")
-                            .on_click(cx.listener(|this, _, w, cx| this.close_import(w, cx)))
-                            .child("‹ Home"),
-                    )
-                    .child(
-                        div()
-                            .id("import-heading")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .aria_label(heading.clone())
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .max_w(px(640.))
-                            .truncate()
-                            .child(heading),
-                    ),
-            )
+            .child(self.nav_bar(cx))
+            .child(self.page_header("import", heading.clone(), SharedString::default(), cx))
             .child(
                 div()
                     .id("import-scroll")
@@ -745,7 +716,7 @@ impl Shell {
                             div()
                                 .text_sm()
                                 .text_color(rgb(MUTED))
-                                .child("Escape returns to Home."),
+                                .child("Escape goes back."),
                         ),
                     ),
             )

@@ -644,7 +644,6 @@ impl Shell {
                 .id(id)
                 .role(Role::Button)
                 .aria_label("Use this choice for every episode of this series")
-                .hover(|s| s.bg(rgb(0x3a3950)))
                 .on_click(cx.listener(move |this, _, _, cx| this.keep_for_series(kind, cx)))
                 .child("Use for this series"),
         );
@@ -654,7 +653,6 @@ impl Shell {
                     .id(SharedString::from(format!("{id}-forget")))
                     .role(Role::Button)
                     .aria_label("Forget this series' audio and subtitle choice")
-                    .hover(|s| s.bg(rgb(0x3a3950)))
                     .on_click(cx.listener(|this, _, _, cx| this.forget_series_rule(cx)))
                     .child("Forget series choice"),
             );
@@ -684,7 +682,6 @@ impl Shell {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(description)
-                .hover(|s| s.bg(rgb(0x3a3950)))
                 .child(text)
         };
         let delay = div()
@@ -766,7 +763,6 @@ impl Shell {
                             .id(SharedString::from(format!("online-{i}")))
                             .role(Role::Button)
                             .aria_label(SharedString::from(format!("Use {name}")))
-                            .hover(|s| s.bg(rgb(0x3a3950)))
                             .on_click(cx.listener(move |this, _, _, cx| this.use_candidate(i, cx)))
                             .flex()
                             .flex_col()
