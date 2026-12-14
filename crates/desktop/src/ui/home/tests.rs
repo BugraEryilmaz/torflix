@@ -1819,6 +1819,9 @@ fn sources_out_of_reach_in_a_locked_store_are_not_replaced(cx: &mut TestAppConte
     shell.read_with(cx, |s, _| {
         let status = &s.settings_page.sources.status;
         assert!(status.contains("Nothing was changed"), "{status}");
+        // What the viewer typed stays for when the store opens.
+        let url = &s.settings_page.sources.feed_url.text;
+        assert_eq!(url, "https://feeds.example/rss");
     });
     assert!(
         written.borrow().is_empty(),

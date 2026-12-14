@@ -69,8 +69,9 @@ fn path_end(s: &str) -> usize {
 }
 
 /// The bytes between a secret's name and its value: `=` or `:`, maybe with
-/// spaces, and the quotes of a JSON field such as `"token": "…"`.
-fn separator(after: &str) -> Option<usize> {
+/// spaces, and the quotes of a JSON field such as `"token": "…"`. Says
+/// whether the value is quoted.
+fn separator(after: &str) -> Option<(usize, bool)> {
     let b = after.as_bytes();
     let mut i = usize::from(b.first() == Some(&b'"'));
     while b.get(i) == Some(&b' ') {
@@ -83,7 +84,23 @@ fn separator(after: &str) -> Option<usize> {
     while b.get(i) == Some(&b' ') {
         i += 1;
     }
-    Some(i + usize::from(b.get(i) == Some(&b'"')))
+    let quoted = b.get(i) == Some(&b'"');
+    Some((i + usize::from(quoted), quoted))
+}
+
+/// The end of a quoted value: its closing quote that is not escaped, or the
+/// end of a cut-off excerpt.
+fn quoted_end(value: &str) -> usize {
+    let b = value.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => return i,
+            _ => i += 1,
+        }
+    }
+    b.len()
 }
 
 fn token_end(s: &str) -> usize {
@@ -182,25 +199,30 @@ pub fn text(input: &str) -> String {
             continue;
         }
         if boundary && starts_with_ignore_case(rest, "bearer ") {
-            let token = &rest["bearer ".len()..];
-            out.push_str(&rest[.."bearer ".len()]);
+            let token = rest["bearer".len()..].trim_start_matches(' ');
+            let scheme = rest.len() - token.len();
+            out.push_str(&rest[..scheme]);
             out.push_str("<redacted>");
-            i += "bearer ".len() + token_end(token);
+            i += scheme + token_end(token);
             continue;
         }
         if boundary
-            && let Some(skipped) = SECRET_KEYS.iter().find_map(|k| {
+            && let Some((skipped, quoted)) = SECRET_KEYS.iter().find_map(|k| {
                 starts_with_ignore_case(rest, k)
                     .then(|| separator(&rest[k.len()..]))
                     .flatten()
-                    .map(|sep| k.len() + sep)
+                    .map(|(sep, quoted)| (k.len() + sep, quoted))
             })
         {
             let value = &rest[skipped..];
-            let end = value
-                .bytes()
-                .position(|b| ends_token(b) || b == b'&' || b == b',')
-                .unwrap_or(value.len());
+            let end = if quoted {
+                quoted_end(value)
+            } else {
+                value
+                    .bytes()
+                    .position(|b| ends_token(b) || b == b'&' || b == b',')
+                    .unwrap_or(value.len())
+            };
             out.push_str(&rest[..skipped]);
             out.push_str("<redacted>");
             i += skipped + end;
@@ -309,6 +331,13 @@ mod tests {
             text("Authorization: Bearer eyJ.abc-def rest"),
             "Authorization: Bearer <redacted> rest"
         );
+        assert_eq!(text("Bearer   eyJ.abc rest"), "Bearer   <redacted> rest");
+        // A quoted value runs to its closing quote, or to the cut.
+        assert_eq!(
+            text(r#"{"password":"a b, c&d \"e\" f","n":1}"#),
+            r#"{"password":"<redacted>","n":1}"#
+        );
+        assert_eq!(text(r#"{"token":"eyJ abc"#), r#"{"token":"<redacted>"#);
     }
 
     #[test]
