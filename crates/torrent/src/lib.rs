@@ -296,6 +296,19 @@ impl Engine {
         let AddTorrentResponse::ListOnly(listing) = response else {
             bail!("torrent is already open");
         };
+        // librqbit creates every file of a torrent below its folder, and a
+        // part such as `C:x` would replace the folder on Windows.
+        for file in listing.info.iter_file_details() {
+            for part in file.filename.iter_components() {
+                let mut parts = Path::new(&*part).components();
+                if !matches!(
+                    (parts.next(), parts.next()),
+                    (Some(std::path::Component::Normal(_)), None)
+                ) {
+                    bail!("a file in the torrent has an unsafe name");
+                }
+            }
+        }
         Ok(listing)
     }
 
@@ -1031,6 +1044,40 @@ mod tests {
             .resolve(huge.to_str().unwrap(), vec![], &Cancel::new())
             .unwrap_err();
         assert!(error.to_string().contains("16 MiB"), "{error}");
+    }
+
+    #[test]
+    fn torrents_naming_files_outside_their_folder_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        // Each part is one name to librqbit, but not to the OS.
+        let unsafe_name = if cfg!(windows) { "C:evil.txt" } else { "." };
+        let data = [1u8; 16];
+        let torrent = web_torrent(
+            dir.path(),
+            "http://127.0.0.1:9/",
+            &[
+                ("clip.mkv", 16, Some(&data)),
+                (unsafe_name, 16, Some(&data)),
+            ],
+            16,
+        );
+        let error = engine
+            .resolve(torrent.to_str().unwrap(), vec![], &Cancel::new())
+            .unwrap_err();
+        assert!(error.to_string().contains("unsafe name"), "{error}");
+        let safe = web_torrent(
+            dir.path(),
+            "http://127.0.0.1:9/",
+            &[
+                ("clip.mkv", 16, Some(&data)),
+                ("extra.txt", 16, Some(&data)),
+            ],
+            16,
+        );
+        engine
+            .resolve(safe.to_str().unwrap(), vec![], &Cancel::new())
+            .unwrap();
     }
 
     #[test]

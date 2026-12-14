@@ -338,7 +338,8 @@ fn tag(it: &mut Item, name: &str, e: &BytesStart) {
                 Some("peers") => it.peers = value.parse().ok(),
                 Some("size") => it.size = value.parse().ok().or(it.size),
                 Some("infohash") if !value.is_empty() => it.info_hash = Some(value.to_lowercase()),
-                Some("magneturl") if !value.is_empty() => it.magnet = Some(value),
+                // Anything else would be read as a file path.
+                Some("magneturl") if value.starts_with("magnet:") => it.magnet = Some(value),
                 Some("imdb" | "imdbid") if !value.is_empty() => {
                     let digits = value.trim_start_matches("tt");
                     it.imdb = Some(format!("tt{digits:0>7}"));

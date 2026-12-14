@@ -68,6 +68,42 @@ fn path_end(s: &str) -> usize {
     i
 }
 
+/// The bytes between a secret's name and its value: `=` or `:`, maybe with
+/// spaces, and the quotes of a JSON field such as `"token": "…"`. Says
+/// whether the value is quoted.
+fn separator(after: &str) -> Option<(usize, bool)> {
+    let b = after.as_bytes();
+    let blank = |c: Option<&u8>| c.is_some_and(u8::is_ascii_whitespace);
+    let mut i = usize::from(b.first() == Some(&b'"'));
+    while blank(b.get(i)) {
+        i += 1;
+    }
+    if !matches!(b.get(i), Some(b'=' | b':')) {
+        return None;
+    }
+    i += 1;
+    while blank(b.get(i)) {
+        i += 1;
+    }
+    let quoted = b.get(i) == Some(&b'"');
+    Some((i + usize::from(quoted), quoted))
+}
+
+/// The end of a quoted value: its closing quote that is not escaped, or the
+/// end of a cut-off excerpt.
+fn quoted_end(value: &str) -> usize {
+    let b = value.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => return i,
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
 fn token_end(s: &str) -> usize {
     s.bytes().position(ends_token).unwrap_or(s.len())
 }
@@ -163,19 +199,31 @@ pub fn text(input: &str) -> String {
             i += end;
             continue;
         }
+        if boundary && starts_with_ignore_case(rest, "bearer ") {
+            let token = rest["bearer".len()..].trim_start_matches(' ');
+            let scheme = rest.len() - token.len();
+            out.push_str(&rest[..scheme]);
+            out.push_str("<redacted>");
+            i += scheme + token_end(token);
+            continue;
+        }
         if boundary
-            && let Some(key) = SECRET_KEYS.iter().find(|k| {
+            && let Some((skipped, quoted)) = SECRET_KEYS.iter().find_map(|k| {
                 starts_with_ignore_case(rest, k)
-                    && matches!(rest.as_bytes().get(k.len()), Some(b'=' | b':'))
+                    .then(|| separator(&rest[k.len()..]))
+                    .flatten()
+                    .map(|(sep, quoted)| (k.len() + sep, quoted))
             })
         {
-            let value = &rest[key.len() + 1..];
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            let skipped = rest.len() - value.len();
-            let end = value
-                .bytes()
-                .position(|b| ends_token(b) || b == b'&' || b == b',')
-                .unwrap_or(value.len());
+            let value = &rest[skipped..];
+            let end = if quoted {
+                quoted_end(value)
+            } else {
+                value
+                    .bytes()
+                    .position(|b| ends_token(b) || b == b'&' || b == b',')
+                    .unwrap_or(value.len())
+            };
             out.push_str(&rest[..skipped]);
             out.push_str("<redacted>");
             i += skipped + end;
@@ -270,6 +318,31 @@ mod tests {
         assert_eq!(text("token=abc.def&x=1"), "token=<redacted>&x=1");
         assert_eq!(text("Password: hunter2 rest"), "Password: <redacted> rest");
         assert_eq!(text("monkey=1 apikey=zz"), "monkey=1 apikey=<redacted>");
+        // Reply excerpts in provider errors are JSON or headers.
+        assert_eq!(
+            text(r#"unreadable: {"token":"eyJhbGciOi.x","user":"ada"}"#),
+            r#"unreadable: {"token":"<redacted>","user":"ada"}"#
+        );
+        assert_eq!(
+            text(r#"{"password" : "hunter2"}"#),
+            r#"{"password" : "<redacted>"}"#
+        );
+        assert_eq!(text("api_key = zz rest"), "api_key = <redacted> rest");
+        assert_eq!(
+            text("Authorization: Bearer eyJ.abc-def rest"),
+            "Authorization: Bearer <redacted> rest"
+        );
+        assert_eq!(text("Bearer   eyJ.abc rest"), "Bearer   <redacted> rest");
+        // A quoted value runs to its closing quote, or to the cut.
+        assert_eq!(
+            text(r#"{"password":"a b, c&d \"e\" f","n":1}"#),
+            r#"{"password":"<redacted>","n":1}"#
+        );
+        assert_eq!(text(r#"{"token":"eyJ abc"#), r#"{"token":"<redacted>"#);
+        assert_eq!(
+            text("{\"secret\"\t:\n \"a b\"}"),
+            "{\"secret\"\t:\n \"<redacted>\"}"
+        );
     }
 
     #[test]

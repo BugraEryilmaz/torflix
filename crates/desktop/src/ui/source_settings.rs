@@ -50,6 +50,9 @@ pub struct SourceFields {
     pub status: SharedString,
     /// What the credential store holds, read when Settings opens.
     pub saved: Saved,
+    /// Why the store could not be read. Saving then would replace sources
+    /// that are only out of reach.
+    pub unreadable: Option<String>,
 }
 
 impl SourceFields {
@@ -63,6 +66,7 @@ impl SourceFields {
             feed_url: Field::new(cx.focus_handle(), 2048, true),
             status: SharedString::default(),
             saved: Saved::default(),
+            unreadable: None,
         }
     }
 
@@ -91,7 +95,16 @@ fn valid_label(label: &str, taken: &[&str]) -> Result<String, &'static str> {
 }
 
 impl Shell {
-    fn save_sources(&mut self, saved: Saved) {
+    /// Save the sources. False if the store cannot be read, so the viewer's
+    /// typing stays.
+    fn save_sources(&mut self, saved: Saved) -> bool {
+        if let Some(reason) = &self.settings_page.sources.unreadable {
+            self.settings_page.sources.status = format!(
+                "Nothing was changed: the credential store cannot read your saved sources now ({reason}). Open Settings again once it is unlocked."
+            )
+            .into();
+            return false;
+        }
         self.settings_page.sources.status = match saved.save(&mut self.credentials) {
             Storage::Os => "Saved in the system credential store".into(),
             Storage::Session { reason } => {
@@ -101,10 +114,27 @@ impl Shell {
         };
         self.settings_page.sources.saved = saved;
         self.providers_changed();
+        true
     }
 
     pub(crate) fn reload_sources(&mut self) {
-        self.settings_page.sources.saved = Saved::load(&self.credentials);
+        let fields = &mut self.settings_page.sources;
+        match Saved::read(&self.credentials) {
+            Ok(saved) => {
+                fields.saved = saved;
+                if fields.unreadable.take().is_some() {
+                    fields.status = SharedString::default();
+                }
+            }
+            Err(reason) => {
+                log::warn!("Cannot read the saved sources: {reason}");
+                fields.saved = Saved::default();
+                fields.status =
+                    format!("The credential store cannot read your saved sources now: {reason}")
+                        .into();
+                fields.unreadable = Some(reason);
+            }
+        }
     }
 
     fn add_peertube(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -158,7 +188,10 @@ impl Shell {
         let key = Some(fields.torznab_key.text.trim().to_owned()).filter(|k| !k.is_empty());
         let mut saved = fields.saved.clone();
         saved.torznab.push(SavedEndpoint { label, url, key });
-        self.save_sources(saved);
+        if !self.save_sources(saved) {
+            cx.notify();
+            return;
+        }
         let fields = &mut self.settings_page.sources;
         fields.torznab_label.text.clear();
         fields.torznab_url.text.clear();
@@ -190,7 +223,10 @@ impl Shell {
         }
         let mut saved = fields.saved.clone();
         saved.feeds.push(SavedFeed { label, url });
-        self.save_sources(saved);
+        if !self.save_sources(saved) {
+            cx.notify();
+            return;
+        }
         let fields = &mut self.settings_page.sources;
         fields.feed_label.text.clear();
         fields.feed_url.text.clear();
@@ -383,7 +419,7 @@ impl Shell {
                                 if i < saved.torznab.len() {
                                     saved.torznab.remove(i);
                                 }
-                                this.save_sources(saved);
+                                let _ = this.save_sources(saved);
                                 cx.notify();
                             }))
                             .child("Remove"),
@@ -410,7 +446,7 @@ impl Shell {
                                 if i < saved.feeds.len() {
                                     saved.feeds.remove(i);
                                 }
-                                this.save_sources(saved);
+                                let _ = this.save_sources(saved);
                                 cx.notify();
                             }))
                             .child("Remove"),
