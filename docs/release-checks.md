@@ -32,7 +32,7 @@ Every log line passes through the redactor (`platform/redact.rs`), which removes
 
 ## Packaging
 
-Stage 8 builds the [Windows and macOS packages](desktop-updates.md) on the runners and smoke-tests each one before publishing: it is unpacked into an empty folder and started with `--version` with no development libraries reachable. On macOS the test also verifies the ad-hoc signature, checks with `otool` that every non-system library resolves inside the bundle, and checks that MoltenVK is bundled.
+Stage 8 builds the [Windows and macOS packages](desktop-updates.md) on the runners and smoke-tests each one before publishing: it is unpacked into an empty folder and started with `--version` with no development libraries reachable. On macOS the test also verifies the ad-hoc signature, checks with `otool` that every non-system library is referenced through `@executable_path/`, and checks that MoltenVK is bundled.
 
 ## Licences and redistribution
 
