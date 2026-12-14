@@ -95,21 +95,27 @@ begin
   end;
 end;
 
-// Checked just before installing, so an update that finished while the
-// wizard was open still counts. Uninstalling deletes the whole folder, so
-// install only into Torflix's own.
+// Uninstalling deletes the whole folder, so install only into Torflix's own.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  Installed: String;
 begin
   Result := '';
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\Torflix')) <> 0 then
-    Result := 'Torflix installs only into ' + ExpandConstant('{autopf}\Torflix') + '.'
-  else
+    Result := 'Torflix installs only into ' + ExpandConstant('{autopf}\Torflix') + '.';
+end;
+
+// Checked after Setup has closed Torflix and before it writes any file, so an
+// update that finished meanwhile still counts.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Installed: String;
+begin
+  if CurStep <> ssInstall then
+    Exit;
+  Installed := InstalledVersion();
+  if (Installed <> '') and (CompareVersions(Installed, '{#AppVersion}') > 0) then
   begin
-    Installed := InstalledVersion();
-    if (Installed <> '') and (CompareVersions(Installed, '{#AppVersion}') > 0) then
-      Result := 'Torflix ' + Installed + ' is already installed, which is newer than this installer ({#AppVersion}). Start Torflix from the Start menu instead.';
+    SuppressibleMsgBox('Torflix ' + Installed + ' is already installed, which is newer than this installer ({#AppVersion}). Start Torflix from the Start menu instead.', mbInformation, MB_OK, IDOK);
+    Abort;
   end;
 end;
 
