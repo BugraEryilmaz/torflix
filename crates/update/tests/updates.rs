@@ -720,3 +720,27 @@ fn packages_cannot_write_outside_their_folder_and_dev_builds_are_not_replaced() 
         Err(Error::Rejected(_))
     ));
 }
+
+#[test]
+fn data_in_the_folders_the_helper_replaces_is_noticed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = app(root.path(), "1.0.0");
+    let installation = install::installation(&dir.join(exe())).unwrap();
+    let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+    for inside in [
+        dir.join("data"),
+        root.path().join(format!("{name}.previous")).join("data"),
+        root.path().join(format!("{name}.new")),
+    ] {
+        assert!(install::managed(&installation, &inside), "{inside:?}");
+    }
+    // Spelled another way, the same folder.
+    let dotted = root.path().join("x").join("..").join(&name).join("data");
+    std::fs::create_dir_all(&dotted).unwrap();
+    assert!(install::managed(&installation, &dotted));
+    assert!(!install::managed(&installation, &root.path().join("data")));
+    assert!(!install::managed(
+        &installation,
+        &root.path().join(format!("{name}-data"))
+    ));
+}

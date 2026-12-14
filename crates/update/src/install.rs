@@ -55,6 +55,37 @@ pub fn helper(dir: &Path) -> PathBuf {
     }
 }
 
+/// Whether `path` is in the application folder or one of the folders the
+/// helper replaces or deletes beside it, compared as the file system
+/// resolves them.
+pub fn managed(installation: &Installation, path: &Path) -> bool {
+    let path = resolve(path);
+    let dir = resolve(&installation.dir);
+    ["", ".new", ".previous", ".failed"]
+        .iter()
+        .any(|suffix| path.starts_with(sibling(&dir, suffix)))
+}
+
+/// `path` as the file system names it, through its deepest existing folder.
+fn resolve(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut missing = Vec::new();
+    let mut existing = path.as_path();
+    loop {
+        if let Ok(mut resolved) = fs::canonicalize(existing) {
+            resolved.extend(missing.iter().rev());
+            return resolved;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return path,
+        }
+    }
+}
+
 /// The running copy of Torflix, installed from a package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installation {
@@ -558,14 +589,21 @@ fn restore(plan: &Plan, version: &str) -> Result<()> {
             aside.push(".failed");
             (PathBuf::from(side), PathBuf::from(aside))
         });
-        let moved = sides
-            .iter()
-            .try_for_each(|(side, aside)| match fs::rename(side, aside) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            });
-        if let Err(e) = moved.and_then(|()| fs::rename(&restoring, &db)) {
-            for (side, aside) in &sides {
+        let mut moved = Vec::new();
+        let mut result = Ok(());
+        for (side, aside) in &sides {
+            let _ = fs::remove_file(aside);
+            match fs::rename(side, aside) {
+                Ok(()) => moved.push((side, aside)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if let Err(e) = result.and_then(|()| fs::rename(&restoring, &db)) {
+            for (side, aside) in moved {
                 let _ = fs::rename(aside, side);
             }
             let _ = fs::remove_file(&restoring);

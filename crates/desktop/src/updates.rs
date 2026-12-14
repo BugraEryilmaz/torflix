@@ -132,7 +132,7 @@ impl Updater {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let installation = install::installation(&exe).map_err(|e| e.to_string())?;
         // The data folder would be swapped out with the application.
-        if paths.data.starts_with(&installation.dir) {
+        if install::managed(&installation, &paths.data) {
             return Err("Torflix's data folder is inside the application folder, so it cannot update itself. Keep the data elsewhere.".into());
         }
         let current = Version::parse(VERSION).map_err(|e| e.to_string())?;
