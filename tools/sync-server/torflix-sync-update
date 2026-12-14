@@ -33,6 +33,7 @@ if [ "$current" = "$version" ]; then
 fi
 if [ -e "$ROOT/releases/$version/failed" ]; then
     echo "torflix-sync $version failed to start before; staying on ${current:-nothing}" >&2
+    [ -n "$current" ] || exit 1
     exit 0
 fi
 
@@ -55,24 +56,30 @@ rm -rf "$dest"
 mkdir -p "$dest"
 install -m 0755 "$work/$name/torflix-sync" "$dest/torflix-sync"
 
-# A copy taken by the running version, in case the new one changes the database.
+# The new version may change the database before it fails, and an older one
+# refuses a newer database. Stop the service and copy the database with the
+# running version, so a rollback can put it back.
+backup=
 if [ -n "$current" ] && [ -f "$DATA/sync.db" ]; then
+    systemctl stop "$SERVICE" 9>&-
     install -d -o torflix-sync -g torflix-sync -m 0700 "$BACKUPS"
-    runuser -u torflix-sync -- "$ROOT/current/torflix-sync" backup --data "$DATA" \
-        "$BACKUPS/before-$version-$(date -u +%Y%m%d-%H%M%S).db"
+    backup="$BACKUPS/before-$version-$(date -u +%Y%m%d-%H%M%S).db"
+    runuser -u torflix-sync -- "$ROOT/current/torflix-sync" backup --data "$DATA" "$backup" ||
+        { systemctl start "$SERVICE" 9>&-; exit 1; }
 fi
 
+# A failed restart is left to the health check, which rolls back.
 switch() {
     ln -sfn "releases/$1" "$ROOT/current.new"
     mv -T "$ROOT/current.new" "$ROOT/current"
-    systemctl restart "$SERVICE" 9>&-
+    systemctl restart "$SERVICE" 9>&- || true
 }
 
 # Without the protocol header the service answers 400.
 healthy() {
     i=0
     while [ "$i" -lt 30 ]; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8650/v1/state || true)
+        code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8650/v1/state || true)
         [ "$code" = 400 ] && return 0
         i=$((i + 1))
         sleep 1
@@ -83,12 +90,20 @@ healthy() {
 switch "$version"
 if ! healthy; then
     touch "$dest/failed"
+    systemctl stop "$SERVICE" 9>&- || true
     if [ -n "$current" ]; then
         echo "torflix-sync $version did not start; back to $current" >&2
+        if [ -n "$backup" ]; then
+            for f in sync.db sync.db-wal sync.db-shm; do
+                [ ! -e "$DATA/$f" ] || mv "$DATA/$f" "$DATA/$f.failed-$version"
+            done
+            install -o torflix-sync -g torflix-sync -m 0600 "$backup" "$DATA/sync.db"
+        fi
         switch "$current"
         healthy || echo "torflix-sync $current did not start either; see journalctl -u $SERVICE" >&2
     else
         echo "torflix-sync $version did not start; see journalctl -u $SERVICE" >&2
+        rm -f "$ROOT/current"
     fi
     exit 1
 fi
