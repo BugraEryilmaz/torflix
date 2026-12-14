@@ -67,6 +67,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     crate::ui::welcome::bind_keys(cx);
+    crate::ui::update_settings::bind_keys(cx);
     let home = Some("Home");
     cx.bind_keys([
         KeyBinding::new("left", SelectLeft, home),
@@ -329,8 +330,14 @@ pub struct Shell {
     pub(crate) updater: Option<crate::updates::Updater>,
     /// What Settings shows about updates.
     pub(crate) update: crate::updates::Status,
-    /// Start Torflix again after installing the staged update on quit.
+    /// The viewer chose to install the staged update: install it on quit
+    /// and start Torflix again.
     pub(crate) restart_after_quit: bool,
+    /// A version downloaded before this start, offered on Home until the
+    /// viewer installs or skips it.
+    pub(crate) update_offer: Option<String>,
+    /// The offer's place in Tab order, before the welcome and the shelves.
+    pub(crate) update_offer_focus: FocusHandle,
     pub(crate) activity: crate::ui::activity::ActivityPage,
     /// The tray icon, whose menu shows whether background work is paused.
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
@@ -439,6 +446,8 @@ impl Shell {
             updater,
             update,
             restart_after_quit: false,
+            update_offer: None,
+            update_offer_focus: cx.focus_handle().tab_stop(true).tab_index(-2),
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
             suggesting: false,
@@ -507,12 +516,10 @@ impl Shell {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
+            let mut first = true;
             while let Ok(status) = events.recv().await {
                 let applied = this.update(cx, |shell, cx| {
-                    shell.update = status;
-                    if shell.page == Page::Settings {
-                        cx.notify();
-                    }
+                    shell.update_status(status, std::mem::take(&mut first), cx);
                 });
                 if applied.is_err() {
                     break;
@@ -520,6 +527,33 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    /// The worker's first report says whether a package was waiting when
+    /// Torflix started: that one is offered on Home. Later downloads wait
+    /// for Settings or the next start.
+    pub(crate) fn update_status(
+        &mut self,
+        status: crate::updates::Status,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match &status {
+            crate::updates::Status::Ready(staged) if first => {
+                self.update_offer = Some(staged.version.clone());
+                cx.notify();
+            }
+            crate::updates::Status::Ready(_) => {}
+            _ => {
+                if self.update_offer.take().is_some() {
+                    cx.notify();
+                }
+            }
+        }
+        self.update = status;
+        if self.page == Page::Settings {
+            cx.notify();
+        }
     }
 
     /// A sync pass finished.
@@ -1071,9 +1105,12 @@ impl Shell {
         if let Some(updater) = &updater {
             updater.stop();
         }
-        // Only a normal quit installs a staged update.
+        // Only Restart to update installs. A plain quit leaves the package
+        // to be offered at the next start.
         let staged = match &self.update {
-            crate::updates::Status::Ready(staged) => Some(staged.clone()),
+            crate::updates::Status::Ready(staged) if self.restart_after_quit => {
+                Some(staged.clone())
+            }
             _ => None,
         };
         let relaunch = self.restart_after_quit;
@@ -1382,6 +1419,7 @@ impl Shell {
         let header = self.header(cx);
         let welcome = self.welcome_view(window, cx);
         let countdown = self.autoplay_view(cx);
+        let offer = self.update_offer_view(window, cx);
         let shelves: Vec<_> = (0..self.shelves.len())
             .map(|i| self.shelf(i, window, cx))
             .collect();
@@ -1412,12 +1450,23 @@ impl Shell {
                 this.select(next, this.shelves[next].selected, w, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusPrevious, w, cx| {
+                // Back from the welcome reaches the update offer above it.
+                let welcoming = this.welcome.as_ref().is_some_and(|p| p.focus.is_focused(w));
+                if welcoming && this.update_offer.is_some() {
+                    this.update_offer_focus.focus(w, cx);
+                    return;
+                }
                 if this.shelves.is_empty() {
                     return;
                 }
-                // Back from the first shelf reaches the welcome above it.
+                // Back from the first shelf reaches the welcome or the
+                // update offer above it.
                 if this.current == 0 && this.welcome.is_some() {
                     this.focus_welcome(w, cx);
+                    return;
+                }
+                if this.current == 0 && this.update_offer.is_some() {
+                    this.update_offer_focus.focus(w, cx);
                     return;
                 }
                 let next = (this.current + this.shelves.len() - 1) % this.shelves.len();
@@ -1440,6 +1489,8 @@ impl Shell {
             .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &CancelAutoplay, _, cx| this.cancel_autoplay(cx)))
             .child(header)
+            // Outside the scroller, whose children line up with the shelves.
+            .children(offer.map(|offer| div().px_6().pb_6().child(offer)))
             .child(
                 div()
                     .id("shelves")

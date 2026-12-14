@@ -2273,7 +2273,7 @@ fn settings_show_what_the_updater_is_doing(cx: &mut TestAppContext) {
     let tree = a11y(cx);
     assert!(
         tree.contains(
-            "Torflix 9.9.9 is downloaded and checked. It installs when you quit Torflix."
+            "Torflix 9.9.9 is downloaded and checked. Restart to install it, or Torflix offers it the next time it starts."
         ),
         "{tree}"
     );
@@ -2291,4 +2291,116 @@ fn settings_show_what_the_updater_is_doing(cx: &mut TestAppContext) {
     assert_eq!(saved.updates, torflix_core::UpdateMode::Manual);
 }
 
+fn staged(version: &str) -> crate::updates::Status {
+    crate::updates::Status::Ready(torflix_update::Staged {
+        version: version.into(),
+        notes: String::new(),
+        path: "unused".into(),
+        size: 1,
+        sha256: String::new(),
+    })
+}
+
+#[gpui::test]
+fn an_update_waiting_at_start_is_offered_until_installed_or_skipped(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+
+    // Downloaded during this session: Settings has it, Home stays quiet.
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.8"), false, cx));
+    let tree = a11y(cx);
+    assert!(!tree.contains("ready to install"), "{tree}");
+
+    // Waiting when Torflix started: offered on Home.
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    let tree = a11y(cx);
+    assert!(tree.contains("Torflix 9.9.9 is ready to install"), "{tree}");
+    assert!(tree.contains("Install and restart"), "{tree}");
+
+    click(cx, "update-offer-skip");
+    let tree = a11y(cx);
+    assert!(!tree.contains("ready to install"), "skipped: {tree}");
+    shell.read_with(cx, |s, _| {
+        assert!(!s.restart_after_quit);
+        assert!(
+            matches!(s.update, crate::updates::Status::Ready(_)),
+            "still in Settings"
+        );
+    });
+}
+
+#[gpui::test]
+fn installing_the_offer_quits_to_restart(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    click(cx, "update-offer-install");
+    shell.read_with(cx, |s, _| assert!(s.restart_after_quit));
+}
+
+#[gpui::test]
+fn the_offer_lapses_when_the_update_is_gone(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    assert!(a11y(cx).contains("ready to install"));
+    shell.update(cx, |s, cx| {
+        s.update_status(crate::updates::Status::Idle { checked_ms: None }, false, cx)
+    });
+    assert!(!a11y(cx).contains("ready to install"));
+}
+
 mod sync;
+
+#[gpui::test]
+fn the_update_offer_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    cx.run_until_parked();
+    let offer_focused = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| shell.read(cx).update_offer_focus.is_focused(window))
+    };
+    assert_eq!(focused(&shell, cx), Some(0));
+
+    // Back from the first shelf reaches the offer; Tab returns to the shelf.
+    cx.simulate_keystrokes("shift-tab");
+    assert!(offer_focused(&shell, cx));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(&shell, cx), Some(0));
+
+    // Escape skips and gives focus back to the shelves.
+    cx.simulate_keystrokes("shift-tab escape");
+    assert_eq!(focused(&shell, cx), Some(0));
+    shell.read_with(cx, |s, _| {
+        assert!(s.update_offer.is_none());
+        assert!(!s.restart_after_quit);
+    });
+    // Without the offer, back from the first shelf wraps to the last.
+    cx.simulate_keystrokes("shift-tab");
+    assert_ne!(focused(&shell, cx), Some(0));
+}
+
+#[gpui::test]
+fn enter_on_the_update_offer_installs(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-tab enter");
+    shell.read_with(cx, |s, _| assert!(s.restart_after_quit));
+}
+
+#[gpui::test]
+fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
+    let (shell, cx) = open_store(cx, memory_store(), 0, None);
+    cx.simulate_keystrokes("A d a enter");
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    let on_offer = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| shell.read(cx).update_offer_focus.is_focused(window))
+    };
+    assert!(!on_offer(&shell, cx), "the welcome keeps focus");
+    cx.simulate_keystrokes("shift-tab");
+    assert!(on_offer(&shell, cx));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(&shell, cx), Some(0));
+}

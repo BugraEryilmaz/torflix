@@ -1,10 +1,13 @@
 //! Settings › Updates: the running version, how new ones arrive, and what
 //! the updater is doing.
 
-use gpui::{Context, Role, SharedString, div, prelude::*};
+use gpui::{
+    App, Context, FontWeight, KeyBinding, Role, SharedString, Window, actions, div, prelude::*, rgb,
+};
 use torflix_core::UpdateMode;
 use torflix_update::now_ms;
 
+use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{Shell, button_style};
 use crate::ui::settings::{chip, choices, note, section, setting};
 use crate::updates::{Status, VERSION};
@@ -48,13 +51,104 @@ pub(crate) fn describe(status: &Status) -> String {
             done * 100 / (*total).max(1)
         ),
         Status::Ready(staged) => format!(
-            "Torflix {} is downloaded and checked. It installs when you quit Torflix.",
+            "Torflix {} is downloaded and checked. Restart to install it, or Torflix offers it the next time it starts.",
             staged.version
         ),
     }
 }
 
+actions!(update_offer, [InstallOffer, SkipOffer, LeaveOffer]);
+
+/// The update offer's keys, while it has focus.
+pub fn bind_keys(cx: &mut App) {
+    let context = Some("UpdateOffer");
+    cx.bind_keys([
+        KeyBinding::new("enter", InstallOffer, context),
+        KeyBinding::new("escape", SkipOffer, context),
+        KeyBinding::new("tab", LeaveOffer, context),
+    ]);
+}
+
 impl Shell {
+    fn install_offer(&mut self, cx: &mut Context<Self>) {
+        self.restart_after_quit = true;
+        self.quit(cx);
+    }
+
+    fn skip_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.update_offer_focus.is_focused(window);
+        self.update_offer = None;
+        if focused {
+            self.focus_shelf(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Offers the version that was waiting when Torflix started.
+    pub(crate) fn update_offer_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let version = self.update_offer.clone()?;
+        let line = format!("Torflix {version} is ready to install");
+        let focused = self.update_offer_focus.is_focused(window);
+        Some(
+            div()
+                .id("update-offer")
+                .key_context("UpdateOffer")
+                .track_focus(&self.update_offer_focus)
+                .role(Role::Alert)
+                .aria_label(SharedString::from(format!(
+                    "{line}. Installing restarts Torflix. Enter installs, Escape skips."
+                )))
+                .on_action(cx.listener(|this, _: &InstallOffer, _, cx| this.install_offer(cx)))
+                .on_action(cx.listener(|this, _: &SkipOffer, w, cx| this.skip_offer(w, cx)))
+                .on_action(cx.listener(|this, _: &LeaveOffer, w, cx| this.focus_shelf(w, cx)))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(0x1f1d33))
+                .border_1()
+                .border_color(rgb(if focused { 0xffffff } else { ACCENT }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(line))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child("Installing restarts Torflix."),
+                        ),
+                )
+                .child(
+                    button_style(true)
+                        .id("update-offer-install")
+                        .debug_selector(|| "update-offer-install".into())
+                        .role(Role::Button)
+                        .aria_label("Install and restart")
+                        .child("Install and restart")
+                        .on_click(cx.listener(|this, _, _, cx| this.install_offer(cx))),
+                )
+                .child(
+                    button_style(false)
+                        .id("update-offer-skip")
+                        .debug_selector(|| "update-offer-skip".into())
+                        .role(Role::Button)
+                        .aria_label("Skip this update for now")
+                        .child("Skip")
+                        .on_click(cx.listener(|this, _, w, cx| this.skip_offer(w, cx))),
+                ),
+        )
+    }
+
     pub(crate) fn updates_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mode = self.device.updates;
         let available = self.updater.is_some();
@@ -157,8 +251,8 @@ impl Shell {
         section.child(note(
             "updates-note",
             "Torflix looks for new versions on GitHub once a day, and only installs one signed \
-             with its release key. Downloads give way to playback. A new version installs when \
-             you quit Torflix, never while it runs or hides in the tray. The previous version \
+             with its release key. Downloads give way to playback. A new version installs only \
+             when you choose Restart to update, or Install and restart when Torflix starts. The previous version \
              is kept until the new one has started, and is put back if it fails to.",
         ))
     }

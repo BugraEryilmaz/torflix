@@ -2,10 +2,11 @@
 //!
 //! A worker thread checks once a day (or when asked), downloads the
 //! package for this computer into a private folder, yielding to playback,
-//! and reports to Settings. Nothing is installed while Torflix runs: a
-//! normal quit hands the staged package to the helper, which replaces the
-//! application after Torflix exits. A crash or hiding to the tray never
-//! installs anything.
+//! and reports to Settings. Nothing is installed while Torflix runs: when
+//! the viewer chooses to install (Restart to update, or the offer Home shows
+//! at the next start), the quit hands the staged package to the helper, which
+//! replaces the application after Torflix exits. A plain quit, a crash or
+//! hiding to the tray never installs anything.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,7 +69,7 @@ pub enum Status {
         done: u64,
         total: u64,
     },
-    /// Installs when Torflix quits.
+    /// Downloaded and checked; installs when the viewer chooses to.
     Ready(Staged),
 }
 
