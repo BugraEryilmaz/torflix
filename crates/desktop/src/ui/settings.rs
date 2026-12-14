@@ -1372,6 +1372,7 @@ impl Shell {
         let providers = self.providers_section(window, cx);
         let keys = self.keys_section(window, cx);
         let sync = self.sync_section(window, cx);
+        let updates = self.updates_section(cx);
         let storage = self.storage_section();
         div()
             .id("settings")
@@ -1442,6 +1443,7 @@ impl Shell {
                     .child(providers)
                     .child(keys)
                     .child(sync)
+                    .child(updates)
                     .child(storage),
             )
             .into_any_element()

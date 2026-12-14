@@ -184,6 +184,8 @@ pub struct Services {
     pub live: Option<Arc<Live>>,
     /// Watch sync. None in timed runs and window tests.
     pub syncer: Option<crate::sync::Syncer>,
+    /// New versions of Torflix, or why this copy cannot update itself.
+    pub updater: Result<crate::updates::Updater, String>,
 }
 
 /// The active profile and what Home shows for it.
@@ -324,6 +326,11 @@ pub struct Shell {
     pub(crate) background: Option<Background>,
     pub(crate) live: Option<Arc<Live>>,
     pub(crate) syncer: Option<crate::sync::Syncer>,
+    pub(crate) updater: Option<crate::updates::Updater>,
+    /// What Settings shows about updates.
+    pub(crate) update: crate::updates::Status,
+    /// Start Torflix again after installing the staged update on quit.
+    pub(crate) restart_after_quit: bool,
     pub(crate) activity: crate::ui::activity::ActivityPage,
     /// The tray icon, whose menu shows whether background work is paused.
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
@@ -371,7 +378,15 @@ impl Shell {
             background,
             live,
             syncer,
+            updater,
         } = services;
+        let (updater, update) = match updater {
+            Ok(updater) => (
+                Some(updater),
+                crate::updates::Status::Idle { checked_ms: None },
+            ),
+            Err(why) => (None, crate::updates::Status::Unavailable(why)),
+        };
         let settings_page = SettingsPage::new(&credentials, cx);
         let mut shell = Self {
             shelves: Vec::new(),
@@ -421,6 +436,9 @@ impl Shell {
             background,
             live,
             syncer,
+            updater,
+            update,
+            restart_after_quit: false,
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
             suggesting: false,
@@ -443,6 +461,7 @@ impl Shell {
         shell.check_downloads(true, cx);
         shell.listen_background(window, cx);
         shell.listen_sync(window, cx);
+        shell.listen_updates(window, cx);
         shell
     }
 
@@ -474,6 +493,27 @@ impl Shell {
             while let Ok(synced) = events.recv().await {
                 let applied =
                     this.update_in(cx, |shell, window, cx| shell.synced(synced, window, cx));
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Show what the update worker reports.
+    fn listen_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(events) = self.updater.as_ref().map(crate::updates::Updater::events) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(status) = events.recv().await {
+                let applied = this.update(cx, |shell, cx| {
+                    shell.update = status;
+                    if shell.page == Page::Settings {
+                        cx.notify();
+                    }
+                });
                 if applied.is_err() {
                     break;
                 }
@@ -1027,12 +1067,28 @@ impl Shell {
             drop(syncer.stop());
         }
         let store = self.store.clone();
+        let updater = self.updater.take();
+        if let Some(updater) = &updater {
+            updater.stop();
+        }
+        // Only a normal quit installs a staged update.
+        let staged = match &self.update {
+            crate::updates::Status::Ready(staged) => Some(staged.clone()),
+            _ => None,
+        };
+        let relaunch = self.restart_after_quit;
         cx.spawn(async move |_, cx| {
             if let Some(stopped) = stopped {
                 stopped.await;
             }
             store.close().await;
             log::info!("Closed cleanly");
+            if let (Some(updater), Some(staged)) = (updater, staged) {
+                match updater.install_on_exit(&staged, relaunch) {
+                    Ok(()) => log::info!("Installing Torflix {} after exit", staged.version),
+                    Err(e) => log::error!("Cannot start installing the update: {e}"),
+                }
+            }
             log::logger().flush();
             cx.update(|cx| cx.quit());
         })

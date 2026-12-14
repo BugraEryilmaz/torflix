@@ -1,0 +1,16 @@
+[package]
+name = "torflix-release"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Release tooling: update keys, icons, application bundles, signed update manifests"
+
+[dependencies]
+torflix-update = { path = "../update" }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+getrandom = "0.3"
+icns = "0.3"
+ico = "0.4"
+resvg = { version = "0.45", default-features = false }
+serde_json = "1"
+semver = "1"

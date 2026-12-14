@@ -1,0 +1,31 @@
+[package]
+name = "torflix-update"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Desktop updates: signed manifests, GitHub release checks, staging and installation"
+
+[[bin]]
+name = "torflix-update-helper"
+path = "src/bin/helper.rs"
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+flate2 = "1"
+log = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

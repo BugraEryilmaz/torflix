@@ -1,3 +1,6 @@
+// Release builds open no console window on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,6 +21,7 @@ mod subtitles;
 mod sync;
 mod torrents;
 mod ui;
+mod updates;
 
 use platform::credentials::Credentials;
 use platform::paths::Paths;
@@ -27,7 +31,7 @@ use ui::home::{Services, Shell, Start};
 const USAGE: &str = "Usage: torflix-desktop [<local.mkv|local.mp4|file.torrent|magnet:...>]... \
                      [--profile NAME] [--data-dir DIR] [--play] [--peer ADDR]... [--cache DIR] \
                      [--cache-limit MIB] [--samples N] [--artwork-delay MS] [--no-tray] \
-                     [--background] [--bench-scroll SECONDS]";
+                     [--background] [--bench-scroll SECONDS] [--version]";
 
 /// Where torrents are cached and which peers they use.
 #[derive(Clone)]
@@ -109,6 +113,10 @@ fn args() -> Result<Args, String> {
                     Duration::from_millis(value(args.next(), "--artwork-delay takes milliseconds")?)
             }
             "--no-tray" => parsed.tray = false,
+            "--version" => {
+                println!("Torflix {}", updates::VERSION);
+                std::process::exit(0);
+            }
             "--background" => parsed.background = true,
             "--bench-scroll" => {
                 let seconds: f64 = value(args.next(), "--bench-scroll takes seconds")?;
@@ -175,12 +183,37 @@ fn fail(message: impl std::fmt::Display, code: i32) -> ! {
     std::process::exit(code);
 }
 
+/// A packaged Mac app carries its own Vulkan driver, MoltenVK. Point the
+/// Vulkan loader at it alone, so a copy from Homebrew is not loaded too.
+#[cfg(target_os = "macos")]
+fn use_bundled_vulkan_driver() {
+    if std::env::var_os("VK_DRIVER_FILES").is_some() {
+        return;
+    }
+    let Some(contents) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.to_path_buf()))
+    else {
+        return;
+    };
+    let icd = contents.join("Resources/vulkan/icd.d/MoltenVK_icd.json");
+    if icd.is_file() {
+        // SAFETY: called first in main, before any other thread starts.
+        unsafe { std::env::set_var("VK_DRIVER_FILES", icd) };
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    use_bundled_vulkan_driver();
     let args = args().unwrap_or_else(|error| {
         eprintln!("{error}\n{USAGE}");
         std::process::exit(2);
     });
-    let paths = match &args.data {
+    // Absolute, so the update helper finds it from its own folder.
+    let data_root = (args.data.as_deref())
+        .map(|root| std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()));
+    let paths = match &data_root {
         Some(root) => Paths::under(root),
         None => Paths::system().unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -203,7 +236,15 @@ fn main() {
         ),
         Err(e) => fail(e, 1),
     };
-    let db = Db::open(&paths.database()).unwrap_or_else(|e| fail(format!("{e:#}"), 1));
+    // A new version counts its starts until it is confirmed below, and is
+    // rolled back if it keeps failing.
+    let relaunch = updates::relaunch_args(data_root.as_deref());
+    let on_trial = updates::startup(&paths, &relaunch);
+    let db = Db::open(&paths.database()).unwrap_or_else(|e| {
+        log::error!("{e:#}");
+        updates::recover_after_failure(&paths, &relaunch);
+        fail(format!("{e:#}"), 1)
+    });
     let store = Store::spawn(db);
 
     let mut config = args.config;
@@ -261,8 +302,16 @@ fn main() {
     // probe runs.
     let syncer =
         (play.is_none() && args.bench.is_none()).then(|| sync::Syncer::start(store.clone()));
+    // Timed probe runs measure playback alone.
+    let updater = if play.is_none() && args.bench.is_none() {
+        updates::Updater::start(&paths, device.updates, relaunch)
+    } else {
+        Err("Not checked in timed runs".into())
+    };
+    let data_dir = paths.data.clone();
     let services = Services {
         syncer,
+        updater,
         store,
         credentials,
         paths,
@@ -301,6 +350,13 @@ fn main() {
             },
             move |window, cx| {
                 window.set_window_title("Torflix");
+                if on_trial {
+                    // The database opened and the first frame was presented by
+                    // the time the second is drawn: this version works.
+                    window.on_next_frame(move |window, _| {
+                        window.on_next_frame(move |_, _| updates::confirm(&data_dir))
+                    });
+                }
                 let shell = cx.new(|cx| {
                     let mut shell = Shell::new(services, start, window, cx);
                     shell.tray = shell_tray;

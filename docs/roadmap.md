@@ -151,11 +151,13 @@ A window test links through Settings, reviews the first merge, syncs and unlinks
 
 Follow the [release and update design](updates.md). This stage is independent of the optional sync service.
 
-- [ ] Decide the release repository, visibility, supported architectures and signing identities. Generate Windows and macOS icons from the [SVG master](../assets/torflix.svg).
+- [x] Decide the release repository, visibility, supported architectures and signing identities. Generate Windows and macOS icons from the [SVG master](../assets/torflix.svg).
 - [ ] Add the protected tag workflow, native build matrix, clean package smoke tests, platform signing, signed manifest and draft-to-stable GitHub Release publication.
-- [ ] Implement the Rust updater and GPUI Settings controls for scheduled checks, manual checks, release notes, download status, restart, deferral and error recovery.
-- [ ] Implement platform installers, shutdown coordination, staging cleanup, database backup and recovery from a failed first launch.
+- [x] Implement the Rust updater and GPUI Settings controls for scheduled checks, manual checks, release notes, download status, restart, deferral and error recovery.
+- [x] Implement platform installers, shutdown coordination, staging cleanup, database backup and recovery from a failed first launch.
 - [ ] Exercise a real version upgrade in an isolated test repository for each supported package. Test offline startup, rate limits, wrong targets, downgrades, invalid signatures, changed bytes, interrupted downloads, insufficient space and failed migrations.
+
+Status: see the [stage 8 guide](desktop-updates.md). The release workflow builds, smoke-tests and signs both packages, and publishes on a tag. It has no platform signing, because no paid identities were chosen. The update tests cover rate limits, wrong targets, downgrades, invalid signatures, changed bytes, interrupted downloads, insufficient space and failed migrations against a fake GitHub server. The real upgrade in an isolated test repository waits for the release signing key.
 
 **Pass when** an installed build discovers a CI-published stable version with sync disabled, stages it during playback without interruption and installs on quit. The next launch retains history and downloads. A tampered package is rejected and a broken upgrade can recover.
 
