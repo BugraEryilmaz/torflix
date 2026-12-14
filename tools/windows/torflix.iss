@@ -95,25 +95,22 @@ begin
   end;
 end;
 
-function InitializeSetup(): Boolean;
+// Checked just before installing, so an update that finished while the
+// wizard was open still counts. Uninstalling deletes the whole folder, so
+// install only into Torflix's own.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Installed: String;
 begin
-  Result := True;
-  Installed := InstalledVersion();
-  if (Installed <> '') and (CompareVersions(Installed, '{#AppVersion}') > 0) then
-  begin
-    SuppressibleMsgBox('Torflix ' + Installed + ' is already installed, which is newer than this installer ({#AppVersion}). Start Torflix from the Start menu instead.', mbInformation, MB_OK, IDOK);
-    Result := False;
-  end;
-end;
-
-// Uninstalling deletes the whole folder, so install only into Torflix's own.
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
   Result := '';
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\Torflix')) <> 0 then
-    Result := 'Torflix installs only into ' + ExpandConstant('{autopf}\Torflix') + '.';
+    Result := 'Torflix installs only into ' + ExpandConstant('{autopf}\Torflix') + '.'
+  else
+  begin
+    Installed := InstalledVersion();
+    if (Installed <> '') and (CompareVersions(Installed, '{#AppVersion}') > 0) then
+      Result := 'Torflix ' + Installed + ' is already installed, which is newer than this installer ({#AppVersion}). Start Torflix from the Start menu instead.';
+  end;
 end;
 
 [UninstallDelete]
