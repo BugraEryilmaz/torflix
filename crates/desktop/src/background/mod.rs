@@ -52,6 +52,10 @@ pub trait Providers: Send + Sync {
     /// Ask every enabled source provider, except those in `skip`, and
     /// return what each reported.
     fn search(&self, request: &Request, skip: &[String]) -> Vec<SearchEvent>;
+    /// Torznab and feed labels, most trusted first.
+    fn trusted(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The labels of the viewer's feeds.
     fn feeds(&self) -> Vec<String>;
     /// The item titles of a feed if it changed since `etag` or `modified`,

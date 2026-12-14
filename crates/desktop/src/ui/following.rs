@@ -216,6 +216,65 @@ impl Shell {
         );
     }
 
+    /// The episode at catalog `index`, when it has a number.
+    fn numbered(&self, index: usize) -> Option<Number> {
+        let view = self.discover.title.as_ref()?;
+        let e = view.catalog.episodes.get(index)?;
+        Some((e.season, e.number?))
+    }
+
+    /// Mark one episode watched or unwatched.
+    pub(crate) fn mark_episode(
+        &mut self,
+        index: usize,
+        watched: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(number) = self.numbered(index) {
+            self.mark(vec![number], watched, window, cx);
+        }
+    }
+
+    /// Mark every regular episode up to and including this one watched.
+    pub(crate) fn mark_through(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(this), Some(view)) = (self.numbered(index), self.discover.title.as_ref()) else {
+            return;
+        };
+        let before: Vec<Number> = regular(&view.catalog.episodes)
+            .iter()
+            .map(|e| (e.season, e.number.unwrap_or_default()))
+            .filter(|n| *n <= this)
+            .collect();
+        self.mark(before, true, window, cx);
+    }
+
+    /// Mark a whole season watched or unwatched.
+    pub(crate) fn mark_season(
+        &mut self,
+        season: u32,
+        watched: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.discover.title.as_ref() else {
+            return;
+        };
+        let episodes: Vec<Number> = view
+            .catalog
+            .episodes
+            .iter()
+            .filter(|e| e.season == season)
+            .filter_map(|e| Some((e.season, e.number?)))
+            .collect();
+        self.mark(episodes, watched, window, cx);
+    }
+
     /// The Following section of a series' title page.
     pub(crate) fn following_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = self.discover.title.as_ref().expect("a title");
@@ -322,70 +381,6 @@ impl Shell {
                     );
                 }
             }
-        }
-        // Watched corrections for the selected episode and its season.
-        if let Some(episode) = view.episode.and_then(|i| view.catalog.episodes.get(i))
-            && let Some(number) = episode.number
-        {
-            let this = (episode.season, number);
-            let watched = following.watched.contains(&this);
-            let regular_eps = regular(&view.catalog.episodes);
-            let before: Vec<Number> = regular_eps
-                .iter()
-                .map(|e| (e.season, e.number.unwrap_or_default()))
-                .filter(|n| *n <= this)
-                .collect();
-            let season: Vec<Number> = view
-                .catalog
-                .episodes
-                .iter()
-                .filter(|e| e.season == episode.season)
-                .filter_map(|e| Some((e.season, e.number?)))
-                .collect();
-            let season_watched = season.iter().all(|n| following.watched.contains(n));
-            let marks = choices()
-                .child(
-                    chip(
-                        "mark-episode".into(),
-                        if watched {
-                            "Mark unwatched".into()
-                        } else {
-                            "Mark watched".into()
-                        },
-                        Role::Button,
-                        false,
-                    )
-                    .on_click(
-                        cx.listener(move |this_, _, w, cx| this_.mark(vec![this], !watched, w, cx)),
-                    ),
-                )
-                .child(
-                    chip(
-                        "mark-up-to".into(),
-                        "Watched up to here".into(),
-                        Role::Button,
-                        false,
-                    )
-                    .on_click(
-                        cx.listener(move |this_, _, w, cx| this_.mark(before.clone(), true, w, cx)),
-                    ),
-                )
-                .child(
-                    chip(
-                        "mark-season".into(),
-                        if season_watched {
-                            "Mark season unwatched".into()
-                        } else {
-                            "Mark season watched".into()
-                        },
-                        Role::Button,
-                        false,
-                    )
-                    .on_click(cx.listener(move |this_, _, w, cx| {
-                        this_.mark(season.clone(), !season_watched, w, cx)
-                    })),
-                );
-            part = part.child(setting("Watched", marks));
         }
         part
     }

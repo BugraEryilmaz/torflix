@@ -1,8 +1,8 @@
 //! The reusable poster card used by every shelf.
 
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, ObjectFit, Role, SharedString, Window, div, img,
-    prelude::*, px, rgb,
+    App, ClickEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Role,
+    SharedString, Window, div, img, prelude::*, px, rgb,
 };
 
 use crate::ui::library::Work;
@@ -10,7 +10,11 @@ use crate::ui::poster::Poster;
 
 pub const CARD_WIDTH: f32 = 168.;
 pub const POSTER_HEIGHT: f32 = 252.;
-pub const CARD_HEIGHT: f32 = POSTER_HEIGHT + 70.;
+/// The poster keeps its size; the two title lines and the detail under it
+/// grow with the interface text size.
+pub fn card_height(rem: gpui::Pixels) -> gpui::Pixels {
+    px(POSTER_HEIGHT) + rem * (70. / 16.)
+}
 pub const GAP: f32 = 16.;
 pub const STRIDE: f32 = CARD_WIDTH + GAP;
 
@@ -19,6 +23,7 @@ pub const MUTED: u32 = 0xb2b1c6;
 pub const SURFACE: u32 = 0x1d1c2b;
 
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+type MenuHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
 pub struct PosterCard {
@@ -31,6 +36,9 @@ pub struct PosterCard {
     position: usize,
     count: usize,
     on_click: Option<Handler>,
+    on_menu: Option<MenuHandler>,
+    /// Extra children over the card, such as a bounds recorder.
+    extra: Vec<gpui::AnyElement>,
 }
 
 impl PosterCard {
@@ -44,7 +52,23 @@ impl PosterCard {
             position: 0,
             count: 0,
             on_click: None,
+            on_menu: None,
+            extra: Vec::new(),
         }
+    }
+
+    /// Right click: the card's menu.
+    pub fn on_menu(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_menu = Some(Box::new(handler));
+        self
+    }
+
+    pub fn extra(mut self, child: impl IntoElement) -> Self {
+        self.extra.push(child.into_any_element());
+        self
     }
 
     pub fn selected(mut self, selected: bool, focused: bool) -> Self {
@@ -89,12 +113,15 @@ fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
 }
 
 impl RenderOnce for PosterCard {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let rem = window.rem_size();
         let ring = match (self.selected, self.focused) {
             (true, true) => rgb(ACCENT),
-            (true, false) => rgb(0x6d6b85),
+            (true, false) => rgb(0x8a88a6),
             _ => rgb(SURFACE),
         };
+        let selected = self.selected;
+        let group = SharedString::from(format!("card-{:?}", self.id));
         let progress = self.work.progress();
         let art = match self.poster {
             Poster::Ready(image) => img(image)
@@ -113,13 +140,16 @@ impl RenderOnce for PosterCard {
             .aria_size_of_set(self.count)
             .when(self.selected, |card| card.aria_active_descendant())
             .w(px(CARD_WIDTH))
-            .h(px(CARD_HEIGHT))
+            .h(card_height(rem))
             .flex()
             .flex_col()
             .gap_2()
             .cursor_pointer()
+            .group(group.clone())
+            .relative()
             .child(
                 div()
+                    .id("poster")
                     .relative()
                     .w_full()
                     .h(px(POSTER_HEIGHT))
@@ -128,7 +158,26 @@ impl RenderOnce for PosterCard {
                     .bg(rgb(SURFACE))
                     .border_2()
                     .border_color(ring)
+                    .when(!selected, |frame| {
+                        frame.group_hover(group.clone(), |s| s.border_color(rgb(0x5d5b78)))
+                    })
+                    // Pressed: the poster dims under the pointer.
+                    .group_active(group.clone(), |s| s.opacity(0.8))
                     .child(art)
+                    .when(self.work.watched, |frame| {
+                        frame.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .right_2()
+                                .px_2()
+                                .rounded_full()
+                                .bg(gpui::rgba(0x100f1cd9))
+                                .text_xs()
+                                .text_color(rgb(crate::ui::style::GOOD))
+                                .child("✓ Watched"),
+                        )
+                    })
                     .when_some(progress, |poster, progress| {
                         poster.child(
                             div()
@@ -145,9 +194,9 @@ impl RenderOnce for PosterCard {
             .child(
                 // Two lines, then an ellipsis. The full title is the accessible name.
                 div()
-                    .h(px(36.))
+                    .h(rem * 2.25)
                     .text_sm()
-                    .line_height(px(18.))
+                    .line_height(rem * 1.125)
                     .w_full()
                     .line_clamp(2)
                     .text_ellipsis()
@@ -164,6 +213,9 @@ impl RenderOnce for PosterCard {
         if let Some(handler) = self.on_click {
             card = card.on_click(handler);
         }
-        card
+        if let Some(handler) = self.on_menu {
+            card = card.on_mouse_down(MouseButton::Right, handler);
+        }
+        card.children(self.extra)
     }
 }

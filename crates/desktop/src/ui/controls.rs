@@ -1,23 +1,44 @@
-//! The player page: the embedded video, a control bar beneath it and an
-//! optional details panel beside it. On Windows nothing GPUI draws can cover
-//! the video, so the controls take their own space. In fullscreen the bar
-//! hides after a few seconds without input and the video grows into its space.
+//! The player page. The video fills the page and never resizes for the
+//! controls: the bar and the side panels float over it. The bar shows while
+//! the pointer is in the bottom of the page, for a few seconds after a key,
+//! and while a panel is open. In fullscreen the pointer hides after a few
+//! seconds without moving.
+//!
+//! On Windows GPUI draws above the window's child windows (see
+//! `vendor/gpui_renderer_d3d11`), and the window is transparent where the
+//! player draws nothing, so the video shows through. On macOS the video's
+//! view sits beneath GPUI's content.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FontWeight, KeyDownEvent, Role, SharedString, Toggled,
-    Window, div, prelude::*, px, relative, rgb,
+    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, SharedString,
+    Task, Toggled, Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px,
+    relative, rgb, rgba,
 };
 use torflix_core::policy::tracks::SubtitleControl;
-use torflix_player::{Action, Edge, TrackKind, shortcut};
+use torflix_player::{Action, Edge, TrackKind, clock, shortcut};
 
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{Shell, button_style};
+use crate::ui::style;
 
+/// The bar shows this long after a key.
 const BAR_TIMEOUT: Duration = Duration::from_secs(3);
+/// In fullscreen the pointer hides after this long without moving.
+const CURSOR_TIMEOUT: Duration = Duration::from_secs(3);
+/// The bottom of the page that shows the bar when the pointer is in it, at
+/// 100% text. It grows with the text size, as the bar does.
+pub const BAR_ZONE: f32 = 150.;
 
-/// The side panel beside the video.
+fn bar_zone(window: &Window) -> Pixels {
+    window.rem_size() * (BAR_ZONE / 16.)
+}
+
+/// The side panel over the video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Details,
@@ -26,12 +47,96 @@ pub enum Panel {
     Sources,
 }
 
+/// The pointer and the seek bar on the player page.
+#[derive(Default)]
+pub struct Chrome {
+    /// The pointer is in the bottom zone.
+    pub pointer_in_bar: bool,
+    /// Where the seek bar was laid out.
+    pub seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The fraction of the file under the pointer over the seek bar.
+    pub hover: Option<f32>,
+    /// While dragging the seek bar: where it will seek on release.
+    pub scrub: Option<f32>,
+    /// Hides the pointer after a quiet spell in fullscreen.
+    pub cursor_task: Option<Task<()>>,
+    /// The panel option Up and Down last moved to. None until they are
+    /// used, when the current option is the starting point.
+    pub panel_cursor: Option<usize>,
+    /// How many times the pointer was hidden, for tests.
+    pub cursor_hides: usize,
+    /// The open panel's scroll, so the keyed option stays in view.
+    pub panel_scroll: gpui::ScrollHandle,
+    pub panel_rows: crate::ui::discover::Rows,
+}
+
+/// What choosing a panel option does.
+#[derive(Clone, Copy)]
+enum PanelOption {
+    Track(Action),
+    Source(usize),
+}
+
 fn row() -> gpui::Div {
     div().flex().flex_wrap().items_center().gap_2()
 }
 
 fn label(text: &str) -> gpui::Div {
     div().text_color(rgb(MUTED)).child(text.to_owned())
+}
+
+/// A panel over the video: translucent, scrolling and above the bar.
+pub(crate) fn panel_frame(
+    id: &'static str,
+    title: &'static str,
+    width: f32,
+    scroll: &gpui::ScrollHandle,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .track_scroll(scroll)
+        .role(Role::Region)
+        .aria_label(title)
+        .w(px(width))
+        .h_full()
+        .flex_none()
+        .overflow_y_scroll()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .bg(rgba(style::PANEL_GLASS))
+}
+
+/// How a panel with options is used from the keyboard.
+pub(crate) const PANEL_KEYS: &str = "↑ ↓ to move · Enter to choose · Esc to close";
+
+/// A button on the bar: no fill until the pointer is over it.
+fn bar_button(id: impl Into<gpui::ElementId>, text: &str, on: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(SharedString::from(text.to_owned()))
+        .flex_none()
+        .px_3()
+        .py(px(6.))
+        .rounded_md()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(rgb(0xffffff))
+        .when(on, |b| b.bg(rgba(0xffffff33)))
+        .hover(|s| s.bg(rgba(0xffffff26)))
+        .active(|s| s.bg(rgba(0xffffff40)))
+        .child(text.to_owned())
+}
+
+/// Where along the seek bar a pointer at `x` points, from 0 to 1.
+pub fn fraction(bounds: Bounds<Pixels>, x: Pixels) -> f32 {
+    let width = f32::from(bounds.size.width);
+    if width <= 0. {
+        return 0.;
+    }
+    (f32::from(x - bounds.left()) / width).clamp(0., 1.)
 }
 
 impl Shell {
@@ -43,24 +148,55 @@ impl Shell {
         active: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        // Fit and Fill are a choice of two: the chosen one says so.
+        let choice = matches!(action, Action::Fit | Action::Fill);
         button_style(active)
             .id(SharedString::from(format!("{action:?}")))
             .debug_selector(move || format!("{action:?}"))
-            .role(Role::Button)
+            .role(if choice {
+                Role::RadioButton
+            } else {
+                Role::Button
+            })
+            .when(choice, |b| {
+                b.aria_toggled(if active {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+            })
             .aria_label(SharedString::from(description.to_owned()))
-            .hover(|s| s.bg(rgb(0xd7471a)).text_color(rgb(0xffffff)))
             .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
             .child(name.to_owned())
+    }
+
+    fn bar_action(
+        &self,
+        name: &str,
+        description: &str,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        bar_button(SharedString::from(format!("{action:?}")), name, false)
+            .debug_selector(move || format!("{action:?}"))
+            .aria_label(SharedString::from(description.to_owned()))
+            .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
     }
 
     /// Fullscreen belongs to the app window. Everything else goes to libmpv.
     pub(crate) fn perform(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
-            Action::Fullscreen => window.toggle_fullscreen(),
+            Action::Fullscreen => {
+                window.toggle_fullscreen();
+                // Entering fullscreen starts the quiet spell too.
+                self.arm_cursor_timer(window, cx);
+            }
             Action::Windowed if window.is_fullscreen() => window.toggle_fullscreen(),
             Action::Windowed => {}
             action => {
-                if let (Action::Seek(_), Some(session)) = (action, self.session.as_mut()) {
+                if let (Action::Seek(_) | Action::SeekTo(_), Some(session)) =
+                    (action, self.session.as_mut())
+                {
                     // Samples cannot tell a seek clamped at the end from playback.
                     session.watch.seeked();
                 }
@@ -70,12 +206,24 @@ impl Shell {
         self.activity(window, cx);
     }
 
-    pub(crate) fn bar_visible(&self, window: &Window, cx: &App) -> bool {
-        let now = cx.background_executor().now();
-        !window.is_fullscreen() || self.bar_until.is_some_and(|until| now < until)
+    /// Playback has not reported a length yet: the stream is still
+    /// opening, so Stop stays in reach and the page says what is happening.
+    pub(crate) fn opening(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.state.duration.is_none())
     }
 
-    /// Show the bar, and in fullscreen hide it again after a quiet spell.
+    pub(crate) fn bar_visible(&self, _window: &Window, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        self.panel.is_some()
+            || self.opening()
+            || self.chrome.pointer_in_bar
+            || self.chrome.scrub.is_some()
+            || self.bar_until.is_some_and(|until| now < until)
+    }
+
+    /// Show the bar for a few seconds, after a key or a button.
     pub(crate) fn activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hidden = !self.bar_visible(window, cx);
         self.bar_until = Some(cx.background_executor().now() + BAR_TIMEOUT);
@@ -108,8 +256,49 @@ impl Shell {
         }));
     }
 
+    /// The pointer moved on the player page: over the bottom zone or not.
+    /// In fullscreen it hides again after a quiet spell.
+    pub(crate) fn pointer_moved(
+        &mut self,
+        in_bar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chrome.pointer_in_bar != in_bar {
+            self.chrome.pointer_in_bar = in_bar;
+            cx.notify();
+        }
+        if !window.is_fullscreen() {
+            self.chrome.cursor_task = None;
+            return;
+        }
+        self.arm_cursor_timer(window, cx);
+    }
+
+    /// Hide the pointer after a quiet spell, if the player is still
+    /// fullscreen by then.
+    fn arm_cursor_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.cursor_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(CURSOR_TIMEOUT).await;
+            let _ = this.update_in(cx, |shell, window, _| {
+                // Over the bar and panels too: three quiet seconds hide it
+                // anywhere, and the next movement brings it back. Not while
+                // a button is held on the seek bar.
+                let idle = window.is_fullscreen()
+                    && shell.chrome.scrub.is_none()
+                    && shell.page == crate::ui::home::Page::Player;
+                if idle {
+                    shell.chrome.cursor_hides += 1;
+                    crate::platform::cursor::hide_until_moved();
+                }
+                shell.chrome.cursor_task = None;
+            });
+        }));
+    }
+
     fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = (self.panel != Some(panel)).then_some(panel);
+        self.chrome.panel_cursor = None;
         if self.panel == Some(Panel::Sources) {
             self.load_sources(window, cx);
         }
@@ -134,13 +323,150 @@ impl Shell {
         self.perform(action, window, cx);
     }
 
+    /// The open panel's options in the order listed, and whether each is
+    /// the current one.
+    fn panel_options(&self) -> Vec<(PanelOption, bool)> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        let tracks = |kind: TrackKind| session.state.tracks.iter().filter(move |t| t.kind == kind);
+        match self.panel {
+            Some(Panel::Audio) => tracks(TrackKind::Audio)
+                .map(|t| (PanelOption::Track(Action::Audio(t.id as i32)), t.selected))
+                .collect(),
+            Some(Panel::Subtitles) => {
+                let off = !tracks(TrackKind::Subtitle).any(|t| t.selected);
+                std::iter::once((PanelOption::Track(Action::Subtitles(0)), off))
+                    .chain(tracks(TrackKind::Subtitle).map(|t| {
+                        (
+                            PanelOption::Track(Action::Subtitles(t.id as i32)),
+                            t.selected,
+                        )
+                    }))
+                    .collect()
+            }
+            Some(Panel::Sources) => session
+                .switcher
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (PanelOption::Source(i), s.current))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Up, Down and Enter in a panel with options. False when the key is
+    /// not the panel's.
+    fn panel_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // A source that cannot continue here asks first.
+        let confirm = self
+            .session
+            .as_ref()
+            .and_then(|s| s.switcher.confirm.as_ref())
+            .map(|(index, _)| *index);
+        if let Some(index) = confirm.filter(|_| self.panel == Some(Panel::Sources)) {
+            match key {
+                "enter" => self.switch_to(index, true, window, cx),
+                "escape" => {
+                    if let Some(s) = self.session.as_mut() {
+                        s.switcher.confirm = None;
+                    }
+                }
+                _ => return false,
+            }
+            cx.notify();
+            return true;
+        }
+        let options = self.panel_options();
+        if options.is_empty() {
+            return false;
+        }
+        let last = options.len() - 1;
+        let at = self
+            .chrome
+            .panel_cursor
+            .unwrap_or_else(|| options.iter().position(|(_, on)| *on).unwrap_or(0))
+            .min(last);
+        let reveal = |this: &mut Self, to: usize, window: &mut Window| {
+            this.chrome.panel_cursor = Some(to);
+            if to == 0 {
+                // The first option: the panel's heading shows with it.
+                this.chrome.panel_scroll.set_offset(Point::default());
+            } else {
+                this.chrome
+                    .panel_rows
+                    .reveal(&this.chrome.panel_scroll, to, window);
+            }
+        };
+        match key {
+            "up" => reveal(self, at.saturating_sub(1), window),
+            "down" => reveal(self, (at + 1).min(last), window),
+            "home" => reveal(self, 0, window),
+            "end" => reveal(self, last, window),
+            "enter" => {
+                self.chrome.panel_cursor = Some(at);
+                match options[at] {
+                    (PanelOption::Track(action), _) => self.choose_track(action, window, cx),
+                    (PanelOption::Source(_), true) => {}
+                    (PanelOption::Source(index), false) => {
+                        let busy = self
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.switcher.pending.is_some());
+                        if !busy {
+                            self.switch_to(index, false, window, cx);
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+        self.activity(window, cx);
+        cx.notify();
+        true
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some()
+            && !event.keystroke.modifiers.modified()
+            && self.panel_key(event.keystroke.key.as_str(), window, cx)
+        {
+            return;
+        }
         match event.keystroke.key.as_str() {
-            "h" | "backspace" => self.show_home(window, cx),
+            "h" => self.show_home(window, cx),
+            "backspace" => self.go_back(window, cx),
+            "escape" if !window.is_fullscreen() && self.panel.is_some() => {
+                self.panel = None;
+                cx.notify();
+            }
+            "escape" if !window.is_fullscreen() => self.go_back(window, cx),
             "i" => self.toggle_panel(Panel::Details, window, cx),
             "l" => self.toggle_panel(Panel::Audio, window, cx),
             "v" => self.toggle_panel(Panel::Subtitles, window, cx),
             "o" => self.toggle_panel(Panel::Sources, window, cx),
+            "home" => self.perform(Action::SeekTo(0), window, cx),
+            "left" if event.keystroke.modifiers.shift => {
+                self.perform(Action::Seek(-60), window, cx)
+            }
+            "right" if event.keystroke.modifiers.shift => {
+                self.perform(Action::Seek(60), window, cx)
+            }
+            "pageup" | "pagedown" => {
+                // A tenth of the file at a time.
+                let time = self.session.as_ref().and_then(|s| s.state.time);
+                if let (Some(duration), Some(time)) = (self.duration(), time) {
+                    let step = duration / 10.;
+                    let to = if event.keystroke.key == "pageup" {
+                        time - step
+                    } else {
+                        time + step
+                    };
+                    let ms = (to.clamp(0., duration) * 1000.).round() as u64;
+                    self.perform(Action::SeekTo(ms), window, cx);
+                }
+            }
             key => match shortcut(key) {
                 Some(action) => self.perform(action, window, cx),
                 None => self.activity(window, cx),
@@ -148,130 +474,330 @@ impl Shell {
         }
     }
 
+    /// Where the seek bar points for a pointer at `position`.
+    fn seek_fraction(&self, position: Point<Pixels>) -> Option<f32> {
+        let bounds = self.chrome.seek_bounds.get()?;
+        Some(fraction(bounds, position.x))
+    }
+
+    fn duration(&self) -> Option<f64> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.state.duration)
+            .filter(|d| *d > 0.)
+    }
+
+    /// The pointer went down on the seek bar: start scrubbing there.
+    pub(crate) fn scrub_start(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.duration().is_none() {
+            return;
+        }
+        self.chrome.scrub = self.seek_fraction(position);
+        cx.notify();
+    }
+
+    pub(crate) fn scrub_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.chrome.scrub.is_some() {
+            self.chrome.scrub = self.seek_fraction(position);
+            self.chrome.hover = self.chrome.scrub;
+            cx.notify();
+        }
+    }
+
+    /// The pointer came up: seek to where the scrub ended.
+    pub(crate) fn scrub_end(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.chrome.scrub.take() else {
+            return;
+        };
+        if let Some(duration) = self.duration() {
+            let ms = (f64::from(at) * duration * 1000.).round() as u64;
+            if let Some(session) = self.session.as_mut() {
+                session.watch.seeked();
+            }
+            self.send(Action::SeekTo(ms));
+        }
+        cx.notify();
+    }
+
+    fn seek_bar(&mut self, progress: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let duration = self.duration();
+        let shown = self.chrome.scrub.unwrap_or(progress);
+        let tip = self
+            .chrome
+            .scrub
+            .or(self.chrome.hover)
+            .zip(duration)
+            .map(|(at, duration)| (at, clock(f64::from(at) * duration)));
+        let engaged = self.chrome.scrub.is_some() || self.chrome.hover.is_some();
+        // While dragging, the slider speaks the time it will seek to.
+        let position = match (self.chrome.scrub, duration) {
+            (Some(at), Some(duration)) => {
+                format!("{} / {}", clock(f64::from(at) * duration), clock(duration))
+            }
+            _ => self
+                .session
+                .as_ref()
+                .map(|s| s.state.position.clone())
+                .unwrap_or_default(),
+        };
+        let bounds = self.chrome.seek_bounds.clone();
+        let scrubbing = self.chrome.scrub.is_some();
+        let shell = cx.entity().downgrade();
+        div()
+            .id("seek")
+            .debug_selector(|| "seek".into())
+            .role(Role::Slider)
+            .aria_label("Position")
+            .aria_value(SharedString::from(position))
+            .aria_numeric_value(f64::from(shown) * 100.)
+            .aria_min_numeric_value(0.)
+            .aria_max_numeric_value(100.)
+            .aria_keyshortcuts("Left Right Shift+Left Shift+Right PageUp PageDown Home")
+            // Assistive technology adjusts it as the arrow keys do.
+            .on_a11y_action(gpui::accesskit::Action::Increment, {
+                let shell = shell.clone();
+                move |_, window, cx| {
+                    shell
+                        .update(cx, |this, cx| this.perform(Action::Seek(10), window, cx))
+                        .ok();
+                }
+            })
+            .on_a11y_action(gpui::accesskit::Action::Decrement, {
+                let shell = shell.clone();
+                move |_, window, cx| {
+                    shell
+                        .update(cx, |this, cx| this.perform(Action::Seek(-10), window, cx))
+                        .ok();
+                }
+            })
+            .relative()
+            .w_full()
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.scrub_start(event.position, cx)
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let at = this.seek_fraction(event.position);
+                if this.chrome.hover != at {
+                    this.chrome.hover = at;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered && this.chrome.hover.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(if engaged { 6. } else { 4. }))
+                    .rounded_full()
+                    .bg(rgba(0xffffff40))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .rounded_full()
+                            .w(relative(shown))
+                            .bg(rgb(ACCENT)),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(if engaged { 3. } else { 4. }))
+                    .left(relative(shown))
+                    .ml(px(if engaged { -7. } else { -6. }))
+                    .size(px(if engaged { 14. } else { 12. }))
+                    .rounded_full()
+                    .bg(rgb(0xffffff)),
+            )
+            .children(tip.map(|(at, text)| {
+                div()
+                    .absolute()
+                    .bottom(px(24.))
+                    .left(relative(at))
+                    .ml(px(-28.))
+                    .w(px(56.))
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgba(0x000000d9))
+                    .text_xs()
+                    .text_center()
+                    .child(text)
+            }))
+            // Records where the bar is, and while scrubbing follows the
+            // pointer anywhere in the window until the button comes up.
+            .child(
+                canvas(
+                    move |laid, _, _| bounds.set(Some(laid)),
+                    move |_, _, window, _| {
+                        if !scrubbing {
+                            return;
+                        }
+                        let moved = shell.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = moved.update(cx, |s, cx| s.scrub_move(event.position, cx));
+                            }
+                        });
+                        let released = shell.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            // The button that started the drag ends it, and
+                            // the quiet spell before the pointer hides starts.
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                let _ = released.update(cx, |s, cx| {
+                                    s.scrub_end(cx);
+                                    let in_bar = s.chrome.pointer_in_bar;
+                                    s.pointer_moved(in_bar, window, cx);
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+    }
+
     fn bar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let session = self.session.as_ref().expect("a session");
         let s = &session.state;
         let title = session.title.clone();
         let progress = match (s.time, s.duration) {
-            (Some(time), Some(total)) if total > 0. => (time / total).clamp(0., 1.),
+            (Some(time), Some(total)) if total > 0. => (time / total).clamp(0., 1.) as f32,
             _ => 0.,
         };
         let fullscreen = window.is_fullscreen();
         let paused = s.paused;
         let position = s.position.clone();
+        let back = self.page_name(
+            self.history
+                .last()
+                .copied()
+                .unwrap_or(crate::ui::home::Page::Home),
+        );
+        let seek = self.seek_bar(progress, cx);
+        let panels = [
+            (Panel::Sources, "sources", "Other sources", "O", "Sources"),
+            (Panel::Audio, "audio", "Audio tracks", "L", "Audio"),
+            (
+                Panel::Subtitles,
+                "subtitles",
+                "Subtitle tracks",
+                "V",
+                "Subtitles",
+            ),
+            (
+                Panel::Details,
+                "details",
+                "Picture and details",
+                "I",
+                "Details",
+            ),
+        ]
+        .map(|(panel, id, description, key, text)| {
+            let open = self.panel == Some(panel);
+            bar_button(id, text, open)
+                .aria_label(description)
+                .aria_keyshortcuts(key)
+                .aria_expanded(open)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_panel(panel, window, cx)),
+                )
+        });
         div()
             .id("bar")
             .role(Role::Toolbar)
             .aria_label("Playback")
-            .flex_none()
+            .w_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .px_4()
-            .pt_2()
+            .gap_1()
+            .px_5()
+            .pt_10()
             .pb_3()
-            .bg(rgb(0x100f1c))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x05040a00), 0.),
+                linear_color_stop(rgba(0x05040ae6), 0.55),
+            ))
             .child(
                 div()
-                    .id("progress")
-                    .role(Role::ProgressIndicator)
-                    .aria_label("Position")
-                    .aria_value(SharedString::from(position.clone()))
-                    .aria_numeric_value(progress * 100.)
-                    .aria_min_numeric_value(0.)
-                    .aria_max_numeric_value(100.)
-                    .h(px(4.))
-                    .w_full()
-                    .rounded_full()
-                    .bg(rgb(0x2c2b3d))
+                    .flex()
+                    .items_end()
+                    .gap_3()
                     .child(
                         div()
-                            .h_full()
-                            .rounded_full()
-                            .w(relative(progress as f32))
-                            .bg(rgb(ACCENT)),
-                    ),
-            )
-            .child(
-                row()
-                    .child(
-                        button_style(false)
-                            .id("back-home")
-                            .role(Role::Button)
-                            .aria_label("Back to Home")
-                            .aria_keyshortcuts("H")
-                            .hover(|s| s.bg(rgb(0x3a3950)))
-                            .on_click(cx.listener(|this, _, window, cx| this.show_home(window, cx)))
-                            .child("‹ Home"),
-                    )
-                    .child(self.button(
-                        if paused { "Play" } else { "Pause" },
-                        if paused {
-                            "Resume playback"
-                        } else {
-                            "Pause playback"
-                        },
-                        Action::Pause,
-                        true,
-                        cx,
-                    ))
-                    .child(self.button("−10 s", "Back ten seconds", Action::Seek(-10), false, cx))
-                    .child(self.button("+10 s", "Forward ten seconds", Action::Seek(10), false, cx))
-                    .child(
-                        div()
+                            .id("playing-title")
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(label(&position).flex_none())
-                    .children(
-                        [
-                            (Panel::Sources, "sources", "Other sources", "O", "Sources"),
-                            (Panel::Audio, "audio", "Audio tracks", "L", "Audio"),
-                            (
-                                Panel::Subtitles,
-                                "subtitles",
-                                "Subtitle tracks",
-                                "V",
-                                "Subtitles",
-                            ),
-                            (
-                                Panel::Details,
-                                "details",
-                                "Framing and diagnostics",
-                                "I",
-                                "Details",
-                            ),
-                        ]
-                        .map(|(panel, id, description, key, text)| {
-                            let open = self.panel == Some(panel);
-                            button_style(open)
-                                .id(id)
-                                .role(Role::Button)
-                                .aria_label(description)
-                                .aria_keyshortcuts(key)
-                                .aria_expanded(open)
-                                .hover(|s| s.bg(rgb(0x3a3950)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_panel(panel, window, cx)
-                                }))
-                                .child(text)
-                        }),
+                    .child(
+                        div()
+                            .id("position")
+                            .role(Role::Status)
+                            .aria_label(SharedString::from(position.clone()))
+                            .flex_none()
+                            .text_sm()
+                            .text_color(rgb(0xe6e5f5))
+                            .child(position),
+                    ),
+            )
+            .child(seek)
+            .child(
+                row()
+                    .child(
+                        bar_button("back-home", &format!("‹ {back}"), false)
+                            .aria_label(SharedString::from(format!("Back to {back}")))
+                            .aria_keyshortcuts("Backspace")
+                            .max_w(px(220.))
+                            .truncate()
+                            .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
                     )
+                    .child(
+                        bar_button("Pause", if paused { "▶ Play" } else { "❚❚ Pause" }, false)
+                            .debug_selector(|| "Pause".into())
+                            .aria_label(if paused {
+                                "Resume playback"
+                            } else {
+                                "Pause playback"
+                            })
+                            .aria_keyshortcuts("Space")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.perform(Action::Pause, window, cx)
+                            })),
+                    )
+                    .child(self.bar_action("−10 s", "Back ten seconds", Action::Seek(-10), cx))
+                    .child(self.bar_action("+10 s", "Forward ten seconds", Action::Seek(10), cx))
+                    .child(div().flex_1())
+                    .children(panels)
                     .child(if fullscreen {
-                        self.button(
-                            "Exit fullscreen",
-                            "Exit fullscreen",
-                            Action::Windowed,
-                            false,
-                            cx,
-                        )
+                        self.bar_action("Exit fullscreen", "Exit fullscreen", Action::Windowed, cx)
+                            .into_any_element()
                     } else {
-                        self.button("Fullscreen", "Fullscreen", Action::Fullscreen, false, cx)
+                        self.bar_action("Fullscreen", "Fullscreen", Action::Fullscreen, cx)
+                            .into_any_element()
                     })
-                    .child(self.button("Stop", "Stop playback", Action::Quit, false, cx)),
+                    .child(self.bar_action("■ Stop", "Stop playback", Action::Quit, cx)),
             )
     }
 
@@ -332,19 +858,12 @@ impl Shell {
             .child(label(&format!("Subtitle lift  {}%", f.subtitle_lift)))
             .child(button("Up", "Raise subtitles", Action::Subtitle(5)))
             .child(button("Down", "Lower subtitles", Action::Subtitle(-5)));
-        div()
-            .id("details-panel")
-            .role(Role::Region)
-            .aria_label("Framing and diagnostics")
-            .w(px(380.))
-            .h_full()
-            .flex_none()
-            .overflow_y_scroll()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .bg(rgb(0x14131f))
+        panel_frame(
+            "details-panel",
+            "Framing and diagnostics",
+            380.,
+            &self.chrome.panel_scroll,
+        )
             .child(
                 row()
                     .justify_between()
@@ -394,16 +913,20 @@ impl Shell {
             TrackKind::Audio => ("Audio", "audio-panel"),
             TrackKind::Subtitle => ("Subtitles", "subtitles-panel"),
         };
-        let option = |id: String, text: String, on: bool| {
+        let cursor = self.chrome.panel_cursor;
+        let option = |at: usize, id: String, text: String, on: bool| {
+            let keyed = cursor == Some(at);
             button_style(on)
                 .id(SharedString::from(id))
                 .role(Role::RadioButton)
                 .aria_label(SharedString::from(text.clone()))
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                .hover(|s| s.bg(rgb(0xd7471a)).text_color(rgb(0xffffff)))
+                .aria_selected(keyed)
+                .when(keyed, |b| b.border_color(rgb(style::FOCUS)))
                 .child(text)
         };
         let mut list = div()
+            .on_children_prepainted(self.chrome.panel_rows.record())
             .id(SharedString::from(format!("{id}-list")))
             .role(Role::RadioGroup)
             .aria_label(title)
@@ -412,19 +935,27 @@ impl Shell {
             .gap_2();
         if kind == TrackKind::Subtitle {
             let off = !tracks.iter().any(|t| t.selected);
-            list = list.child(option("subtitle-off".into(), "Off".into(), off).on_click(
-                cx.listener(|this, _, window, cx| {
-                    this.choose_track(Action::Subtitles(0), window, cx)
-                }),
-            ));
+            list = list.child(
+                option(0, "subtitle-off".into(), "Off".into(), off).on_click(cx.listener(
+                    |this, _, window, cx| this.choose_track(Action::Subtitles(0), window, cx),
+                )),
+            );
         }
-        for track in &tracks {
+        let first = usize::from(kind == TrackKind::Subtitle);
+        for (at, track) in tracks.iter().enumerate() {
+            let at = first + at;
             let action = match kind {
                 TrackKind::Audio => Action::Audio(track.id as i32),
                 TrackKind::Subtitle => Action::Subtitles(track.id as i32),
             };
             list = list.child(
-                option(format!("{id}-{}", track.id), track.label(), track.selected).on_click(
+                option(
+                    at,
+                    format!("{id}-{}", track.id),
+                    track.label(),
+                    track.selected,
+                )
+                .on_click(
                     cx.listener(move |this, _, window, cx| this.choose_track(action, window, cx)),
                 ),
             );
@@ -437,21 +968,10 @@ impl Shell {
         }
         let series = self.series_section(kind, cx);
         let more = (kind == TrackKind::Subtitle).then(|| self.captions_section(cx));
-        div()
-            .id(id)
-            .role(Role::Region)
-            .aria_label(title)
-            .w(px(320.))
-            .h_full()
-            .flex_none()
-            .overflow_y_scroll()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .bg(rgb(0x14131f))
+        panel_frame(id, title, 340., &self.chrome.panel_scroll)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(list)
+            .child(div().text_xs().text_color(rgb(MUTED)).child(PANEL_KEYS))
             .children(series)
             .children(more)
     }
@@ -468,12 +988,13 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0xff956b))
+                .text_color(rgb(style::WARNING))
                 .child(error.clone())
                 .into_any_element(),
         };
         let bar = self.bar_visible(window, cx).then(|| self.bar(window, cx));
-        let details = match self.panel {
+        let zone = bar_zone(window);
+        let panel = match self.panel {
             Some(Panel::Details) => Some(self.details_panel(cx).into_any_element()),
             Some(Panel::Audio) => Some(self.tracks_panel(TrackKind::Audio, cx).into_any_element()),
             Some(Panel::Sources) => Some(self.sources_panel(cx).into_any_element()),
@@ -490,56 +1011,124 @@ impl Shell {
             .aria_label(SharedString::from(format!("Playing {title}")))
             .track_focus(&self.player_focus)
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x000000))
+            .relative()
             .text_sm()
             .on_key_down(
                 cx.listener(|this, event: &KeyDownEvent, window, cx| this.key(event, window, cx)),
             )
-            .on_mouse_move(cx.listener(|this, _, window, cx| this.activity(window, cx)))
+            // The video fills the page whatever floats over it.
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
+                    .id("video")
+                    .role(Role::Video)
+                    .aria_label(SharedString::from(format!("Video: {title}")))
+                    .absolute()
+                    .inset_0()
+                    .child(video)
+                    // Takes the mouse over the video. On macOS a native
+                    // view would otherwise receive it, and blocking it also
+                    // hides it from the elements behind, so the handlers
+                    // live here.
                     .child(
                         div()
-                            .id("video")
-                            .role(Role::Video)
-                            .aria_label(SharedString::from(format!("Video: {title}")))
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(video)
-                            // Takes the mouse over the video. On macOS a native
-                            // view would otherwise receive it, and blocking it
-                            // also hides it from the elements behind, so the
-                            // handlers live here.
-                            .child(
-                                div()
-                                    .id("video-input")
-                                    .absolute()
-                                    .inset_0()
-                                    .occlude()
-                                    .on_click(cx.listener(
-                                        |this, event: &ClickEvent, window, cx| {
-                                            if event.click_count() == 2 {
-                                                this.perform(Action::Fullscreen, window, cx);
-                                            }
-                                        },
-                                    ))
-                                    .on_mouse_move(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.activity(window, cx)
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .children(details),
+                            .id("video-input")
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                if event.click_count() == 2 {
+                                    this.perform(Action::Fullscreen, window, cx);
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(|this, _, window, cx| {
+                                this.pointer_moved(false, window, cx)
+                            })),
+                    ),
             )
-            .children(bar)
+            // The bottom of the page: the pointer here shows the bar.
+            .child(
+                div()
+                    .id("bar-zone")
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(zone)
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .occlude()
+                    .on_mouse_move(
+                        cx.listener(|this, _, window, cx| this.pointer_moved(true, window, cx)),
+                    )
+                    .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                        this.pointer_moved(*hovered, window, cx)
+                    }))
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        if event.click_count() == 2 && !this.bar_visible(window, cx) {
+                            this.perform(Action::Fullscreen, window, cx);
+                        }
+                    }))
+                    .children(bar),
+            )
+            // Above the middle, clear of a video error shown there.
+            .when(self.opening(), |page| {
+                page.child(
+                    div()
+                        .absolute()
+                        .top(px(64.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("player-opening")
+                                .debug_selector(|| "player-opening".into())
+                                .role(Role::Status)
+                                .aria_label(SharedString::from(format!("Opening {title}")))
+                                .px_5()
+                                .py_3()
+                                .rounded_lg()
+                                .bg(rgba(0x100f1ccc))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("Opening {title}…")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child("Q or ■ Stop to give up"),
+                                ),
+                        ),
+                )
+            })
+            .children(panel.map(|panel| {
+                div()
+                    .id("panel-layer")
+                    .debug_selector(|| "panel-layer".into())
+                    .absolute()
+                    .top_3()
+                    .right_3()
+                    .bottom(zone + px(4.))
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgba(0xffffff1f))
+                    .occlude()
+                    // Movement over a panel counts as movement: the pointer
+                    // stays while it is used.
+                    .on_mouse_move(
+                        cx.listener(|this, _, window, cx| this.pointer_moved(false, window, cx)),
+                    )
+                    .child(panel)
+            }))
             .into_any_element()
     }
 }

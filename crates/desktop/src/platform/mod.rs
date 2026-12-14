@@ -1,7 +1,9 @@
 //! Operating system integration: directories, the single-instance lock,
-//! logging, credential storage, the tray, notifications and power.
+//! logging, credential storage, the tray, notifications, power and the
+//! pointer.
 
 pub mod credentials;
+pub mod cursor;
 pub mod instance;
 pub mod log;
 pub mod notify;

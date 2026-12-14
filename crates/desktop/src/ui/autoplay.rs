@@ -83,6 +83,23 @@ fn next_card(
 }
 
 impl Shell {
+    /// Home, or the page of the series whose next episode is offered.
+    pub(crate) fn countdown_belongs_here(&self) -> bool {
+        match self.page {
+            Page::Home => true,
+            Page::Title => {
+                let shown = self.discover.title.as_ref().map(|t| t.catalog.id);
+                let offered = self
+                    .autoplay
+                    .as_ref()
+                    .and_then(|c| c.card.open.as_ref())
+                    .and_then(|o| o.catalog);
+                shown.is_some() && shown == offered
+            }
+            _ => false,
+        }
+    }
+
     /// Offer the episode after `finished`, counting down when it can play.
     pub(crate) fn offer_next(
         &mut self,
@@ -101,8 +118,10 @@ impl Shell {
             let next = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match next {
                 Ok(Some((card, line))) => {
+                    // Offered where playback returned: Home, or the
+                    // series' page it was started from.
                     if shell.session.is_some()
-                        || shell.page != Page::Home
+                        || !matches!(shell.page, Page::Home | Page::Title)
                         || shell.profile.as_ref().map(|p| p.id) != Some(profile)
                     {
                         return;
@@ -135,7 +154,7 @@ impl Shell {
                         let Some(until) = shell.autoplay.as_ref().and_then(|c| c.until) else {
                             return Some(false);
                         };
-                        if shell.page != Page::Home || shell.session.is_some() {
+                        if !shell.countdown_belongs_here() || shell.session.is_some() {
                             // The viewer went elsewhere: the offer lapses.
                             shell.autoplay = None;
                             cx.notify();

@@ -207,13 +207,13 @@ fn home_lists_next_new_and_coming_episodes_offline(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
-        assert_eq!(s.page, Page::Discover);
+        assert_eq!(s.page, Page::Title);
         let view = s.discover.title.as_ref().expect("the title page");
         assert_eq!(view.link().episode, Some((1, 2)));
     });
     let tree = a11y(cx);
-    assert!(tree.contains("✓ E1 · Pilot"), "{tree}");
-    assert!(tree.contains("▶ E2 · Lies"), "{tree}");
+    assert!(tree.contains("E1 · Pilot · 2020-01-01 · Watched"), "{tree}");
+    assert!(tree.contains("E2 · Lies · "), "{tree}");
     assert!(tree.contains("Source found"), "{tree}");
 
     // T opens a Coming Soon card's page too.
@@ -314,8 +314,7 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
     );
 
     // Discover suggests the same titles before anything is searched.
-    // D returns to the page last open; Escape goes back to the results.
-    cx.simulate_keystrokes("d escape");
+    cx.simulate_keystrokes("d");
     let tree = a11y(cx);
     assert!(tree.contains("Suggested for you"), "{tree}");
     assert!(tree.contains("Charge"), "{tree}");
@@ -576,6 +575,9 @@ fn a_viewer_goes_from_a_suggestion_to_the_next_episode(cx: &mut TestAppContext) 
     let mut clock = 0.;
     play_through(&shell, cx, &mut clock, 0., 100.);
     end(&shell, cx, End::Stopped);
+    // Stopping returns to the series page it started from.
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
     assert_eq!(shelf_titles(&shell, cx)[0], "Continue Watching");
     shell.update_in(cx, |s, window, cx| s.select(0, 0, window, cx));
     cx.simulate_keystrokes("enter");
@@ -604,6 +606,49 @@ fn a_viewer_goes_from_a_suggestion_to_the_next_episode(cx: &mut TestAppContext) 
     find_and_save(&shell, cx, 2, 1);
     let second = playing(&shell, cx).expect("the next episode plays");
     assert_ne!(second, first);
+}
+
+#[gpui::test]
+fn an_episode_finished_from_its_page_offers_the_next_there(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    find_and_save(&shell, cx, 1, 0);
+    assert!(playing(&shell, cx).is_some(), "the first episode plays");
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    // Back on the series page, which offers the next episode.
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next episode · no source yet: Coastline · S1 E2 · Lies"),
+        "{tree}"
+    );
+    // Escape declines it and stays on the page.
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| {
+        assert!(s.autoplay.is_none());
+        assert_eq!(s.page, Page::Title);
+    });
 }
 
 #[gpui::test]

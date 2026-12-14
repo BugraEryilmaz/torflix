@@ -167,7 +167,7 @@ impl Shell {
         if work.source.is_none()
             && let Some(open) = work.open.clone()
         {
-            self.open_card(open, window, cx);
+            self.open_card(open, true, window, cx);
             return;
         }
         if self.session.is_some() {
@@ -597,31 +597,60 @@ impl Shell {
                         // Report failure to scripts, as the earlier probes did.
                         std::process::exit(1);
                     }
+                    // A file is found again, a torrent replaced, both from
+                    // Correct (E).
+                    let local = matches!(
+                        self.card(session.card).and_then(|c| c.source),
+                        Some(crate::ui::library::Source::File(_))
+                    );
+                    let remedy = if local {
+                        "If the file moved, E locates it again"
+                    } else {
+                        "E replaces the source"
+                    };
                     self.notice =
-                        format!("Playback failed: {error}. Enter retries, E replaces the source.")
-                            .into();
+                        format!("Playback failed: {error}. Enter retries; {remedy}.").into();
                 }
                 // Leave fullscreen and hand focus back to the card.
                 if window.is_fullscreen() {
                     window.toggle_fullscreen();
                 }
+                // Played on activation and never showed a frame: the title
+                // page tries the best release instead.
+                // The player reports a duration once the file is open.
+                let unplayed = session.state.duration.is_none();
                 let after = if self.quitting || self.quit_after_play {
                     AfterStop::Quit
                 } else {
                     std::mem::replace(&mut self.after_stop, AfterStop::Return)
                 };
                 // Settings or the profile picker stay open if the viewer is there.
+                // Otherwise playback returns to the page it started from.
                 let was_playing = self.page == Page::Player;
                 if was_playing {
-                    self.page = Page::Home;
+                    self.page = self.previous();
                 }
                 if after == AfterStop::Return
                     && was_playing
+                    && self.page == Page::Home
                     && let Some((shelf, item)) = self.find(session.card)
                 {
                     self.select(shelf, item, window, cx);
+                } else if was_playing {
+                    self.restore_focus(window, cx);
                 }
                 let card = session.card;
+                if let Err(error) = &result
+                    && unplayed
+                    && after == AfterStop::Return
+                {
+                    // The title page takes it from here.
+                    self.saved_source_failed(card, &error.to_string(), window, cx);
+                }
+                if self.discover.direct == Some(card) {
+                    // It played: a later failure is not a failed start.
+                    self.discover.direct = None;
+                }
                 // A title that played to its end offers what comes next.
                 let finished = match (&result, &session.saving) {
                     (Ok(End::Natural), Some(saving)) => Some(saving.work),
@@ -640,6 +669,10 @@ impl Shell {
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
                         AfterStop::Return => {
                             shell.refresh(Some(card), window, cx);
+                            // A title page shows the episodes just watched.
+                            if shell.page == Page::Title {
+                                shell.load_following(cx);
+                            }
                             if let Some(work) = finished {
                                 shell.offer_next(work, window, cx);
                                 // A finished title seeds suggestions.

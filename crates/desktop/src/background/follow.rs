@@ -430,7 +430,8 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         .or(people.first())
         .map(|p| p.follow.profile)
         .expect("someone follows");
-    let prefs = sources::preferences(&settings[&lead]);
+    let mut prefs = sources::preferences(&settings[&lead]);
+    prefs.trusted = env.providers.trusted();
     let ranked = rank(
         &candidates,
         &prefs,

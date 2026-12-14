@@ -6,8 +6,8 @@ use gpui::{
     rgb,
 };
 
-use crate::ui::card::{MUTED, SURFACE};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::card::MUTED;
+use crate::ui::home::{Page, Shell};
 use crate::ui::settings::section;
 
 /// Keys and what they do, by page.
@@ -42,20 +42,31 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Space", "Pause or play"),
             ("Left, Right", "Back or forward 10 seconds"),
+            ("Shift+Left, Shift+Right", "Back or forward a minute"),
+            ("Page Up, Page Down", "Back or forward a tenth of the film"),
+            ("Home", "Back to the start"),
             ("F", "Fullscreen"),
-            ("Escape", "Leave fullscreen"),
+            ("Escape", "Leave fullscreen, close a panel, or go back"),
             ("1, 2", "Fit or Fill"),
             ("B", "Remove bars baked into a 3840 × 2160 encode"),
             ("= and −", "Zoom in or out"),
             ("W, A, S, D", "Pan"),
             ("R", "Reset framing"),
-            ("Up, Down", "Raise or lower subtitles"),
+            (
+                "Up, Down",
+                "Raise or lower subtitles; with a panel open, move in it",
+            ),
+            ("Enter", "Choose the option moved to in a panel"),
             ("Z, X", "Subtitles 100 ms earlier or later"),
             ("L", "Audio tracks"),
             ("V", "Subtitle tracks"),
             ("O", "Other sources"),
             ("I", "Playback details"),
-            ("H or Backspace", "Home, still playing"),
+            ("H", "Home, still playing"),
+            (
+                "Backspace",
+                "Back to the page playback started from, still playing",
+            ),
             ("Q", "Stop"),
         ],
     ),
@@ -63,16 +74,57 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         "Discover",
         &[
             ("Down from the search field", "Into the results"),
-            ("Up, Down", "Results, or episodes on a series' page"),
-            ("Enter", "Open the result, or play from the library"),
+            ("Arrows", "Move between results"),
+            ("Enter", "Play a movie, or open a series' episodes"),
+            ("T", "A result's page without playing"),
+            ("Up, Down", "Episodes on a series' page"),
+            ("Enter or P", "Play the movie or episode"),
+            ("M", "Mark the episode watched or unwatched"),
             ("[ and ]", "Previous or next season"),
             ("F", "Find sources"),
             ("B", "Play the best source"),
+            (
+                "S or Tab",
+                "Into the source list, finding sources first if needed",
+            ),
+            (
+                "Up, Down in the source list",
+                "Move between sources; Up from the top leaves",
+            ),
+            (
+                "Enter or A in the source list",
+                "Play the source, or add it to the library",
+            ),
             ("L", "Add to Favorites, or remove"),
-            ("Escape or Backspace", "Back to the results, then Home"),
+            (
+                "Escape",
+                "Stop a source that is starting; else out of the source list, then back",
+            ),
+            ("Backspace", "Back"),
         ],
     ),
-    ("Everywhere", &[("F1", "This page"), ("Escape", "Back")]),
+    (
+        "Settings",
+        &[
+            ("I", "The indexer order"),
+            ("Up, Down", "Move between indexers"),
+            (
+                "Alt+Up, Alt+Down",
+                "Move the indexer up or down the trust order",
+            ),
+        ],
+    ),
+    (
+        "Everywhere",
+        &[
+            ("F1", "This page"),
+            ("Escape", "Back"),
+            (
+                "Shift+F10 or the Menu key",
+                "Actions for the chosen card, result or episode",
+            ),
+        ],
+    ),
 ];
 
 impl Shell {
@@ -81,38 +133,46 @@ impl Shell {
             self.leave_shortcuts(window, cx);
             return;
         }
-        self.help_return = self.page;
-        self.page = Page::Shortcuts;
+        self.navigate(Page::Shortcuts);
         self.help_focus.focus(window, cx);
         cx.notify();
     }
 
     fn leave_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = match self.help_return {
-            // The profile picker or a page needing a profile.
-            page if self.profile.is_none() => {
-                let _ = page;
-                Page::Profiles
-            }
-            Page::Player if self.session.is_none() => Page::Home,
-            page => page,
-        };
-        self.restore_focus(window, cx);
-        if self.page == Page::Home {
-            self.show_home(window, cx);
-        }
+        self.go_back(window, cx);
     }
 
     fn shortcuts_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(event.keystroke.key.as_str(), "escape" | "backspace") {
+        let key = event.keystroke.key.as_str();
+        if matches!(key, "escape" | "backspace") {
             cx.stop_propagation();
             self.leave_shortcuts(window, cx);
+            return;
         }
+        // The page scrolls from the keyboard as a reading page does.
+        let scroll = &self.help_scroll;
+        let line = window.rem_size() * 3.;
+        let page = scroll.bounds().size.height - line;
+        let max = scroll.max_offset().y;
+        let mut offset = scroll.offset();
+        offset.y = match key {
+            "down" => offset.y - line,
+            "up" => offset.y + line,
+            "pagedown" | "space" => offset.y - page,
+            "pageup" => offset.y + page,
+            "home" => px(0.),
+            "end" => -max,
+            _ => return,
+        }
+        .clamp(-max, px(0.));
+        cx.stop_propagation();
+        scroll.set_offset(offset);
+        cx.notify();
     }
 
     pub(crate) fn shortcuts_view(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut groups = div().flex().flex_wrap().gap_6().items_start();
@@ -134,12 +194,13 @@ impl Shell {
                         .gap_3()
                         .child(
                             div()
-                                .w(px(150.))
+                                .w(gpui::rems(9.375))
                                 .flex_none()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(*key),
                         )
-                        .child(div().text_color(rgb(MUTED)).child(*what)),
+                        // Wraps rather than running past the page at large text.
+                        .child(div().flex_1().min_w_0().text_color(rgb(MUTED)).child(*what)),
                 );
             }
             let title: &'static str = page;
@@ -155,38 +216,18 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .px_6()
-                    .py_4()
-                    .border_b_1()
-                    .border_color(rgb(SURFACE))
-                    .child(
-                        button_style(false)
-                            .id("shortcuts-back")
-                            .role(Role::Button)
-                            .aria_label("Back")
-                            .aria_keyshortcuts("Escape")
-                            .on_click(cx.listener(|this, _, w, cx| this.leave_shortcuts(w, cx)))
-                            .child("‹ Back"),
-                    )
-                    .child(
-                        div()
-                            .id("shortcuts-heading")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .aria_label("Keyboard shortcuts")
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Keyboard shortcuts"),
-                    ),
-            )
+            .child(self.nav_bar(window, cx))
+            .child(self.page_header(
+                "shortcuts",
+                "Keyboard shortcuts".into(),
+                SharedString::default(),
+                cx,
+            ))
             .child(
                 div()
                     .id("shortcuts-scroll")
+                    .debug_selector(|| "shortcuts-scroll".into())
+                    .track_scroll(&self.help_scroll)
                     .flex_1()
                     .overflow_y_scroll()
                     .p_6()

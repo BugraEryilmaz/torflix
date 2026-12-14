@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use gpui::{Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, rgb};
 use torflix_core::WorkId;
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
 use torflix_player::{Request, Switch, SwitchStatus};
@@ -133,7 +133,10 @@ pub fn describe(source: &SavedSource) -> String {
         parts.push(format!("{} min", ms / 60_000));
     }
     if let Some(rate) = source.rate_bps {
-        parts.push(format!("checked at {:.1} Mbit/s", rate as f64 / 1e6));
+        parts.push(format!(
+            "checked at {:.1} Mbit/\u{2060}s",
+            rate as f64 / 1e6
+        ));
     }
     parts.join(" · ")
 }
@@ -426,7 +429,9 @@ impl Shell {
         let session = self.session.as_ref().expect("a session");
         let switcher = &session.switcher;
         let busy = switcher.pending.is_some();
+        let cursor = self.chrome.panel_cursor;
         let mut list = div()
+            .on_children_prepainted(self.chrome.panel_rows.record())
             .id("sources-list")
             .role(Role::RadioGroup)
             .aria_label("Sources")
@@ -445,7 +450,10 @@ impl Shell {
                         if on { ", playing" } else { "" }
                     )))
                     .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                    .hover(|s| s.bg(rgb(0xd7471a)).text_color(rgb(0xffffff)))
+                    .aria_selected(cursor == Some(index))
+                    .when(cursor == Some(index), |b| {
+                        b.border_color(rgb(crate::ui::style::FOCUS))
+                    })
                     .when(!busy && !on, |b| {
                         b.on_click(cx.listener(move |this, _, window, cx| {
                             this.switch_to(index, false, window, cx)
@@ -483,6 +491,12 @@ impl Shell {
                 .child(format!("{why}. It cannot continue at this point."))
                 .child(
                     div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Enter plays it from the beginning · Esc keeps this one"),
+                )
+                .child(
+                    div()
                         .flex()
                         .gap_2()
                         .child(
@@ -510,35 +524,34 @@ impl Shell {
                         ),
                 )
         });
-        div()
-            .id("sources-panel")
-            .role(Role::Region)
-            .aria_label("Sources")
-            .w(px(340.))
-            .h_full()
-            .flex_none()
-            .overflow_y_scroll()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .bg(rgb(0x14131f))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
-            .child(
+        crate::ui::controls::panel_frame(
+            "sources-panel",
+            "Sources",
+            360.,
+            &self.chrome.panel_scroll,
+        )
+        .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
+        .child(div().text_color(rgb(MUTED)).child(
+            "Another encode of the same cut continues at this moment, paused or playing as now.",
+        ))
+        .child(list)
+        .when(!switcher.sources.is_empty(), |panel| {
+            panel.child(
                 div()
+                    .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("Another encode of the same cut continues at this moment, paused or playing as now."),
+                    .child(crate::ui::controls::PANEL_KEYS),
             )
-            .child(list)
-            .children(confirm)
-            .child(
-                div()
-                    .id("switch-status")
-                    .role(Role::Status)
-                    .aria_label(switcher.status.clone())
-                    .text_color(rgb(0xff956b))
-                    .child(switcher.status.clone()),
-            )
+        })
+        .children(confirm)
+        .child(
+            div()
+                .id("switch-status")
+                .role(Role::Status)
+                .aria_label(switcher.status.clone())
+                .text_color(rgb(0xff956b))
+                .child(switcher.status.clone()),
+        )
     }
 }
 

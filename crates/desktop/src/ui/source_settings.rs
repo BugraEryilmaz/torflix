@@ -3,7 +3,9 @@
 //! can carry keys in their addresses, so they live in the credential store
 //! and the page shows only their labels and hosts.
 
-use gpui::{App, Context, KeyDownEvent, Role, SharedString, Window, div, prelude::*, rgb};
+use gpui::{
+    App, Context, FocusHandle, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px, rgb,
+};
 use torflix_core::settings::{PEERTUBE_HOSTS_MAX, valid_host};
 use torflix_core::{HdrChoice, Quality};
 
@@ -13,6 +15,7 @@ use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Shell, button_style};
 use crate::ui::settings::{chip, choices, label, note, section, setting};
+use crate::ui::style;
 
 /// Regions offered for release dates. Others can be added later.
 const REGIONS: &[(&str, &str)] = &[
@@ -53,6 +56,9 @@ pub struct SourceFields {
     /// Why the store could not be read. Saving then would replace sources
     /// that are only out of reach.
     pub unreadable: Option<String>,
+    /// One per Torznab row, so the trust order can be changed from the
+    /// keyboard.
+    pub order: Vec<FocusHandle>,
 }
 
 impl SourceFields {
@@ -67,6 +73,7 @@ impl SourceFields {
             status: SharedString::default(),
             saved: Saved::default(),
             unreadable: None,
+            order: Vec::new(),
         }
     }
 
@@ -115,6 +122,88 @@ impl Shell {
         self.settings_page.sources.saved = saved;
         self.providers_changed();
         true
+    }
+
+    /// Keys on Torznab row `index`: Up and Down move between rows,
+    /// Alt+Up and Alt+Down move the row itself, Escape leaves the list.
+    fn torznab_key(
+        &mut self,
+        index: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.settings_page.sources.saved.torznab.len();
+        let alt = event.keystroke.modifiers.alt;
+        let to = match event.keystroke.key.as_str() {
+            "up" if alt => {
+                self.move_torznab(index, -1, cx);
+                None
+            }
+            "down" if alt => {
+                self.move_torznab(index, 1, cx);
+                None
+            }
+            "up" => index.checked_sub(1),
+            "down" => Some(index + 1).filter(|t| *t < count),
+            "home" => Some(0),
+            "end" => count.checked_sub(1),
+            "escape" => {
+                self.settings_page.focus.focus(window, cx);
+                None
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        if let Some(t) = to
+            && let Some(handle) = self.settings_page.sources.order.get(t)
+        {
+            handle.clone().focus(window, cx);
+            self.settings_page.reveal_order(t, count > 1);
+        }
+        cx.notify();
+    }
+
+    /// Give the keys to the most trusted Torznab row.
+    pub(crate) fn focus_indexer_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_page.sources.order.first() {
+            handle.clone().focus(window, cx);
+            self.settings_page.reveal_providers();
+            let noted = self.settings_page.sources.saved.torznab.len() > 1;
+            self.settings_page.reveal_order(0, noted);
+            cx.notify();
+        }
+    }
+
+    /// Move Torznab endpoint `index` up (`-1`) or down (`1`) the trust
+    /// order.
+    pub(crate) fn move_torznab(&mut self, index: usize, by: isize, cx: &mut Context<Self>) {
+        let mut saved = self.settings_page.sources.saved.clone();
+        let Some(to) = index
+            .checked_add_signed(by)
+            .filter(|t| *t < saved.torznab.len())
+        else {
+            return;
+        };
+        if index >= saved.torznab.len() {
+            return;
+        }
+        saved.torznab.swap(index, to);
+        // The moved row keeps the keys, in view.
+        self.settings_page.sources.order.swap(index, to);
+        self.settings_page.reveal_order(to, saved.torznab.len() > 1);
+        let label = saved.torznab[to].label.clone();
+        if self.save_sources(saved) {
+            let saved = self.settings_page.sources.saved.clone();
+            self.trust_changed(&saved);
+            self.settings_page.sources.status = format!(
+                "{label} is now number {} of {}",
+                to + 1,
+                self.settings_page.sources.saved.torznab.len()
+            )
+            .into();
+        }
+        cx.notify();
     }
 
     pub(crate) fn reload_sources(&mut self) {
@@ -399,15 +488,112 @@ impl Shell {
             cx,
         );
         let saved = self.settings_page.sources.saved.clone();
-        let mut torznab = div().flex().flex_col().gap_2();
+        let count = saved.torznab.len();
+        while self.settings_page.sources.order.len() < count {
+            self.settings_page.sources.order.push(cx.focus_handle());
+        }
+        let mut torznab = div()
+            .on_children_prepainted(self.settings_page.order_rows.record())
+            .id("torznab-order")
+            .role(Role::List)
+            .aria_label("Torznab endpoints, most trusted first")
+            .flex()
+            .flex_col()
+            .gap_2();
+        if count > 1 {
+            torznab = torznab.child(note(
+                "torznab-order-note",
+                "Most trusted first. Between similar releases, one from a higher indexer ranks \
+                 first. Alt+↑ and Alt+↓ move the focused indexer; I on this page focuses the first.",
+            ));
+        }
         for (i, endpoint) in saved.torznab.iter().enumerate() {
             let text = format!("{} · {}", endpoint.label, sources::host(&endpoint.url));
+            let order =
+                |id: &'static str, glyph: &'static str, what: &str, by: isize, can: bool| {
+                    let label = SharedString::from(format!("Move {} {what}", endpoint.label));
+                    if !can {
+                        // Flat, dim and inert, as every control that cannot act.
+                        return style::unavailable(
+                            (id, i),
+                            glyph,
+                            if by < 0 {
+                                "Already the most trusted"
+                            } else {
+                                "Already the least trusted"
+                            },
+                        )
+                        .debug_selector(move || format!("{id}-{i}"))
+                        .aria_label(label)
+                        .text_sm()
+                        .px_2()
+                        .into_any_element();
+                    }
+                    button_style(false)
+                        .id((id, i))
+                        .debug_selector(move || format!("{id}-{i}"))
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .text_sm()
+                        .px_2()
+                        .active(|s| s.bg(rgb(style::PRESSED)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.move_torznab(i, by, cx)))
+                        .child(glyph)
+                        .into_any_element()
+                };
+            let handle = self.settings_page.sources.order[i].clone();
+            let focused = handle.is_focused(window);
             torznab = torznab.child(
                 div()
+                    .id(("torznab-row", i))
+                    .debug_selector(move || format!("torznab-row-{i}"))
+                    .role(Role::ListItem)
+                    .aria_label(SharedString::from(format!("{}. {text}", i + 1)))
+                    .aria_position_in_set(i + 1)
+                    .aria_size_of_set(count)
+                    .aria_keyshortcuts("Alt+Up Alt+Down")
+                    .track_focus(&handle)
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        this.torznab_key(i, event, window, cx)
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(h) = this.settings_page.sources.order.get(i) {
+                            h.clone().focus(window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if focused {
+                        rgb(style::FOCUS)
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .when(focused, |row| row.bg(rgb(style::SELECTED)))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().child(text.clone()))
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(format!("{}.", i + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(text.clone()),
+                    )
+                    .when(count > 1, |row| {
+                        row.child(order("torznab-up", "↑", "up", -1, i > 0))
+                            .child(order("torznab-down", "↓", "down", 1, i + 1 < count))
+                    })
                     .child(
                         button_style(false)
                             .id(("remove-torznab", i))
@@ -534,22 +720,34 @@ impl Shell {
                     ),
                 ),
             ))
-            .child(setting(
-                "Torznab",
-                div().flex().flex_col().gap_2().child(torznab).child(
+            .child(
+                setting(
+                    "Torznab",
+                    // Takes the rest of the line, so the note wraps inside it.
                     div()
+                        .flex_1()
+                        .min_w(px(280.))
                         .flex()
-                        .flex_wrap()
+                        .flex_col()
                         .gap_2()
-                        .child(torznab_label)
-                        .child(torznab_url)
-                        .child(torznab_key)
+                        .child(torznab)
                         .child(
-                            add("add-torznab", "Add Torznab endpoint")
-                                .on_click(cx.listener(|this, _, _, cx| this.add_torznab(cx))),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(torznab_label)
+                                .child(torznab_url)
+                                .child(torznab_key)
+                                .child(
+                                    add("add-torznab", "Add Torznab endpoint").on_click(
+                                        cx.listener(|this, _, _, cx| this.add_torznab(cx)),
+                                    ),
+                                ),
                         ),
-                ),
-            ))
+                )
+                .items_start(),
+            )
             .child(setting(
                 "Feeds",
                 div().flex().flex_col().gap_2().child(feeds).child(

@@ -67,6 +67,10 @@ impl Providers for Live {
             .map_err(|e| e.to_string())
     }
 
+    fn trusted(&self) -> Vec<String> {
+        sources::trusted(&self.keys.lock().unwrap().saved)
+    }
+
     fn search(&self, request: &Request, skip: &[String]) -> Vec<SearchEvent> {
         let enabled = {
             let keys = self.keys.lock().unwrap();

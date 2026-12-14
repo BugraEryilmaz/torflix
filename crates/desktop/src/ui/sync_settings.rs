@@ -16,7 +16,7 @@ use torflix_sync_protocol::{Device, MAX_NAME, Record};
 
 use crate::platform::credentials::Storage;
 use crate::sync::{Command, credential_name};
-use crate::ui::card::{ACCENT, MUTED};
+use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Shell, button_style};
 use crate::ui::settings::{choices, label, note, section, setting};
@@ -654,7 +654,6 @@ impl Shell {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(SharedString::from(description.to_owned()))
-                .hover(|s| s.border_color(rgb(ACCENT)))
                 .child(text.to_owned())
         };
         let status = div()

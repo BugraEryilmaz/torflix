@@ -155,6 +155,22 @@ const KEYS: &[(&str, Action)] = &[
     ("q", Action::Quit),
 ];
 
+/// A playback time as the viewer reads it: `m:ss` under an hour,
+/// `h:mm:ss` from an hour.
+pub fn clock(seconds: f64) -> String {
+    let total = if seconds.is_finite() && seconds > 0. {
+        seconds.floor() as u64
+    } else {
+        0
+    };
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
 pub fn shortcut(key: &str) -> Option<Action> {
     KEYS.iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(key))
@@ -290,7 +306,13 @@ fn sample(
             get("decoder-frame-drop-count"),
             get("current-ao")
         ),
-        position: format!("{} / {} s", number("time-pos", 1), number("duration", 1)),
+        position: match (get("time-pos").parse(), get("duration").parse()) {
+            (Ok(time), Ok(duration)) => {
+                format!("{} / {}", self::clock(time), self::clock(duration))
+            }
+            (Ok(time), Err(_)) => self::clock(time),
+            _ => String::new(),
+        },
         time: get("time-pos").parse().ok(),
         duration: get("duration").parse().ok(),
         transfer: {
@@ -341,6 +363,11 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
     match action {
         Action::Pause => mpv.command(&["cycle", "pause"]),
         Action::Seek(s) => mpv.command(&["seek", &s.to_string(), "relative+exact"]),
+        Action::SeekTo(ms) => mpv.command(&[
+            "seek",
+            &format!("{:.3}", ms as f64 / 1000.),
+            "absolute+exact",
+        ]),
         Action::Audio(id) => mpv.command(&["set", "aid", &id.to_string()]),
         Action::Subtitles(0) => mpv.command(&["set", "sid", "no"]),
         Action::Subtitles(id) => mpv.command(&["set", "sid", &id.to_string()]),
@@ -901,6 +928,18 @@ pub unsafe fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_shows_hours_and_minutes_only_when_needed() {
+        assert_eq!(clock(0.), "0:00");
+        assert_eq!(clock(7.9), "0:07");
+        assert_eq!(clock(75.), "1:15");
+        assert_eq!(clock(600.), "10:00");
+        assert_eq!(clock(3600.), "1:00:00");
+        assert_eq!(clock(3725.), "1:02:05");
+        assert_eq!(clock(-3.), "0:00");
+        assert_eq!(clock(f64::NAN), "0:00");
+    }
 
     #[test]
     fn sidecar_file_names_give_the_language() {

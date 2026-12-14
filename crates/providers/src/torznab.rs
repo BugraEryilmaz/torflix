@@ -45,6 +45,9 @@ pub struct Item {
     pub imdb: Option<String>,
     /// The video height, when the feed states it apart from the title.
     pub height: Option<u32>,
+    /// The indexer behind an aggregating endpoint: Jackett's
+    /// `jackettindexer` or Prowlarr's `prowlarrindexer`.
+    pub indexer: Option<String>,
     // Raw text, placed by `finish`.
     link: Option<String>,
     guid: Option<String>,
@@ -376,6 +379,7 @@ fn text_field(it: &mut Item, field: &str, value: &str) {
         "guid" => it.guid.get_or_insert_default(),
         "size" => it.size_text.get_or_insert_default(),
         "pubDate" => it.published.get_or_insert_default(),
+        "jackettindexer" | "prowlarrindexer" => it.indexer.get_or_insert_default(),
         _ => return,
     };
     slot.push_str(value);
@@ -385,7 +389,13 @@ fn text_field(it: &mut Item, field: &str, value: &str) {
 fn finish(mut it: Item) -> Item {
     let trim = |s: &mut String| *s = s.trim().to_owned();
     trim(&mut it.title);
-    for slot in [&mut it.page, &mut it.published, &mut it.link, &mut it.guid] {
+    for slot in [
+        &mut it.page,
+        &mut it.published,
+        &mut it.link,
+        &mut it.guid,
+        &mut it.indexer,
+    ] {
         if let Some(s) = slot.as_mut() {
             trim(s);
         }
@@ -537,9 +547,21 @@ mod tests {
         assert_eq!((film.seeders, film.peers), (Some(1), Some(2)));
         assert_eq!(film.info_hash, None);
         assert_eq!(film.magnet, None);
+        assert_eq!(film.indexer.as_deref(), Some("Internet Archive"));
         let source = film.source(NAME).unwrap();
         assert_eq!(source.host, "archive.org");
         assert_eq!(source.file, "");
+    }
+
+    #[test]
+    fn reads_prowlarr_s_indexer() {
+        let body = br#"<?xml version="1.0"?><rss><channel><item>
+            <title>Film.2020.1080p.WEB-DL</title>
+            <link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567</link>
+            <prowlarrindexer id="5" type="public"> 1337x </prowlarrindexer>
+        </item></channel></rss>"#;
+        let items = parse(NAME, body).unwrap();
+        assert_eq!(items[0].indexer.as_deref(), Some("1337x"));
     }
 
     #[test]

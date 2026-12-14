@@ -103,7 +103,7 @@ impl Shell {
         if self.profile.is_none() {
             return;
         }
-        self.page = Page::Activity;
+        self.navigate(Page::Activity);
         self.activity.focus.focus(window, cx);
         self.reload_activity(true, cx);
     }
@@ -114,7 +114,7 @@ impl Shell {
             // Up Next, Newly Available and Coming Soon follow schedules and finds.
             Page::Home => self.refresh(None, window, cx),
             Page::Activity => self.reload_activity(false, cx),
-            Page::Discover => self.load_following(cx),
+            Page::Title => self.load_following(cx),
             _ => {}
         }
     }
@@ -271,8 +271,10 @@ impl Shell {
     }
 
     fn activity_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(event.keystroke.key.as_str(), "escape" | "backspace" | "h") {
-            self.show_home(window, cx);
+        match event.keystroke.key.as_str() {
+            "escape" | "backspace" => self.go_back(window, cx),
+            "h" => self.show_home_fresh(window, cx),
+            _ => {}
         }
     }
 
@@ -331,7 +333,6 @@ impl Shell {
                         .id(("activity-play", index))
                         .role(Role::Button)
                         .aria_label(SharedString::from(format!("Play {}", show.follow.name)))
-                        .hover(|s| s.border_color(rgb(ACCENT)))
                         .text_sm()
                         .on_click(cx.listener(move |this, _, w, cx| this.play_show(work, w, cx)))
                         .child("Play"),
@@ -342,7 +343,7 @@ impl Shell {
 
     pub(crate) fn activity_view(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let page = &self.activity;
@@ -525,7 +526,6 @@ impl Shell {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label)
-                .hover(|s| s.border_color(rgb(ACCENT)))
                 .text_sm()
                 .child(text)
         };
@@ -568,46 +568,8 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .px_6()
-                    .py_4()
-                    .border_b_1()
-                    .border_color(rgb(SURFACE))
-                    .child(
-                        button_style(false)
-                            .id("activity-back")
-                            .role(Role::Button)
-                            .aria_label("Back to Home")
-                            .aria_keyshortcuts("Escape")
-                            .on_click(cx.listener(|this, _, w, cx| this.show_home(w, cx)))
-                            .child("‹ Home"),
-                    )
-                    .child(
-                        div()
-                            .id("activity-heading")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .aria_label("Activity")
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Activity"),
-                    )
-                    .child(
-                        div()
-                            .id("activity-notice")
-                            .role(Role::Status)
-                            .aria_label(self.notice.clone())
-                            .flex_1()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgb(0xff956b))
-                            .child(self.notice.clone()),
-                    ),
-            )
+            .child(self.nav_bar(window, cx))
+            .child(self.page_header("activity", "Activity".into(), SharedString::default(), cx))
             .child(
                 div()
                     .id("activity-scroll")

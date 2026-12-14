@@ -1,0 +1,476 @@
+//! Moving between pages. Pages reached from another are remembered, so Back
+//! returns to where the viewer came from: Home → title → Back is Home, and
+//! Discover → title → Back is the results as they were. Every page but the
+//! player and the profile picker shares the top bar and a page header.
+
+use gpui::{
+    Context, FontWeight, MouseButton, MouseDownEvent, Role, SharedString, Window, div, prelude::*,
+    px, rgb,
+};
+
+use crate::ui::card::{ACCENT, MUTED, SURFACE};
+use crate::ui::home::{Page, Shell};
+use crate::ui::menu::{Command, MenuItem};
+use crate::ui::style;
+
+/// Narrower than this, in rems, the top bar turns compact.
+const COMPACT_REMS: f32 = 52.;
+/// Notices longer than this, in characters, take their own line.
+const NOTICE_INLINE: usize = 60;
+
+impl Shell {
+    /// Make `page` current. Back from it leads to the page it was reached
+    /// from. A page is never twice in the history: a revisited page leaves
+    /// its old place there. Home leaves nothing behind.
+    pub(crate) fn navigate(&mut self, page: Page) {
+        self.menu = None;
+        if page == self.page {
+            return;
+        }
+        // A title still opening belongs to the page it was asked on.
+        self.discover.open_epoch += 1;
+        if self.page == Page::Title && page != Page::Player {
+            // A play request belongs to the title page it was made on:
+            // leaving it any way but into the player drops the request.
+            self.discover.stop_playing_on_activation();
+        }
+        self.history.retain(|p| *p != page);
+        if self.page != Page::Profiles {
+            self.history.retain(|p| *p != self.page);
+            self.history.push(self.page);
+        }
+        if matches!(page, Page::Home | Page::Profiles) {
+            self.history.clear();
+        }
+        self.page = page;
+    }
+
+    fn available(&self, page: Page) -> bool {
+        match page {
+            Page::Player => self.session.is_some(),
+            Page::Title => self.discover.title.is_some(),
+            Page::Profiles => true,
+            _ => self.profile.is_some(),
+        }
+    }
+
+    /// The page Back leads to, taken off the history.
+    pub(crate) fn previous(&mut self) -> Page {
+        while let Some(page) = self.history.pop() {
+            if self.available(page) {
+                return page;
+            }
+        }
+        if self.profile.is_some() {
+            Page::Home
+        } else {
+            Page::Profiles
+        }
+    }
+
+    /// The page Back would lead to, without leaving.
+    fn back_target(&self) -> Page {
+        self.history
+            .iter()
+            .rev()
+            .copied()
+            .find(|p| self.available(*p))
+            .unwrap_or(if self.profile.is_some() {
+                Page::Home
+            } else {
+                Page::Profiles
+            })
+    }
+
+    /// What a page is called in "Back to …".
+    pub(crate) fn page_name(&self, page: Page) -> SharedString {
+        match page {
+            Page::Home => "Home".into(),
+            Page::Discover => "Discover".into(),
+            Page::Title => self
+                .discover
+                .title
+                .as_ref()
+                .map(|t| SharedString::from(t.catalog.title.name.clone()))
+                .unwrap_or_else(|| "Title".into()),
+            Page::Player => "Player".into(),
+            Page::Settings => "Settings".into(),
+            Page::Import => "Add torrent".into(),
+            Page::Downloads => "Downloads".into(),
+            Page::Activity => "Activity".into(),
+            Page::Shortcuts => "Shortcuts".into(),
+            Page::Profiles => "Profiles".into(),
+        }
+    }
+
+    /// Back: to the page this one was reached from.
+    pub(crate) fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if self.page == Page::Import
+            && let Some(cancel) = self.import.cancel.take()
+        {
+            cancel.cancel();
+        }
+        if self.page == Page::Title {
+            // Leaving a title stops what it was starting.
+            self.discover.cancel_adding();
+            self.discover.search_generation += 1;
+            // Nothing comes back to it once left this way.
+            self.discover.title = None;
+        }
+        match self.previous() {
+            Page::Home => self.show_home(window, cx),
+            Page::Profiles => self.show_profiles(window, cx),
+            page => {
+                self.page = page;
+                if page == Page::Discover {
+                    self.discover.status = SharedString::default();
+                }
+                self.restore_focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The bar at the top of every page but the player's.
+    ///
+    /// Below this width, in rems, the bar drops its wordmark and labels.
+    pub(crate) fn nav_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        // Too narrow for every label: the wordmark goes and the buttons on
+        // the right keep only their symbols.
+        let compact = window.viewport_size().width / window.rem_size() < COMPACT_REMS;
+        // A title page belongs to the tab it was opened from.
+        let current = match self.page {
+            Page::Title => match self.back_target() {
+                Page::Home => Page::Home,
+                _ => Page::Discover,
+            },
+            page => page,
+        };
+        // Letters switch tabs from Home; H also comes home from the pages
+        // that keep no text field. Elsewhere letters mean other things (S
+        // chooses a source on a title page), so they are not announced.
+        let letters = self.page == Page::Home;
+        let home_key = matches!(self.page, Page::Activity | Page::Downloads | Page::Settings);
+        let tab = |id: &'static str, text: &'static str, key: Option<&'static str>, page: Page| {
+            let active = current == page;
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Tab)
+                .aria_label(text)
+                .aria_selected(active)
+                .when_some(key, |t, key| t.aria_keyshortcuts(key))
+                .px(px(if compact { 8. } else { 12. }))
+                .py(px(6.))
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(rgb(if active { 0xffffff } else { MUTED }))
+                .when(active, |t| t.bg(rgb(style::RAISED)))
+                .hover(|s| s.bg(rgb(style::HOVER)).text_color(rgb(0xffffff)))
+                .active(|s| s.bg(rgb(style::PRESSED)))
+                .child(text)
+        };
+        let playing = self.session.as_ref().map(|session| {
+            let position = session.state.position.clone();
+            if position.is_empty() {
+                session.title.to_string()
+            } else {
+                format!("{}  ·  {position}", session.title)
+            }
+        });
+        let profile = self
+            .profile
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let add_open = self
+            .menu
+            .as_ref()
+            .and_then(|m| m.items.first())
+            .is_some_and(|i| matches!(i.command, Command::AddFiles));
+        // A long notice gets a line of its own under the bar, where it can
+        // wrap, rather than an ellipsis before its remedy.
+        let long = self.notice.chars().count() > NOTICE_INLINE || compact;
+        let notice = self.notice.clone();
+        let bar = div()
+            .id("top-bar")
+            .role(Role::Navigation)
+            .aria_label("Pages")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px(px(if compact { 12. } else { 24. }))
+            .py_3()
+            .border_b_1()
+            .border_color(rgb(SURFACE))
+            .when(!compact, |bar| {
+                bar.child(
+                    div()
+                        .id("brand")
+                        .role(Role::Heading)
+                        .aria_level(1)
+                        .aria_label("Torflix")
+                        .mr_4()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ACCENT))
+                        .child("Torflix"),
+                )
+            })
+            .child(
+                div()
+                    .id("tabs")
+                    .role(Role::TabList)
+                    .aria_label("Pages")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        tab("tab-home", "Home", home_key.then_some("H"), Page::Home)
+                            .on_click(cx.listener(|this, _, w, cx| this.show_home_fresh(w, cx))),
+                    )
+                    .child(
+                        tab(
+                            "tab-discover",
+                            "Discover",
+                            letters.then_some("D"),
+                            Page::Discover,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.show_discover(w, cx))),
+                    )
+                    .child(
+                        tab(
+                            "tab-downloads",
+                            "Downloads",
+                            letters.then_some("G"),
+                            Page::Downloads,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.show_downloads(w, cx))),
+                    )
+                    .child(
+                        tab(
+                            "tab-activity",
+                            "Activity",
+                            letters.then_some("A"),
+                            Page::Activity,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.show_activity(w, cx))),
+                    )
+                    .child(
+                        tab(
+                            "tab-settings",
+                            "Settings",
+                            letters.then_some("S"),
+                            Page::Settings,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.show_settings(w, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("notice")
+                    .role(Role::Status)
+                    .aria_label(self.notice.clone())
+                    .flex_1()
+                    .min_w(px(40.))
+                    .px_3()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(style::WARNING))
+                    .when(!long, |slot| slot.child(self.notice.clone())),
+            )
+            .when_some(playing, |bar, playing| {
+                bar.child(
+                    div()
+                        .id("now-playing")
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "Playing {playing}. Show the player"
+                        )))
+                        .aria_keyshortcuts("C")
+                        .max_w(px(320.))
+                        .truncate()
+                        .rounded_full()
+                        .px_3()
+                        .py(px(6.))
+                        .mr_2()
+                        .bg(rgb(style::RAISED))
+                        .hover(|s| s.bg(rgb(style::HOVER)))
+                        .active(|s| s.bg(rgb(style::PRESSED)))
+                        .cursor_pointer()
+                        .text_sm()
+                        .on_click(cx.listener(|this, _, window, cx| this.show_controls(window, cx)))
+                        .child(format!("▶  {playing}")),
+                )
+            })
+            .child(
+                style::button("add-menu", if compact { "+" } else { "+ Add" }, false)
+                    .aria_label("Add files or a torrent")
+                    .aria_expanded(add_open)
+                    .debug_selector(|| "add-menu".into())
+                    .text_sm()
+                    // Activated from the keyboard or assistive technology,
+                    // where no mouse button went down.
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        if !matches!(event, gpui::ClickEvent::Mouse(_)) {
+                            this.add_menu(event.position(), window, cx)
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.add_menu(event.position, window, cx)
+                        }),
+                    ),
+            )
+            .child(
+                style::button(
+                    "profile",
+                    &if compact {
+                        "👤".to_owned()
+                    } else {
+                        format!("👤 {profile}")
+                    },
+                    false,
+                )
+                .aria_label(SharedString::from(format!(
+                    "Profile {profile}. Switch profile"
+                )))
+                .aria_keyshortcuts("P")
+                .debug_selector(|| "profile".into())
+                .ml_1()
+                .max_w(px(200.))
+                .truncate()
+                .text_sm()
+                .on_click(cx.listener(|this, _, window, cx| this.show_profiles(window, cx))),
+            );
+        div()
+            .id("header")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(bar)
+            .when(long && !notice.is_empty(), |header| {
+                header.child(
+                    div()
+                        .id("notice-line")
+                        .debug_selector(|| "notice-line".into())
+                        .role(Role::Status)
+                        .aria_label(notice.clone())
+                        .w_full()
+                        .px_6()
+                        .py_2()
+                        .bg(rgb(style::ROW))
+                        .text_sm()
+                        .text_color(rgb(style::WARNING))
+                        .child(notice),
+                )
+            })
+    }
+
+    pub(crate) fn add_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Closed without a choice, the keys go back to what had them.
+        let before = match self.menu.as_ref() {
+            Some(open) => open.return_to.clone(),
+            None => window.focused(cx).map(|f| (f, self.page)),
+        };
+        self.open_menu(
+            position,
+            vec![
+                MenuItem::new("Add files…", Some("O"), Command::AddFiles),
+                MenuItem::new(
+                    "Add a torrent or magnet link…",
+                    Some("I"),
+                    Command::AddTorrent,
+                ),
+            ],
+            window,
+            cx,
+        );
+        if let Some(menu) = self.menu.as_mut() {
+            menu.return_to = before;
+        }
+    }
+
+    /// Back, the page's heading and its status line.
+    pub(crate) fn page_header(
+        &mut self,
+        id: &'static str,
+        heading: SharedString,
+        status: SharedString,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let target = self.back_target();
+        let to = self.page_name(target);
+        // A status too long for the room beside the heading takes a line
+        // of its own below it and wraps there, never cut.
+        let said = !status.is_empty();
+        div()
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .items_center()
+            .gap_x_4()
+            .gap_y_1()
+            .px_6()
+            .pt_4()
+            .pb_2()
+            .child(
+                style::button(
+                    SharedString::from(format!("{id}-back")),
+                    &format!("‹ {to}"),
+                    false,
+                )
+                .aria_label(SharedString::from(format!("Back to {to}")))
+                .debug_selector(move || format!("{id}-back"))
+                .aria_keyshortcuts("Escape")
+                .max_w(px(240.))
+                .truncate()
+                .text_sm()
+                .on_click(cx.listener(|this, _, w, cx| this.go_back(w, cx))),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-heading")))
+                    .role(Role::Heading)
+                    .aria_level(1)
+                    .aria_label(heading.clone())
+                    .min_w_0()
+                    .max_w(px(720.))
+                    .truncate()
+                    .text_2xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child(heading),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-status")))
+                    .debug_selector(move || format!("{id}-status"))
+                    .role(Role::Status)
+                    .aria_label(status.clone())
+                    .flex_1()
+                    .when(said, |line| line.min_w(gpui::rems(18.)))
+                    .text_sm()
+                    .text_color(rgb(style::WARNING))
+                    .child(status),
+            )
+    }
+}

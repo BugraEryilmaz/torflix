@@ -11,6 +11,8 @@ pub enum Action {
     /// Toggle pause.
     Pause,
     Seek(i32),
+    /// Jump to this many milliseconds from the start.
+    SeekTo(u64),
     Fullscreen,
     Windowed,
     Fit,
