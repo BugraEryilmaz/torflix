@@ -14,6 +14,9 @@ pub const ACCENT_PRESSED: u32 = 0xd94f22;
 /// Rows and cards on the page.
 pub const ROW: u32 = 0x1b1a2a;
 pub const ROW_HOVER: u32 = 0x262539;
+/// The row chosen with the keyboard, and its ring while the page has focus.
+pub const SELECTED: u32 = 0x2f2d4a;
+pub const FOCUS: u32 = 0xf6f5ff;
 /// Status lines that need attention.
 pub const WARNING: u32 = 0xff956b;
 pub const GOOD: u32 = 0x7ee2a8;
@@ -31,6 +34,28 @@ pub fn button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<g
         .active(move |s| s.bg(rgb(if primary { ACCENT_PRESSED } else { PRESSED })))
         .child(text.to_owned())
 }
+
+/// A button that cannot act right now: flat, dim, no hover, and it says
+/// why to assistive technology.
+pub fn unavailable(id: impl Into<ElementId>, text: &str, why: &'static str) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(SharedString::from(text.to_owned()))
+        .aria_description(why)
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .cursor_default()
+        .bg(rgb(PRESSED))
+        .text_color(rgb(DISABLED_TEXT))
+        .border_1()
+        .border_color(rgb(PRESSED))
+        .child(text.to_owned())
+}
+
+/// Text on a control that cannot act right now.
+pub const DISABLED_TEXT: u32 = 0x6d6b85;
 
 /// A small rounded label: Watched, Next, In library.
 pub fn badge(text: impl Into<SharedString>, color: u32) -> gpui::Div {

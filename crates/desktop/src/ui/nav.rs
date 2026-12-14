@@ -21,6 +21,11 @@ impl Shell {
         if page == self.page {
             return;
         }
+        if self.page == Page::Title && page != Page::Player {
+            // A play request belongs to the title page it was made on:
+            // leaving it any way but into the player drops the request.
+            self.discover.stop_playing_on_activation();
+        }
         match self.history.iter().position(|p| *p == page) {
             Some(at) => self.history.truncate(at),
             None if self.page != Page::Profiles => self.history.push(self.page),

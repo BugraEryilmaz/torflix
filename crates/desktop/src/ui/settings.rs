@@ -51,6 +51,13 @@ pub struct SettingsPage {
 }
 
 impl SettingsPage {
+    /// Scroll to the providers section.
+    pub fn reveal_providers(&self) {
+        // Sections in order: playback, Home, device, quality, torrents,
+        // following, providers.
+        self.scroll.scroll_to_item(6);
+    }
+
     pub fn new(credentials: &Credentials, cx: &mut App) -> Self {
         Self {
             focus: cx.focus_handle(),
@@ -349,6 +356,7 @@ impl Shell {
         match event.keystroke.key.as_str() {
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home(window, cx),
+            "i" => self.focus_indexer_order(window, cx),
             _ => {}
         }
     }

@@ -55,6 +55,16 @@ pub struct Chrome {
     pub scrub: Option<f32>,
     /// Hides the pointer after a quiet spell in fullscreen.
     pub cursor_task: Option<Task<()>>,
+    /// The panel option Up and Down last moved to. None until they are
+    /// used, when the current option is the starting point.
+    pub panel_cursor: Option<usize>,
+}
+
+/// What choosing a panel option does.
+#[derive(Clone, Copy)]
+enum PanelOption {
+    Track(Action),
+    Source(usize),
 }
 
 fn row() -> gpui::Div {
@@ -85,6 +95,9 @@ pub(crate) fn panel_frame(
         .gap_3()
         .bg(rgba(style::PANEL_GLASS))
 }
+
+/// How a panel with options is used from the keyboard.
+pub(crate) const PANEL_KEYS: &str = "↑ ↓ to move · Enter to choose · Esc to close";
 
 /// A button on the bar: no fill until the pointer is over it.
 fn bar_button(id: impl Into<gpui::ElementId>, text: &str, on: bool) -> gpui::Stateful<gpui::Div> {
@@ -238,6 +251,7 @@ impl Shell {
 
     fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = (self.panel != Some(panel)).then_some(panel);
+        self.chrome.panel_cursor = None;
         if self.panel == Some(Panel::Sources) {
             self.load_sources(window, cx);
         }
@@ -262,7 +276,106 @@ impl Shell {
         self.perform(action, window, cx);
     }
 
+    /// The open panel's options in the order listed, and whether each is
+    /// the current one.
+    fn panel_options(&self) -> Vec<(PanelOption, bool)> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        let tracks = |kind: TrackKind| session.state.tracks.iter().filter(move |t| t.kind == kind);
+        match self.panel {
+            Some(Panel::Audio) => tracks(TrackKind::Audio)
+                .map(|t| (PanelOption::Track(Action::Audio(t.id as i32)), t.selected))
+                .collect(),
+            Some(Panel::Subtitles) => {
+                let off = !tracks(TrackKind::Subtitle).any(|t| t.selected);
+                std::iter::once((PanelOption::Track(Action::Subtitles(0)), off))
+                    .chain(tracks(TrackKind::Subtitle).map(|t| {
+                        (
+                            PanelOption::Track(Action::Subtitles(t.id as i32)),
+                            t.selected,
+                        )
+                    }))
+                    .collect()
+            }
+            Some(Panel::Sources) => session
+                .switcher
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (PanelOption::Source(i), s.current))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Up, Down and Enter in a panel with options. False when the key is
+    /// not the panel's.
+    fn panel_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // A source that cannot continue here asks first.
+        let confirm = self
+            .session
+            .as_ref()
+            .and_then(|s| s.switcher.confirm.as_ref())
+            .map(|(index, _)| *index);
+        if let Some(index) = confirm.filter(|_| self.panel == Some(Panel::Sources)) {
+            match key {
+                "enter" => self.switch_to(index, true, window, cx),
+                "escape" => {
+                    if let Some(s) = self.session.as_mut() {
+                        s.switcher.confirm = None;
+                    }
+                }
+                _ => return false,
+            }
+            cx.notify();
+            return true;
+        }
+        let options = self.panel_options();
+        if options.is_empty() {
+            return false;
+        }
+        let last = options.len() - 1;
+        let at = self
+            .chrome
+            .panel_cursor
+            .unwrap_or_else(|| options.iter().position(|(_, on)| *on).unwrap_or(0))
+            .min(last);
+        match key {
+            "up" => self.chrome.panel_cursor = Some(at.saturating_sub(1)),
+            "down" => self.chrome.panel_cursor = Some((at + 1).min(last)),
+            "home" => self.chrome.panel_cursor = Some(0),
+            "end" => self.chrome.panel_cursor = Some(last),
+            "enter" => {
+                self.chrome.panel_cursor = Some(at);
+                match options[at] {
+                    (PanelOption::Track(action), _) => self.choose_track(action, window, cx),
+                    (PanelOption::Source(_), true) => {}
+                    (PanelOption::Source(index), false) => {
+                        let busy = self
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.switcher.pending.is_some());
+                        if !busy {
+                            self.switch_to(index, false, window, cx);
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+        self.activity(window, cx);
+        cx.notify();
+        true
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some()
+            && !event.keystroke.modifiers.modified()
+            && self.panel_key(event.keystroke.key.as_str(), window, cx)
+        {
+            return;
+        }
         match event.keystroke.key.as_str() {
             "h" => self.show_home(window, cx),
             "backspace" => self.go_back(window, cx),
@@ -687,12 +800,16 @@ impl Shell {
             TrackKind::Audio => ("Audio", "audio-panel"),
             TrackKind::Subtitle => ("Subtitles", "subtitles-panel"),
         };
-        let option = |id: String, text: String, on: bool| {
+        let cursor = self.chrome.panel_cursor;
+        let option = |at: usize, id: String, text: String, on: bool| {
+            let keyed = cursor == Some(at);
             button_style(on)
                 .id(SharedString::from(id))
                 .role(Role::RadioButton)
                 .aria_label(SharedString::from(text.clone()))
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .aria_selected(keyed)
+                .when(keyed, |b| b.border_color(rgb(style::FOCUS)))
                 .child(text)
         };
         let mut list = div()
@@ -704,19 +821,27 @@ impl Shell {
             .gap_2();
         if kind == TrackKind::Subtitle {
             let off = !tracks.iter().any(|t| t.selected);
-            list = list.child(option("subtitle-off".into(), "Off".into(), off).on_click(
-                cx.listener(|this, _, window, cx| {
-                    this.choose_track(Action::Subtitles(0), window, cx)
-                }),
-            ));
+            list = list.child(
+                option(0, "subtitle-off".into(), "Off".into(), off).on_click(cx.listener(
+                    |this, _, window, cx| this.choose_track(Action::Subtitles(0), window, cx),
+                )),
+            );
         }
-        for track in &tracks {
+        let first = usize::from(kind == TrackKind::Subtitle);
+        for (at, track) in tracks.iter().enumerate() {
+            let at = first + at;
             let action = match kind {
                 TrackKind::Audio => Action::Audio(track.id as i32),
                 TrackKind::Subtitle => Action::Subtitles(track.id as i32),
             };
             list = list.child(
-                option(format!("{id}-{}", track.id), track.label(), track.selected).on_click(
+                option(
+                    at,
+                    format!("{id}-{}", track.id),
+                    track.label(),
+                    track.selected,
+                )
+                .on_click(
                     cx.listener(move |this, _, window, cx| this.choose_track(action, window, cx)),
                 ),
             );
@@ -732,6 +857,7 @@ impl Shell {
         panel_frame(id, title, 340.)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(list)
+            .child(div().text_xs().text_color(rgb(MUTED)).child(PANEL_KEYS))
             .children(series)
             .children(more)
     }

@@ -1489,7 +1489,7 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
         s.apply_search(SearchEvent::Done, window, cx);
     });
     let tree = a11y(cx);
-    assert!(tree.contains("Home: 3 found in 0.8 s"), "{tree}");
+    assert!(tree.contains("Found: Home 3"), "{tree}");
     assert!(tree.contains("Slow: Failed: No answer within 40 s"));
     shell.read_with(cx, |s, _| {
         let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
@@ -1628,6 +1628,216 @@ fn a_play_request_belongs_to_its_episode(cx: &mut TestAppContext) {
         assert!(!view.autoplay);
         assert!(s.session.is_none());
     });
+}
+
+/// A film title asked to play, with two confident releases found.
+fn film_with_sources(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Shell>,
+    &mut VisualTestContext,
+    std::sync::mpsc::Receiver<Action>,
+) {
+    use torflix_core::policy::release::Confidence;
+    use torflix_providers::search::Event as SearchEvent;
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let (actions, sent) = std::sync::mpsc::channel();
+    shell.update(cx, |s, _| s.fake_player = Some(actions));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx);
+        s.find_sources(window, cx);
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "torznab".into(),
+                candidates: vec![
+                    candidate(
+                        "Sprite.Fright.2021.1080p.WEB",
+                        'a',
+                        "torznab",
+                        40,
+                        Confidence::High,
+                    ),
+                    candidate(
+                        "Sprite.Fright.2021.720p.WEB",
+                        'b',
+                        "torznab",
+                        30,
+                        Confidence::High,
+                    ),
+                ],
+                elapsed: Duration::from_millis(100),
+            },
+            window,
+            cx,
+        );
+        s.apply_search(SearchEvent::Done, window, cx);
+        let view = s.discover.title.as_mut().unwrap();
+        view.autoplay = true;
+        view.tries = 3;
+    });
+    (shell, cx, sent)
+}
+
+fn film_file(hash: char) -> torflix_torrent::Metainfo {
+    metainfo(hash, &[("Sprite.Fright.2021.1080p.WEB.mkv", 900_000_000)])
+}
+
+#[gpui::test]
+fn leaving_a_title_drops_its_play_request(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_with_sources(cx);
+    // The best source is being saved when the viewer opens Settings.
+    shell.update_in(cx, |s, window, cx| {
+        s.checked(0, film_file('a'), 0, window, cx);
+        s.show_settings(window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Settings);
+        assert!(s.session.is_none(), "nothing plays behind Settings");
+        assert!(!s.discover.title.as_ref().unwrap().autoplay);
+    });
+    // Back on the title, nothing is left busy.
+    shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        assert!(search.adding.is_none());
+    });
+}
+
+#[gpui::test]
+fn saving_the_best_source_plays_it(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_with_sources(cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.checked(0, film_file('a'), 0, window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert!(s.session.is_some()));
+}
+
+#[gpui::test]
+fn stopping_while_saving_plays_nothing(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_with_sources(cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.checked(0, film_file('a'), 0, window, cx);
+        s.cancel_autoplay_start(cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(s.session.is_none(), "Stop wins over a save in flight");
+    });
+}
+
+#[gpui::test]
+fn a_torrent_without_video_moves_on_to_the_next_source(cx: &mut TestAppContext) {
+    use torflix_core::policy::release::Verified;
+    let (shell, cx, _sent) = film_with_sources(cx);
+    let first = shell.read_with(cx, |s, _| {
+        s.discover
+            .title
+            .as_ref()
+            .unwrap()
+            .search
+            .as_ref()
+            .unwrap()
+            .ranked[0]
+            .index
+    });
+    shell.update_in(cx, |s, window, cx| {
+        let notes = metainfo('a', &[("Sprite.Fright.2021/notes.nfo", 100)]);
+        s.resolved_candidate(first, notes, window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        assert!(matches!(
+            search.candidates[first].verified,
+            Some(Verified::Failed(ref why)) if why.contains("no .mkv or .mp4")
+        ));
+        // The failed source no longer leads, so the next try takes another.
+        assert_ne!(search.ranked[0].index, first);
+        assert!(s.session.is_none());
+    });
+}
+
+#[gpui::test]
+fn the_source_list_is_reached_and_used_from_the_keys(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_with_sources(cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.discover.title.as_mut().unwrap().autoplay = false;
+        s.discover.focus.focus(window, cx);
+    });
+    let cursor = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            s.discover
+                .title
+                .as_ref()
+                .unwrap()
+                .search
+                .as_ref()
+                .unwrap()
+                .cursor
+        })
+    };
+    cx.simulate_keystrokes("s");
+    assert_eq!(cursor(&shell, cx), Some(0));
+    cx.simulate_accessibility_activation();
+    let tree = a11y(cx);
+    assert!(tree.contains("Sources, best first"), "{tree}");
+    cx.simulate_keystrokes("down down");
+    assert_eq!(cursor(&shell, cx), Some(1), "the last row holds");
+    // Enter acts on the chosen row: here it asks to allow torrents first.
+    cx.simulate_keystrokes("enter");
+    shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        assert!(
+            search.status.contains("See Peers below"),
+            "{}",
+            search.status
+        );
+    });
+    // Escape leaves the list before it leaves the page; Up from the top
+    // does too.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(cursor(&shell, cx), None);
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+    cx.simulate_keystrokes("tab up");
+    assert_eq!(cursor(&shell, cx), None);
+}
+
+#[gpui::test]
+fn a_source_being_checked_blocks_the_play_keys(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_with_sources(cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.discover.title.as_mut().unwrap().autoplay = false;
+        s.discover.focus.focus(window, cx);
+        // Two films in one torrent: the viewer is asked which.
+        let two = metainfo(
+            'a',
+            &[
+                ("A.Film.2021.mkv", 900_000_000),
+                ("Another.Film.2021.mkv", 900_000_000),
+            ],
+        );
+        s.resolved_candidate(0, two, window, cx);
+    });
+    let choosing = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+            matches!(
+                search.adding,
+                Some((_, _, crate::ui::discover::Adding::ChoosingFile { .. }, _))
+            )
+        })
+    };
+    assert!(choosing(&shell, cx));
+    cx.simulate_keystrokes("b s enter a");
+    assert!(choosing(&shell, cx), "the file choice is still open");
+    cx.simulate_accessibility_activation();
+    let tree = a11y(cx);
+    assert!(tree.contains("Unavailable while"), "{tree}");
 }
 
 #[gpui::test]
@@ -2043,13 +2253,10 @@ fn indexers_are_ordered_by_trust_in_settings(cx: &mut TestAppContext) {
     assert!(tree.contains("Move 1337x up"), "{tree}");
     assert!(tree.contains("Most trusted first"), "{tree}");
 
-    // The less trusted indexer moves to the bottom, as its ↓ button does.
-    // The buttons sit below the headless window's visible area.
-    let step = |shell: &Entity<Shell>, cx: &mut VisualTestContext, index: usize, by: isize| {
-        shell.update_in(cx, |s, _, cx| s.move_torznab(index, by, cx));
-    };
-    step(&shell, cx, 0, 1);
-    step(&shell, cx, 1, 1);
+    // From the keyboard: I gives the most trusted row the keys, and
+    // Alt+Down carries it down the order, keeping the keys on it.
+    shell.update_in(cx, |s, window, cx| s.settings_page.focus.focus(window, cx));
+    cx.simulate_keystrokes("i alt-down alt-down");
     assert_eq!(
         order(&shell, cx),
         ["1337x", "piratebay", "torrentgalaxyclone"]
@@ -2060,13 +2267,22 @@ fn indexers_are_ordered_by_trust_in_settings(cx: &mut TestAppContext) {
             "torrentgalaxyclone is now number 3 of 3"
         )
     });
-    // The top row cannot move up, nor the bottom row down.
-    step(&shell, cx, 0, -1);
-    step(&shell, cx, 2, 1);
+    // The bottom row cannot move down, nor the top row up.
+    cx.simulate_keystrokes("alt-down home alt-up");
     assert_eq!(
         order(&shell, cx),
         ["1337x", "piratebay", "torrentgalaxyclone"]
     );
+    // Down moves the keys, not the row; Escape leaves the list.
+    cx.simulate_keystrokes("down alt-down");
+    assert_eq!(
+        order(&shell, cx),
+        ["1337x", "torrentgalaxyclone", "piratebay"]
+    );
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Settings));
+    let focused = cx.update(|window, cx| shell.read(cx).settings_page.focus.is_focused(window));
+    assert!(focused);
 }
 
 #[gpui::test]
@@ -2186,6 +2402,27 @@ fn bilingual(audio: i64, subtitle: Option<i64>) -> Vec<Track> {
         track(1, TrackKind::Subtitle, "eng", true, subtitle == Some(1)),
         track(2, TrackKind::Subtitle, "eng", false, subtitle == Some(2)),
     ]
+}
+
+#[gpui::test]
+fn panel_options_are_chosen_with_the_keys(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let sent = fake_session(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(tracks_snapshot(&bilingual(1, Some(1))), window, cx);
+        s.player_focus.focus(window, cx);
+    });
+    let _ = sent.try_iter().count();
+    // V opens the subtitles: Off, then two English tracks, the first on.
+    // Down moves from the current one; Enter chooses.
+    cx.simulate_keystrokes("v down enter");
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitles(2)]);
+    // Home is the first option, Off.
+    cx.simulate_keystrokes("home enter");
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitles(0)]);
+    // Escape closes the panel; Up then raises the subtitles again.
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert!(s.panel.is_none()));
 }
 
 #[gpui::test]

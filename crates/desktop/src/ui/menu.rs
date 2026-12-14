@@ -30,6 +30,7 @@ pub enum Command {
     /// Discover's results, by position.
     PlayResult(usize),
     OpenResult(usize),
+    ChooseResultSource(usize),
     /// Episodes of the open series, by index into its catalog episodes.
     PlayEpisode(usize),
     EpisodeWatched(usize, bool),
@@ -246,6 +247,7 @@ impl Shell {
             Command::Correct(card) => self.on_card(card, window, cx, Self::correct_selected),
             Command::PlayResult(index) => self.activate_result(index, true, window, cx),
             Command::OpenResult(index) => self.activate_result(index, false, window, cx),
+            Command::ChooseResultSource(index) => self.choose_result_source(index, window, cx),
             Command::PlayEpisode(index) => self.play_episode(index, window, cx),
             Command::EpisodeWatched(index, watched) => {
                 self.mark_episode(index, watched, window, cx)

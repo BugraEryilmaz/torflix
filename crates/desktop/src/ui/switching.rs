@@ -426,6 +426,7 @@ impl Shell {
         let session = self.session.as_ref().expect("a session");
         let switcher = &session.switcher;
         let busy = switcher.pending.is_some();
+        let cursor = self.chrome.panel_cursor;
         let mut list = div()
             .id("sources-list")
             .role(Role::RadioGroup)
@@ -445,6 +446,10 @@ impl Shell {
                         if on { ", playing" } else { "" }
                     )))
                     .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                    .aria_selected(cursor == Some(index))
+                    .when(cursor == Some(index), |b| {
+                        b.border_color(rgb(crate::ui::style::FOCUS))
+                    })
                     .when(!busy && !on, |b| {
                         b.on_click(cx.listener(move |this, _, window, cx| {
                             this.switch_to(index, false, window, cx)
@@ -482,6 +487,12 @@ impl Shell {
                 .child(format!("{why}. It cannot continue at this point."))
                 .child(
                     div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Enter plays it from the beginning · Esc keeps this one"),
+                )
+                .child(
+                    div()
                         .flex()
                         .gap_2()
                         .child(
@@ -517,6 +528,14 @@ impl Shell {
                     .child("Another encode of the same cut continues at this moment, paused or playing as now."),
             )
             .child(list)
+            .when(!switcher.sources.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(crate::ui::controls::PANEL_KEYS),
+                )
+            })
             .children(confirm)
             .child(
                 div()

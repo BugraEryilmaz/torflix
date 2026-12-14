@@ -42,20 +42,29 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Space", "Pause or play"),
             ("Left, Right", "Back or forward 10 seconds"),
+            ("Home", "Back to the start"),
             ("F", "Fullscreen"),
-            ("Escape", "Leave fullscreen"),
+            ("Escape", "Leave fullscreen, close a panel, or go back"),
             ("1, 2", "Fit or Fill"),
             ("B", "Remove bars baked into a 3840 × 2160 encode"),
             ("= and −", "Zoom in or out"),
             ("W, A, S, D", "Pan"),
             ("R", "Reset framing"),
-            ("Up, Down", "Raise or lower subtitles"),
+            (
+                "Up, Down",
+                "Raise or lower subtitles; with a panel open, move in it",
+            ),
+            ("Enter", "Choose the option moved to in a panel"),
             ("Z, X", "Subtitles 100 ms earlier or later"),
             ("L", "Audio tracks"),
             ("V", "Subtitle tracks"),
             ("O", "Other sources"),
             ("I", "Playback details"),
-            ("H or Backspace", "Home, still playing"),
+            ("H", "Home, still playing"),
+            (
+                "Backspace",
+                "Back to the page playback started from, still playing",
+            ),
             ("Q", "Stop"),
         ],
     ),
@@ -63,16 +72,53 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         "Discover",
         &[
             ("Down from the search field", "Into the results"),
-            ("Up, Down", "Results, or episodes on a series' page"),
-            ("Enter", "Open the result, or play from the library"),
+            ("Arrows", "Move between results"),
+            ("Enter", "Play a movie, or open a series' episodes"),
+            ("T", "A result's page without playing"),
+            ("Up, Down", "Episodes on a series' page"),
+            ("Enter or P", "Play the movie or episode"),
+            ("M", "Mark the episode watched or unwatched"),
             ("[ and ]", "Previous or next season"),
             ("F", "Find sources"),
             ("B", "Play the best source"),
+            (
+                "S or Tab",
+                "Into the source list, finding sources first if needed",
+            ),
+            (
+                "Up, Down in the source list",
+                "Move between sources; Up from the top leaves",
+            ),
+            (
+                "Enter or A in the source list",
+                "Play the source, or add it to the library",
+            ),
             ("L", "Add to Favorites, or remove"),
-            ("Escape or Backspace", "Back to the results, then Home"),
+            ("Escape or Backspace", "Out of the source list, then back"),
         ],
     ),
-    ("Everywhere", &[("F1", "This page"), ("Escape", "Back")]),
+    (
+        "Settings",
+        &[
+            ("I", "The indexer order"),
+            ("Up, Down", "Move between indexers"),
+            (
+                "Alt+Up, Alt+Down",
+                "Move the indexer up or down the trust order",
+            ),
+        ],
+    ),
+    (
+        "Everywhere",
+        &[
+            ("F1", "This page"),
+            ("Escape", "Back"),
+            (
+                "Shift+F10 or the Menu key",
+                "Actions for the chosen card, result or episode",
+            ),
+        ],
+    ),
 ];
 
 impl Shell {

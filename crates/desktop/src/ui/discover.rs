@@ -112,6 +112,9 @@ pub struct SourceSearch {
     /// move while it runs, so it is found again by `same_release`.
     pub adding: Option<(Candidate, bool, Adding, Cancel)>,
     pub status: SharedString,
+    /// The row chosen with the keyboard, as a place in `ranked`. None
+    /// while the keys move between episodes instead.
+    pub cursor: Option<usize>,
     started: Instant,
     /// Torznab and feed labels, most trusted first, when the search began.
     trusted: Vec<String>,
@@ -182,6 +185,9 @@ pub struct DiscoverPage {
     /// chosen with the keyboard in view.
     result_rows: Rows,
     episode_rows: Rows,
+    source_rows: Rows,
+    /// The title being opened was asked for to choose its source.
+    pub choosing: bool,
 }
 
 /// A list row to bring into view once the list is laid out.
@@ -241,8 +247,20 @@ impl DiscoverPage {
             columns: Default::default(),
             result_rows: Rows::default(),
             episode_rows: Rows::default(),
+            source_rows: Rows::default(),
+            choosing: false,
             generation: 0,
             search_generation: 0,
+        }
+    }
+
+    /// Drop a pending play: whatever source it was starting, and the wish
+    /// to play once sources arrive.
+    pub(crate) fn stop_playing_on_activation(&mut self) {
+        self.cancel_adding();
+        if let Some(view) = self.title.as_mut() {
+            view.autoplay = false;
+            view.tries = 0;
         }
     }
 
@@ -535,6 +553,9 @@ impl Shell {
         self.discover.focus.focus(window, cx);
         self.load_work(window, cx);
         self.load_following(cx);
+        if std::mem::take(&mut self.discover.choosing) && !play {
+            self.choose_source(window, cx);
+        }
         cx.notify();
     }
 
@@ -750,6 +771,7 @@ impl Shell {
             } else {
                 SharedString::default()
             },
+            cursor: None,
             started: Instant::now(),
             trusted: sources::trusted(&saved),
         });
@@ -996,41 +1018,77 @@ impl Shell {
                 if shell.discover.search_generation != generation || cancel.is_cancelled() {
                     return;
                 }
-                match resolved {
-                    Ok(metainfo) => match named_video(&metainfo.files, wanted.as_deref())
-                        .or_else(|| choose_video(&metainfo.files, episode))
-                    {
-                        Some(file) => shell.check_candidate(Arc::new(metainfo), file, window, cx),
-                        None => {
-                            let found = videos(&metainfo.files);
-                            let search = shell
-                                .discover
-                                .title
-                                .as_mut()
-                                .and_then(|t| t.search.as_mut());
-                            if let Some(search) = search
-                                && let Some(adding) = search.adding.as_mut()
-                            {
-                                if found.is_empty() {
-                                    search.status = "That torrent has no .mkv or .mp4 file".into();
-                                    search.adding = None;
-                                } else {
-                                    search.status = "Choose the file that holds this title".into();
-                                    adding.2 = Adding::ChoosingFile {
-                                        metainfo: Arc::new(metainfo),
-                                        videos: found,
-                                    };
-                                }
-                            }
-                            cx.notify();
-                        }
-                    },
-                    Err(e) => shell.candidate_failed(e, window, cx),
-                }
+                shell.candidate_resolved(resolved, wanted.as_deref(), episode, window, cx);
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// The file list of the source being added arrived: choose its video,
+    /// ask the viewer when that is unclear, or fail it.
+    fn candidate_resolved(
+        &mut self,
+        resolved: Result<Metainfo, String>,
+        wanted: Option<&str>,
+        episode: Option<(u32, u32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match resolved {
+            Ok(metainfo) => match named_video(&metainfo.files, wanted)
+                .or_else(|| choose_video(&metainfo.files, episode))
+            {
+                Some(file) => self.check_candidate(Arc::new(metainfo), file, window, cx),
+                None => {
+                    let found = videos(&metainfo.files);
+                    if found.is_empty() {
+                        // Playing on activation tries the next source.
+                        self.candidate_failed(
+                            "That torrent has no .mkv or .mp4 file".into(),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    let search = self.discover.title.as_mut().and_then(|t| t.search.as_mut());
+                    if let Some(search) = search
+                        && let Some(adding) = search.adding.as_mut()
+                    {
+                        search.status = "Choose the file that holds this title".into();
+                        adding.2 = Adding::ChoosingFile {
+                            metainfo: Arc::new(metainfo),
+                            videos: found,
+                        };
+                    }
+                    cx.notify();
+                }
+            },
+            Err(e) => self.candidate_failed(e, window, cx),
+        }
+    }
+
+    /// As if candidate `index` had been asked to play and its file list
+    /// had arrived: tests use it without a swarm.
+    #[cfg(test)]
+    pub(crate) fn resolved_candidate(
+        &mut self,
+        index: usize,
+        metainfo: Metainfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.discover.title.as_mut() else {
+            return;
+        };
+        let episode = view.link().episode;
+        let Some(search) = view.search.as_mut() else {
+            return;
+        };
+        let candidate = search.candidates[index].clone();
+        let wanted = candidate.file.clone();
+        search.adding = Some((candidate, true, Adding::Resolving, Cancel::new()));
+        self.candidate_resolved(Ok(metainfo), wanted.as_deref(), episode, window, cx);
     }
 
     /// The viewer chose the file of an ambiguous torrent.
@@ -1172,10 +1230,11 @@ impl Shell {
         let Some(search) = view.search.as_mut() else {
             return;
         };
-        let Some((added, play, adding, _)) = search.adding.as_mut() else {
+        let Some((added, play, adding, cancel)) = search.adding.as_mut() else {
             return;
         };
         *adding = Adding::Saving;
+        let cancel = cancel.clone();
         added.verified = Some(verified.clone());
         let play = *play;
         // Save the row as it is now: listings merged into it while it was
@@ -1236,7 +1295,9 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| {
-                let current = shell.discover.search_generation == generation;
+                // Cancelled while saving: keep what was saved, play nothing.
+                let current =
+                    shell.discover.search_generation == generation && !cancel.is_cancelled();
                 let (saved, kept) = match saved {
                     Ok((imported, kept)) => (Ok(imported), kept),
                     Err(e) => (Err(e), None),
@@ -1315,10 +1376,19 @@ impl Shell {
     fn discover_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         if matches!(key, "escape" | "backspace") {
+            // Out of the source list first, then off the page.
+            if self.page == Page::Title && self.leave_source_list() {
+                cx.notify();
+                return;
+            }
             self.go_back(window, cx);
             return;
         }
         if event.keystroke.modifiers.modified() {
+            return;
+        }
+        if self.page == Page::Title && self.source_key(key, window, cx) {
+            cx.notify();
             return;
         }
         if self.page != Page::Title {
@@ -1350,9 +1420,14 @@ impl Shell {
             return;
         };
         let series = view.catalog.title.kind == TitleKind::Series;
+        let busy = view.search.as_ref().is_some_and(|s| s.adding.is_some());
         match key {
             "f" => self.find_sources(window, cx),
+            // As the Play best button: not while a source is starting.
+            "b" if busy => {}
             "b" => self.play_best(window, cx),
+            "s" => self.choose_source(window, cx),
+            "tab" => self.enter_source_list(window),
             "enter" | "p" if series => match view.episode {
                 Some(index) => self.play_episode(index, window, cx),
                 None => self.step_episode(1, window, cx),
@@ -1377,6 +1452,92 @@ impl Shell {
             _ => return,
         }
         cx.notify();
+    }
+
+    /// Move the keys into the source list, on its best row.
+    fn enter_source_list(&mut self, window: &mut Window) {
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+            return;
+        };
+        if search.ranked.is_empty() {
+            return;
+        }
+        search.cursor = Some(0);
+        self.discover
+            .source_rows
+            .reveal(&self.discover.title_scroll, 0, window);
+    }
+
+    /// Give the keys back to the episodes. False if they were not in the
+    /// source list.
+    fn leave_source_list(&mut self) -> bool {
+        self.discover
+            .title
+            .as_mut()
+            .and_then(|t| t.search.as_mut())
+            .and_then(|s| s.cursor.take())
+            .is_some()
+    }
+
+    /// A key while the source list has the keys. False if it is not the
+    /// list's to handle.
+    fn source_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.discover.title.as_mut() else {
+            return false;
+        };
+        let Some(search) = view.search.as_mut() else {
+            return false;
+        };
+        let Some(at) = search.cursor else {
+            return false;
+        };
+        // As the row's buttons: not while another source is starting.
+        let busy = search.adding.is_some();
+        let count = search.ranked.len();
+        let last = count.saturating_sub(1);
+        let index = search.ranked.get(at).map(|r| r.index);
+        let offered = search
+            .ranked
+            .get(at)
+            .is_some_and(|r| !matches!(r.tier, Tier::Rejected(_)));
+        let to = match key {
+            "down" | "j" => Some((at + 1).min(last)),
+            "up" | "k" if at == 0 => {
+                search.cursor = None;
+                return true;
+            }
+            "up" | "k" => Some(at - 1),
+            "home" => Some(0),
+            "end" => Some(last),
+            "tab" => {
+                search.cursor = None;
+                return true;
+            }
+            "enter" | "space" | "p" | "a" => {
+                let Some(index) = index.filter(|_| offered && !busy) else {
+                    return true;
+                };
+                let play = key != "a";
+                if play {
+                    // The viewer's own choice: no other is tried after it.
+                    view.autoplay = false;
+                    view.tries = 0;
+                }
+                self.add_candidate(index, play, window, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        if let Some(to) = to {
+            if to >= SHOWN {
+                search.show_all = true;
+            }
+            search.cursor = Some(to);
+            self.discover
+                .source_rows
+                .reveal(&self.discover.title_scroll, to, window);
+        }
+        true
     }
 
     /// Search results, or before a search the profile's suggestions.
@@ -1440,6 +1601,11 @@ impl Shell {
                 "Details",
                 Some("T"),
                 Command::OpenResult(index),
+            ));
+            items.push(MenuItem::new(
+                "Choose a source…",
+                None,
+                Command::ChooseResultSource(index),
             ));
         } else {
             items.push(MenuItem::new(
@@ -1837,7 +2003,36 @@ impl Shell {
         if self.discover.title.as_ref().map(|v| v.episode) != Some(Some(index)) {
             self.select_episode(index, window, cx);
         }
-        self.find_sources(window, cx);
+        self.choose_source(window, cx);
+    }
+
+    /// Search for sources if not yet searched, show them, and give the
+    /// source list the keys.
+    pub(crate) fn choose_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let searched = self
+            .discover
+            .title
+            .as_ref()
+            .is_some_and(|v| v.search.is_some());
+        if !searched {
+            self.find_sources(window, cx);
+        }
+        if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
+            search.cursor = Some(0);
+        }
+        self.reveal_sources();
+        cx.notify();
+    }
+
+    /// Open result `index` to choose one of its sources.
+    pub(crate) fn choose_result_source(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.discover.choosing = true;
+        self.activate_result(index, false, window, cx);
     }
 
     /// The menu of episode `index`.
@@ -1909,7 +2104,7 @@ impl Shell {
         if episode.number.is_some() {
             items.push(MenuItem::new(
                 "Choose a source…",
-                Some("F"),
+                Some("S"),
                 Command::ChooseSource(index),
             ));
         }
@@ -2189,8 +2384,10 @@ impl Shell {
     ) -> impl IntoElement + use<> {
         let rows = self.discover.episode_rows.record();
         let laid = self.card_bounds.clone();
-        let focused = self.discover.focus.is_focused(_window);
         let view = self.discover.title.as_ref().expect("a title");
+        // The keys are on the episodes unless the source list has them.
+        let focused = self.discover.focus.is_focused(_window)
+            && view.search.as_ref().is_none_or(|s| s.cursor.is_none());
         let mut seasons: Vec<u32> = view.catalog.episodes.iter().map(|e| e.season).collect();
         seasons.sort_by_key(|s| (*s == 0, *s));
         seasons.dedup();
@@ -2401,7 +2598,34 @@ impl Shell {
             return group;
         };
         let mut providers = div().flex().flex_col().gap_1().text_sm();
+        // Indexers that answered share one line; the ones still searching
+        // or in trouble get a line each.
+        let answered: Vec<String> = search
+            .providers
+            .iter()
+            .filter_map(|(name, state)| match state {
+                ProviderState::Found { count, .. } => {
+                    Some(format!("{} {count}", provider_name(name)))
+                }
+                _ => None,
+            })
+            .collect();
+        if !answered.is_empty() {
+            let line = format!("Found: {}", answered.join(" · "));
+            providers = providers.child(
+                div()
+                    .id("providers-found")
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(line.clone()))
+                    .text_color(rgb(MUTED))
+                    .line_clamp(2)
+                    .child(line),
+            );
+        }
         for (name, state) in &search.providers {
+            if matches!(state, ProviderState::Found { .. }) {
+                continue;
+            }
             let text = match state {
                 ProviderState::Searching => "Searching…".to_owned(),
                 ProviderState::Found { count, seconds } if *seconds < 0.05 => {
@@ -2436,22 +2660,22 @@ impl Shell {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
-                        button_style(has_best && !busy)
+                    .child(if busy {
+                        style::unavailable(
+                            "play-best",
+                            "▶ Play best",
+                            "Unavailable while a source is being checked",
+                        )
+                        .aria_keyshortcuts("B")
+                    } else {
+                        button_style(has_best)
                             .id("play-best")
                             .role(Role::Button)
-                            .aria_label(if busy {
-                                "Play the best source (unavailable while a source is being checked)"
-                            } else {
-                                "Play the best source"
-                            })
+                            .aria_label("Play the best source")
                             .aria_keyshortcuts("B")
-                            .when(busy, |b| b.opacity(0.5).cursor_default())
-                            .when(!busy, |b| {
-                                b.on_click(cx.listener(|this, _, w, cx| this.play_best(w, cx)))
-                            })
-                            .child("▶ Play best"),
-                    )
+                            .on_click(cx.listener(|this, _, w, cx| this.play_best(w, cx)))
+                            .child("▶ Play best")
+                    })
                     .when(busy, |row| {
                         row.child(
                             button_style(false)
@@ -2498,19 +2722,27 @@ impl Shell {
             }
             group = group.child(setting("Which file?", files));
         }
+        let focused = self.discover.focus.is_focused(window);
         let mut rows = div()
+            .on_children_prepainted(self.discover.source_rows.record())
             .id("source-list")
             .role(Role::List)
-            .aria_label("Sources, best first")
+            .aria_label("Sources, best first. S moves the keys here.")
+            .aria_keyshortcuts("S")
             .flex()
             .flex_col()
             .gap_2();
         let shown = if search.show_all { usize::MAX } else { SHOWN };
         let best = automatic(&search.ranked).map(|r| r.index);
-        for ranked in search.ranked.iter().take(shown) {
+        for (at, ranked) in search.ranked.iter().take(shown).enumerate() {
             let candidate = &search.candidates[ranked.index];
             let top = best == Some(ranked.index);
-            rows = rows.child(source_row(ranked, candidate, top, busy, cx));
+            let cursor = match search.cursor {
+                Some(c) if c == at && focused => Cursor::Focused,
+                Some(c) if c == at => Cursor::Chosen,
+                _ => Cursor::None,
+            };
+            rows = rows.child(source_row(ranked, candidate, top, busy, cursor, cx));
         }
         group = group.child(rows);
         if search.ranked.len() > SHOWN && !search.show_all {
@@ -2646,11 +2878,21 @@ fn set_state(providers: &mut Vec<(String, ProviderState)>, provider: &str, state
 
 /// One release: its name, then quality, size, seeders and indexer in
 /// aligned columns, then why it ranks where it does.
+/// Whether a source row has the keys.
+#[derive(Clone, Copy, PartialEq)]
+enum Cursor {
+    None,
+    /// Chosen, but the page does not have focus.
+    Chosen,
+    Focused,
+}
+
 fn source_row(
     ranked: &Ranked,
     candidate: &Candidate,
     best: bool,
     busy: bool,
+    cursor: Cursor,
     cx: &mut Context<Shell>,
 ) -> impl IntoElement + use<> {
     let index = ranked.index;
@@ -2694,7 +2936,20 @@ fn source_row(
     );
     let column = |width: f32, text: String| div().w(px(width)).flex_none().truncate().child(text);
     let mut actions = div().flex().flex_none().gap_2();
-    if !rejected {
+    const WHY: &str = "Unavailable while another source is being checked";
+    if !rejected && busy {
+        actions = actions
+            .child(
+                style::unavailable(("source-play", index), "▶ Play", WHY)
+                    .text_sm()
+                    .py_1(),
+            )
+            .child(
+                style::unavailable(("source-add", index), "Add to library", WHY)
+                    .text_sm()
+                    .py_1(),
+            );
+    } else if !rejected {
         actions = actions
             .child(
                 style::button(("source-play", index), "▶ Play", best)
@@ -2702,19 +2957,17 @@ fn source_row(
                         "Check and play {}",
                         candidate.name
                     )))
+                    .aria_keyshortcuts("Enter")
                     .text_sm()
                     .py_1()
-                    .when(busy, |b| b.opacity(0.5).cursor_default())
-                    .when(!busy, |b| {
-                        b.on_click(cx.listener(move |this, _, w, cx| {
-                            // The viewer's own choice: no other is tried after it.
-                            if let Some(view) = this.discover.title.as_mut() {
-                                view.autoplay = false;
-                                view.tries = 0;
-                            }
-                            this.add_candidate(index, true, w, cx)
-                        }))
-                    }),
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        // The viewer's own choice: no other is tried after it.
+                        if let Some(view) = this.discover.title.as_mut() {
+                            view.autoplay = false;
+                            view.tries = 0;
+                        }
+                        this.add_candidate(index, true, w, cx)
+                    })),
             )
             .child(
                 style::button(("source-add", index), "Add to library", false)
@@ -2722,14 +2975,12 @@ fn source_row(
                         "Check and add {}",
                         candidate.name
                     )))
+                    .aria_keyshortcuts("A")
                     .text_sm()
                     .py_1()
-                    .when(busy, |b| b.opacity(0.5).cursor_default())
-                    .when(!busy, |b| {
-                        b.on_click(cx.listener(move |this, _, w, cx| {
-                            this.add_candidate(index, false, w, cx)
-                        }))
-                    }),
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.add_candidate(index, false, w, cx)),
+                    ),
             );
     }
     div()
@@ -2741,10 +2992,20 @@ fn source_row(
         .gap_2()
         .px_4()
         .py_3()
+        .aria_selected(cursor != Cursor::None)
         .rounded_md()
-        .bg(rgb(style::ROW))
+        .bg(rgb(if cursor == Cursor::None {
+            style::ROW
+        } else {
+            style::SELECTED
+        }))
         .border_1()
-        .border_color(rgb(if best { ACCENT } else { style::ROW }))
+        .border_color(rgb(match cursor {
+            Cursor::Focused => style::FOCUS,
+            Cursor::Chosen => 0x8a88a6,
+            Cursor::None if best => ACCENT,
+            Cursor::None => style::ROW,
+        }))
         .when(rejected, |row| row.opacity(0.6))
         .child(
             // In a narrow window the actions wrap below the name.
