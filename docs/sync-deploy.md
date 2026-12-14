@@ -25,7 +25,7 @@ The service runs `torflix-sync serve` as `torflix-sync` on `127.0.0.1:8650`, wit
 
 ### Updates
 
-`torflix-sync-update.timer` runs `torflix-sync-update` daily. It finds the latest published release, downloads the server package over HTTPS and checks its SHA-256, and checks that the binary runs. It then installs it to `/opt/torflix-sync/releases/<version>`, stops the service, copies the database with the running version, points `/opt/torflix-sync/current` at the new version and starts the service. If the service does not answer within 30 seconds, it marks that version failed, puts the copied database back (an older version refuses a database a newer one changed), goes back to the previous version and exits with an error. A failed version is not tried again. It keeps the newest three versions. To update now, run `torflix-sync-update`. To pin a version, `systemctl disable --now torflix-sync-update.timer`.
+`torflix-sync-update.timer` runs `torflix-sync-update` daily. It finds the latest published release, downloads the server package over HTTPS and checks its SHA-256, and checks that the binary runs. It then installs it to `/opt/torflix-sync/releases/<version>`, stops the service, copies the database with the running version, points `/opt/torflix-sync/current` at the new version and starts the service. If the service does not answer within 30 seconds, it marks that version failed, puts the copied database back (an older version refuses a database a newer one changed) and keeps the one it replaced in `/var/lib/torflix-sync-backups`, goes back to the previous version and exits with an error. A failed version is not tried again. It keeps the newest three versions. To update now, run `torflix-sync-update`. To pin a version, `systemctl disable --now torflix-sync-update.timer`.
 
 The updater trusts this repository's GitHub releases. The SHA-256 catches a damaged download, not a forged release, because both come from the same place.
 
@@ -53,7 +53,7 @@ The updater trusts this repository's GitHub releases. The SHA-256 catches a dama
 2. Move `sync.db` and its `-wal` and `-shm` files aside in `/var/lib/torflix-sync`, then copy the backup in as `sync.db`, owned by `torflix-sync` with mode 0600.
 3. Start the service.
 
-If a new version changed the database and then failed, the updater's copy from before it, `before-<version>-*.db`, is the one to restore under the previous version.
+The updater puts its copy from before an update, `before-<version>-*.db`, back by itself when the new version fails to start.
 
 Devices that synced after the backup was taken send changes based on revisions the service no longer has. Those come back stale, and each device adopts the restored record or lists a conflict. Devices paired after the backup must pair again. Revoked devices' credentials are valid again, so revoke them again.
 

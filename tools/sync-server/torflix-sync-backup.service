@@ -13,5 +13,5 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ExecStart=/bin/sh -c 'exec /opt/torflix-sync/current/torflix-sync backup --data /var/lib/torflix-sync "/var/lib/torflix-sync-backups/sync-$(date -u +%%Y%%m%%d-%%H%%M%%S).db"'
-# Backups older than 30 days, so deleted spaces age out.
-ExecStartPost=/usr/bin/find /var/lib/torflix-sync-backups -maxdepth 1 -name '*.db' -mtime +30 -delete
+# Copies older than 30 days, so deleted spaces age out.
+ExecStartPost=/usr/bin/find /var/lib/torflix-sync-backups -mindepth 1 -maxdepth 1 -type f -mtime +30 -delete

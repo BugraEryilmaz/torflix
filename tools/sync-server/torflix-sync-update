@@ -77,11 +77,10 @@ switch() {
 
 # Without the protocol header the service answers 400.
 healthy() {
-    i=0
-    while [ "$i" -lt 30 ]; do
+    deadline=$(($(date +%s) + 30))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
         code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8650/v1/state || true)
         [ "$code" = 400 ] && return 0
-        i=$((i + 1))
         sleep 1
     done
     return 1
@@ -94,8 +93,9 @@ if ! healthy; then
     if [ -n "$current" ]; then
         echo "torflix-sync $version did not start; back to $current" >&2
         if [ -n "$backup" ]; then
+            # Kept with the backups, so it ages out with them.
             for f in sync.db sync.db-wal sync.db-shm; do
-                [ ! -e "$DATA/$f" ] || mv "$DATA/$f" "$DATA/$f.failed-$version"
+                [ ! -e "$DATA/$f" ] || mv "$DATA/$f" "$BACKUPS/failed-$version-$f"
             done
             install -o torflix-sync -g torflix-sync -m 0600 "$backup" "$DATA/sync.db"
         fi
