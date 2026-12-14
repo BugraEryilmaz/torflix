@@ -10,7 +10,7 @@ This is stage 9 of the [roadmap](roadmap.md#9-release-checks). It records what i
 - `desktop/src/sources.rs` `live_archive_release_resolves_and_verifies` plays a public Internet Archive torrent;
 - `desktop/src/torrents.rs` `public_transfers_start_once_allowed` joins the public DHT. It used to run in CI, so every test run contacted the DHT bootstrap servers.
 
-A few tests still compare durations against generous limits (cancellation within a second, timeouts of a few hundred milliseconds). They have not failed on the runners; tighten them only if one does.
+A few tests still depend on timing: some compare durations against generous limits (cancellation within a second, timeouts of a few hundred milliseconds), and `requests_the_pieces_being_read_before_the_window` checks the order of concurrent web-seed requests. That one failed once in a full local run under load and passed on every rerun. Make them independent of timing if they fail in CI.
 
 ## Hardening
 
@@ -24,7 +24,7 @@ Each kind of bad input the roadmap names has tests. These checks found five bugs
 | Unsafe URLs | http(s)-only sources, bare PeerTube hosts, HTTPS-only sync servers, no redirects for sync | A Torznab or feed `magneturl` was used even when it was not a magnet, and anything that is not a magnet is read as a `.torrent` file. A feed could make Torflix read a local file or open a network share (`\\host\share`), which on Windows sends the user's NTLM credentials. Only `magnet:` links are kept now. |
 | Partial migrations | A backup before each upgrade, one transaction per migration, foreign-key checks, refusal of newer schemas | Nothing new. Stage 8 rolls a failed upgrade back to that backup. |
 | Locked credentials | Session-only storage when the store is missing or refuses a write | A store that locked after Torflix started (the macOS keychain after sleep) read as empty. Settings then showed no saved sources, and adding one replaced every saved endpoint, key and feed. Settings now says the store cannot be read and changes nothing until it can. |
-| Interrupted updates | Stage 8's update tests (resumed downloads, tampered packages, rollback with the database), in its own pull request; see the [update design](updates.md) | — |
+| Interrupted updates | [Stage 8](desktop-updates.md)'s update tests: resumed downloads, tampered packages, rollback with the database | — |
 
 ### Logs
 
@@ -32,7 +32,7 @@ Every log line passes through the redactor (`platform/redact.rs`), which removes
 
 ## Packaging
 
-Stage 8, in its own pull request, builds the Windows and macOS packages on the runners (see the [update design](updates.md)) and smoke-tests each one before publishing: it is unpacked into an empty folder and started with `--version` with no development libraries reachable. On macOS the test also verifies the ad-hoc signature, checks with `otool` that every non-system library resolves inside the bundle, and checks that MoltenVK is bundled.
+Stage 8 builds the [Windows and macOS packages](desktop-updates.md) on the runners and smoke-tests each one before publishing: it is unpacked into an empty folder and started with `--version` with no development libraries reachable. On macOS the test also verifies the ad-hoc signature, checks with `otool` that every non-system library resolves inside the bundle, and checks that MoltenVK is bundled.
 
 ## Licences and redistribution
 
@@ -53,7 +53,7 @@ The repository has no `LICENSE` file yet, so the licence for Torflix's own code 
 
 ### Rust crates
 
-The application links 449 third-party crates (the union of Windows and macOS; build scripts, procedural macros and test-only crates excluded). Their exact versions are in `Cargo.lock`. Their licences:
+The application links 459 third-party crates (the union of Windows and macOS; build scripts, procedural macros and test-only crates excluded). Their exact versions are in `Cargo.lock`. Their licences:
 
 - Most are MIT and/or Apache-2.0.
 - A few are BSD-2-Clause, BSD-3-Clause, ISC, Zlib or Unicode-3.0. These are permissive but require their copyright notices in the distribution.
