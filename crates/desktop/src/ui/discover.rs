@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
-    SharedString, Window, div, img, prelude::*, px, rgb,
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, PathPromptOptions, Role,
+    ScrollHandle, SharedString, Window, div, img, prelude::*, px, rgb,
 };
 use torflix_core::catalog::{CatalogEpisode, TitleKind, ids};
 use torflix_core::policy::health::{Health, Outcome};
@@ -157,6 +157,8 @@ pub struct TitleView {
     pub autoplay: bool,
     /// Sources left to try when the chosen one fails its check.
     pub tries: u8,
+    /// The library's local file did not open: offer to locate it.
+    pub missing_file: bool,
 }
 
 impl TitleView {
@@ -264,6 +266,11 @@ impl Rows {
 
     /// Show row `index` after the next layout, which may list other rows.
     pub(crate) fn reveal(&self, scroll: &ScrollHandle, index: usize, _window: &mut Window) {
+        self.show(scroll, index);
+    }
+
+    /// As `reveal`, where no window is at hand.
+    pub(crate) fn show(&self, scroll: &ScrollHandle, index: usize) {
         *self.0.borrow_mut() = Some((index, scroll.clone()));
     }
 }
@@ -564,6 +571,7 @@ impl Shell {
                     return;
                 }
                 if shell.page != from || shell.discover.open_epoch != epoch {
+                    shell.discover.choosing = false;
                     shell.discover.status = SharedString::default();
                     if shell.notice.starts_with("Opening") {
                         shell.notice = SharedString::default();
@@ -577,6 +585,7 @@ impl Shell {
                         shell.show_title(catalog, poster, play, window, cx);
                     }
                     Err(e) => {
+                        shell.discover.choosing = false;
                         shell.discover.status = format!("Cannot open it: {e}").into();
                         cx.notify();
                     }
@@ -620,6 +629,7 @@ impl Shell {
             following: Default::default(),
             autoplay: play,
             tries: AUTOPLAY_TRIES,
+            missing_file: false,
         });
         if self.notice.starts_with("Opening") {
             self.notice = SharedString::default();
@@ -631,11 +641,10 @@ impl Shell {
         self.discover.focus.focus(window, cx);
         self.load_work(window, cx);
         self.load_following(cx);
-        // A series waits for its episode to be chosen first.
-        if self.discover.title.as_ref().is_some_and(|t| t.searchable())
-            && std::mem::take(&mut self.discover.choosing)
-            && !play
-        {
+        // The wish to choose a source belongs to this page alone. A series
+        // waits for its episode to be chosen first.
+        let choosing = std::mem::take(&mut self.discover.choosing);
+        if choosing && !play && self.discover.title.as_ref().is_some_and(|t| t.searchable()) {
             self.choose_source(window, cx);
         }
         cx.notify();
@@ -718,11 +727,12 @@ impl Shell {
         if let torflix_core::WorkKind::LocalFile { path, .. } = &work.kind {
             // A file's title takes no torrent sources: say how to fix it.
             self.notice = format!(
-                "“{}” did not play: {error}. If the file moved, Correct (E on Home) points \
-                 it at the new place.",
+                "“{}” did not play: {error}. If the file moved, “Locate the file…” on \
+                 this page points the title at its new place.",
                 path.display()
             )
             .into();
+            view.missing_file = true;
             cx.notify();
             return true;
         }
@@ -1106,6 +1116,9 @@ impl Shell {
         };
         match automatic(&search.ranked).map(|r| r.index) {
             Some(index) => self.add_candidate(index, true, window, cx),
+            // With nothing found, the search's own status says why and what
+            // to do; it stays.
+            None if search.ranked.is_empty() => {}
             None => {
                 if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
                     search.status =
@@ -1778,10 +1791,77 @@ impl Shell {
         true
     }
 
+    /// Ask where the title's local file is now.
+    pub(crate) fn locate_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Locate".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            if let Some(path) = paths.into_iter().next() {
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    shell.relocate_file(path, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Point the title's local file at `path`, keeping its history.
+    pub(crate) fn relocate_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.discover.title.as_ref() else {
+            return;
+        };
+        let Some(work) = view.work.as_ref() else {
+            return;
+        };
+        let (id, link) = (work.id, view.link());
+        let (path, size) = match crate::local_media(&path) {
+            Ok(found) => found,
+            Err(e) => {
+                self.notice = format!("{e}. Choose the film's .mkv or .mp4 file.").into();
+                cx.notify();
+                return;
+            }
+        };
+        let reply = self.store.run(move |r| r.move_local_file(id, &path, size));
+        cx.spawn_in(window, async move |this, cx| {
+            let moved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                match moved {
+                    Ok(work) => {
+                        if let Some(view) = shell.discover.title.as_mut()
+                            && view.link() == link
+                        {
+                            view.work = Some(work);
+                            view.missing_file = false;
+                        }
+                        shell.notice = "Found it. ▶ Play plays it from its new place.".into();
+                        shell.refresh(None, window, cx);
+                    }
+                    Err(e) => shell.notice = format!("Cannot use that file: {e:#}").into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Forget a result that is still opening: its reply is dropped when it
     /// comes, and nothing says it is on its way.
     pub(crate) fn drop_opening(&mut self) {
         self.discover.open_epoch += 1;
+        self.discover.choosing = false;
         if self.notice.starts_with("Opening") {
             self.notice = SharedString::default();
         }
@@ -1822,8 +1902,22 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Only the latest request opens.
+        self.open_result(index, play, false, window, cx);
+    }
+
+    /// Open result `index`; with `choosing`, its page then offers its
+    /// sources.
+    fn open_result(
+        &mut self,
+        index: usize,
+        play: bool,
+        choosing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only the latest request opens, and only it may choose a source.
         self.drop_opening();
+        self.discover.choosing = choosing;
         self.discover.selected = index;
         if !self.discover.hits.is_empty() {
             self.open_hit(index, play, window, cx);
@@ -1851,21 +1945,28 @@ impl Shell {
         let Some(id) = self.result_identity(index) else {
             return;
         };
-        let movie = if self.discover.hits.is_empty() {
-            self.suggested
-                .get(index)
-                .and_then(|c| c.open.as_ref())
-                .is_some_and(|o| o.title.kind == TitleKind::Movie)
+        let (movie, tmdb) = if self.discover.hits.is_empty() {
+            let open = self.suggested.get(index).and_then(|c| c.open.as_ref());
+            (
+                open.is_some_and(|o| o.title.kind == TitleKind::Movie),
+                open.map(|o| o.title.tmdb_id),
+            )
         } else {
-            self.discover
-                .hits
-                .get(index)
-                .is_some_and(|h| h.kind == torflix_providers::Kind::Movie)
+            let hit = self.discover.hits.get(index);
+            (
+                hit.is_some_and(|h| h.kind == torflix_providers::Kind::Movie),
+                hit.map(|h| h.id),
+            )
         };
+        // A film already in the library offers what its Home card does.
+        let saved = tmdb
+            .filter(|t| movie && *t != 0)
+            .and_then(|t| self.saved_movie(t));
+        let resumes = saved.as_ref().is_some_and(|w| w.played > 0. && !w.watched);
         let mut items = Vec::new();
         if movie {
             items.push(MenuItem::new(
-                "Play",
+                if resumes { "Resume" } else { "Play" },
                 Some("Enter"),
                 Command::PlayResult(index, id),
             ));
@@ -1879,6 +1980,15 @@ impl Shell {
                 None,
                 Command::ChooseResultSource(index, id),
             ));
+            if let Some(work) = &saved {
+                items.extend(
+                    crate::ui::menu::card_items(work, false)
+                        .into_iter()
+                        .filter(|i| {
+                            matches!(i.command, Command::Watched(..) | Command::ClearPosition(_))
+                        }),
+                );
+            }
         } else {
             items.push(MenuItem::new(
                 "Open episodes",
@@ -1905,6 +2015,22 @@ impl Shell {
             }
         }
         self.open_menu(position, items, window, cx);
+    }
+
+    /// The library's card for the film with TMDB ID `tmdb`, if saved.
+    fn saved_movie(&self, tmdb: u64) -> Option<crate::ui::library::Work> {
+        self.shelves
+            .iter()
+            .flat_map(|shelf| &shelf.works)
+            .find(|w| {
+                w.work.is_some()
+                    && w.open.as_ref().is_some_and(|o| {
+                        o.title.tmdb_id == tmdb
+                            && o.title.kind == TitleKind::Movie
+                            && o.episode.is_none()
+                    })
+            })
+            .cloned()
     }
 
     /// The episode before or after the selected one, in viewing order:
@@ -2314,7 +2440,6 @@ impl Shell {
         cx.notify();
     }
 
-    /// Open result `index` to choose one of its sources.
     /// Open a Home card's title page to choose one of its sources.
     pub(crate) fn choose_card_source(
         &mut self,
@@ -2326,14 +2451,14 @@ impl Shell {
         self.open_card(open, false, window, cx);
     }
 
+    /// Open result `index` to choose one of its sources.
     pub(crate) fn choose_result_source(
         &mut self,
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.discover.choosing = true;
-        self.activate_result(index, false, window, cx);
+        self.open_result(index, false, true, window, cx);
     }
 
     /// The menu of episode `index`.
@@ -2581,6 +2706,13 @@ impl Shell {
                     .aria_label(SharedString::from(play_description))
                     .aria_keyshortcuts("Enter")
                     .on_click(cx.listener(|this, _, w, cx| this.play_title(w, cx)))
+            })
+            .when(view.missing_file, |actions| {
+                actions.child(
+                    style::button("title-locate", "Locate the file…", true)
+                        .aria_label("Locate the file: choose where it is now")
+                        .on_click(cx.listener(|this, _, w, cx| this.locate_file(w, cx))),
+                )
             })
             .child(
                 style::button("title-sources", "Choose a source", false)
@@ -2984,15 +3116,21 @@ impl Shell {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(if busy {
+                    .child(if busy || !has_best {
                         style::unavailable(
                             "play-best",
                             "▶ Play best",
-                            "Unavailable while a source is being checked",
+                            if busy {
+                                "Unavailable while a source is being checked"
+                            } else if search.ranked.is_empty() {
+                                "Unavailable: no sources yet"
+                            } else {
+                                "Unavailable: no source is a confident match, so choose one below"
+                            },
                         )
                         .aria_keyshortcuts("B")
                     } else {
-                        button_style(has_best)
+                        button_style(true)
                             .id("play-best")
                             .role(Role::Button)
                             .aria_label("Play the best source")

@@ -133,7 +133,10 @@ pub fn describe(source: &SavedSource) -> String {
         parts.push(format!("{} min", ms / 60_000));
     }
     if let Some(rate) = source.rate_bps {
-        parts.push(format!("checked at {:.1} Mbit/s", rate as f64 / 1e6));
+        parts.push(format!(
+            "checked at {:.1} Mbit/\u{2060}s",
+            rate as f64 / 1e6
+        ));
     }
     parts.join(" · ")
 }

@@ -67,6 +67,9 @@ pub struct Menu {
     pub items: Vec<MenuItem>,
     pub selected: usize,
     pub focus: FocusHandle,
+    /// Where the keys go back to, and on which page; without it, to the
+    /// page, whose selection is the item the menu was opened on.
+    pub return_to: Option<(FocusHandle, Page)>,
 }
 
 /// What a card offers. Items that cannot apply are left out.
@@ -164,14 +167,24 @@ impl Shell {
             items,
             selected: 0,
             focus,
+            return_to: None,
         });
         cx.notify();
     }
 
     pub(crate) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
-            self.restore_focus(window, cx);
+        if let Some(menu) = self.menu.take() {
+            self.leave_menu(menu, window, cx);
             cx.notify();
+        }
+    }
+
+    /// Give the keys back to what had them when `menu` opened, if that is
+    /// still on screen; otherwise to the page.
+    fn leave_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        match menu.return_to {
+            Some((focus, page)) if page == self.page => focus.focus(window, cx),
+            _ => self.restore_focus(window, cx),
         }
     }
 
@@ -227,9 +240,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.menu = None;
         // Focus goes back where the menu opened before the command moves it.
-        self.restore_focus(window, cx);
+        match self.menu.take() {
+            Some(menu) => self.leave_menu(menu, window, cx),
+            None => self.restore_focus(window, cx),
+        }
         match command {
             Command::AddFiles => self.open_file(window, cx),
             Command::AddTorrent => self.show_import(window, cx),

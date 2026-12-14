@@ -483,6 +483,9 @@ impl Shell {
                             .position(|e| e.season == season && e.number == Some(number))
                     });
                     shell.discover.status = SharedString::default();
+                    // The title page takes the wish to choose a source; an
+                    // episode's card acts on it once the episode is chosen.
+                    let choosing = shell.discover.choosing;
                     shell.show_title(catalog, poster, play, window, cx);
                     if let Some(index) = episode {
                         if let Some(view) = shell.discover.title.as_mut() {
@@ -493,7 +496,7 @@ impl Shell {
                             shell.play_episode(index, window, cx);
                         } else {
                             shell.select_episode(index, window, cx);
-                            if std::mem::take(&mut shell.discover.choosing) {
+                            if choosing {
                                 shell.choose_source(window, cx);
                             }
                         }
@@ -505,6 +508,7 @@ impl Shell {
                 }
                 Err(e) => {
                     let message = format!("Cannot open it: {e:#}");
+                    shell.discover.choosing = false;
                     shell.discover.status = message.clone().into();
                     shell.report(message, cx)
                 }

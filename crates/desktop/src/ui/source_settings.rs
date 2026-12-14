@@ -155,8 +155,11 @@ impl Shell {
             _ => return,
         };
         cx.stop_propagation();
-        if let Some(handle) = to.and_then(|t| self.settings_page.sources.order.get(t)) {
+        if let Some(t) = to
+            && let Some(handle) = self.settings_page.sources.order.get(t)
+        {
             handle.clone().focus(window, cx);
+            self.settings_page.reveal_order(t, count > 1);
         }
         cx.notify();
     }
@@ -166,6 +169,8 @@ impl Shell {
         if let Some(handle) = self.settings_page.sources.order.first() {
             handle.clone().focus(window, cx);
             self.settings_page.reveal_providers();
+            let noted = self.settings_page.sources.saved.torznab.len() > 1;
+            self.settings_page.reveal_order(0, noted);
             cx.notify();
         }
     }
@@ -184,8 +189,9 @@ impl Shell {
             return;
         }
         saved.torznab.swap(index, to);
-        // The moved row keeps the keys.
+        // The moved row keeps the keys, in view.
         self.settings_page.sources.order.swap(index, to);
+        self.settings_page.reveal_order(to, saved.torznab.len() > 1);
         let label = saved.torznab[to].label.clone();
         if self.save_sources(saved) {
             let saved = self.settings_page.sources.saved.clone();
@@ -487,6 +493,7 @@ impl Shell {
             self.settings_page.sources.order.push(cx.focus_handle());
         }
         let mut torznab = div()
+            .on_children_prepainted(self.settings_page.order_rows.record())
             .id("torznab-order")
             .role(Role::List)
             .aria_label("Torznab endpoints, most trusted first")

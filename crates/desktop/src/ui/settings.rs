@@ -37,6 +37,8 @@ const FLOORS: &[u64] = &[1024, 2048, 5120, 10240, 20480];
 pub struct SettingsPage {
     pub focus: FocusHandle,
     pub(crate) scroll: ScrollHandle,
+    /// The Torznab rows, to keep the focused one in view.
+    pub(crate) order_rows: crate::ui::discover::Rows,
     pub tmdb: Field,
     pub tmdb_saved: bool,
     pub key_status: SharedString,
@@ -58,6 +60,13 @@ impl SettingsPage {
         self.scroll.scroll_to_item(6);
     }
 
+    /// Keep Torznab row `index` in view; `noted` when the order's note
+    /// comes before the rows.
+    pub(crate) fn reveal_order(&self, index: usize, noted: bool) {
+        self.order_rows
+            .show(&self.scroll, index + usize::from(noted));
+    }
+
     /// Start at the top of the page.
     pub fn scroll_to_top(&self) {
         self.scroll
@@ -68,6 +77,7 @@ impl SettingsPage {
         Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            order_rows: Default::default(),
             tmdb: Field::new(cx.focus_handle(), 1024, true),
             tmdb_saved: credentials.get(TMDB).is_some(),
             key_status: SharedString::default(),

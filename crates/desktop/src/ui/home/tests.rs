@@ -1999,6 +1999,18 @@ fn the_source_list_is_reached_and_used_from_the_keys(cx: &mut TestAppContext) {
             s.discover.status
         );
     });
+    // All of it shows: beside the title, or on a line of its own, wrapped.
+    cx.simulate_resize(size(px(945.), px(563.)));
+    cx.run_until_parked();
+    let window = cx.update(|window, _| window.viewport_size());
+    let status = cx
+        .debug_bounds("discover-status")
+        .expect("the status is laid out");
+    assert!(status.right() <= window.width, "{status:?}");
+    assert!(
+        status.size.height > px(30.),
+        "it wraps rather than cuts: {status:?}"
+    );
     // Escape leaves the list before it leaves the page; Up from the top
     // does too.
     cx.simulate_keystrokes("escape");
@@ -2159,9 +2171,10 @@ fn a_missing_local_file_says_how_to_fix_it(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| {
         assert_eq!(s.page, Page::Title);
         assert!(s.notice.contains("Sprite_Fright.mkv"), "{}", s.notice);
-        assert!(s.notice.contains("Correct (E on Home)"), "{}", s.notice);
+        assert!(s.notice.contains("Locate the file…"), "{}", s.notice);
         let view = s.discover.title.as_ref().unwrap();
         assert!(!view.autoplay, "no torrent is tried for a file's title");
+        assert!(view.missing_file, "the page offers to locate it");
     });
     // The whole remedy shows: a line of its own under the bar, inside the
     // window, wrapping rather than cut, even in a narrow window.
@@ -2174,10 +2187,49 @@ fn a_missing_local_file_says_how_to_fix_it(cx: &mut TestAppContext) {
     cx.simulate_accessibility_activation();
     let tree = a11y(cx);
     assert!(
-        tree.contains("Correct (E on Home)"),
+        tree.contains("Locate the file…"),
         "the status says the remedy"
     );
+    assert!(
+        tree.contains("Locate the file: choose where it is now"),
+        "the remedy is on the page"
+    );
     assert!(line.size.height > px(30.), "it wraps: {line:?}");
+    // The remedy works: the title points at the file's new place, and Play
+    // opens it there.
+    let dir = tempfile::tempdir().unwrap();
+    let moved = dir.path().join("Sprite_Fright.mkv");
+    std::fs::write(&moved, b"video").unwrap();
+    let wrong = dir.path().join("notes.txt");
+    std::fs::write(&wrong, b"text").unwrap();
+    shell.update_in(cx, |s, window, cx| s.relocate_file(wrong, window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.notice.contains(".mkv or .mp4"), "{}", s.notice);
+        assert!(s.discover.title.as_ref().unwrap().missing_file);
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.relocate_file(moved.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        assert!(!view.missing_file, "{}", s.notice);
+        assert!(s.notice.starts_with("Found it"), "{}", s.notice);
+        assert!(s.session.is_none(), "the failed file closed");
+        match &view.work.as_ref().unwrap().kind {
+            torflix_core::WorkKind::LocalFile { path, .. } => {
+                assert_eq!(path, &std::path::absolute(&moved).unwrap())
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+    shell.update_in(cx, |s, window, cx| s.play_title(window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.is_some(), "Play opens the file at its new place");
+        assert_eq!(s.page, Page::Player);
+    });
 }
 
 #[gpui::test]
@@ -2313,6 +2365,65 @@ fn settings_entered_fresh_starts_at_the_top(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Settings));
     assert_eq!(offset(&shell, cx), px(0.), "a new visit starts at the top");
+}
+
+#[gpui::test]
+fn choosing_a_source_belongs_to_the_request_it_was_made_for(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let open = crate::ui::library::Open {
+        title: torflix_store::TitleRef::of_catalog(&saved.title).unwrap(),
+        catalog: Some(saved.id),
+        episode: None,
+    };
+    cx.simulate_keystrokes("d");
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        s.suggested = [10, 11]
+            .iter()
+            .map(|&i| crate::ui::library::Work::opening(i, "Film", "Movie".into(), open.clone()))
+            .collect();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let choosing_on_page = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.page, Page::Title);
+            s.discover
+                .title
+                .as_ref()
+                .and_then(|t| t.search.as_ref())
+                .and_then(|search| search.cursor)
+                .is_some()
+        })
+    };
+    // Choose a source on the first result, then open the second with
+    // Details before the first arrives: the second page only shows.
+    shell.update_in(cx, |s, window, cx| {
+        s.choose_result_source(0, window, cx);
+        s.activate_result(1, false, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !choosing_on_page(&shell, cx),
+        "Details never inherits a choice"
+    );
+    shell.read_with(cx, |s, _| assert!(!s.discover.choosing));
+    // Choose a source, then cancel: the wish goes with the request.
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
+    shell.update_in(cx, |s, window, cx| {
+        s.choose_result_source(0, window, cx);
+        s.drop_opening();
+    });
+    shell.read_with(cx, |s, _| assert!(!s.discover.choosing));
+    // Asked alone, it does choose.
+    shell.update_in(cx, |s, window, cx| s.choose_result_source(1, window, cx));
+    cx.run_until_parked();
+    assert!(
+        choosing_on_page(&shell, cx),
+        "the source list takes the keys"
+    );
 }
 
 #[gpui::test]
@@ -2923,6 +3034,59 @@ fn reordering_indexers_reranks_sources_already_found(cx: &mut TestAppContext) {
     let (provider, reasons) = first(&shell, cx);
     assert_eq!(provider, "bbb.example");
     assert!(reasons.contains("your most trusted indexer"), "{reasons}");
+}
+
+#[gpui::test]
+fn the_focused_indexer_stays_in_view_and_menus_give_its_keys_back(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 3);
+    cx.simulate_resize(size(px(900.), px(500.)));
+    cx.simulate_keystrokes("s");
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        s.settings_page.sources.saved = crate::sources::Saved {
+            torznab: (0..12)
+                .map(|i| crate::sources::SavedEndpoint {
+                    label: format!("indexer{i}"),
+                    url: format!("http://127.0.0.1:9117/indexer{i}/torznab"),
+                    key: None,
+                })
+                .collect(),
+            feeds: Vec::new(),
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| s.focus_indexer_order(window, cx));
+    cx.run_until_parked();
+    let shown = |row: usize, cx: &mut VisualTestContext| {
+        let bounds = cx
+            .debug_bounds(Box::leak(format!("torznab-row-{row}").into_boxed_str()))
+            .expect("the row is laid out");
+        bounds.top() >= px(0.) && bounds.bottom() <= px(500.)
+    };
+    assert!(shown(0, cx), "the first indexer is in view");
+    // End moves the keys to the last indexer, and the page follows.
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, _| {
+        assert!(s.settings_page.sources.order[11].is_focused(window))
+    });
+    assert!(shown(11, cx), "the last indexer scrolled into view");
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert!(shown(0, cx), "and back");
+    // The Add menu, closed without a choice, gives the keys back to the
+    // indexer that had them.
+    cx.simulate_keystrokes("down down");
+    shell.update_in(cx, |s, window, cx| {
+        s.add_menu(point(px(800.), px(40.)), window, cx)
+    });
+    shell.read_with(cx, |s, _| assert!(s.menu.is_some()));
+    cx.simulate_keystrokes("escape");
+    shell.update_in(cx, |s, window, _| {
+        assert!(s.menu.is_none());
+        assert!(s.settings_page.sources.order[2].is_focused(window));
+    });
 }
 
 #[gpui::test]
@@ -3570,4 +3734,152 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
     assert!(on_offer(&shell, cx));
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(&shell, cx), Some(0));
+}
+
+/// The keyboard shortcut a node announces, by its element ID.
+fn announced_key(tree: &str, id: &str) -> Option<String> {
+    let at = tree.find(&format!("Name(\\\"{id}\\\")"))?;
+    let node = &tree[at..];
+    let node = &node[..node.find("accesskit_id").unwrap_or(node.len())];
+    let key = node.find("\"keyboard_shortcut\": \"")? + "\"keyboard_shortcut\": \"".len();
+    Some(node[key..key + node[key..].find('"')?].to_owned())
+}
+
+#[gpui::test]
+fn tabs_announce_their_letters_only_where_the_letters_work(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let tree = a11y(cx);
+    assert_eq!(announced_key(&tree, "tab-settings").as_deref(), Some("S"));
+    assert_eq!(announced_key(&tree, "tab-discover").as_deref(), Some("D"));
+    // On a title page S chooses a source, so the Settings tab claims none.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert_eq!(announced_key(&tree, "tab-settings"), None);
+    assert_eq!(announced_key(&tree, "title-sources").as_deref(), Some("S"));
+    // Settings: H goes home from there.
+    shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
+    let tree = a11y(cx);
+    assert_eq!(announced_key(&tree, "tab-home").as_deref(), Some("H"));
+    assert_eq!(announced_key(&tree, "tab-discover"), None);
+    cx.simulate_keystrokes("h");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
+}
+
+#[gpui::test]
+fn back_after_revisiting_a_tab_returns_to_the_page_it_came_from(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 3);
+    let page =
+        |shell: &Entity<Shell>, cx: &mut VisualTestContext| shell.read_with(cx, |s, _| s.page);
+    // Home → Discover → Settings → Discover.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_discover(window, cx);
+        s.show_settings(window, cx);
+        s.show_discover(window, cx);
+    });
+    assert_eq!(page(&shell, cx), Page::Discover);
+    shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+    assert_eq!(
+        page(&shell, cx),
+        Page::Settings,
+        "Back is where it came from"
+    );
+    shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+    assert_eq!(page(&shell, cx), Page::Home, "no page comes twice");
+    shell.read_with(cx, |s, _| assert!(s.history.is_empty()));
+}
+
+#[gpui::test]
+fn a_result_already_in_the_library_offers_its_history_actions(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let id = saved.id;
+    store
+        .run_blocking(move |r| {
+            let profile = r.profiles()?[0].id;
+            let work = r
+                .add_local_file(std::path::Path::new("/films/Sprite_Fright.mkv"), 1)?
+                .id;
+            r.link_work(
+                work,
+                &torflix_store::CatalogLink { id, episode: None },
+                "Sprite Fright",
+            )?;
+            r.checkpoint(
+                profile,
+                work,
+                0,
+                &torflix_core::policy::watch::Checkpoint {
+                    position_ms: 42_000,
+                    duration_ms: Some(600_000),
+                    completed: false,
+                    reason: torflix_core::policy::watch::Reason::Stopped,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let open = crate::ui::library::Open {
+        title: torflix_store::TitleRef::of_catalog(&saved.title).unwrap(),
+        catalog: Some(saved.id),
+        episode: None,
+    };
+    cx.simulate_keystrokes("d");
+    cx.run_until_parked();
+    let card = crate::ui::library::Work::opening(900, "Sprite Fright", "Movie".into(), open);
+    shell.update(cx, |s, cx| {
+        s.suggested = vec![card.clone()];
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let labels = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            s.menu
+                .as_ref()
+                .expect("a menu")
+                .items
+                .iter()
+                .map(|i| i.label.to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    shell.update_in(cx, |s, window, cx| {
+        s.result_menu(0, point(px(100.), px(100.)), window, cx)
+    });
+    let items = labels(&shell, cx);
+    assert_eq!(items[0], "Resume", "{items:?}");
+    assert!(items.contains(&"Mark watched".to_owned()), "{items:?}");
+    assert!(
+        items.contains(&"Remove from Continue Watching".to_owned()),
+        "{items:?}"
+    );
+    // Removing it from Continue Watching from here works on the saved film.
+    shell.update(cx, |s, _| {
+        let at = s
+            .menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.label.as_ref() == "Remove from Continue Watching");
+        s.menu.as_mut().unwrap().selected = at.unwrap();
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert_eq!(s.page, Page::Discover, "{}", s.notice);
+        // The library reloaded, and the suggestions with it.
+        s.suggested = vec![card.clone()];
+        s.result_menu(0, point(px(100.), px(100.)), window, cx)
+    });
+    let items = labels(&shell, cx);
+    assert_eq!(items[0], "Play", "{items:?}");
+    assert!(
+        !items.contains(&"Remove from Continue Watching".to_owned()),
+        "{items:?}"
+    );
 }

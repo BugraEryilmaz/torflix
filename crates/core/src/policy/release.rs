@@ -188,7 +188,7 @@ pub fn traits(name: &str) -> Traits {
         Some(Origin::BluRay)
     } else if has("webrip") || pair("web", "rip") || has("webcap") {
         Some(Origin::WebRip)
-    } else if has("webdl") || has("web") || has("amzn") || has("nf") || has("dsnp") {
+    } else if has("webdl") || pair("web", "dl") {
         Some(Origin::WebDl)
     } else if has("hdtv") || has("pdtv") || has("tvrip") || has("hdtvrip") || has("dsr") {
         Some(Origin::Tv)
@@ -210,6 +210,10 @@ pub fn traits(name: &str) -> Traits {
         || has("dvdscr")
     {
         Some(Origin::Camera)
+    } else if has("web") || has("amzn") || has("nf") || has("dsnp") {
+        // A bare "web" may be a title word ("Charlotte's Web"), so any
+        // other source tag wins over it.
+        Some(Origin::WebDl)
     } else {
         None
     };
@@ -717,7 +721,7 @@ fn score(
         Some(Verified::Readable { rate_bps }) => {
             score += 150;
             reasons.push(format!(
-                "Verified: its start played back at {:.1} Mbit/s",
+                "Verified: its start played back at {:.1} Mbit/\u{2060}s",
                 *rate_bps as f64 / 1e6
             ));
         }
@@ -881,7 +885,8 @@ fn score(
                 "Too small for the runtime: a clip or promo".into(),
             );
         } else {
-            reasons.push(format!("About {:.1} Mbit/s", bps as f64 / 1e6));
+            // A word joiner keeps the unit on one line.
+            reasons.push(format!("About {:.1} Mbit/\u{2060}s", bps as f64 / 1e6));
         }
     }
     if let (Some(seconds), Some(minutes)) = (c.seconds, want.runtime_minutes.filter(|m| *m > 0))
@@ -1000,6 +1005,13 @@ mod tests {
         assert_eq!(origin("Show.S01E01.720p.HDTV.x264"), Some(Origin::Tv));
         assert_eq!(origin("Film.2001.DVDRip.XviD"), Some(Origin::Dvd));
         assert_eq!(origin("Film 2020 1080p x264"), None);
+        // Title words that look like tags give way to the real tag.
+        assert_eq!(origin("Charlottes.Web.2006.DVDRip.XviD"), Some(Origin::Dvd));
+        assert_eq!(
+            origin("Charlottes Web 2006 720p BluRay"),
+            Some(Origin::BluRay)
+        );
+        assert_eq!(origin("The.Web.S01E01.720p.HDTV"), Some(Origin::Tv));
 
         let mut c = Candidate::new(
             "Film.2020.1080p.WEB-DL.x265",

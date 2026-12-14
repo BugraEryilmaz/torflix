@@ -19,8 +19,9 @@ const COMPACT_REMS: f32 = 52.;
 const NOTICE_INLINE: usize = 60;
 
 impl Shell {
-    /// Make `page` current. A page already in the history cuts it back to
-    /// there, so a page is never twice in it and Home leaves nothing behind.
+    /// Make `page` current. Back from it leads to the page it was reached
+    /// from. A page is never twice in the history: a revisited page leaves
+    /// its old place there. Home leaves nothing behind.
     pub(crate) fn navigate(&mut self, page: Page) {
         self.menu = None;
         if page == self.page {
@@ -33,10 +34,10 @@ impl Shell {
             // leaving it any way but into the player drops the request.
             self.discover.stop_playing_on_activation();
         }
-        match self.history.iter().position(|p| *p == page) {
-            Some(at) => self.history.truncate(at),
-            None if self.page != Page::Profiles => self.history.push(self.page),
-            None => {}
+        self.history.retain(|p| *p != page);
+        if self.page != Page::Profiles {
+            self.history.retain(|p| *p != self.page);
+            self.history.push(self.page);
         }
         if matches!(page, Page::Home | Page::Profiles) {
             self.history.clear();
@@ -150,7 +151,12 @@ impl Shell {
             },
             page => page,
         };
-        let tab = |id: &'static str, text: &'static str, key: &'static str, page: Page| {
+        // Letters switch tabs from Home; H also comes home from the pages
+        // that keep no text field. Elsewhere letters mean other things (S
+        // chooses a source on a title page), so they are not announced.
+        let letters = self.page == Page::Home;
+        let home_key = matches!(self.page, Page::Activity | Page::Downloads | Page::Settings);
+        let tab = |id: &'static str, text: &'static str, key: Option<&'static str>, page: Page| {
             let active = current == page;
             div()
                 .id(id)
@@ -158,7 +164,7 @@ impl Shell {
                 .role(Role::Tab)
                 .aria_label(text)
                 .aria_selected(active)
-                .aria_keyshortcuts(key)
+                .when_some(key, |t, key| t.aria_keyshortcuts(key))
                 .px(px(if compact { 8. } else { 12. }))
                 .py(px(6.))
                 .rounded_md()
@@ -232,24 +238,44 @@ impl Shell {
                     .items_center()
                     .gap_1()
                     .child(
-                        tab("tab-home", "Home", "H", Page::Home)
+                        tab("tab-home", "Home", home_key.then_some("H"), Page::Home)
                             .on_click(cx.listener(|this, _, w, cx| this.show_home_fresh(w, cx))),
                     )
                     .child(
-                        tab("tab-discover", "Discover", "D", Page::Discover)
-                            .on_click(cx.listener(|this, _, w, cx| this.show_discover(w, cx))),
+                        tab(
+                            "tab-discover",
+                            "Discover",
+                            letters.then_some("D"),
+                            Page::Discover,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.show_discover(w, cx))),
                     )
                     .child(
-                        tab("tab-downloads", "Downloads", "G", Page::Downloads)
-                            .on_click(cx.listener(|this, _, w, cx| this.show_downloads(w, cx))),
+                        tab(
+                            "tab-downloads",
+                            "Downloads",
+                            letters.then_some("G"),
+                            Page::Downloads,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.show_downloads(w, cx))),
                     )
                     .child(
-                        tab("tab-activity", "Activity", "A", Page::Activity)
-                            .on_click(cx.listener(|this, _, w, cx| this.show_activity(w, cx))),
+                        tab(
+                            "tab-activity",
+                            "Activity",
+                            letters.then_some("A"),
+                            Page::Activity,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.show_activity(w, cx))),
                     )
                     .child(
-                        tab("tab-settings", "Settings", "S", Page::Settings)
-                            .on_click(cx.listener(|this, _, w, cx| this.show_settings(w, cx))),
+                        tab(
+                            "tab-settings",
+                            "Settings",
+                            letters.then_some("S"),
+                            Page::Settings,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.show_settings(w, cx))),
                     ),
             )
             .child(
@@ -355,12 +381,17 @@ impl Shell {
             })
     }
 
-    fn add_menu(
+    pub(crate) fn add_menu(
         &mut self,
         position: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Closed without a choice, the keys go back to what had them.
+        let before = match self.menu.as_ref() {
+            Some(open) => open.return_to.clone(),
+            None => window.focused(cx).map(|f| (f, self.page)),
+        };
         self.open_menu(
             position,
             vec![
@@ -374,6 +405,9 @@ impl Shell {
             window,
             cx,
         );
+        if let Some(menu) = self.menu.as_mut() {
+            menu.return_to = before;
+        }
     }
 
     /// Back, the page's heading and its status line.
@@ -386,11 +420,16 @@ impl Shell {
     ) -> gpui::Div {
         let target = self.back_target();
         let to = self.page_name(target);
+        // A status too long for the room beside the heading takes a line
+        // of its own below it and wraps there, never cut.
+        let said = !status.is_empty();
         div()
             .flex()
+            .flex_wrap()
             .flex_none()
             .items_center()
-            .gap_4()
+            .gap_x_4()
+            .gap_y_1()
             .px_6()
             .pt_4()
             .pb_2()
@@ -424,11 +463,11 @@ impl Shell {
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-status")))
+                    .debug_selector(move || format!("{id}-status"))
                     .role(Role::Status)
                     .aria_label(status.clone())
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .when(said, |line| line.min_w(gpui::rems(18.)))
                     .text_sm()
                     .text_color(rgb(style::WARNING))
                     .child(status),

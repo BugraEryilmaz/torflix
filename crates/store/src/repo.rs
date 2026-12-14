@@ -254,6 +254,35 @@ impl<'a> Repo<'a> {
             .ok_or_else(|| anyhow!("The work was not saved"))
     }
 
+    /// Point a local file's work at the file's new place, keeping its
+    /// title, links and history.
+    pub fn move_local_file(&self, id: WorkId, path: &Path, size: u64) -> Result<Work> {
+        let text = path
+            .to_str()
+            .ok_or_else(|| anyhow!("The file's path is not valid Unicode"))?;
+        let holder: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT work_id FROM local_files WHERE path = ?1",
+                [text],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if holder.is_some_and(|h| h != id.0) {
+            return Err(anyhow!(
+                "That file is already in the library as another title"
+            ));
+        }
+        let moved = self.tx.execute(
+            "UPDATE local_files SET path = ?2, size = ?3 WHERE work_id = ?1",
+            params![id.0, text, size as i64],
+        )?;
+        if moved == 0 {
+            return Err(anyhow!("Only a local file can be located"));
+        }
+        self.work(id)?.ok_or_else(|| anyhow!("The work is gone"))
+    }
+
     pub fn work(&self, id: WorkId) -> Result<Option<Work>> {
         Ok(self
             .tx
@@ -849,6 +878,35 @@ mod tests {
             let stale = r.checkpoint(p, w, 1, &checkpoint(31_000, false, Reason::Stopped))?;
             assert_eq!(stale, Applied::Stale);
             assert!(r.continue_watching(p, 10)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_moved_file_keeps_its_work_and_history() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let p = r.create_profile("Ada")?.id;
+            let w = r.add_local_file(Path::new("/films/Old.mkv"), 10)?.id;
+            let other = r.add_local_file(Path::new("/films/Other.mkv"), 10)?.id;
+            r.checkpoint(p, w, 0, &checkpoint(30_000, false, Reason::Stopped))?;
+            let moved = r.move_local_file(w, Path::new("/disk/New.mkv"), 12)?;
+            assert_eq!(moved.id, w);
+            assert!(matches!(
+                moved.kind,
+                WorkKind::LocalFile { ref path, size: 12 } if path == Path::new("/disk/New.mkv")
+            ));
+            assert_eq!(r.progress(p, w)?.position_ms, 30_000);
+            // Another title's file is not taken over.
+            assert!(
+                r.move_local_file(w, Path::new("/films/Other.mkv"), 10)
+                    .is_err()
+            );
+            assert!(
+                r.move_local_file(other, Path::new("/films/Other.mkv"), 10)
+                    .is_ok()
+            );
             Ok(())
         })
         .unwrap();
