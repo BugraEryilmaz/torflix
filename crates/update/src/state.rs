@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -39,8 +40,6 @@ pub struct State {
     pub pending: Option<Pending>,
     /// Versions rolled back here, never offered again.
     pub failed: Vec<String>,
-    /// The latest release's ETag, for conditional checks.
-    pub etag: Option<String>,
     pub checked_ms: Option<i64>,
     pub staged: Option<Staged>,
 }
@@ -65,6 +64,17 @@ impl State {
         )?;
         fs::rename(&partial, dir.join(FILE))?;
         Ok(())
+    }
+
+    /// Change the state on disk. The app's update worker and its trial
+    /// confirmation both write it, so each change starts from the latest.
+    pub fn update<T>(dir: &Path, change: impl FnOnce(&mut State) -> T) -> Result<T> {
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = State::load(dir);
+        let value = change(&mut state);
+        state.save(dir)?;
+        Ok(value)
     }
 }
 
@@ -126,12 +136,10 @@ pub fn startup(data_dir: &Path, version: &str, args: &[String]) -> Startup {
 
 /// The pending version works: drop the previous one.
 pub fn confirm(data_dir: &Path) -> Result<()> {
-    let dir = data_dir.join("updates");
-    let mut state = State::load(&dir);
-    let Some(pending) = state.pending.take() else {
+    let Some(pending) = State::update(&data_dir.join("updates"), |state| state.pending.take())?
+    else {
         return Ok(());
     };
-    state.save(&dir)?;
     if pending.previous.is_dir()
         && let Err(e) = fs::remove_dir_all(&pending.previous)
     {

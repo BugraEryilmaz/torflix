@@ -348,8 +348,11 @@ fn main() {
             move |window, cx| {
                 window.set_window_title("Torflix");
                 if on_trial {
-                    // The database opened and the window draws: this version works.
-                    window.on_next_frame(move |_, _| updates::confirm(&data_dir));
+                    // The database opened and the first frame was presented by
+                    // the time the second is drawn: this version works.
+                    window.on_next_frame(move |window, _| {
+                        window.on_next_frame(move |_, _| updates::confirm(&data_dir))
+                    });
                 }
                 let shell = cx.new(|cx| {
                     let mut shell = Shell::new(services, start, window, cx);

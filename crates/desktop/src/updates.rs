@@ -93,7 +93,11 @@ pub struct Updater {
 /// The arguments that start Torflix with the data folder it is using now.
 pub fn relaunch_args(data_dir: Option<&Path>) -> Vec<String> {
     match data_dir {
-        Some(dir) => vec!["--data-dir".into(), dir.to_string_lossy().into_owned()],
+        Some(dir) => {
+            // The helper starts Torflix again from another folder.
+            let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+            vec!["--data-dir".into(), dir.to_string_lossy().into_owned()]
+        }
         None => Vec::new(),
     }
 }
@@ -229,26 +233,29 @@ impl Worker {
 
     fn run(mut self, commands: std::sync::mpsc::Receiver<Command>) {
         let dir = updates_dir(&self.data);
-        let mut state = State::load(&dir);
+        let state = State::load(&dir);
         let staged_root = dir.join("staged");
-        // A package staged earlier still installs if it is intact.
+        // A package staged earlier still installs if it is newer and intact.
+        // Partial downloads stay, to resume.
         match state.staged.clone() {
             Some(staged)
-                if staged.version != VERSION
+                if Version::parse(&staged.version).is_ok_and(|v| v > self.current)
+                    && !state.failed.contains(&staged.version)
                     && torflix_update::stage::verified(&staged).unwrap_or(false) =>
             {
                 torflix_update::stage::clean(&staged_root, Some(&staged.version));
                 self.report(Status::Ready(staged));
             }
-            _ => {
-                if state.staged.take().is_some() {
-                    let _ = state.save(&dir);
-                }
+            Some(_) => {
+                let _ = State::update(&dir, |state| state.staged = None);
                 torflix_update::stage::clean(&staged_root, None);
                 self.report(Status::Idle {
                     checked_ms: state.checked_ms,
                 });
             }
+            None => self.report(Status::Idle {
+                checked_ms: state.checked_ms,
+            }),
         }
         let mut retry = RETRY;
         let mut due = match state.checked_ms {
@@ -307,7 +314,7 @@ impl Worker {
 
     fn check(&mut self, dir: &Path) -> Result<(), Error> {
         self.report(Status::Checking);
-        let mut state = State::load(dir);
+        let failed = State::load(dir).failed;
         let result = torflix_update::check::client().and_then(|http| {
             check(
                 &http,
@@ -316,7 +323,7 @@ impl Worker {
                 &TARGET,
                 &self.keys,
                 self.etag.as_deref(),
-                &state.failed,
+                &failed,
             )
         });
         let checked = match result {
@@ -330,22 +337,18 @@ impl Worker {
                 return Err(e);
             }
         };
-        state.checked_ms = Some(now_ms());
-        let _ = state.save(dir);
+        let checked_ms = Some(now_ms());
+        let _ = State::update(dir, |state| state.checked_ms = checked_ms);
         match checked {
             Checked::UpToDate => {
                 self.available = None;
-                self.report(Status::Idle {
-                    checked_ms: state.checked_ms,
-                });
+                self.report(Status::Idle { checked_ms });
                 Ok(())
             }
             Checked::Unchanged => match self.available.clone() {
                 Some(available) => self.offer(dir, available),
                 None => {
-                    self.report(Status::Idle {
-                        checked_ms: state.checked_ms,
-                    });
+                    self.report(Status::Idle { checked_ms });
                     Ok(())
                 }
             },
@@ -372,6 +375,22 @@ impl Worker {
         let Some(available) = self.available.clone() else {
             return self.check(dir);
         };
+        match self.stage(dir, &available) {
+            Ok(staged) => {
+                log::info!("Torflix {} is ready to install", staged.version);
+                self.available = None;
+                self.report(Status::Ready(staged));
+                Ok(())
+            }
+            Err(e) => {
+                log::warn!("Update download failed: {e}");
+                self.report(Status::Failed(e.to_string()));
+                Err(e)
+            }
+        }
+    }
+
+    fn stage(&mut self, dir: &Path, available: &Available) -> Result<Staged, Error> {
         let root = dir.join("staged");
         std::fs::create_dir_all(&root)?;
         let free = torflix_torrent::free_space(&root).unwrap_or(u64::MAX);
@@ -406,24 +425,10 @@ impl Worker {
             true
         };
         let staged = torflix_update::check::client()
-            .and_then(|http| stage(&http, &available, &root, free, &mut pace));
-        match staged {
-            Ok(staged) => {
-                log::info!("Torflix {} is ready to install", staged.version);
-                let mut state = State::load(dir);
-                state.staged = Some(staged.clone());
-                state.save(dir)?;
-                torflix_update::stage::clean(&root, Some(&staged.version));
-                self.available = None;
-                self.report(Status::Ready(staged));
-                Ok(())
-            }
-            Err(e) => {
-                log::warn!("Update download failed: {e}");
-                self.report(Status::Failed(e.to_string()));
-                Err(e)
-            }
-        }
+            .and_then(|http| stage(&http, available, &root, free, &mut pace))?;
+        State::update(dir, |state| state.staged = Some(staged.clone()))?;
+        torflix_update::stage::clean(&root, Some(&staged.version));
+        Ok(staged)
     }
 }
 

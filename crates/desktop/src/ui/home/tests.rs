@@ -2205,7 +2205,8 @@ fn settings_show_what_the_updater_is_doing(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
     cx.run_until_parked();
     let tree = a11y(cx);
-    assert!(tree.contains("Torflix 0.1.0"), "{tree}");
+    let version = format!("Torflix {}", crate::updates::VERSION);
+    assert!(tree.contains(&version), "{tree}");
     assert!(tree.contains("Not in tests"), "why it cannot update");
     assert!(!tree.contains("Check now"));
 
