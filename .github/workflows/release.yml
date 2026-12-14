@@ -1,0 +1,295 @@
+name: Release
+
+# A version tag such as v1.2.3 builds both packages, signs the update
+# manifest and publishes a stable GitHub Release. Pull requests that touch
+# packaging run the same build, package smoke test and a manifest dry run
+# with a throwaway key, and publish nothing. See docs/releasing.md.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "crates/release/**"
+      - "crates/update/**"
+      - "tools/mpv-macos/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  TORFLIX_DISABLE_LOCAL_CACHE: ${{ vars.TORFLIX_DISABLE_LOCAL_CACHE }}
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+
+jobs:
+  package:
+    name: package ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows
+            runner: [self-hosted, Windows, X64]
+          - os: macos
+            runner: [self-hosted, macOS, ARM64]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Rust from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Version
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          KEYS: ${{ vars.TORFLIX_UPDATE_KEYS }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $line = Select-String -Path crates/desktop/Cargo.toml -Pattern '^version = "(.+)"$' | Select-Object -First 1
+          $version = $line.Matches[0].Groups[1].Value
+          if ($env:REF_TYPE -eq 'tag') {
+            if ($env:REF_NAME -ne "v$version") { throw "Tag $env:REF_NAME does not match the desktop version $version" }
+            if (-not $env:KEYS) { throw "Set the TORFLIX_UPDATE_KEYS variable before releasing" }
+          }
+          "TORFLIX_VERSION=$version" >> $env:GITHUB_ENV
+
+      # The tested development archive from docs/playback-probe.md, as in CI.
+      - name: Windows libmpv
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
+          $sha = "9F7CB0C52E4E1297AA5AB2E33FE59273B81646A8D93B9361042D8D4C875D3AF5"
+          $base = if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') { Split-Path $env:RUNNER_TEMP -Parent } else { $env:RUNNER_TEMP }
+          $dir = Join-Path $base "torflix-tools/libmpv-$($sha.Substring(0, 16))"
+          if (-not (Test-Path (Join-Path $dir 'libmpv-2.dll'))) {
+            $archive = Join-Path $env:RUNNER_TEMP 'mpv-dev.7z'
+            Invoke-WebRequest $url -OutFile $archive
+            $hash = (Get-FileHash $archive -Algorithm SHA256).Hash
+            if ($hash -ne $sha) { throw "libmpv archive checksum mismatch: $hash" }
+            $partial = "$dir.partial"
+            Remove-Item $partial -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force $partial | Out-Null
+            tar -xf $archive -C $partial
+            if ($LASTEXITCODE) { throw "tar failed: $LASTEXITCODE" }
+            Move-Item $partial $dir
+          }
+          Add-Content $env:GITHUB_PATH $dir
+          "MPV_DIR=$dir" >> $env:GITHUB_ENV
+
+      # Shipping builds need the patched libmpv that embeds video. It is
+      # built once per runner for each version of the script and patch.
+      - name: macOS libmpv
+        if: runner.os == 'macOS'
+        run: |
+          set -eu
+          key=$(cat tools/mpv-macos/build.sh tools/mpv-macos/wid-embedding.patch | shasum -a 256 | cut -c1-16)
+          base=$(dirname "$RUNNER_TEMP")
+          dir="$base/torflix-tools/libmpv-mac-$key"
+          if [ ! -f "$dir/.complete" ]; then
+            brew list --versions meson ninja pkgconf >/dev/null || brew install meson ninja pkgconf
+            brew install --only-dependencies mpv
+            build() {
+              rm -rf "$dir"
+              TORFLIX_MPV_PREFIX="$dir" TORFLIX_MPV_WORK="$base/torflix-tools/mpv-build" \
+                sh tools/mpv-macos/build.sh "$@"
+            }
+            if ! build; then
+              # Command Line Tools with a stale Swift module map fail every
+              # Swift build (docs/gpui-probe.md). Hide it from the compiler
+              # with an overlay; no system file changes.
+              overlay="$base/torflix-tools/swift-overlay"
+              mkdir -p "$overlay"
+              : > "$overlay/empty.modulemap"
+              cat > "$overlay/overlay.yaml" <<EOF
+          {"version": 0, "case-sensitive": "false", "roots": [{
+            "name": "/Library/Developer/CommandLineTools/usr/include/swift", "type": "directory",
+            "contents": [{"name": "module.modulemap", "type": "file", "external-contents": "$overlay/empty.modulemap"}]}]}
+          EOF
+              build "-Dswift-flags=-vfsoverlay $overlay/overlay.yaml -Xcc -ivfsoverlay -Xcc $overlay/overlay.yaml"
+            fi
+            touch "$dir/.complete"
+          fi
+          echo "LIBRARY_PATH=$dir/lib" >> "$GITHUB_ENV"
+          echo "MPV_DIR=$dir/lib" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/cargo-cache
+        with:
+          key: release-${{ matrix.os }}
+
+      - name: Build
+        env:
+          TORFLIX_UPDATE_KEYS: ${{ vars.TORFLIX_UPDATE_KEYS }}
+          TORFLIX_RELEASE_REPO: ${{ vars.TORFLIX_RELEASE_REPO || github.repository }}
+        run: cargo build --release --locked -p torflix-desktop -p torflix-update -p torflix-release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:CARGO_TARGET_DIR 'release'
+          $tool = Join-Path $bin ($IsWindows ? 'torflix-release.exe' : 'torflix-release')
+          & $tool bundle --version $env:TORFLIX_VERSION --bin $bin --mpv $env:MPV_DIR --icon assets/torflix.icns --out dist
+          if ($LASTEXITCODE) { throw "bundle failed: $LASTEXITCODE" }
+
+      # Unpack into an empty folder and start it with no development
+      # libraries reachable: the package must carry everything it loads.
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'smoke'
+          Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory $dir | Out-Null
+          tar -xf (Get-ChildItem dist/torflix-*.zip).FullName -C $dir
+          if ($LASTEXITCODE) { throw "unpack failed" }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $out = Join-Path $dir 'version.txt'
+          $p = Start-Process (Join-Path $dir 'Torflix/torflix-desktop.exe') -ArgumentList '--version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out
+          if ($p.ExitCode) { throw "Torflix exited with $($p.ExitCode)" }
+          $text = (Get-Content $out -Raw).Trim()
+          if ($text -ne "Torflix $env:TORFLIX_VERSION") { throw "Unexpected version: $text" }
+          foreach ($file in 'torflix-update-helper.exe', 'libmpv-2.dll', 'torflix-package.json') {
+            if (-not (Test-Path (Join-Path $dir "Torflix/$file"))) { throw "$file is missing" }
+          }
+          Write-Output $text
+
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/smoke"
+          rm -rf "$dir" && mkdir "$dir"
+          tar -xzf dist/torflix-*.tar.gz -C "$dir"
+          app="$dir/Torflix.app"
+          codesign --verify --deep --strict "$app"
+          # The Vulkan driver is opened at run time, so otool cannot see it.
+          grep -q '"../../../Frameworks/libMoltenVK.dylib"' "$app/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json"
+          test -f "$app/Contents/Frameworks/libMoltenVK.dylib"
+          find "$app/Contents" -type f \( -perm -u+x -o -name '*.dylib' \) | while read -r file; do
+            if otool -L "$file" | tail -n +2 | grep -Ev '^\s+(/usr/lib/|/System/|@executable_path/)'; then
+              echo "$file loads a library outside the bundle" && exit 1
+            fi
+          done
+          text=$(env -i PATH=/usr/bin:/bin HOME="$HOME" "$app/Contents/MacOS/torflix-desktop" --version)
+          test "$text" = "Torflix $TORFLIX_VERSION" || { echo "Unexpected version: $text"; exit 1; }
+          echo "$text"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-${{ matrix.os }}
+          path: |
+            dist/torflix-*.zip
+            dist/torflix-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Sign a manifest over the real packages with a throwaway key and verify
+  # it, as a release would, without any release credential.
+  dry-run:
+    if: github.ref_type != 'tag'
+    needs: package
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Rust from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: ./.github/actions/cargo-cache
+        with:
+          key: release-windows
+      - name: Sign and verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $line = Select-String -Path crates/desktop/Cargo.toml -Pattern '^version = "(.+)"$' | Select-Object -First 1
+          $version = $line.Matches[0].Groups[1].Value
+          $secret = Join-Path $env:RUNNER_TEMP 'dry-run.key'
+          Remove-Item $secret -ErrorAction SilentlyContinue
+          $keys = cargo run --release --locked -q -p torflix-release -- keygen --id dry-run --secret-out $secret
+          if ($LASTEXITCODE) { throw "keygen failed" }
+          $env:TORFLIX_UPDATE_SIGNING_KEY = (Get-Content $secret -Raw).Trim()
+          Remove-Item $secret
+          cargo run --release --locked -q -p torflix-release -- manifest --version $version --commit $env:GITHUB_SHA --key-id dry-run --dir dist
+          if ($LASTEXITCODE) { throw "manifest failed" }
+          cargo run --release --locked -q -p torflix-release -- verify --version $version --dir dist --keys $keys
+          if ($LASTEXITCODE) { throw "verify failed" }
+          Get-Content dist/torflix-update.json
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
+    # Holds the signing key. Protect it with required reviewers.
+    environment: release
+    permissions:
+      contents: write
+    # One stable publication at a time.
+    concurrency:
+      group: publish-stable
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Rust from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: ./.github/actions/cargo-cache
+        with:
+          key: release-windows
+      - name: Sign, publish as a draft, check, then release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          KEYS: ${{ vars.TORFLIX_UPDATE_KEYS }}
+          TORFLIX_UPDATE_SIGNING_KEY: ${{ secrets.TORFLIX_UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:TAG.TrimStart('v')
+          # Only commits on master are released.
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/master
+          if ($LASTEXITCODE) { throw "$env:TAG is not on master" }
+          # An older build never replaces a newer stable release.
+          $latest = gh release view --json tagName -q .tagName 2>$null
+          if ($latest -and [version]$latest.TrimStart('v') -ge [version]$version) {
+            throw "$latest is already published"
+          }
+          $keyId = ($env:KEYS -split ',')[0].Split(':')[0].Trim()
+          cargo run --release --locked -q -p torflix-release -- manifest --version $version --commit $env:GITHUB_SHA --key-id $keyId --dir dist
+          if ($LASTEXITCODE) { throw "manifest failed" }
+          cargo run --release --locked -q -p torflix-release -- verify --version $version --dir dist --keys $env:KEYS
+          if ($LASTEXITCODE) { throw "verify failed" }
+          $files = Get-ChildItem dist -File | ForEach-Object FullName
+          gh release create $env:TAG --draft --verify-tag --title "Torflix $version" --generate-notes @files
+          if ($LASTEXITCODE) { throw "release create failed" }
+          $names = gh release view $env:TAG --json assets -q '.assets[].name'
+          foreach ($file in Get-ChildItem dist -File) {
+            if ($names -notcontains $file.Name) { throw "$($file.Name) did not upload" }
+          }
+          gh release edit $env:TAG --draft=false --latest
+          if ($LASTEXITCODE) { throw "publishing failed" }

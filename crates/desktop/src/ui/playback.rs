@@ -347,6 +347,9 @@ impl Shell {
             switcher,
             captions: Captions::new(&self.settings),
         });
+        if let Some(updater) = &self.updater {
+            updater.set_playing(true);
+        }
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
         self.show_controls(window, cx);
@@ -583,6 +586,9 @@ impl Shell {
                 let Some(session) = self.session.take() else {
                     return;
                 };
+                if let Some(updater) = &self.updater {
+                    updater.set_playing(false);
+                }
                 // A switch target still opening stops, and releases the engine.
                 session.switcher.cancel.cancel();
                 if let Err(error) = &result {

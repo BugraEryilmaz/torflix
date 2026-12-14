@@ -21,5 +21,6 @@ pub mod source_settings;
 pub mod suggestions;
 pub mod switching;
 pub mod sync_settings;
+pub mod update_settings;
 pub mod video;
 pub mod welcome;

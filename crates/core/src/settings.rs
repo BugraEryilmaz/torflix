@@ -616,6 +616,21 @@ pub struct DeviceSettings {
     /// Hold preparation while the computer runs on battery, when that can
     /// be detected.
     pub pause_on_battery: bool,
+    /// How new versions of Torflix arrive.
+    pub updates: UpdateMode,
+}
+
+/// How Torflix looks for and fetches new versions of itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// Check daily and download in the background; install on quit.
+    #[default]
+    Automatic,
+    /// Check daily, and download only when the viewer asks.
+    Notify,
+    /// Check only when the viewer asks.
+    Manual,
 }
 
 impl Default for DeviceSettings {
@@ -638,6 +653,7 @@ impl Default for DeviceSettings {
             background_paused: false,
             background_limit_mbps: 20,
             pause_on_battery: true,
+            updates: UpdateMode::Automatic,
         }
     }
 }

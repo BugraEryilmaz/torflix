@@ -33,6 +33,7 @@ fn services(store: Store, samples: usize) -> Services {
         background: None,
         live: None,
         syncer: None,
+        updater: Err("Not in tests".into()),
     }
 }
 
@@ -2196,4 +2197,47 @@ fn a_subtitle_file_the_player_refused_does_not_hold_up_the_track_choice(cx: &mut
 }
 
 mod journey;
+
+#[gpui::test]
+fn settings_show_what_the_updater_is_doing(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("Torflix 0.1.0"), "{tree}");
+    assert!(tree.contains("Not in tests"), "why it cannot update");
+    assert!(!tree.contains("Check now"));
+
+    shell.update(cx, |s, cx| {
+        s.update = crate::updates::Status::Ready(torflix_update::Staged {
+            version: "9.9.9".into(),
+            notes: "Faster start".into(),
+            path: "unused".into(),
+            size: 1,
+            sha256: String::new(),
+        });
+        cx.notify();
+    });
+    let tree = a11y(cx);
+    assert!(
+        tree.contains(
+            "Torflix 9.9.9 is downloaded and checked. It installs when you quit Torflix."
+        ),
+        "{tree}"
+    );
+    assert!(tree.contains("Restart to update"));
+    assert!(tree.contains("Faster start"), "release notes show as text");
+
+    shell.update_in(cx, |s, window, cx| {
+        s.change_device(|d| d.updates = torflix_core::UpdateMode::Manual, window, cx)
+    });
+    cx.run_until_parked();
+    let saved = shell
+        .read_with(cx, |s, _| s.store.clone())
+        .run_blocking(|r| r.device_settings())
+        .unwrap();
+    assert_eq!(saved.updates, torflix_core::UpdateMode::Manual);
+}
+
 mod sync;

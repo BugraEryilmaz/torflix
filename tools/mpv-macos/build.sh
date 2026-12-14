@@ -10,8 +10,8 @@ set -eu
 version=0.41.0
 sha256=ee21092a5ee427353392360929dc64645c54479aefdb5babc5cfbb5fad626209
 root=$(cd "$(dirname "$0")/../.." && pwd)
-work="$root/target/mpv-build"
-prefix="$root/target/libmpv-mac"
+work="${TORFLIX_MPV_WORK:-$root/target/mpv-build}"
+prefix="${TORFLIX_MPV_PREFIX:-$root/target/libmpv-mac}"
 
 mkdir -p "$work"
 cd "$work"
