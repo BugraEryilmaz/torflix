@@ -5,6 +5,9 @@ members = [
     "crates/player",
     "crates/providers",
     "crates/store",
+    "crates/sync-client",
+    "crates/sync-protocol",
+    "crates/sync-server",
     "crates/torrent",
 ]
 resolver = "3"

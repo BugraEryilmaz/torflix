@@ -12,6 +12,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_languages_downloads.sql"),
     include_str!("../migrations/0005_following.sql"),
     include_str!("../migrations/0006_home.sql"),
+    include_str!("../migrations/0007_sync.sql"),
 ];
 
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();

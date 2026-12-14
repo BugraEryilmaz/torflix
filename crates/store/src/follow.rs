@@ -266,6 +266,16 @@ impl Repo<'_> {
     ) -> Result<()> {
         let now = now_ms();
         for &(season, number) in episodes {
+            let marked: bool = self
+                .tx
+                .query_row(
+                    "SELECT watched FROM episode_marks
+                     WHERE profile_id = ?1 AND catalog_id = ?2 AND season = ?3 AND number = ?4",
+                    params![profile.0, catalog, season, number],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
             self.tx.execute(
                 "INSERT INTO episode_marks (profile_id, catalog_id, season, number, watched,
                                             marked_ms)
@@ -278,10 +288,17 @@ impl Repo<'_> {
                 id: catalog,
                 episode: Some((season, number)),
             };
-            if let Some(work) = self.work_for(&link)? {
-                let current = self.progress(profile, work.id)?;
-                if current.watched != watched || current.position_ms > 0 {
-                    self.mark(profile, work.id, watched)?;
+            match self.work_for(&link)? {
+                Some(work) => {
+                    // Watched by playback or by an earlier mark here.
+                    let current = self.progress(profile, work.id)?;
+                    if (current.watched || marked) != watched || current.position_ms > 0 {
+                        self.mark(profile, work.id, watched)?;
+                    }
+                }
+                // No library title: the mark itself is shared.
+                None => {
+                    self.queue_episode(profile, &link, crate::sync::Pending::Reset { watched })?
                 }
             }
         }

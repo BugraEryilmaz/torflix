@@ -481,6 +481,8 @@ impl Repo<'_> {
         if changed == 0 {
             bail!("That title no longer exists");
         }
+        // Watch state synced before the title was saved here applies now.
+        self.apply_synced_work(work)?;
         self.work(work)?
             .ok_or_else(|| anyhow!("The work was not saved"))
     }

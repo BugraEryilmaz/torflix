@@ -140,6 +140,7 @@ impl Shell {
                 Ok(()) => {
                     shell.notice = done;
                     shell.background(BackgroundCommand::Reconcile);
+                    shell.sync_command(crate::sync::Command::Nudge);
                     shell.load_following(cx);
                     shell.refresh(None, window, cx);
                     // Follows and finished series seed suggestions.

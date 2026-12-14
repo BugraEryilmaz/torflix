@@ -47,6 +47,7 @@ pub struct SettingsPage {
     pub os_saved: bool,
     pub subtitle_status: SharedString,
     pub sources: SourceFields,
+    pub sync: crate::ui::sync_settings::SyncPanel,
 }
 
 impl SettingsPage {
@@ -64,6 +65,7 @@ impl SettingsPage {
             os_saved: credentials.get(OPENSUBTITLES_LOGIN).is_some(),
             subtitle_status: SharedString::default(),
             sources: SourceFields::new(cx),
+            sync: crate::ui::sync_settings::SyncPanel::new(cx),
         }
     }
 
@@ -198,6 +200,7 @@ impl Shell {
         }
         self.page = Page::Settings;
         self.reload_sources();
+        self.reload_sync(window, cx);
         self.settings_page.focus.focus(window, cx);
         cx.notify();
     }
@@ -1368,6 +1371,7 @@ impl Shell {
         let quality = self.quality_section(cx);
         let providers = self.providers_section(window, cx);
         let keys = self.keys_section(window, cx);
+        let sync = self.sync_section(window, cx);
         let storage = self.storage_section();
         div()
             .id("settings")
@@ -1437,6 +1441,7 @@ impl Shell {
                     .child(following)
                     .child(providers)
                     .child(keys)
+                    .child(sync)
                     .child(storage),
             )
             .into_any_element()

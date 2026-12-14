@@ -1,0 +1,20 @@
+[package]
+name = "torflix-sync-client"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The desktop side of watch sync: the HTTPS client and one sync pass"
+
+[dependencies]
+torflix-core = { path = "../core" }
+torflix-store = { path = "../store" }
+torflix-sync-protocol = { path = "../sync-protocol" }
+anyhow = "1"
+log = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+url = "2"
+
+[dev-dependencies]
+torflix-sync-server = { path = "../sync-server" }
+tempfile = "3"

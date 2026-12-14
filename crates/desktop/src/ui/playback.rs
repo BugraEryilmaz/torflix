@@ -386,9 +386,19 @@ impl Shell {
     fn save(&self, checkpoint: Checkpoint, cx: &mut Context<Self>) -> Option<gpui::Task<()>> {
         let saving = self.session.as_ref()?.saving.as_ref()?;
         let (profile, work, revision) = (saving.profile, saving.work, saving.revision?);
+        // Other devices hear of a pause or stop soon; steady playback waits
+        // for the regular sync.
+        let nudge = !matches!(
+            checkpoint.reason,
+            torflix_core::policy::watch::Reason::Interval
+                | torflix_core::policy::watch::Reason::Seek
+        );
         let reply = self
             .store
             .run(move |r| r.checkpoint(profile, work, revision, &checkpoint));
+        if nudge {
+            self.sync_command(crate::sync::Command::Nudge);
+        }
         Some(cx.background_executor().spawn(async move {
             match reply.await {
                 Ok(Applied::Saved) => {}

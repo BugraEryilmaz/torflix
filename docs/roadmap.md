@@ -122,13 +122,30 @@ The [Phase 0A local playback probe](playback-probe.md) meets the 0A pass criteri
 
 Plan the local data boundary in stage 1 and the stable catalog IDs in stage 3. The [sync service](sync.md) can ship independently of desktop playback.
 
-- [ ] Define the versioned protocol, sync link, per-work generation and revision, transactional outbox and profile-specific pairing settings.
-- [ ] Build the separate Rust service with invitations, revocable credentials, isolated spaces, conditional snapshots and idempotent updates.
-- [ ] Add initial merge review, retries, conflict selection, unlinking and deletion. Test offline seeks, rewatch, mark unwatched, lost responses, active playback and two devices editing the same title.
-- [ ] Verify a disabled profile sends no sync requests. Test cross-profile authorization, revocation, server downtime and recovery without uploading source details or credentials.
+- [x] Define the versioned protocol, sync link, per-work generation and revision, transactional outbox and profile-specific pairing settings.
+- [x] Build the separate Rust service with invitations, revocable credentials, isolated spaces, conditional snapshots and idempotent updates.
+- [x] Add initial merge review, retries, conflict selection, unlinking and deletion. Test offline seeks, rewatch, mark unwatched, lost responses, active playback and two devices editing the same title.
+- [x] Verify a disabled profile sends no sync requests. Test cross-profile authorization, revocation, server downtime and recovery without uploading source details or credentials.
 - [ ] Prepare a deployment and rollback checklist for `torflix.thiscord.com.tr`. Verify TLS, backup restoration and that Thiscord still works when the sync service is stopped.
 
 **Pass when** a paused episode resumes on another linked device, a stale checkpoint cannot undo a reset, another viewer cannot see the record and both devices remain usable through an outage.
+
+**Status:** Passes headless on Windows; not deployed. The [stage 7 guide](watch-sync.md) describes:
+
+- the version 1 protocol, with TMDB keys and per-work revisions and generations, shared by both sides;
+- the `torflix-sync` service: operator-made spaces, single-use invitations, revocable credentials stored as digests, private spaces, ETags, idempotent receipts, size and rate limits, logs without bodies or credentials, and consistent backups;
+- migration 7: links, received records, a transactional outbox that collapses checkpoints, and conflicts;
+- the reviewed first merge, conflict choices, retries with backoff, pausing, invitations, device removal, unlinking and two-step space deletion in Settings › Watch sync.
+
+A test runs the pass criterion against the real service on a loopback port. An episode paused at 37 minutes resumes there on a second device. A checkpoint from a player left open there cannot undo a mark from the first. Another viewer's device sees no record. Both devices keep playing and marking through an outage and converge after it. Tests also cover:
+
+- a lost answer applied once;
+- disabled profiles that open no connection;
+- revocation and deletion;
+- a service database holding no file names or credentials;
+- restoring a backup.
+
+A window test links through Settings, reviews the first merge, syncs and unlinks. The [deployment checklist](sync-deploy.md) covers DNS, TLS, backups, restoring and rolling back next to Thiscord. Still open: the deployment itself with TLS and the Thiscord check, the Settings section on a real display, and macOS.
 
 ## 8. CI/CD and automatic desktop updates
 

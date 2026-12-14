@@ -15,6 +15,7 @@ mod downloads;
 mod platform;
 mod sources;
 mod subtitles;
+mod sync;
 mod torrents;
 mod ui;
 
@@ -256,7 +257,12 @@ fn main() {
     } else {
         (None, None)
     };
+    // Watch sync runs only for profiles the viewer linked, and not in timed
+    // probe runs.
+    let syncer =
+        (play.is_none() && args.bench.is_none()).then(|| sync::Syncer::start(store.clone()));
     let services = Services {
+        syncer,
         store,
         credentials,
         paths,

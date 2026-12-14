@@ -32,6 +32,7 @@ fn services(store: Store, samples: usize) -> Services {
         artwork_delay: Duration::ZERO,
         background: None,
         live: None,
+        syncer: None,
     }
 }
 
@@ -2195,3 +2196,4 @@ fn a_subtitle_file_the_player_refused_does_not_hold_up_the_track_choice(cx: &mut
 }
 
 mod journey;
+mod sync;
