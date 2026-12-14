@@ -10,8 +10,9 @@ function Get-Imports([string]$Path) {
     $sections = [BitConverter]::ToUInt16($d, $pe + 6)
     $optional = [BitConverter]::ToUInt16($d, $pe + 20)
     $o = $pe + 24
-    $dirs = $o + $(if ([BitConverter]::ToUInt16($d, $o) -eq 0x20b) { 112 } else { 96 })
-    $table = [BitConverter]::ToUInt32($d, $dirs + 8)
+    $plus = [BitConverter]::ToUInt16($d, $o) -eq 0x20b
+    $count = [BitConverter]::ToUInt32($d, $o + $(if ($plus) { 108 } else { 92 }))
+    $dirs = $o + $(if ($plus) { 112 } else { 96 })
     $offset = {
         param($rva)
         for ($i = 0; $i -lt $sections; $i++) {
@@ -22,18 +23,25 @@ function Get-Imports([string]$Path) {
         }
         throw "RVA $rva is outside every section of $Path"
     }
-    $p = & $offset $table
-    while (($name = [BitConverter]::ToUInt32($d, $p + 12)) -ne 0) {
-        $q = & $offset $name
-        $end = [Array]::IndexOf($d, [byte]0, $q)
-        [Text.Encoding]::ASCII.GetString($d, $q, $end - $q)
-        $p += 20
+    # Ordinary imports (directory 1, 20-byte entries, name at +12) and
+    # delay-loaded ones (directory 13, 32-byte entries, name at +4).
+    foreach ($table in @(@{ Index = 1; Size = 20; Name = 12 }, @{ Index = 13; Size = 32; Name = 4 })) {
+        if ($table.Index -ge $count) { continue }
+        $rva = [BitConverter]::ToUInt32($d, $dirs + 8 * $table.Index)
+        if ($rva -eq 0) { continue }
+        $p = & $offset $rva
+        while (($name = [BitConverter]::ToUInt32($d, $p + $table.Name)) -ne 0) {
+            $q = & $offset $name
+            $end = [Array]::IndexOf($d, [byte]0, $q)
+            [Text.Encoding]::ASCII.GetString($d, $q, $end - $q)
+            $p += $table.Size
+        }
     }
 }
 
 $failed = $false
 foreach ($path in $Paths) {
-    $redist = @(Get-Imports $path | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|vccorlib)' })
+    $redist = @(Get-Imports $path | Where-Object { $_ -match '^(vcruntime|msvcp|msvcr|concrt|vccorlib)\d' })
     if ($redist) {
         Write-Output "$(Split-Path $path -Leaf) needs the Visual C++ redistributable: $($redist -join ', ')"
         $failed = $true
