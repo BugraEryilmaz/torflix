@@ -3,7 +3,7 @@
 //! can carry keys in their addresses, so they live in the credential store
 //! and the page shows only their labels and hosts.
 
-use gpui::{App, Context, KeyDownEvent, Role, SharedString, Window, div, prelude::*, rgb};
+use gpui::{App, Context, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px, rgb};
 use torflix_core::settings::{PEERTUBE_HOSTS_MAX, valid_host};
 use torflix_core::{HdrChoice, Quality};
 
@@ -115,6 +115,32 @@ impl Shell {
         self.settings_page.sources.saved = saved;
         self.providers_changed();
         true
+    }
+
+    /// Move Torznab endpoint `index` up (`-1`) or down (`1`) the trust
+    /// order.
+    pub(crate) fn move_torznab(&mut self, index: usize, by: isize, cx: &mut Context<Self>) {
+        let mut saved = self.settings_page.sources.saved.clone();
+        let Some(to) = index
+            .checked_add_signed(by)
+            .filter(|t| *t < saved.torznab.len())
+        else {
+            return;
+        };
+        if index >= saved.torznab.len() {
+            return;
+        }
+        saved.torznab.swap(index, to);
+        let label = saved.torznab[to].label.clone();
+        if self.save_sources(saved) {
+            self.settings_page.sources.status = format!(
+                "{label} is now number {} of {}",
+                to + 1,
+                self.settings_page.sources.saved.torznab.len()
+            )
+            .into();
+        }
+        cx.notify();
     }
 
     pub(crate) fn reload_sources(&mut self) {
@@ -399,15 +425,71 @@ impl Shell {
             cx,
         );
         let saved = self.settings_page.sources.saved.clone();
-        let mut torznab = div().flex().flex_col().gap_2();
+        let count = saved.torznab.len();
+        let mut torznab = div()
+            .id("torznab-order")
+            .role(Role::List)
+            .aria_label("Torznab endpoints, most trusted first")
+            .flex()
+            .flex_col()
+            .gap_2();
+        if count > 1 {
+            torznab = torznab.child(note(
+                "torznab-order-note",
+                "Most trusted first. Between similar releases, one from a higher indexer ranks first.",
+            ));
+        }
         for (i, endpoint) in saved.torznab.iter().enumerate() {
             let text = format!("{} · {}", endpoint.label, sources::host(&endpoint.url));
+            let order =
+                |id: &'static str, glyph: &'static str, what: &str, by: isize, can: bool| {
+                    button_style(false)
+                        .id((id, i))
+                        .debug_selector(move || format!("{id}-{i}"))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "Move {} {what}",
+                            endpoint.label
+                        )))
+                        .text_sm()
+                        .px_2()
+                        .when(!can, |b| b.opacity(0.35).cursor_default())
+                        .when(can, |b| {
+                            b.on_click(
+                                cx.listener(move |this, _, _, cx| this.move_torznab(i, by, cx)),
+                            )
+                        })
+                        .child(glyph)
+                };
             torznab = torznab.child(
                 div()
+                    .id(("torznab-row", i))
+                    .role(Role::ListItem)
+                    .aria_label(SharedString::from(format!("{}. {text}", i + 1)))
+                    .aria_position_in_set(i + 1)
+                    .aria_size_of_set(count)
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().child(text.clone()))
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(format!("{}.", i + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(text.clone()),
+                    )
+                    .when(count > 1, |row| {
+                        row.child(order("torznab-up", "↑", "up", -1, i > 0))
+                            .child(order("torznab-down", "↓", "down", 1, i + 1 < count))
+                    })
                     .child(
                         button_style(false)
                             .id(("remove-torznab", i))

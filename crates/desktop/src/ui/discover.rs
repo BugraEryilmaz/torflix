@@ -113,6 +113,8 @@ pub struct SourceSearch {
     pub adding: Option<(Candidate, bool, Adding, Cancel)>,
     pub status: SharedString,
     started: Instant,
+    /// Torznab and feed labels, most trusted first, when the search began.
+    trusted: Vec<String>,
 }
 
 pub struct TitleView {
@@ -655,6 +657,8 @@ impl Shell {
 
     pub fn select_season(&mut self, season: u32, cx: &mut Context<Self>) {
         if let Some(view) = self.discover.title.as_mut() {
+            view.autoplay = false;
+            view.tries = 0;
             view.season = Some(season);
             view.episode = None;
             view.work = None;
@@ -667,6 +671,11 @@ impl Shell {
     pub fn select_episode(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.discover.cancel_adding();
         if let Some(view) = self.discover.title.as_mut() {
+            // A play request belongs to the episode it was made for.
+            if view.episode != Some(index) {
+                view.autoplay = false;
+                view.tries = 0;
+            }
             view.episode = Some(index);
             view.work = None;
             view.search = None;
@@ -686,12 +695,13 @@ impl Shell {
     }
 
     fn rerank(&mut self, capability: Capability) {
-        let prefs = sources::preferences(&self.settings);
+        let mut prefs = sources::preferences(&self.settings);
         let Some(view) = self.discover.title.as_mut() else {
             return;
         };
         let want = sources::want(&view.catalog.title);
         if let Some(search) = view.search.as_mut() {
+            prefs.trusted = search.trusted.clone();
             search.ranked = rank(&search.candidates, &prefs, &capability, &want);
         }
     }
@@ -723,6 +733,11 @@ impl Shell {
             })
             .collect();
         let none = providers.is_empty();
+        if none {
+            // Nothing will answer, so nothing can start on its own.
+            view.autoplay = false;
+            view.tries = 0;
+        }
         view.search = Some(SourceSearch {
             candidates: Vec::new(),
             ranked: Vec::new(),
@@ -736,9 +751,11 @@ impl Shell {
                 SharedString::default()
             },
             started: Instant::now(),
+            trusted: sources::trusted(&saved),
         });
         self.discover.search_generation += 1;
         if none {
+            self.reveal_sources();
             cx.notify();
             return;
         }
@@ -2387,13 +2404,16 @@ impl Shell {
         for (name, state) in &search.providers {
             let text = match state {
                 ProviderState::Searching => "Searching…".to_owned(),
+                ProviderState::Found { count, seconds } if *seconds < 0.05 => {
+                    format!("{count} found at once")
+                }
                 ProviderState::Found { count, seconds } => {
                     format!("{count} found in {seconds:.1} s")
                 }
                 ProviderState::Failed(why) => format!("Failed: {why}"),
                 ProviderState::Skipped(why) => format!("Skipped: {why}"),
             };
-            let line = format!("{name}: {text}");
+            let line = format!("{}: {text}", provider_name(name));
             providers = providers.child(
                 div()
                     .id(SharedString::from(format!("provider-{name}")))
@@ -2420,8 +2440,13 @@ impl Shell {
                         button_style(has_best && !busy)
                             .id("play-best")
                             .role(Role::Button)
-                            .aria_label("Play the best source")
+                            .aria_label(if busy {
+                                "Play the best source (unavailable while a source is being checked)"
+                            } else {
+                                "Play the best source"
+                            })
                             .aria_keyshortcuts("B")
+                            .when(busy, |b| b.opacity(0.5).cursor_default())
                             .when(!busy, |b| {
                                 b.on_click(cx.listener(|this, _, w, cx| this.play_best(w, cx)))
                             })
@@ -2481,9 +2506,11 @@ impl Shell {
             .flex_col()
             .gap_2();
         let shown = if search.show_all { usize::MAX } else { SHOWN };
+        let best = automatic(&search.ranked).map(|r| r.index);
         for ranked in search.ranked.iter().take(shown) {
             let candidate = &search.candidates[ranked.index];
-            rows = rows.child(source_row(ranked, candidate, busy, cx));
+            let top = best == Some(ranked.index);
+            rows = rows.child(source_row(ranked, candidate, top, busy, cx));
         }
         group = group.child(rows);
         if search.ranked.len() > SHOWN && !search.show_all {
@@ -2601,6 +2628,15 @@ impl Shell {
     }
 }
 
+/// A search provider as the viewer knows it: "1337x" for "torznab:1337x".
+pub(crate) fn provider_name(provider: &str) -> String {
+    match provider.split_once(':') {
+        Some(("torznab" | "feed" | "peertube", rest)) => rest.to_owned(),
+        _ if provider == "archive" => "Internet Archive".into(),
+        _ => provider.to_owned(),
+    }
+}
+
 fn set_state(providers: &mut Vec<(String, ProviderState)>, provider: &str, state: ProviderState) {
     match providers.iter_mut().find(|(name, _)| name == provider) {
         Some((_, slot)) => *slot = state,
@@ -2608,110 +2644,151 @@ fn set_state(providers: &mut Vec<(String, ProviderState)>, provider: &str, state
     }
 }
 
+/// One release: its name, then quality, size, seeders and indexer in
+/// aligned columns, then why it ranks where it does.
 fn source_row(
     ranked: &Ranked,
     candidate: &Candidate,
+    best: bool,
     busy: bool,
     cx: &mut Context<Shell>,
 ) -> impl IntoElement + use<> {
     let index = ranked.index;
-    let (badge, color) = match &ranked.tier {
-        Tier::Recommended => ("Recommended".to_owned(), 0x7ee2a8),
-        Tier::Uncertain => ("Uncertain".to_owned(), 0xffc46b),
-        Tier::Rejected(why) => (format!("Not offered: {why}"), 0xff7b7b),
-    };
     let rejected = matches!(ranked.tier, Tier::Rejected(_));
-    let mut facts = vec![candidate.quality()];
-    if let Some(size) = candidate.size {
-        facts.push(megabytes(size));
-    }
-    facts.push(candidate.providers());
-    let reasons = ranked
-        .reasons
-        .iter()
-        .take(4)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let (badge, color) = match &ranked.tier {
+        _ if best => ("★ Best match".to_owned(), ACCENT),
+        Tier::Recommended => ("Recommended".to_owned(), style::GOOD),
+        Tier::Uncertain => ("Uncertain match".to_owned(), 0xffc46b),
+        Tier::Rejected(_) => ("Not offered".to_owned(), 0xff7b7b),
+    };
+    let quality = candidate.quality();
+    let size = candidate
+        .size
+        .map(megabytes)
+        .unwrap_or_else(|| "Size unknown".into());
+    let seeders = if candidate.web_seeded {
+        "Web seed".to_owned()
+    } else {
+        match candidate.seeders() {
+            Some(1) => "1 seeder".to_owned(),
+            Some(n) => format!("{n} seeders"),
+            None => "Seeders unknown".to_owned(),
+        }
+    };
+    let from = candidate.providers();
+    // The columns already show the seeders.
+    let reasons: Vec<String> = match &ranked.tier {
+        Tier::Rejected(why) => vec![why.clone()],
+        _ => ranked
+            .reasons
+            .iter()
+            .filter(|r| !r.ends_with("seeders reported"))
+            .take(5)
+            .cloned()
+            .collect(),
+    };
+    let reasons = reasons.join(" · ");
     let label = format!(
-        "{}. {}. {}. {}",
-        candidate.name,
-        facts.join(", "),
-        badge,
-        reasons
+        "{}. {badge}. {quality}, {size}, {seeders}, from {from}. {reasons}",
+        candidate.name
     );
-    let mut row = div()
+    let column = |width: f32, text: String| div().w(px(width)).flex_none().truncate().child(text);
+    let mut actions = div().flex().flex_none().gap_2();
+    if !rejected {
+        actions = actions
+            .child(
+                style::button(("source-play", index), "▶ Play", best)
+                    .aria_label(SharedString::from(format!(
+                        "Check and play {}",
+                        candidate.name
+                    )))
+                    .text_sm()
+                    .py_1()
+                    .when(busy, |b| b.opacity(0.5).cursor_default())
+                    .when(!busy, |b| {
+                        b.on_click(cx.listener(move |this, _, w, cx| {
+                            // The viewer's own choice: no other is tried after it.
+                            if let Some(view) = this.discover.title.as_mut() {
+                                view.autoplay = false;
+                                view.tries = 0;
+                            }
+                            this.add_candidate(index, true, w, cx)
+                        }))
+                    }),
+            )
+            .child(
+                style::button(("source-add", index), "Add to library", false)
+                    .aria_label(SharedString::from(format!(
+                        "Check and add {}",
+                        candidate.name
+                    )))
+                    .text_sm()
+                    .py_1()
+                    .when(busy, |b| b.opacity(0.5).cursor_default())
+                    .when(!busy, |b| {
+                        b.on_click(cx.listener(move |this, _, w, cx| {
+                            this.add_candidate(index, false, w, cx)
+                        }))
+                    }),
+            );
+    }
+    div()
         .id(("source", index))
         .role(Role::ListItem)
         .aria_label(SharedString::from(label))
         .flex()
         .flex_col()
-        .gap_1()
-        .p_3()
+        .gap_2()
+        .px_4()
+        .py_3()
         .rounded_md()
-        .bg(rgb(0x1b1a2a))
+        .bg(rgb(style::ROW))
+        .border_1()
+        .border_color(rgb(if best { ACCENT } else { style::ROW }))
+        .when(rejected, |row| row.opacity(0.6))
         .child(
+            // In a narrow window the actions wrap below the name.
             div()
                 .flex()
                 .flex_wrap()
-                .items_center()
-                .gap_2()
+                .items_start()
+                .gap_3()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(280.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .max_w(px(560.))
+                        .line_clamp(2)
                         .child(candidate.name.clone()),
                 )
-                .child(div().text_sm().text_color(rgb(color)).child(badge)),
+                .child(style::badge(badge, color).mt_1())
+                .child(actions),
         )
-        .child(div().text_sm().child(facts.join("  ·  ")))
-        .child(div().text_sm().text_color(rgb(MUTED)).child(reasons));
-    if !rejected {
-        row = row.child(
+        // The facts keep their columns; the actions move to a line of their
+        // own when the window is narrow.
+        .child(
             div()
+                .w_full()
                 .flex()
-                .gap_2()
-                .child(
-                    button_style(false)
-                        .id(("source-play", index))
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(format!(
-                            "Check and play {}",
-                            candidate.name
-                        )))
-                        .text_sm()
-                        .when(!busy, |b| {
-                            b.on_click(cx.listener(move |this, _, w, cx| {
-                                // The viewer's own choice: no other is tried after it.
-                                if let Some(view) = this.discover.title.as_mut() {
-                                    view.autoplay = false;
-                                    view.tries = 0;
-                                }
-                                this.add_candidate(index, true, w, cx)
-                            }))
-                        })
-                        .child("▶ Play"),
-                )
-                .child(
-                    button_style(false)
-                        .id(("source-add", index))
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(format!(
-                            "Check and add {}",
-                            candidate.name
-                        )))
-                        .text_sm()
-                        .when(!busy, |b| {
-                            b.on_click(cx.listener(move |this, _, w, cx| {
-                                this.add_candidate(index, false, w, cx)
-                            }))
-                        })
-                        .child("Add to library"),
-                ),
-        );
-    }
-    row
+                .flex_wrap()
+                .items_center()
+                .gap_x_4()
+                .gap_y_2()
+                .text_sm()
+                .child(column(260., quality))
+                .child(column(80., size).text_color(rgb(MUTED)))
+                .child(column(110., seeders).text_color(rgb(MUTED)))
+                .child(column(150., from).text_color(rgb(MUTED))),
+        )
+        .when(!reasons.is_empty(), |row| {
+            row.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .line_clamp(2)
+                    .child(reasons),
+            )
+        })
 }
 
 #[cfg(test)]

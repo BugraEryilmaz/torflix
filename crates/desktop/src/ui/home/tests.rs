@@ -1392,6 +1392,7 @@ fn candidate(
         Provenance {
             provider: provider.into(),
             host: format!("{provider}.example"),
+            indexer: None,
             page: None,
             seeders: Some(seeders),
             peers: None,
@@ -1488,8 +1489,8 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
         s.apply_search(SearchEvent::Done, window, cx);
     });
     let tree = a11y(cx);
-    assert!(tree.contains("torznab:Home: 3 found in 0.8 s"), "{tree}");
-    assert!(tree.contains("torznab:Slow: Failed: No answer within 40 s"));
+    assert!(tree.contains("Home: 3 found in 0.8 s"), "{tree}");
+    assert!(tree.contains("Slow: Failed: No answer within 40 s"));
     shell.read_with(cx, |s, _| {
         let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
         assert_eq!(search.candidates.len(), 3, "the duplicate merged");
@@ -1508,7 +1509,7 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
             ]
         );
         let merged = &search.candidates[search.ranked[1].index];
-        assert_eq!(merged.providers(), "torznab, feed");
+        assert_eq!(merged.providers(), "torznab.example, feed.example");
         assert!(
             search.ranked[1]
                 .reasons
@@ -1567,6 +1568,66 @@ fn an_uncertain_search_does_not_play_on_its_own(cx: &mut TestAppContext) {
     let tree = a11y(cx);
     assert!(tree.contains("No source is a confident match"), "{tree}");
     shell.read_with(cx, |s, _| assert!(s.session.is_none()));
+}
+
+#[gpui::test]
+fn direct_play_with_no_providers_says_so_and_stops(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    // A click on a movie asks to play it.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, true, window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().expect("the title page");
+        assert!(!view.autoplay, "nothing is left waiting");
+        assert!(s.session.is_none());
+    });
+    let tree = a11y(cx);
+    assert!(tree.contains("No source providers are enabled"), "{tree}");
+    assert!(!tree.contains("Finding the best source"), "{tree}");
+}
+
+#[gpui::test]
+fn a_play_request_belongs_to_its_episode(cx: &mut TestAppContext) {
+    use torflix_core::catalog::*;
+    let series = CatalogTitle {
+        kind: TitleKind::Series,
+        name: "Coastline".into(),
+        runtime: Some(50),
+        ..film()
+    };
+    let episode = |number: u32, name: &str| CatalogEpisode {
+        season: 1,
+        number: Some(number),
+        name: name.into(),
+        date: Some("2020-01-01".into()),
+        stamp_ms: None,
+        special: false,
+        providers: vec!["tmdb".into()],
+        conflict: None,
+    };
+    let (store, saved) = catalog_store(series, vec![episode(1, "Pilot"), episode(2, "Lies")], None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| s.play_episode(0, window, cx));
+    shell.read_with(cx, |s, _| {
+        assert!(s.discover.title.as_ref().unwrap().autoplay)
+    });
+    // Moving to another episode before a source is found does not play it.
+    shell.update_in(cx, |s, window, cx| s.select_episode(1, window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        assert_eq!(view.episode, Some(1));
+        assert!(!view.autoplay);
+        assert!(s.session.is_none());
+    });
 }
 
 #[gpui::test]
@@ -1952,6 +2013,60 @@ fn torznab_addresses_and_keys_stay_out_of_the_tree(cx: &mut TestAppContext) {
         assert!(s.settings_page.sources.status.contains("instance host"));
         assert_eq!(s.device.peertube_hosts.len(), 3);
     });
+}
+
+#[gpui::test]
+fn indexers_are_ordered_by_trust_in_settings(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+    cx.simulate_keystrokes("s");
+    for label in ["torrentgalaxyclone", "1337x", "piratebay"] {
+        shell.update_in(cx, |s, window, cx| {
+            let fields = &mut s.settings_page.sources;
+            fields.torznab_label.text = label.into();
+            fields.torznab_url.text =
+                format!("http://127.0.0.1:9117/api/v2.0/indexers/{label}/results/torznab");
+            fields.torznab_key.focus.focus(window, cx);
+        });
+        cx.simulate_keystrokes("enter");
+    }
+    let order = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            crate::sources::trusted(&crate::sources::Saved::load(&s.credentials))
+        })
+    };
+    assert_eq!(
+        order(&shell, cx),
+        ["torrentgalaxyclone", "1337x", "piratebay"]
+    );
+    let tree = a11y(cx);
+    assert!(tree.contains("Move 1337x up"), "{tree}");
+    assert!(tree.contains("Most trusted first"), "{tree}");
+
+    // The less trusted indexer moves to the bottom, as its ↓ button does.
+    // The buttons sit below the headless window's visible area.
+    let step = |shell: &Entity<Shell>, cx: &mut VisualTestContext, index: usize, by: isize| {
+        shell.update_in(cx, |s, _, cx| s.move_torznab(index, by, cx));
+    };
+    step(&shell, cx, 0, 1);
+    step(&shell, cx, 1, 1);
+    assert_eq!(
+        order(&shell, cx),
+        ["1337x", "piratebay", "torrentgalaxyclone"]
+    );
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.settings_page.sources.status.as_ref(),
+            "torrentgalaxyclone is now number 3 of 3"
+        )
+    });
+    // The top row cannot move up, nor the bottom row down.
+    step(&shell, cx, 0, -1);
+    step(&shell, cx, 2, 1);
+    assert_eq!(
+        order(&shell, cx),
+        ["1337x", "piratebay", "torrentgalaxyclone"]
+    );
 }
 
 #[gpui::test]

@@ -163,6 +163,8 @@ pub fn request(title: &CatalogTitle, episode: Option<&CatalogEpisode>) -> Reques
     }
 }
 
+/// The profile's wishes. The caller adds the indexer order from
+/// [`trusted`].
 pub fn preferences(settings: &ProfileSettings) -> Preferences {
     Preferences {
         quality: settings.quality,
@@ -170,7 +172,19 @@ pub fn preferences(settings: &ProfileSettings) -> Preferences {
         hdr: settings.hdr,
         audio: settings.first_audio(),
         understood: settings.understood.clone(),
+        trusted: Vec::new(),
     }
+}
+
+/// Torznab endpoints, then feeds, by label in the order Settings lists them:
+/// the most trusted first.
+pub fn trusted(saved: &Saved) -> Vec<String> {
+    saved
+        .torznab
+        .iter()
+        .map(|e| e.label.clone())
+        .chain(saved.feeds.iter().map(|f| f.label.clone()))
+        .collect()
 }
 
 pub fn want(title: &CatalogTitle) -> Want {
@@ -355,6 +369,7 @@ pub fn new_source(candidate: &Candidate, metainfo: &Metainfo, file: usize) -> Op
             serde_json::json!({
                 "provider": p.provider,
                 "host": p.host,
+                "indexer": p.indexer,
                 "page": p.page,
                 "published": p.published,
                 "license": p.license,

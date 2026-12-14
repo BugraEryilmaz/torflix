@@ -48,16 +48,47 @@ impl Codec {
     }
 }
 
-/// Where the release says its picture came from.
+/// Where the release says its picture came from, worst first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Origin {
     /// Recorded in a cinema or a pre-release screener. Never offered.
     Camera,
     Dvd,
     Tv,
-    Web,
+    /// Captured from a stream and encoded again.
+    WebRip,
+    /// The streaming service's own file, untouched. A bare "WEB" in a
+    /// release name means this.
+    WebDl,
     BluRay,
     Remux,
+}
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Camera => "Cam",
+            Self::Dvd => "DVD",
+            Self::Tv => "HDTV",
+            Self::WebRip => "WEBRip",
+            Self::WebDl => "WEB-DL",
+            Self::BluRay => "Blu-ray",
+            Self::Remux => "Remux",
+        }
+    }
+
+    /// How much the source adds at an equal resolution, and why.
+    fn score(self) -> (i64, &'static str) {
+        match self {
+            Self::Remux => (20, "Remux: the disc's own video, untouched"),
+            Self::BluRay => (15, "Blu-ray source"),
+            Self::WebDl => (12, "WEB-DL: the streaming service's own file"),
+            Self::WebRip => (0, "WEBRip: captured from a stream and encoded again"),
+            Self::Tv => (-5, "Recorded from TV"),
+            Self::Dvd => (-40, "DVD source: lower detail"),
+            Self::Camera => (0, ""),
+        }
+    }
 }
 
 /// What a release name claims about its contents.
@@ -141,15 +172,33 @@ pub fn traits(name: &str) -> Traits {
     } else {
         None
     };
+    // Separators split terms: "WEB-DL", "web_dl" and "Web.Rip" become two
+    // words.
+    let pair = |a: &str, b: &str| w.windows(2).any(|x| x[0] == a && x[1] == b);
     let origin = if has("remux") || has("bdremux") {
         Some(Origin::Remux)
-    } else if has("bluray") || has("bdrip") || has("brrip") || lower.contains("blu-ray") {
+    } else if has("bluray")
+        || pair("blu", "ray")
+        || has("bdrip")
+        || has("brrip")
+        || has("bdmv")
+        || has("bd25")
+        || has("bd50")
+    {
         Some(Origin::BluRay)
-    } else if has("webrip") || has("webdl") || lower.contains("web-dl") || has("web") {
-        Some(Origin::Web)
-    } else if has("hdtv") || has("pdtv") {
+    } else if has("webrip") || pair("web", "rip") || has("webcap") {
+        Some(Origin::WebRip)
+    } else if has("webdl") || has("web") || has("amzn") || has("nf") || has("dsnp") {
+        Some(Origin::WebDl)
+    } else if has("hdtv") || has("pdtv") || has("tvrip") || has("hdtvrip") || has("dsr") {
         Some(Origin::Tv)
-    } else if has("dvdrip") || has("dvd") || has("dvd5") || has("dvd9") {
+    } else if has("dvdrip")
+        || pair("dvd", "rip")
+        || has("dvd")
+        || has("dvd5")
+        || has("dvd9")
+        || has("dvdr")
+    {
         Some(Origin::Dvd)
     } else if has("cam")
         || has("hdcam")
@@ -266,8 +315,12 @@ impl Locator {
 pub struct Provenance {
     /// "archive", "peertube", "torznab", "feed" or "manual".
     pub provider: String,
-    /// The instance, indexer or feed host. Never a URL with a key.
+    /// The instance, indexer or feed host. Never a URL with a key. For
+    /// Torznab endpoints and feeds, the viewer's label for it.
     pub host: String,
+    /// The indexer an aggregating endpoint such as Jackett or Prowlarr says
+    /// it came from.
+    pub indexer: Option<String>,
     /// A web page for the release, safe to show.
     pub page: Option<String>,
     pub seeders: Option<u32>,
@@ -276,6 +329,20 @@ pub struct Provenance {
     pub published: Option<String>,
     /// The licence the uploader declared.
     pub license: Option<String>,
+}
+
+impl Provenance {
+    /// The name to show for where it came from: the indexer, not the
+    /// protocol.
+    pub fn name(&self) -> String {
+        match self.provider.as_str() {
+            "torznab" | "feed" => self.indexer.clone().unwrap_or_else(|| self.host.clone()),
+            "archive" => "Internet Archive".into(),
+            "peertube" if !self.host.is_empty() => self.host.clone(),
+            "manual" => "Added by you".into(),
+            other => other.to_owned(),
+        }
+    }
 }
 
 /// What reading the release's bytes showed. Set after verification.
@@ -365,13 +432,16 @@ impl Candidate {
         self.provenance.iter().filter_map(|p| p.seeders).max()
     }
 
-    /// A short quality label: "2160p · HDR10 · HEVC".
+    /// A short quality label: "2160p · WEB-DL · HDR10 · HEVC".
     pub fn quality(&self) -> String {
         let t = self.traits();
         let mut parts = vec![match t.height {
             Some(h) => format!("{h}p"),
             None => "Resolution unknown".into(),
         }];
+        if let Some(origin) = t.origin {
+            parts.push(origin.label().into());
+        }
         if let Some(hdr) = t.hdr {
             parts.push(hdr.label().into());
         }
@@ -384,12 +454,13 @@ impl Candidate {
         parts.join(" · ")
     }
 
-    /// Provider names, without repeats: "archive, torznab".
+    /// Where it was listed, without repeats: "1337x, Internet Archive".
     pub fn providers(&self) -> String {
-        let mut names: Vec<&str> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
         for p in &self.provenance {
-            if !names.contains(&p.provider.as_str()) {
-                names.push(&p.provider);
+            let name = p.name();
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
         names.join(", ")
@@ -451,6 +522,15 @@ impl Candidate {
     }
 }
 
+/// "Extended cut", "Final cut", "Director's cut": the word once.
+fn cut(edition: &str) -> String {
+    if edition.ends_with("cut") {
+        title_case(edition)
+    } else {
+        format!("{} cut", title_case(edition))
+    }
+}
+
 fn title_case(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -488,6 +568,8 @@ pub struct Preferences {
     pub audio: Option<String>,
     /// Languages the viewer understands.
     pub understood: Vec<String>,
+    /// Torznab endpoints and feeds by their labels, most trusted first.
+    pub trusted: Vec<String>,
 }
 
 /// What this computer can show, when known.
@@ -582,6 +664,37 @@ pub fn rank(
     ranked
 }
 
+/// The points and the reason for the most trusted indexer that lists `c`.
+/// The first in `trusted` earns the most, the last none.
+fn trust(c: &Candidate, trusted: &[String]) -> Option<(i64, String)> {
+    if trusted.len() < 2 {
+        return None;
+    }
+    let (rank, provenance) = c
+        .provenance
+        .iter()
+        .filter(|p| matches!(p.provider.as_str(), "torznab" | "feed"))
+        .filter_map(|p| Some((trusted.iter().position(|t| *t == p.host)?, p)))
+        .min_by_key(|(rank, _)| *rank)?;
+    let last = trusted.len() - 1;
+    let points = TRUST_POINTS * (last - rank) as i64 / last as i64;
+    let name = provenance.name();
+    let why = match rank {
+        0 => format!("From {name}, your most trusted indexer"),
+        r if r == last => format!("From {name}, your least trusted indexer"),
+        r => format!(
+            "From {name}, number {} of {} you trust",
+            r + 1,
+            trusted.len()
+        ),
+    };
+    Some((points, why))
+}
+
+/// What the most trusted indexer adds over the least: more than a
+/// release's source type, less than a resolution step.
+const TRUST_POINTS: i64 = 60;
+
 fn score(
     index: usize,
     c: &Candidate,
@@ -642,6 +755,13 @@ fn score(
             score += 100;
             reasons.push("Resolution not stated".into());
         }
+    }
+
+    // The source, which matters less than the resolution.
+    if let Some(origin) = t.origin.filter(|o| *o != Origin::Camera) {
+        let (points, why) = origin.score();
+        score += points;
+        reasons.push(why.into());
     }
 
     // HDR, scored apart from resolution.
@@ -729,9 +849,9 @@ fn score(
         && edition != wanted
     {
         score -= 50;
-        reasons.push(format!("{} cut, not the {wanted} one", title_case(edition)));
+        reasons.push(format!("{}, not the {wanted} one", cut(edition)));
     } else if let Some(edition) = &t.edition {
-        reasons.push(format!("{} cut", title_case(edition)));
+        reasons.push(cut(edition));
     }
 
     // Availability. Counts are hints; web seeds serve without a swarm.
@@ -779,6 +899,12 @@ fn score(
     if providers > 1 {
         score += 10;
         reasons.push(format!("Listed by {providers} providers"));
+    }
+
+    // The viewer's trust in the indexer settles otherwise similar releases.
+    if let Some((points, why)) = trust(c, &prefs.trusted) {
+        score += points;
+        reasons.push(why);
     }
 
     // Confidence decides whether it may be chosen without asking.
@@ -840,6 +966,134 @@ mod tests {
     }
 
     #[test]
+    fn quality_terms_are_read_in_any_spelling() {
+        let origin = |name: &str| traits(name).origin;
+        for name in [
+            "Film.2020.1080p.BluRay.x264",
+            "Film 2020 1080p Blu-Ray",
+            "Film_2020_720p_blu_ray",
+            "Film.2020.BDRip.x264",
+            "Film 2020 BRRip",
+        ] {
+            assert_eq!(origin(name), Some(Origin::BluRay), "{name}");
+        }
+        for name in [
+            "Film.2020.1080p.WEB-DL.DDP5.1",
+            "Film 2020 web_dl 1080p",
+            "Film.2020.1080p.WEBDL",
+            "Film.2020.1080p.WEB.H264-GRP",
+            "Film.2020.1080p.AMZN.WEB-DL",
+        ] {
+            assert_eq!(origin(name), Some(Origin::WebDl), "{name}");
+        }
+        for name in [
+            "Film.2020.1080p.WEBRip.x265",
+            "Film 2020 web-rip",
+            "Film_2020_Web_Rip_720p",
+        ] {
+            assert_eq!(origin(name), Some(Origin::WebRip), "{name}");
+        }
+        assert_eq!(
+            origin("Film.2020.1080p.BluRay.REMUX.AVC"),
+            Some(Origin::Remux)
+        );
+        assert_eq!(origin("Show.S01E01.720p.HDTV.x264"), Some(Origin::Tv));
+        assert_eq!(origin("Film.2001.DVDRip.XviD"), Some(Origin::Dvd));
+        assert_eq!(origin("Film 2020 1080p x264"), None);
+
+        let mut c = Candidate::new(
+            "Film.2020.1080p.WEB-DL.x265",
+            magnet('a'),
+            Provenance::default(),
+        );
+        c.confidence = Confidence::High;
+        assert_eq!(c.quality(), "1080p · WEB-DL · HEVC");
+    }
+
+    #[test]
+    fn web_dl_ranks_above_webrip_at_the_same_resolution() {
+        let candidates = vec![
+            listing("torznab", "Film.2020.1080p.WEBRip.x264", magnet('a')),
+            listing("torznab", "Film.2020.1080p.WEB-DL.x264", magnet('b')),
+        ];
+        let ranked = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &Want::default(),
+        );
+        assert_eq!(ranked[0].index, 1);
+        assert!(ranked[0].reasons.iter().any(|r| r.starts_with("WEB-DL")));
+    }
+
+    #[test]
+    fn the_viewer_s_indexer_order_settles_similar_releases() {
+        let from = |label: &str, hash: char, seeders: u32| {
+            let mut c = Candidate::new(
+                "Film.2020.1080p.BluRay.x264",
+                magnet(hash),
+                Provenance {
+                    provider: "torznab".into(),
+                    host: label.into(),
+                    seeders: Some(seeders),
+                    ..Default::default()
+                },
+            );
+            c.confidence = Confidence::High;
+            c
+        };
+        // The less trusted indexer reports a few more seeders.
+        let candidates = vec![from("torrentgalaxyclone", 'a', 50), from("1337x", 'b', 41)];
+        let order = |trusted: &[&str]| {
+            let prefs = Preferences {
+                trusted: trusted.iter().map(|t| (*t).to_owned()).collect(),
+                ..Default::default()
+            };
+            rank(
+                &candidates,
+                &prefs,
+                &Capability::default(),
+                &Want::default(),
+            )
+        };
+        assert_eq!(order(&[])[0].index, 0, "seeders decide without an order");
+        let ranked = order(&["1337x", "piratebay", "torrentgalaxyclone"]);
+        assert_eq!(ranked[0].index, 1);
+        assert!(
+            ranked[0]
+                .reasons
+                .contains(&"From 1337x, your most trusted indexer".to_owned()),
+            "{:?}",
+            ranked[0].reasons
+        );
+        assert!(
+            ranked[1]
+                .reasons
+                .contains(&"From torrentgalaxyclone, your least trusted indexer".to_owned())
+        );
+        assert_eq!(candidates[1].providers(), "1337x");
+    }
+
+    #[test]
+    fn an_aggregator_names_the_indexer_behind_it() {
+        let p = Provenance {
+            provider: "torznab".into(),
+            host: "Jackett".into(),
+            indexer: Some("RuTracker".into()),
+            ..Default::default()
+        };
+        assert_eq!(p.name(), "RuTracker");
+        assert_eq!(
+            Provenance {
+                provider: "archive".into(),
+                ..Default::default()
+            }
+            .name(),
+            "Internet Archive"
+        );
+    }
+
+    #[test]
     fn names_state_quality_hdr_edition_and_language() {
         let t = traits("Film.2019.2160p.UHD.BluRay.REMUX.HDR10.HEVC.Extended.MULTi.FRENCH-GRP");
         assert_eq!(t.height, Some(2160));
@@ -852,7 +1106,7 @@ mod tests {
         assert!(!t.extra);
         let dv = traits("Film 2160p WEB-DL DV x265");
         assert_eq!(dv.hdr, Some(Hdr::DolbyVision));
-        assert_eq!(dv.origin, Some(Origin::Web));
+        assert_eq!(dv.origin, Some(Origin::WebDl));
         assert_eq!(
             traits("Film 2160p DV HDR10 x265").hdr,
             Some(Hdr::Hdr10),
@@ -912,7 +1166,7 @@ mod tests {
         let film = &merged[0];
         assert_eq!(film.provenance.len(), 3);
         assert_eq!(film.seeders(), Some(9));
-        assert_eq!(film.providers(), "torznab, feed");
+        assert_eq!(film.providers(), "torznab.example, feed.example");
         assert!(matches!(film.locators[0], Locator::Magnet(_)));
         assert_eq!(film.locators.len(), 2);
     }

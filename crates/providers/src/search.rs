@@ -495,6 +495,7 @@ fn from_item(item: &Item, provider: &str, label: &str, request: &Request) -> Opt
             // addresses, even a subdomain, can carry the viewer's passkey.
             // Provenance is saved, so it names them by the viewer's label.
             host: label.to_owned(),
+            indexer: item.indexer.clone(),
             page: None,
             seeders: item.seeders,
             peers: item.peers,
