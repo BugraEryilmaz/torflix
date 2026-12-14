@@ -170,7 +170,7 @@ impl Shell {
             .px_4()
             .pt_2()
             .pb_3()
-            .bg(rgb(0x100f1c))
+            .bg(gpui::rgba(0x100f1cc0))
             .child(
                 div()
                     .id("progress")
@@ -490,9 +490,7 @@ impl Shell {
             .aria_label(SharedString::from(format!("Playing {title}")))
             .track_focus(&self.player_focus)
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x000000))
+            .relative()
             .text_sm()
             .on_key_down(
                 cx.listener(|this, event: &KeyDownEvent, window, cx| this.key(event, window, cx)),
@@ -500,8 +498,8 @@ impl Shell {
             .on_mouse_move(cx.listener(|this, _, window, cx| this.activity(window, cx)))
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .absolute()
+                    .inset_0()
                     .flex()
                     .child(
                         div()
@@ -539,7 +537,7 @@ impl Shell {
                     )
                     .children(details),
             )
-            .children(bar)
+            .children(bar.map(|bar| div().absolute().bottom_0().left_0().right_0().child(bar)))
             .into_any_element()
     }
 }

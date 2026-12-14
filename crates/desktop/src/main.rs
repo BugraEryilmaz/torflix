@@ -346,6 +346,11 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(ui::home::MIN_WINDOW),
                 focus: !background,
+                // GPUI draws above libmpv's child window on Windows (see
+                // vendor/README.md), so the window stays transparent wherever
+                // the player leaves the video uncovered.
+                #[cfg(windows)]
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },
             move |window, cx| {

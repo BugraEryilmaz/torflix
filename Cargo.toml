@@ -16,3 +16,9 @@ resolver = "3"
 
 [profile.dev]
 debug = 0
+
+# GPUI's Direct3D 11 renderer with one change: its composition target sits
+# above child windows, so the player's controls can cover the video. See
+# vendor/README.md.
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

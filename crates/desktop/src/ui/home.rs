@@ -1593,9 +1593,11 @@ impl Render for Shell {
         }
         self.posters.finish_frame(window);
         self.bench_frame(rendered, window, cx);
+        // The player leaves the window transparent so the video shows.
+        let backdrop = self.page != Page::Player;
         div()
             .size_full()
-            .bg(rgb(0x100f1c))
+            .when(backdrop, |root| root.bg(rgb(0x100f1c)))
             .text_color(rgb(0xf6f5ff))
             .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| this.show_shortcuts(w, cx)))
             .child(page)
