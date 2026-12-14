@@ -957,7 +957,6 @@ mod tests {
         let base = serve(move |path, _| match path.split('?').next().unwrap() {
             "/dl/tpb/" => (302, vec![format!("Location: {location}")], Vec::new()),
             "/dl/hop/" => (301, vec!["Location: /dl/tpb/?file=x".into()], Vec::new()),
-            "/dl/away/" => (302, vec!["Location: ftp://example/x".into()], Vec::new()),
             _ => (404, Vec::new(), Vec::new()),
         });
         let http = Http::new(None).unwrap();
@@ -965,12 +964,6 @@ mod tests {
             let fetched = fetch_torrent(&http, &format!("{base}{path}")).unwrap();
             assert_eq!(fetched, Fetched::Magnet(magnet.clone()), "{path}");
         }
-        assert!(matches!(
-            fetch_torrent(&http, &format!("{base}/dl/away/"))
-                .unwrap_err()
-                .failure,
-            Failure::Status(302)
-        ));
     }
 
     #[test]

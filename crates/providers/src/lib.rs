@@ -125,17 +125,6 @@ impl Http {
             client: Client::builder()
                 .user_agent(USER_AGENT)
                 .timeout(TIMEOUT)
-                // A torrent link may redirect to a magnet, which the caller
-                // reads from the redirect itself.
-                .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                    if !matches!(attempt.url().scheme(), "http" | "https") {
-                        attempt.stop()
-                    } else if attempt.previous().len() > 10 {
-                        attempt.error("too many redirects")
-                    } else {
-                        attempt.follow()
-                    }
-                }))
                 .build()?,
             calls: Mutex::default(),
             save,
