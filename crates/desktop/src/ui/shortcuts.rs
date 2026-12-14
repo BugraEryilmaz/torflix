@@ -178,7 +178,8 @@ impl Shell {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(*key),
                         )
-                        .child(div().text_color(rgb(MUTED)).child(*what)),
+                        // Wraps rather than running past the page at large text.
+                        .child(div().flex_1().min_w_0().text_color(rgb(MUTED)).child(*what)),
                 );
             }
             let title: &'static str = page;
