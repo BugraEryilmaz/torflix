@@ -36,11 +36,12 @@ The [`torflix-update`](../crates/update) crate does the work:
 [`.github/workflows/release.yml`](../.github/workflows/release.yml):
 
 1. **Package.** On both runners: check that the tag matches the desktop version. Build in release mode with the trusted keys, and bundle with `torflix-release bundle`. On macOS that builds the [patched libmpv](../tools/mpv-macos/build.sh) once per runner, retrying with the Swift module-map workaround from [the GPUI probe](gpui-probe.md) if the Command Line Tools need it. The bundler copies every non-system library into `Contents/Frameworks`, together with MoltenVK, the Vulkan driver libmpv opens at run time, and its manifest. It rewrites install names and ad-hoc signs the bundle. A packaged app points the Vulkan loader at its own MoltenVK only. Then the package is smoke-tested: it is unpacked into an empty folder and started with `--version`, with no development libraries reachable. On macOS the test also runs `codesign --verify`, checks with `otool` that nothing loads from outside the bundle, and checks that MoltenVK and its manifest are there.
-2. **Dry run.** On pull requests that touch packaging: sign a manifest over the two real packages with a throwaway key and verify it. Nothing is published.
-3. **Publish.** On a tag, in the protected `release` environment:
+2. **Sync server.** On the [self-hosted Linux runner](ci.md): build `torflix-sync` statically for `x86_64-unknown-linux-musl`, check that it is static and opens an empty data folder, and package `torflix-sync-<version>-linux-x86_64.tar.gz` with a `.sha256` file. It is published beside the desktop packages but is not in the update manifest. A server [installs it itself](sync-deploy.md#updates).
+3. **Dry run.** On pull requests that touch packaging: sign a manifest over the two real packages with a throwaway key and verify it. Nothing is published.
+4. **Publish.** On a tag, in the protected `release` environment:
    - Check that the tagged commit is on master and that the version is newer than the latest release.
    - Write and sign `torflix-update.json`, then verify it and every package.
-   - Create a draft release, upload everything, and check that every file arrived.
+   - Create a draft release, upload everything, including the sync server, and check that every file arrived.
    - Only then publish it as the latest stable release. A failed run leaves the previous release in place.
 
 ### One-time setup

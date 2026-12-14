@@ -1,0 +1,115 @@
+#!/bin/sh
+# Installs the latest published torflix-sync release and restarts the
+# service, rolling back if it does not come up. Run as root, daily by
+# torflix-sync-update.timer or by hand. See docs/sync-deploy.md.
+set -eu
+
+RELEASES=${TORFLIX_RELEASES:-https://github.com/BugraEryilmaz/torflix/releases}
+ROOT=/opt/torflix-sync
+DATA=/var/lib/torflix-sync
+BACKUPS=/var/lib/torflix-sync-backups
+SERVICE=torflix-sync.service
+KEEP=3
+
+# One run at a time.
+exec 9>/run/torflix-sync-update.lock
+flock -n 9 || { echo "another update is running"; exit 0; }
+
+# The latest stable release, from where GitHub redirects /releases/latest.
+fetch() { curl -fsSL --proto '=https' --proto-redir '=https' "$@"; }
+url=$(fetch -I -o /dev/null -w '%{url_effective}' "$RELEASES/latest")
+tag=${url##*/}
+version=${tag#v}
+if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || [ "$tag" != "v$version" ]; then
+    echo "no published release found at $url" >&2
+    exit 1
+fi
+
+current=$(readlink "$ROOT/current" 2>/dev/null || true)
+current=${current##*/}
+if [ "$current" = "$version" ]; then
+    echo "torflix-sync $version is installed"
+    exit 0
+fi
+if [ -e "$ROOT/releases/$version/failed" ]; then
+    echo "torflix-sync $version failed to start before; staying on ${current:-nothing}" >&2
+    [ -n "$current" ] || exit 1
+    exit 0
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+name="torflix-sync-$version-linux-x86_64"
+fetch -o "$work/$name.tar.gz" "$RELEASES/download/$tag/$name.tar.gz"
+fetch -o "$work/$name.tar.gz.sha256" "$RELEASES/download/$tag/$name.tar.gz.sha256"
+expected=$(cut -c1-64 "$work/$name.tar.gz.sha256")
+actual=$(sha256sum "$work/$name.tar.gz" | cut -c1-64)
+if [ "$expected" != "$actual" ]; then
+    echo "$name.tar.gz does not match its SHA-256" >&2
+    exit 1
+fi
+tar -C "$work" -xzf "$work/$name.tar.gz" "$name/torflix-sync"
+"$work/$name/torflix-sync" spaces --data "$work/smoke" >/dev/null
+
+dest="$ROOT/releases/$version"
+rm -rf "$dest"
+mkdir -p "$dest"
+install -m 0755 "$work/$name/torflix-sync" "$dest/torflix-sync"
+
+# The new version may change the database before it fails, and an older one
+# refuses a newer database. Stop the service and copy the database with the
+# running version, so a rollback can put it back.
+backup=
+if [ -n "$current" ] && [ -f "$DATA/sync.db" ]; then
+    systemctl stop "$SERVICE" 9>&-
+    install -d -o torflix-sync -g torflix-sync -m 0700 "$BACKUPS"
+    backup="$BACKUPS/before-$version-$(date -u +%Y%m%d-%H%M%S).db"
+    runuser -u torflix-sync -- "$ROOT/current/torflix-sync" backup --data "$DATA" "$backup" ||
+        { systemctl start "$SERVICE" 9>&-; exit 1; }
+fi
+
+# A failed restart is left to the health check, which rolls back.
+switch() {
+    ln -sfn "releases/$1" "$ROOT/current.new"
+    mv -T "$ROOT/current.new" "$ROOT/current"
+    systemctl restart "$SERVICE" 9>&- || true
+}
+
+# Without the protocol header the service answers 400.
+healthy() {
+    deadline=$(($(date +%s) + 30))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8650/v1/state || true)
+        [ "$code" = 400 ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+switch "$version"
+if ! healthy; then
+    touch "$dest/failed"
+    systemctl stop "$SERVICE" 9>&- || true
+    if [ -n "$current" ]; then
+        echo "torflix-sync $version did not start; back to $current" >&2
+        if [ -n "$backup" ]; then
+            # Kept with the backups, so it ages out with them.
+            for f in sync.db sync.db-wal sync.db-shm; do
+                [ ! -e "$DATA/$f" ] || mv "$DATA/$f" "$BACKUPS/failed-$version-$f"
+            done
+            install -o torflix-sync -g torflix-sync -m 0600 "$backup" "$DATA/sync.db"
+        fi
+        switch "$current"
+        healthy || echo "torflix-sync $current did not start either; see journalctl -u $SERVICE" >&2
+    else
+        echo "torflix-sync $version did not start; see journalctl -u $SERVICE" >&2
+        rm -f "$ROOT/current"
+    fi
+    exit 1
+fi
+echo "torflix-sync $version installed (was ${current:-nothing})"
+
+# Keep the newest few releases, and always the one running.
+ls -1 "$ROOT/releases" | sort -V | head -n -"$KEEP" | while read -r old; do
+    [ "$old" = "$version" ] || rm -rf "${ROOT:?}/releases/$old"
+done

@@ -1,0 +1,8 @@
+[Unit]
+Description=Install the latest Torflix watch sync release
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/torflix-sync-update
