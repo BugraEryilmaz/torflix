@@ -667,6 +667,29 @@ impl Shell {
                     ),
             );
             if !torrent {
+                let Target::Correct { work, .. } = self.import.target else {
+                    unreachable!("a correction")
+                };
+                body = body.child(
+                    section("File")
+                        .child(note(
+                            "locate-note",
+                            "Moved or renamed the file? Point the title at it again. Its \
+                             history and watched state stay.",
+                        ))
+                        .child(
+                            div().flex().child(
+                                button_style(false)
+                                    .id("locate-file")
+                                    .role(Role::Button)
+                                    .aria_label("Locate the file: choose where it is now")
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.locate_work(work, w, cx)
+                                    }))
+                                    .child("Locate the file…"),
+                            ),
+                        ),
+                );
                 body = body.child(
                     div()
                         .id("import-status")

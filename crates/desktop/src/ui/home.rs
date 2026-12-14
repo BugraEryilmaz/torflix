@@ -897,10 +897,16 @@ impl Shell {
             cx.notify();
             return;
         }
-        target.selected = item.min(target.works.len() - 1);
+        let item = item.min(target.works.len() - 1);
+        let moved = self.current != shelf || target.selected != item;
+        target.selected = item;
         target.reveal();
         target.focus.focus(window, cx);
         self.current = shelf;
+        // A card still opening belongs to the selection it was asked from.
+        if moved {
+            self.drop_opening();
+        }
         self.page_scroll.scroll_to_item(shelf);
         cx.notify();
     }

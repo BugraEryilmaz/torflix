@@ -206,7 +206,11 @@ impl Shell {
             .open
             .as_ref()
             .is_some_and(|o| self.favorites.contains(&o.title.key()));
-        let items = card_items(&work, favorite);
+        let mut items = card_items(&work, favorite);
+        // What is playing keeps its place until it stops.
+        if self.session.as_ref().is_some_and(|s| s.card == card) {
+            items.retain(|i| !matches!(i.command, Command::ClearPosition(_)));
+        }
         self.open_menu(position, items, window, cx);
     }
 
@@ -313,7 +317,17 @@ impl Shell {
                 self.run_command(command, window, cx);
             }
             "escape" | "tab" => self.close_menu(window, cx),
-            _ => {}
+            // A letter shown beside an item chooses it, as it does outside.
+            key => {
+                let letter = menu.items.iter().find(|i| {
+                    i.hint
+                        .is_some_and(|h| h.len() == 1 && h.eq_ignore_ascii_case(key))
+                });
+                if let Some(item) = letter {
+                    let command = item.command;
+                    self.run_command(command, window, cx);
+                }
+            }
         }
         cx.notify();
     }

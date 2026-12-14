@@ -597,9 +597,19 @@ impl Shell {
                         // Report failure to scripts, as the earlier probes did.
                         std::process::exit(1);
                     }
+                    // A file is found again, a torrent replaced, both from
+                    // Correct (E).
+                    let local = matches!(
+                        self.card(session.card).and_then(|c| c.source),
+                        Some(crate::ui::library::Source::File(_))
+                    );
+                    let remedy = if local {
+                        "If the file moved, E locates it again"
+                    } else {
+                        "E replaces the source"
+                    };
                     self.notice =
-                        format!("Playback failed: {error}. Enter retries, E replaces the source.")
-                            .into();
+                        format!("Playback failed: {error}. Enter retries; {remedy}.").into();
                 }
                 // Leave fullscreen and hand focus back to the card.
                 if window.is_fullscreen() {

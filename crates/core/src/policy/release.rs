@@ -192,6 +192,9 @@ pub fn traits(name: &str) -> Traits {
         Some(Origin::WebDl)
     } else if has("hdtv") || has("pdtv") || has("tvrip") || has("hdtvrip") || has("dsr") {
         Some(Origin::Tv)
+    } else if has("dvdscr") || pair("dvd", "scr") || has("dvdscreener") {
+        // A screener before a DVD tag: "DVD-SCR" is not a DVD.
+        Some(Origin::Camera)
     } else if has("dvdrip")
         || pair("dvd", "rip")
         || has("dvd")
@@ -1012,6 +1015,8 @@ mod tests {
             Some(Origin::BluRay)
         );
         assert_eq!(origin("The.Web.S01E01.720p.HDTV"), Some(Origin::Tv));
+        assert_eq!(origin("Film.2020.DVD-SCR.XviD"), Some(Origin::Camera));
+        assert_eq!(origin("Film.2020.DVDSCR"), Some(Origin::Camera));
 
         let mut c = Candidate::new(
             "Film.2020.1080p.WEB-DL.x265",

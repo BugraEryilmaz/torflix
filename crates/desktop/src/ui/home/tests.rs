@@ -2202,14 +2202,16 @@ fn a_missing_local_file_says_how_to_fix_it(cx: &mut TestAppContext) {
     std::fs::write(&moved, b"video").unwrap();
     let wrong = dir.path().join("notes.txt");
     std::fs::write(&wrong, b"text").unwrap();
-    shell.update_in(cx, |s, window, cx| s.relocate_file(wrong, window, cx));
+    shell.update_in(cx, |s, window, cx| {
+        s.relocate_work(title_work(s), wrong, window, cx)
+    });
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
         assert!(s.notice.contains(".mkv or .mp4"), "{}", s.notice);
         assert!(s.discover.title.as_ref().unwrap().missing_file);
     });
     shell.update_in(cx, |s, window, cx| {
-        s.relocate_file(moved.clone(), window, cx)
+        s.relocate_work(title_work(s), moved.clone(), window, cx)
     });
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
@@ -3736,6 +3738,11 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
     assert_eq!(focused(&shell, cx), Some(0));
 }
 
+/// The library work of the open title page.
+fn title_work(s: &Shell) -> torflix_core::WorkId {
+    s.discover.title.as_ref().unwrap().work.as_ref().unwrap().id
+}
+
 /// The keyboard shortcut a node announces, by its element ID.
 fn announced_key(tree: &str, id: &str) -> Option<String> {
     let at = tree.find(&format!("Name(\\\"{id}\\\")"))?;
@@ -3882,4 +3889,142 @@ fn a_result_already_in_the_library_offers_its_history_actions(cx: &mut TestAppCo
         !items.contains(&"Remove from Continue Watching".to_owned()),
         "{items:?}"
     );
+}
+
+#[gpui::test]
+fn a_missing_file_played_from_home_is_found_again_from_correct(cx: &mut TestAppContext) {
+    let (store, _saved) = catalog_store(film(), Vec::new(), None);
+    let work = store
+        .run_blocking(|r| {
+            Ok(
+                r.add_local_file(std::path::Path::new("/films/Night_Train.mkv"), 1)?
+                    .id,
+            )
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.run_until_parked();
+    let (shelf, item) = shell
+        .read_with(cx, |s, _| s.find(work.0 as u64))
+        .expect("the file has a card on Home");
+    let _sent = session_on(&shell, cx, shelf, item);
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Err("No such file".into())), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert!(s.notice.contains("E locates it again"), "{}", s.notice);
+        assert!(!s.notice.contains("replaces"), "{}", s.notice);
+    });
+    // E, as the notice says: the Correct page offers to locate the file.
+    shell.update_in(cx, |s, window, cx| s.select(shelf, item, window, cx));
+    cx.simulate_keystrokes("e");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Import));
+    cx.simulate_accessibility_activation();
+    let tree = a11y(cx);
+    assert!(tree.contains("Locate the file: choose where it is now"));
+    // And locating it works, keeping the same card and title.
+    let dir = tempfile::tempdir().unwrap();
+    let moved = dir.path().join("Night Train.mkv");
+    std::fs::write(&moved, b"video").unwrap();
+    shell.update_in(cx, |s, window, cx| {
+        s.relocate_work(work, moved.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.import.status.starts_with("Found it"),
+            "{}",
+            s.import.status
+        );
+        let card = s.card(work.0 as u64).expect("the same card");
+        assert!(
+            matches!(&card.source, Some(crate::ui::library::Source::File(p))
+                if *p == std::path::absolute(&moved).unwrap()),
+            "{:?}",
+            card.source
+        );
+    });
+}
+
+#[gpui::test]
+fn a_card_still_opening_is_dropped_when_another_is_selected(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let works = store
+        .run_blocking(|r| {
+            Ok([
+                r.add_local_file(std::path::Path::new("/films/A.mkv"), 1)?
+                    .id,
+                r.add_local_file(std::path::Path::new("/films/B.mkv"), 1)?
+                    .id,
+            ])
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.run_until_parked();
+    let open = crate::ui::library::Open {
+        title: torflix_store::TitleRef::of_catalog(&saved.title).unwrap(),
+        catalog: Some(saved.id),
+        episode: None,
+    };
+    let place = |card: u64, shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.find(card)).expect("a card")
+    };
+    let (shelf, a) = place(works[0].0 as u64, &shell, cx);
+    let (_, b) = place(works[1].0 as u64, &shell, cx);
+    // A recommendation is asked to play from the first card, and the
+    // viewer moves on to the second before it opens.
+    shell.update_in(cx, |s, window, cx| {
+        s.select(shelf, a, window, cx);
+        s.open_card(open.clone(), true, window, cx);
+        assert!(s.notice.starts_with("Opening"), "{}", s.notice);
+        s.select(shelf, b, window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home, "the earlier request does not open");
+        assert!(s.session.is_none());
+        assert!(!s.notice.starts_with("Opening"), "{}", s.notice);
+    });
+    // Selecting the same card again keeps a request.
+    shell.update_in(cx, |s, window, cx| {
+        s.open_card(open.clone(), false, window, cx);
+        s.select(shelf, b, window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+}
+
+#[gpui::test]
+fn a_letter_shown_in_a_menu_chooses_its_item(cx: &mut TestAppContext) {
+    let (store, _saved) = catalog_store(film(), Vec::new(), None);
+    let work = store
+        .run_blocking(|r| {
+            Ok(r.add_local_file(std::path::Path::new("/films/A.mkv"), 1)?
+                .id)
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.run_until_parked();
+    let card = work.0 as u64;
+    let watched = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.card(card).unwrap().watched)
+    };
+    assert!(!watched(&shell, cx));
+    shell.update_in(cx, |s, window, cx| {
+        s.card_menu(card, point(px(100.), px(100.)), window, cx)
+    });
+    shell.read_with(cx, |s, _| {
+        let items = &s.menu.as_ref().unwrap().items;
+        assert!(
+            items
+                .iter()
+                .any(|i| i.label.as_ref() == "Mark watched" && i.hint == Some("M"))
+        );
+    });
+    cx.simulate_keystrokes("m");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert!(s.menu.is_none(), "the menu closed"));
+    assert!(watched(&shell, cx), "M in the menu marked it watched");
 }

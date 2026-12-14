@@ -1793,6 +1793,24 @@ impl Shell {
 
     /// Ask where the title's local file is now.
     pub(crate) fn locate_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .discover
+            .title
+            .as_ref()
+            .and_then(|v| v.work.as_ref())
+            .map(|w| w.id)
+        {
+            self.locate_work(id, window, cx);
+        }
+    }
+
+    /// Ask where library work `id`'s local file is now, and point it there.
+    pub(crate) fn locate_work(
+        &mut self,
+        id: torflix_core::WorkId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1805,31 +1823,37 @@ impl Shell {
             };
             if let Some(path) = paths.into_iter().next() {
                 let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.relocate_file(path, window, cx)
+                    shell.relocate_work(id, path, window, cx)
                 });
             }
         })
         .detach();
     }
 
-    /// Point the title's local file at `path`, keeping its history.
-    pub(crate) fn relocate_file(
+    /// Point library work `id`'s local file at `path`, keeping its title,
+    /// links and history. Said where it was asked: on the title page, or
+    /// on the Correct page.
+    pub(crate) fn relocate_work(
         &mut self,
+        id: torflix_core::WorkId,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(view) = self.discover.title.as_ref() else {
-            return;
+        let say = |shell: &mut Self, text: SharedString| {
+            if shell.page == Page::Import {
+                shell.import.status = text;
+            } else {
+                shell.notice = text;
+            }
         };
-        let Some(work) = view.work.as_ref() else {
-            return;
-        };
-        let (id, link) = (work.id, view.link());
         let (path, size) = match crate::local_media(&path) {
             Ok(found) => found,
             Err(e) => {
-                self.notice = format!("{e}. Choose the film's .mkv or .mp4 file.").into();
+                say(
+                    self,
+                    format!("{e}. Choose the film's .mkv or .mp4 file.").into(),
+                );
                 cx.notify();
                 return;
             }
@@ -1841,15 +1865,25 @@ impl Shell {
                 match moved {
                     Ok(work) => {
                         if let Some(view) = shell.discover.title.as_mut()
-                            && view.link() == link
+                            && view.work.as_ref().is_some_and(|w| w.id == id)
                         {
                             view.work = Some(work);
                             view.missing_file = false;
                         }
-                        shell.notice = "Found it. ▶ Play plays it from its new place.".into();
-                        shell.refresh(None, window, cx);
+                        if shell.notice.contains("did not play")
+                            || shell.notice.starts_with("Playback failed")
+                        {
+                            shell.notice = SharedString::default();
+                        }
+                        let found = if shell.page == Page::Import {
+                            "Found it. Its history stays; Escape goes back."
+                        } else {
+                            "Found it. ▶ Play plays it from its new place."
+                        };
+                        say(shell, found.into());
+                        shell.refresh(Some(id.0 as u64), window, cx);
                     }
-                    Err(e) => shell.notice = format!("Cannot use that file: {e:#}").into(),
+                    Err(e) => say(shell, format!("Cannot use that file: {e:#}").into()),
                 }
                 cx.notify();
             });
