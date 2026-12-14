@@ -49,7 +49,7 @@ mpv is built with its default `gpl` option. Both FFmpeg builds are configured wi
 - offering the complete corresponding source: Torflix at the released tag, the mpv patch, and the exact source and build configuration of libmpv and every bundled library. On macOS that means recording the Homebrew version of each bundled library for every release (`brew list --versions` on the runner);
 - including the licence texts and copyright notices of mpv, FFmpeg and the other bundled libraries.
 
-The repository has no `LICENSE` file yet, so the licence for Torflix's own code is still the owner's decision. That decision has to come before the first shared release. An LGPL-only build (`-Dgpl=false`, with an LGPL FFmpeg) would avoid the GPL. It would lose GPL-only FFmpeg components and needs its own build on both systems.
+Torflix's own code is licensed under the GNU General Public License, version 3 or later ([`LICENSE`](../LICENSE)), which matches the combined binaries. Every crate's manifest says `GPL-3.0-or-later`, and `torflix-release bundle` puts the licence text in each package: `LICENSE.txt` beside `torflix-desktop.exe` on Windows and in `Torflix.app/Contents/Resources` on macOS. The notices and source offer for the bundled libraries are still to do.
 
 ### Rust crates
 
@@ -80,5 +80,5 @@ These need a person, a machine or a decision, and are not covered by CI:
 
 - **Clean machines.** Start each package on a Windows and a macOS account that has never had mpv, Homebrew or developer tools, and play the core journey. The smoke test hides development libraries but runs on the build machines. A first run in Windows Sandbox found that Torflix needed `VCRUNTIME140.dll`, which a clean Windows lacks. Windows binaries now link the C runtime statically (`.cargo/config.toml`), and the smoke test fails if a packaged binary imports the Visual C++ redistributable ([`check-imports.ps1`](../tools/windows/check-imports.ps1)). A `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS` variable overrides that setting, so do not set either when building releases.
 - **Signing.** Authenticode for Windows and Developer ID with notarization for macOS. Without them, SmartScreen warns and Gatekeeper blocks a downloaded app until the viewer allows it in System Settings.
-- **Licence.** Choose Torflix's licence and ship the notices and source offer above.
+- **Notices.** Ship the bundled libraries' notices and the source offer above. Torflix itself is GPL-3.0-or-later.
 - **Packaged-build reruns.** Repeat the HDR, zoom, long-playback, switching, cache, offline and profile checks on packaged builds. HDR needs a capable display with its brightness up, so this is a live session with the owner.

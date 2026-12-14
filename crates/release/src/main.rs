@@ -167,6 +167,9 @@ fn run(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Torflix's licence, shipped in every package.
+const LICENCE: &str = include_str!("../../../LICENSE");
+
 fn package_name(version: &Version) -> String {
     format!(
         "torflix-{version}-{}-{}.{}",
@@ -207,6 +210,13 @@ fn bundle(version: &Version, bin: &Path, mpv: &Path, icon: &Path, out: &Path) ->
         serde_json::to_vec_pretty(&info).expect("serializes"),
     )
     .map_err(|e| e.to_string())?;
+    let licence = if cfg!(target_os = "macos") {
+        app.join("Contents").join("Resources").join("LICENSE.txt")
+    } else {
+        app.join("LICENSE.txt")
+    };
+    fs::create_dir_all(licence.parent().expect("a folder")).map_err(|e| e.to_string())?;
+    fs::write(&licence, LICENCE).map_err(|e| e.to_string())?;
     if cfg!(target_os = "macos") {
         let contents = app.join("Contents");
         copy(icon, &contents.join("Resources").join("torflix.icns"))?;

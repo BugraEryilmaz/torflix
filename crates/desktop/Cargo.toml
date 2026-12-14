@@ -4,6 +4,7 @@ name = "torflix-desktop"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "GPL-3.0-or-later"
 
 [dependencies]
 # Pinned: GPUI's pre-1.0 API changes between releases. 0.3.0 is the first
