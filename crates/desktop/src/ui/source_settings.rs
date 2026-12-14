@@ -504,23 +504,35 @@ impl Shell {
             let text = format!("{} · {}", endpoint.label, sources::host(&endpoint.url));
             let order =
                 |id: &'static str, glyph: &'static str, what: &str, by: isize, can: bool| {
+                    let label = SharedString::from(format!("Move {} {what}", endpoint.label));
+                    if !can {
+                        // Flat, dim and inert, as every control that cannot act.
+                        return style::unavailable(
+                            (id, i),
+                            glyph,
+                            if by < 0 {
+                                "Already the most trusted"
+                            } else {
+                                "Already the least trusted"
+                            },
+                        )
+                        .debug_selector(move || format!("{id}-{i}"))
+                        .aria_label(label)
+                        .text_sm()
+                        .px_2()
+                        .into_any_element();
+                    }
                     button_style(false)
                         .id((id, i))
                         .debug_selector(move || format!("{id}-{i}"))
                         .role(Role::Button)
-                        .aria_label(SharedString::from(format!(
-                            "Move {} {what}",
-                            endpoint.label
-                        )))
+                        .aria_label(label)
                         .text_sm()
                         .px_2()
-                        .when(!can, |b| b.opacity(0.35).cursor_default())
-                        .when(can, |b| {
-                            b.on_click(
-                                cx.listener(move |this, _, _, cx| this.move_torznab(i, by, cx)),
-                            )
-                        })
+                        .active(|s| s.bg(rgb(style::PRESSED)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.move_torznab(i, by, cx)))
                         .child(glyph)
+                        .into_any_element()
                 };
             let handle = self.settings_page.sources.order[i].clone();
             let focused = handle.is_focused(window);

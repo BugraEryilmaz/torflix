@@ -653,11 +653,16 @@ impl Shell {
                             }
                         });
                         let released = shell.clone();
-                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                            // The button that started the drag ends it.
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            // The button that started the drag ends it, and
+                            // the quiet spell before the pointer hides starts.
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left
                             {
-                                let _ = released.update(cx, |s, cx| s.scrub_end(cx));
+                                let _ = released.update(cx, |s, cx| {
+                                    s.scrub_end(cx);
+                                    let in_bar = s.chrome.pointer_in_bar;
+                                    s.pointer_moved(in_bar, window, cx);
+                                });
                             }
                         });
                     },
@@ -1107,6 +1112,7 @@ impl Shell {
             .children(panel.map(|panel| {
                 div()
                     .id("panel-layer")
+                    .debug_selector(|| "panel-layer".into())
                     .absolute()
                     .top_3()
                     .right_3()
@@ -1116,6 +1122,11 @@ impl Shell {
                     .border_1()
                     .border_color(rgba(0xffffff1f))
                     .occlude()
+                    // Movement over a panel counts as movement: the pointer
+                    // stays while it is used.
+                    .on_mouse_move(
+                        cx.listener(|this, _, window, cx| this.pointer_moved(false, window, cx)),
+                    )
                     .child(panel)
             }))
             .into_any_element()

@@ -36,7 +36,7 @@ const FLOORS: &[u64] = &[1024, 2048, 5120, 10240, 20480];
 
 pub struct SettingsPage {
     pub focus: FocusHandle,
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
     pub tmdb: Field,
     pub tmdb_saved: bool,
     pub key_status: SharedString,
@@ -56,6 +56,12 @@ impl SettingsPage {
         // Sections in order: playback, Home, device, quality, torrents,
         // following, providers.
         self.scroll.scroll_to_item(6);
+    }
+
+    /// Start at the top of the page.
+    pub fn scroll_to_top(&self) {
+        self.scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
     }
 
     pub fn new(credentials: &Credentials, cx: &mut App) -> Self {
@@ -204,6 +210,9 @@ impl Shell {
     pub fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile.is_none() {
             return;
+        }
+        if self.page != Page::Settings {
+            self.settings_page.scroll_to_top();
         }
         self.navigate(Page::Settings);
         self.reload_sources();

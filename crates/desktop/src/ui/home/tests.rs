@@ -441,6 +441,36 @@ fn the_mouse_over_the_video_reaches_the_player(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn moving_over_a_fullscreen_panel_keeps_the_pointer(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseMoveEvent};
+    let (shell, cx) = open(cx, 50);
+    let _sent = fake_session(&shell, cx);
+    snapshot(&shell, cx, 0., 0., 1500.);
+    cx.simulate_keystrokes("f v");
+    assert!(cx.update(|window, _| window.is_fullscreen()));
+    cx.run_until_parked();
+    let panel = cx.debug_bounds("panel-layer").expect("the panel is open");
+    let hides = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.chrome.cursor_hides)
+    };
+    let before = hides(&shell, cx);
+    // Two seconds in, the pointer moves over the panel: the quiet spell
+    // starts again, so two more seconds do not hide it.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.simulate_event(MouseMoveEvent {
+        position: panel.center(),
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    });
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(hides(&shell, cx), before, "still in use");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(hides(&shell, cx), before + 1, "quiet for three seconds");
+}
+
+#[gpui::test]
 fn the_keys_seek_by_a_minute_and_by_a_tenth(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 50);
     let sent = fake_session(&shell, cx);
@@ -1962,6 +1992,12 @@ fn the_source_list_is_reached_and_used_from_the_keys(cx: &mut TestAppContext) {
             "{}",
             search.status
         );
+        // And at the top of the page, where Play was asked for.
+        assert!(
+            s.discover.status.starts_with("Cannot play yet"),
+            "{}",
+            s.discover.status
+        );
     });
     // Escape leaves the list before it leaves the page; Up from the top
     // does too.
@@ -2249,6 +2285,79 @@ fn home_entered_fresh_starts_at_the_top_and_back_keeps_the_place(cx: &mut TestAp
     cx.simulate_keystrokes("h");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
     assert_eq!(place(&shell, cx), (0, 0), "a new visit starts at the top");
+}
+
+#[gpui::test]
+fn settings_entered_fresh_starts_at_the_top(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 3);
+    cx.simulate_resize(size(px(900.), px(500.)));
+    cx.simulate_keystrokes("s");
+    cx.run_until_parked();
+    let offset = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.settings_page.scroll.offset().y)
+    };
+    shell.update(cx, |s, cx| {
+        s.settings_page.scroll.set_offset(point(px(0.), px(-400.)));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let deep = offset(&shell, cx);
+    assert!(deep < px(0.), "the page scrolled");
+    // Opening Settings again while on it keeps the place.
+    shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
+    assert_eq!(offset(&shell, cx), deep);
+    // Leaving and coming back is a new visit from the top.
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
+    cx.simulate_keystrokes("s");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Settings));
+    assert_eq!(offset(&shell, cx), px(0.), "a new visit starts at the top");
+}
+
+#[gpui::test]
+fn a_menu_left_open_never_acts_on_a_result_that_replaced_its_own(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let open = crate::ui::library::Open {
+        title: torflix_store::TitleRef::of_catalog(&saved.title).unwrap(),
+        catalog: Some(saved.id),
+        episode: None,
+    };
+    let cards = |ids: [u64; 2]| -> Vec<crate::ui::library::Work> {
+        ids.iter()
+            .map(|&i| crate::ui::library::Work::opening(i, "Film", "Movie".into(), open.clone()))
+            .collect()
+    };
+    cx.simulate_keystrokes("d");
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        s.suggested = cards([10, 11]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // The menu of the first result opens; then other results take the
+    // same places before Play is chosen.
+    shell.update_in(cx, |s, window, cx| {
+        s.result_menu(0, gpui::point(px(100.), px(200.)), window, cx)
+    });
+    shell.update(cx, |s, cx| {
+        s.suggested = cards([20, 21]);
+        cx.notify();
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Discover, "nothing else plays in its place");
+        assert!(s.notice.contains("The results changed"), "{}", s.notice);
+    });
+    // With the results unchanged, the same menu plays its own result.
+    shell.update_in(cx, |s, window, cx| {
+        s.result_menu(1, gpui::point(px(100.), px(200.)), window, cx)
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
 }
 
 #[gpui::test]

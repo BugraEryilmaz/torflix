@@ -444,6 +444,19 @@ impl Shell {
                 };
                 self.discover.hits = hits;
                 self.discover.searched = std::mem::take(&mut self.discover.asking);
+                // A menu for a result that is gone closes with it.
+                if self.menu.as_ref().is_some_and(|m| {
+                    m.items.iter().any(|i| {
+                        matches!(
+                            i.command,
+                            Command::PlayResult(..)
+                                | Command::OpenResult(..)
+                                | Command::ChooseResultSource(..)
+                        )
+                    })
+                }) {
+                    self.menu = None;
+                }
                 self.discover.selected = 0;
                 self.discover
                     .results_scroll
@@ -1114,9 +1127,21 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.config.peers.is_empty() && !self.device.torrents_allowed {
-            if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
-                search.status =
-                    format!("{}. See Peers below.", crate::torrents::NOT_ALLOWED).into();
+            if let Some(view) = self.discover.title.as_mut() {
+                // Nothing more is tried on its own until transfers are allowed.
+                view.autoplay = false;
+                if let Some(search) = view.search.as_mut() {
+                    search.status =
+                        format!("{}. See Peers below.", crate::torrents::NOT_ALLOWED).into();
+                }
+            }
+            if play {
+                // Said where Play was pressed, not only down in Sources.
+                self.discover.status = format!(
+                    "Cannot play yet. {}. Peers, at the end of this page, allows them.",
+                    crate::torrents::NOT_ALLOWED
+                )
+                .into();
             }
             cx.notify();
             return;
@@ -1606,7 +1631,7 @@ impl Shell {
             // As the Play best button: not while a source is starting.
             "b" if busy => {}
             "b" => self.play_best(window, cx),
-            "s" => self.choose_source(window, cx),
+            "s" => self.choose_title_source(window, cx),
             "tab" => self.enter_source_list(window),
             "enter" | "p" if series => match view.episode {
                 Some(index) => self.play_episode(index, window, cx),
@@ -1770,6 +1795,15 @@ impl Shell {
         self.discover.status.starts_with("Opening")
     }
 
+    /// Which result is at `index` now: its card's ID.
+    pub(crate) fn result_identity(&self, index: usize) -> Option<u64> {
+        if self.discover.hits.is_empty() {
+            self.suggested.get(index).map(|card| card.id)
+        } else {
+            self.discover.hits.get(index).map(hit_identity)
+        }
+    }
+
     /// Search results, or before a search the profile's suggestions.
     fn results_count(&self) -> usize {
         if self.discover.hits.is_empty() {
@@ -1814,6 +1848,9 @@ impl Shell {
             self.drop_opening();
         }
         self.discover.selected = index;
+        let Some(id) = self.result_identity(index) else {
+            return;
+        };
         let movie = if self.discover.hits.is_empty() {
             self.suggested
                 .get(index)
@@ -1830,23 +1867,23 @@ impl Shell {
             items.push(MenuItem::new(
                 "Play",
                 Some("Enter"),
-                Command::PlayResult(index),
+                Command::PlayResult(index, id),
             ));
             items.push(MenuItem::new(
                 "Details",
                 Some("T"),
-                Command::OpenResult(index),
+                Command::OpenResult(index, id),
             ));
             items.push(MenuItem::new(
                 "Choose a source…",
                 None,
-                Command::ChooseResultSource(index),
+                Command::ChooseResultSource(index, id),
             ));
         } else {
             items.push(MenuItem::new(
                 "Open episodes",
                 Some("Enter"),
-                Command::OpenResult(index),
+                Command::OpenResult(index, id),
             ));
         }
         if self.discover.hits.is_empty()
@@ -1999,8 +2036,7 @@ impl Shell {
                     poster: hit.poster.clone(),
                     genres: Vec::new(),
                 };
-                // Apart from library cards and suggestions in the poster cache.
-                let id = (1 << 60) | (u64::from(kind == TitleKind::Series) << 59) | hit.id;
+                let id = hit_identity(hit);
                 crate::ui::library::Work::opening(
                     id,
                     &name,
@@ -2233,6 +2269,20 @@ impl Shell {
         cx.notify();
     }
 
+    /// The title page's Choose a source, from its button or S: a series
+    /// chooses for the selected episode, else the one Play would play.
+    pub(crate) fn choose_title_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let series = self
+            .discover
+            .title
+            .as_ref()
+            .is_some_and(|t| t.catalog.title.kind == TitleKind::Series);
+        match (series, self.episode_to_play()) {
+            (true, Some(index)) => self.choose_episode_source(index, window, cx),
+            _ => self.choose_source(window, cx),
+        }
+    }
+
     /// Find sources for an episode and show them, without playing.
     pub(crate) fn choose_episode_source(
         &mut self,
@@ -2327,12 +2377,15 @@ impl Shell {
         } else {
             format!("season {season}")
         };
-        let mut items = vec![MenuItem::new(
-            "Play",
-            Some("Enter"),
-            Command::PlayEpisode(index),
-        )];
+        let mut items = Vec::new();
+        // An episode without a number cannot be searched for, so it offers
+        // only what applies to it.
         if episode.number.is_some() {
+            items.push(MenuItem::new(
+                "Play",
+                Some("Enter"),
+                Command::PlayEpisode(index),
+            ));
             items.push(if watched {
                 MenuItem::new(
                     "Mark unwatched",
@@ -2532,18 +2585,7 @@ impl Shell {
             .child(
                 style::button("title-sources", "Choose a source", false)
                     .aria_keyshortcuts("S")
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        let series = this
-                            .discover
-                            .title
-                            .as_ref()
-                            .is_some_and(|t| t.catalog.title.kind == TitleKind::Series);
-                        match (series, this.episode_to_play()) {
-                            (true, Some(index)) => this.choose_episode_source(index, w, cx),
-                            // As S: the sources, with the keys on the first.
-                            _ => this.choose_source(w, cx),
-                        }
-                    })),
+                    .on_click(cx.listener(|this, _, w, cx| this.choose_title_source(w, cx))),
             );
         if let Some(title) = torflix_store::TitleRef::of_catalog(t) {
             let liked = self.favorites.contains(&title.key());
@@ -2743,6 +2785,7 @@ impl Shell {
                     .role(Role::Button)
                     .aria_label(SharedString::from(label))
                     .aria_selected(selected)
+                    .when(selected && focused, |row| row.aria_active_descendant())
                     .group(group.clone())
                     .relative()
                     .flex()
@@ -2786,9 +2829,9 @@ impl Shell {
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            // The whole name: it wraps at a large text size.
                             .child(
                                 div()
-                                    .truncate()
                                     .text_color(rgb(if seen { 0x9a98b4 } else { 0xf6f5ff }))
                                     .when(next, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .child(name),
@@ -2818,11 +2861,19 @@ impl Shell {
                             color,
                         )
                     }))
+                    // Over the row's right end while the pointer is on it,
+                    // so it takes no room from the name.
                     .child(
                         div()
-                            .flex_none()
-                            .w(px(64.))
-                            .text_right()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .flex()
+                            .items_center()
+                            .px_3()
+                            .rounded_r_md()
+                            .bg(rgb(style::ROW_HOVER))
                             .text_sm()
                             .text_color(rgb(ACCENT))
                             .invisible()
@@ -2889,8 +2940,8 @@ impl Shell {
                     .id("providers-found")
                     .role(Role::Status)
                     .aria_label(SharedString::from(line.clone()))
+                    // Every indexer's count, however many and however long.
                     .text_color(rgb(MUTED))
-                    .line_clamp(2)
                     .child(line),
             );
         }
@@ -3165,6 +3216,13 @@ pub(crate) fn provider_name(provider: &str) -> String {
     }
 }
 
+/// A search result's card ID: apart from library cards and suggestions in
+/// the poster cache, and the same for the same title in any search.
+fn hit_identity(hit: &Hit) -> u64 {
+    let series = matches!(hit.kind, torflix_providers::Kind::Series);
+    (1 << 60) | (u64::from(series) << 59) | hit.id
+}
+
 fn set_state(providers: &mut Vec<(String, ProviderState)>, provider: &str, state: ProviderState) {
     match providers.iter_mut().find(|(name, _)| name == provider) {
         Some((_, slot)) => *slot = state,
@@ -3296,6 +3354,9 @@ fn source_row(
         .px_4()
         .py_3()
         .aria_selected(cursor != Cursor::None)
+        .when(cursor == Cursor::Focused, |row| {
+            row.aria_active_descendant()
+        })
         .rounded_md()
         .bg(rgb(if cursor == Cursor::None {
             style::ROW

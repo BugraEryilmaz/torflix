@@ -27,10 +27,11 @@ pub enum Command {
     Dismiss(u64),
     Download(u64),
     Correct(u64),
-    /// Discover's results, by position.
-    PlayResult(usize),
-    OpenResult(usize),
-    ChooseResultSource(usize),
+    /// Discover's results, by position and the identity of the result
+    /// there when the menu opened: results replaced since are not acted on.
+    PlayResult(usize, u64),
+    OpenResult(usize, u64),
+    ChooseResultSource(usize, u64),
     ChooseCardSource(u64),
     /// Episodes of the open series, by index into its catalog episodes.
     PlayEpisode(usize),
@@ -254,9 +255,16 @@ impl Shell {
                 self.on_card(card, window, cx, |this, _, cx| this.download_selected(cx))
             }
             Command::Correct(card) => self.on_card(card, window, cx, Self::correct_selected),
-            Command::PlayResult(index) => self.activate_result(index, true, window, cx),
-            Command::OpenResult(index) => self.activate_result(index, false, window, cx),
-            Command::ChooseResultSource(index) => self.choose_result_source(index, window, cx),
+            Command::PlayResult(index, id)
+            | Command::OpenResult(index, id)
+            | Command::ChooseResultSource(index, id)
+                if self.result_identity(index) != Some(id) =>
+            {
+                self.report("The results changed. Choose the title again.".into(), cx)
+            }
+            Command::PlayResult(index, _) => self.activate_result(index, true, window, cx),
+            Command::OpenResult(index, _) => self.activate_result(index, false, window, cx),
+            Command::ChooseResultSource(index, _) => self.choose_result_source(index, window, cx),
             Command::ChooseCardSource(card) => match self.card(card).and_then(|w| w.open) {
                 Some(open) => self.choose_card_source(open, window, cx),
                 None => self.report("This title has no page".into(), cx),
@@ -327,6 +335,8 @@ impl Shell {
                         .role(Role::MenuItem)
                         .aria_label(item.label.clone())
                         .aria_selected(selected)
+                        // Assistive technology follows the highlight.
+                        .when(selected, |row| row.aria_active_descendant())
                         .when_some(item.hint, |row, hint| row.aria_keyshortcuts(hint))
                         .flex()
                         .items_center()
