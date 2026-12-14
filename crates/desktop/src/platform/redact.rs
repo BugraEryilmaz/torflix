@@ -68,6 +68,24 @@ fn path_end(s: &str) -> usize {
     i
 }
 
+/// The bytes between a secret's name and its value: `=` or `:`, maybe with
+/// spaces, and the quotes of a JSON field such as `"token": "…"`.
+fn separator(after: &str) -> Option<usize> {
+    let b = after.as_bytes();
+    let mut i = usize::from(b.first() == Some(&b'"'));
+    while b.get(i) == Some(&b' ') {
+        i += 1;
+    }
+    if !matches!(b.get(i), Some(b'=' | b':')) {
+        return None;
+    }
+    i += 1;
+    while b.get(i) == Some(&b' ') {
+        i += 1;
+    }
+    Some(i + usize::from(b.get(i) == Some(&b'"')))
+}
+
 fn token_end(s: &str) -> usize {
     s.bytes().position(ends_token).unwrap_or(s.len())
 }
@@ -163,15 +181,22 @@ pub fn text(input: &str) -> String {
             i += end;
             continue;
         }
+        if boundary && starts_with_ignore_case(rest, "bearer ") {
+            let token = &rest["bearer ".len()..];
+            out.push_str(&rest[.."bearer ".len()]);
+            out.push_str("<redacted>");
+            i += "bearer ".len() + token_end(token);
+            continue;
+        }
         if boundary
-            && let Some(key) = SECRET_KEYS.iter().find(|k| {
+            && let Some(skipped) = SECRET_KEYS.iter().find_map(|k| {
                 starts_with_ignore_case(rest, k)
-                    && matches!(rest.as_bytes().get(k.len()), Some(b'=' | b':'))
+                    .then(|| separator(&rest[k.len()..]))
+                    .flatten()
+                    .map(|sep| k.len() + sep)
             })
         {
-            let value = &rest[key.len() + 1..];
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            let skipped = rest.len() - value.len();
+            let value = &rest[skipped..];
             let end = value
                 .bytes()
                 .position(|b| ends_token(b) || b == b'&' || b == b',')
@@ -270,6 +295,20 @@ mod tests {
         assert_eq!(text("token=abc.def&x=1"), "token=<redacted>&x=1");
         assert_eq!(text("Password: hunter2 rest"), "Password: <redacted> rest");
         assert_eq!(text("monkey=1 apikey=zz"), "monkey=1 apikey=<redacted>");
+        // Reply excerpts in provider errors are JSON or headers.
+        assert_eq!(
+            text(r#"unreadable: {"token":"eyJhbGciOi.x","user":"ada"}"#),
+            r#"unreadable: {"token":"<redacted>","user":"ada"}"#
+        );
+        assert_eq!(
+            text(r#"{"password" : "hunter2"}"#),
+            r#"{"password" : "<redacted>"}"#
+        );
+        assert_eq!(text("api_key = zz rest"), "api_key = <redacted> rest");
+        assert_eq!(
+            text("Authorization: Bearer eyJ.abc-def rest"),
+            "Authorization: Bearer <redacted> rest"
+        );
     }
 
     #[test]

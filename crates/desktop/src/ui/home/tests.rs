@@ -1779,6 +1779,53 @@ fn torznab_addresses_and_keys_stay_out_of_the_tree(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn sources_out_of_reach_in_a_locked_store_are_not_replaced(cx: &mut TestAppContext) {
+    use crate::platform::credentials::Backend;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    /// A store that opened, then locked.
+    struct Locked(Rc<RefCell<Vec<String>>>);
+    impl Backend for Locked {
+        fn get(&self, name: &str) -> Result<Option<String>, String> {
+            match name {
+                "availability-check" => Ok(None),
+                _ => Err("locked".into()),
+            }
+        }
+        fn set(&self, name: &str, _: &str) -> Result<(), String> {
+            self.0.borrow_mut().push(name.into());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> Result<(), String> {
+            self.0.borrow_mut().push(name.into());
+            Ok(())
+        }
+    }
+    let written = Rc::new(RefCell::new(Vec::new()));
+    let (shell, cx) = open(cx, 0);
+    let backend = Locked(written.clone());
+    shell.update(cx, |s, _| {
+        s.credentials = Credentials::with(Box::new(backend))
+    });
+    cx.simulate_keystrokes("s");
+    shell.update_in(cx, |s, window, cx| {
+        let fields = &mut s.settings_page.sources;
+        fields.feed_label.text = "Mine".into();
+        fields.feed_url.text = "https://feeds.example/rss".into();
+        fields.feed_url.focus.focus(window, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    shell.read_with(cx, |s, _| {
+        let status = &s.settings_page.sources.status;
+        assert!(status.contains("Nothing was changed"), "{status}");
+    });
+    assert!(
+        written.borrow().is_empty(),
+        "the saved sources were replaced"
+    );
+}
+
 /// Opens a session on `work`'s card with its sources loaded, at 10 minutes
 /// of 25, and returns the index of the source not playing.
 fn sources_open(

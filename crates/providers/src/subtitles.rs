@@ -1023,7 +1023,8 @@ fn safe_name(subtitle: &Subtitle, source: Option<&str>, format: Format) -> Strin
         .iter()
         .chain(std::iter::once(&&*format!(".{language}")))
     {
-        if mark.len() > 1 && clean.to_lowercase().ends_with(*mark) {
+        // ASCII lowercase keeps byte offsets, so the cut is on a boundary.
+        if mark.len() > 1 && clean.to_ascii_lowercase().ends_with(*mark) {
             clean.truncate(clean.len() - mark.len());
         }
     }
@@ -1730,6 +1731,12 @@ mod tests {
         assert_eq!(
             safe_name(&s, Some("a\\b/c.srt"), Format::Srt),
             "c.pt-br.srt"
+        );
+        // The Kelvin sign lowercases to `k` but takes three bytes.
+        let korean = sub(opensubtitles::NAME, "ko", "");
+        assert_eq!(
+            safe_name(&korean, Some("Film.\u{212A}O.srt"), Format::Srt),
+            "Film.\u{212A}O.ko.srt"
         );
     }
 

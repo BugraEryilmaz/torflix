@@ -163,10 +163,12 @@ Status: see the [stage 8 guide](desktop-updates.md). The release workflow builds
 
 ## 9. Release checks
 
-- [ ] Run formatting, lints, unit and integration tests in CI. Keep CI deterministic with local fixtures, a fake clock and controlled peers. Keep real service and hardware checks separate.
-- [ ] Exercise malformed torrent paths, huge metadata, invalid subtitle archives, unsafe URLs, partial migrations, locked credentials and interrupted updates. Verify sensitive data stays out of logs.
+- [x] Run formatting, lints, unit and integration tests in CI. Keep CI deterministic with local fixtures, a fake clock and controlled peers. Keep real service and hardware checks separate.
+- [x] Exercise malformed torrent paths, huge metadata, invalid subtitle archives, unsafe URLs, partial migrations, locked credentials and interrupted updates. Verify sensitive data stays out of logs.
 - [ ] Package a Windows application and macOS app bundle with tested native libraries. Confirm launch on clean machines with no preinstalled player. Check signing and distribution requirements for the intended sharing method.
 - [ ] Record dependency versions, build flags, credits and redistribution requirements before sharing binaries. Review the [mpv build license details](https://github.com/mpv-player/mpv/blob/master/Copyright) and included codec libraries.
 - [ ] Rerun the HDR, zoom, long-playback, switching, cache, offline and profile tests on packaged builds. Document supported output configurations and recovery instructions.
+
+Status: see the [stage 9 guide](release-checks.md). CI is deterministic: the one test that reached the public DHT is now run by hand. The hardening checks found and fixed five bugs: torrent files created outside the cache, a subtitle path from a provider's language, a subtitle-name panic, local files read through a feed's magnet link, and saved sources replaced while the credential store was locked. Log redaction now covers JSON-style secrets and bearer tokens. The guide records the licences of the shipped libraries and crates. Bundling libmpv with FFmpeg makes the packages GPL, and Torflix has no licence yet, so redistribution waits for that decision. Clean-machine launches, platform signing and the packaged-build reruns need the owner.
 
 **Release criterion** Each supported OS passes the core viewing journey, a signed upgrade and a recovery test, with genuine HDR on a documented capable system, honest SDR fallback elsewhere, and no required Torflix server or paid provider. Record any unsupported formats, hardware combinations and provider gaps.

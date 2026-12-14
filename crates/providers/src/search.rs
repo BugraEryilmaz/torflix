@@ -477,7 +477,8 @@ fn peertube(http: &Http, host: &str, request: &Request) -> Result<Vec<Candidate>
 /// A Torznab or feed item as a candidate, if it can be fetched.
 fn from_item(item: &Item, provider: &str, label: &str, request: &Request) -> Option<Candidate> {
     let mut locators = Vec::new();
-    if let Some(magnet) = &item.magnet {
+    // Anything else would be read as a local or network file path.
+    if let Some(magnet) = item.magnet.as_ref().filter(|m| m.starts_with("magnet:")) {
         locators.push(Locator::Magnet(magnet.clone()));
     }
     if let Some(torrent) = &item.torrent {
@@ -755,6 +756,12 @@ mod tests {
         assert_eq!(episode.confidence, Confidence::High);
         assert_eq!(episode.height, Some(720));
         assert_eq!(episode.provenance[0].host, "mine");
+
+        // A feed's "magnet" that is a file path is not a way to fetch it.
+        let mut path = items[0].clone();
+        path.magnet = Some(r"\\attacker\share\x.torrent".into());
+        path.torrent = None;
+        assert!(from_item(&path, "feed", "mine", &fixture_film).is_none());
     }
 
     #[test]

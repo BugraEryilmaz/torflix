@@ -84,6 +84,17 @@ pub fn tagged_name(name: &str, language: &str) -> String {
         .map(|(rest, _)| rest.to_owned())
         .unwrap_or(stem);
     let stem = torflix_core::policy::download::safe_name(&stem).replace('.', " ");
+    // The language comes from a provider, so it must not name a folder.
+    let language: String = language
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(8)
+        .collect();
+    let language = if language.is_empty() {
+        "und"
+    } else {
+        &language
+    };
     format!("{stem}.{language}.{ext}")
 }
 
@@ -203,6 +214,9 @@ mod tests {
         );
         assert_eq!(tagged_name("Film.fr.ass", "de"), "Film.de.ass");
         assert_eq!(tagged_name("x", "en"), "x.en.srt");
+        // A provider's language cannot reach outside the folder.
+        assert_eq!(tagged_name("Film.srt", "../../../x"), "Film.x.srt");
+        assert_eq!(tagged_name("Film.srt", "..\\"), "Film.und.srt");
     }
 
     #[test]

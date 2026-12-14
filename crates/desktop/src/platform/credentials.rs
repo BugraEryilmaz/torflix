@@ -90,15 +90,22 @@ impl Credentials {
     }
 
     pub fn get(&self, name: &str) -> Option<String> {
-        if let Some(secret) = self.session.get(name) {
-            return Some(secret.clone());
-        }
-        let backend = self.backend.as_ref()?;
-        backend
-            .get(name)
+        self.read(name)
             .inspect_err(|e| log::warn!("Cannot read a saved credential: {e}"))
             .ok()
             .flatten()
+    }
+
+    /// A secret, or why the OS store cannot read it now, for example
+    /// because it locked after Torflix started.
+    pub fn read(&self, name: &str) -> Result<Option<String>, String> {
+        if let Some(secret) = self.session.get(name) {
+            return Ok(Some(secret.clone()));
+        }
+        match &self.backend {
+            Some(backend) => backend.get(name),
+            None => Ok(None),
+        }
     }
 
     /// Save a secret. If the OS store refuses it, keep it for this session.

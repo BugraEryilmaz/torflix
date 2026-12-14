@@ -59,14 +59,21 @@ pub struct Saved {
 
 impl Saved {
     pub fn load(credentials: &Credentials) -> Self {
-        credentials
-            .get(SECRET)
+        Self::read(credentials)
+            .inspect_err(|e| log::warn!("Cannot read the saved sources: {e}"))
+            .unwrap_or_default()
+    }
+
+    /// The saved sources, or why the credential store cannot read them now.
+    pub fn read(credentials: &Credentials) -> Result<Self, String> {
+        Ok(credentials
+            .read(SECRET)?
             .and_then(|json| {
                 serde_json::from_str(&json)
                     .inspect_err(|e| log::warn!("Ignoring unreadable saved sources: {e}"))
                     .ok()
             })
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     pub fn save(&self, credentials: &mut Credentials) -> Storage {

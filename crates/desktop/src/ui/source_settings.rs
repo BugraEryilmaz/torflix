@@ -50,6 +50,9 @@ pub struct SourceFields {
     pub status: SharedString,
     /// What the credential store holds, read when Settings opens.
     pub saved: Saved,
+    /// Why the store could not be read. Saving then would replace sources
+    /// that are only out of reach.
+    pub unreadable: Option<String>,
 }
 
 impl SourceFields {
@@ -63,6 +66,7 @@ impl SourceFields {
             feed_url: Field::new(cx.focus_handle(), 2048, true),
             status: SharedString::default(),
             saved: Saved::default(),
+            unreadable: None,
         }
     }
 
@@ -92,6 +96,13 @@ fn valid_label(label: &str, taken: &[&str]) -> Result<String, &'static str> {
 
 impl Shell {
     fn save_sources(&mut self, saved: Saved) {
+        if let Some(reason) = &self.settings_page.sources.unreadable {
+            self.settings_page.sources.status = format!(
+                "Nothing was changed: the credential store cannot read your saved sources now ({reason}). Open Settings again once it is unlocked."
+            )
+            .into();
+            return;
+        }
         self.settings_page.sources.status = match saved.save(&mut self.credentials) {
             Storage::Os => "Saved in the system credential store".into(),
             Storage::Session { reason } => {
@@ -104,7 +115,21 @@ impl Shell {
     }
 
     pub(crate) fn reload_sources(&mut self) {
-        self.settings_page.sources.saved = Saved::load(&self.credentials);
+        let fields = &mut self.settings_page.sources;
+        match Saved::read(&self.credentials) {
+            Ok(saved) => {
+                fields.saved = saved;
+                fields.unreadable = None;
+            }
+            Err(reason) => {
+                log::warn!("Cannot read the saved sources: {reason}");
+                fields.saved = Saved::default();
+                fields.status =
+                    format!("The credential store cannot read your saved sources now: {reason}")
+                        .into();
+                fields.unreadable = Some(reason);
+            }
+        }
     }
 
     fn add_peertube(&mut self, window: &mut Window, cx: &mut Context<Self>) {

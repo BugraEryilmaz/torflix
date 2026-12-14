@@ -290,9 +290,16 @@ mod tests {
         assert_eq!(error, NOT_ALLOWED);
         let peer = (Ipv4Addr::LOCALHOST, 1).into();
         assert!(engine(&config(vec![peer], dir.path()), &device).is_ok());
+    }
+
+    /// A public engine joins the DHT through its public bootstrap servers.
+    #[test]
+    #[ignore = "reaches the public DHT"]
+    fn public_transfers_start_once_allowed() {
+        let dir = tempfile::tempdir().unwrap();
         let allowed = DeviceSettings {
             torrents_allowed: true,
-            ..device
+            ..DeviceSettings::default()
         };
         assert!(engine(&config(Vec::new(), dir.path()), &allowed).is_ok());
     }
