@@ -2327,8 +2327,12 @@ fn an_update_waiting_at_start_is_offered_until_installed_or_skipped(cx: &mut Tes
             "still in Settings"
         );
     });
+}
 
-    // Installing quits to restart into the new version.
+#[gpui::test]
+fn installing_the_offer_quits_to_restart(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
     shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
     click(cx, "update-offer-install");
     shell.read_with(cx, |s, _| assert!(s.restart_after_quit));
@@ -2383,4 +2387,20 @@ fn enter_on_the_update_offer_installs(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_keystrokes("shift-tab enter");
     shell.read_with(cx, |s, _| assert!(s.restart_after_quit));
+}
+
+#[gpui::test]
+fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
+    let (shell, cx) = open_store(cx, memory_store(), 0, None);
+    cx.simulate_keystrokes("A d a enter");
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| s.update_status(staged("9.9.9"), true, cx));
+    let on_offer = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| shell.read(cx).update_offer_focus.is_focused(window))
+    };
+    assert!(!on_offer(&shell, cx), "the welcome keeps focus");
+    cx.simulate_keystrokes("shift-tab");
+    assert!(on_offer(&shell, cx));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(&shell, cx), Some(0));
 }

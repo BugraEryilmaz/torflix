@@ -1450,6 +1450,12 @@ impl Shell {
                 this.select(next, this.shelves[next].selected, w, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusPrevious, w, cx| {
+                // Back from the welcome reaches the update offer above it.
+                let welcoming = this.welcome.as_ref().is_some_and(|p| p.focus.is_focused(w));
+                if welcoming && this.update_offer.is_some() {
+                    this.update_offer_focus.focus(w, cx);
+                    return;
+                }
                 if this.shelves.is_empty() {
                     return;
                 }
