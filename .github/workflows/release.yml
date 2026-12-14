@@ -15,6 +15,8 @@ on:
       - "crates/release/**"
       - "crates/update/**"
       - "tools/mpv-macos/**"
+      - "tools/windows/**"
+      - ".cargo/config.toml"
       - "crates/sync-server/**"
       - "crates/sync-protocol/**"
       - "tools/sync-server/**"
@@ -169,6 +171,8 @@ jobs:
           foreach ($file in 'torflix-update-helper.exe', 'libmpv-2.dll', 'torflix-package.json') {
             if (-not (Test-Path (Join-Path $dir "Torflix/$file"))) { throw "$file is missing" }
           }
+          & ./tools/windows/check-imports.ps1 -Paths (Get-ChildItem (Join-Path $dir 'Torflix') -Include *.exe, *.dll -Recurse).FullName
+          if ($LASTEXITCODE) { throw "the package needs the Visual C++ redistributable" }
           Write-Output $text
 
       - name: Smoke test (macOS)
