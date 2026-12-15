@@ -13,8 +13,7 @@ use torflix_core::policy::health::Health;
 use torflix_core::policy::jobs::{Job, retry_delay};
 use torflix_core::policy::names::contains_title;
 use torflix_core::policy::prefetch;
-use torflix_core::policy::release::{Capability, automatic, merge, rank};
-use torflix_core::policy::torrent::{choose_video, named_video};
+use torflix_core::policy::release::{Capability, Tier, automatic, merge, rank};
 use torflix_core::{ProfileId, WorkKind};
 use torflix_providers::search::Event as SearchEvent;
 use torflix_store::{CatalogLink, Find, Follow, PlanState, Repo, SavedCatalog, now_ms};
@@ -22,6 +21,10 @@ use torflix_torrent::Cancel;
 
 use super::{Env, Event, Outcome};
 use crate::sources;
+
+/// Confident sources one search tries, best first, until one's torrent
+/// arrives and holds the episode. Each may take a minute to fetch.
+const LOOKUP_TRIES: usize = 3;
 
 /// Who follows a series and what each one is at.
 struct Follower {
@@ -446,10 +449,16 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         };
         return Outcome::Retry(why.into(), lookup_delay);
     };
-    let candidate = candidates[best.index].clone();
     let title = sources::work_title(&saved.title, Some(&episode));
     if find.is_none() {
-        announce(env, catalog, number, &candidate, &title, &people);
+        announce(
+            env,
+            catalog,
+            number,
+            &candidates[best.index],
+            &title,
+            &people,
+        );
     }
     if preparers.is_empty() || work.is_some() {
         return Outcome::Done(None);
@@ -458,22 +467,42 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         // Fetched once transfers are allowed. Reconcile queues it again.
         return Outcome::Done(None);
     }
-    let metainfo = match sources::resolve(&candidate, &env.http, &env.config, &env.device, cancel) {
-        Ok(metainfo) => metainfo,
-        Err(_) if cancel.is_cancelled() => return Outcome::Yield(now_ms(), None),
-        Err(e) => return Outcome::Retry(format!("Cannot fetch its torrent: {e}"), retry_delay),
-    };
-    let chosen = named_video(&metainfo.files, candidate.file.as_deref())
-        .or_else(|| choose_video(&metainfo.files, Some(number)));
-    let Some(file) = chosen else {
-        // An ambiguous pack is never prepared on a guess.
-        return Outcome::Retry(
-            "Its torrent holds several videos. Choose the file under Find sources.".into(),
-            |_| 6 * 3_600_000,
-        );
-    };
-    let Some(source) = sources::new_source(&candidate, &metainfo, file) else {
-        return Outcome::Done(None);
+    // The confident sources in their order, so a torrent nobody seeds any
+    // more does not hold the episode back: the next one is tried.
+    let confident = ranked
+        .iter()
+        .filter(|r| r.tier == Tier::Recommended)
+        .take(LOOKUP_TRIES);
+    let mut failures = Vec::new();
+    let mut found = None;
+    for ranked in confident {
+        let candidate = &candidates[ranked.index];
+        let metainfo =
+            match sources::resolve(candidate, &env.http, &env.config, &env.device, cancel) {
+                Ok(metainfo) => metainfo,
+                Err(_) if cancel.is_cancelled() => return Outcome::Yield(now_ms(), None),
+                Err(e) => {
+                    failures.push(format!("Cannot fetch its torrent: {e}"));
+                    continue;
+                }
+            };
+        match sources::video_for(candidate, &metainfo.files, &saved.title, Some(&episode)) {
+            Ok(Some(file)) => {
+                found = sources::new_source(candidate, &metainfo, file);
+                break;
+            }
+            // Never prepared on a guess.
+            Ok(None) => failures.push(
+                "Its torrent holds several videos. Choose the file under Find sources.".into(),
+            ),
+            Err(why) => failures.push(why),
+        }
+    }
+    let Some(source) = found else {
+        return match failures.into_iter().next() {
+            Some(first) => Outcome::Retry(first, retry_delay),
+            None => Outcome::Done(None),
+        };
     };
     // Paused, or torrents withdrawn, while the torrent was fetched.
     if cancel.is_cancelled() {

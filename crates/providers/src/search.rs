@@ -88,6 +88,9 @@ const ARCHIVE_ITEMS: usize = 4;
 const ARCHIVE_FILES: usize = 2;
 /// PeerTube videos whose torrents are fetched per instance, at most.
 const PEERTUBE_VIDEOS: usize = 3;
+/// Each request of a season's search for packs, at most. Its query and
+/// text fallback together stay well inside the app's 75 s search deadline.
+const PACK_TIMEOUT: Duration = Duration::from_secs(25);
 /// A `.torrent` file larger than this is refused.
 const TORRENT_MAX_BYTES: u64 = 16 << 20;
 
@@ -528,23 +531,71 @@ fn from_item(item: &Item, provider: &str, label: &str, request: &Request) -> Opt
     candidate.size = item.size;
     candidate.height = item.height;
     let same_imdb = item.imdb.is_some() && item.imdb == request.imdb;
+    candidate.pack = pack(&item.title, request);
     (candidate.confidence, candidate.doubt) = match confidence(&item.title, request) {
         // The indexer's IMDb ID settles a film; an episode still needs
         // its number.
         _ if same_imdb && request.episode.is_none() => (Confidence::High, None),
+        // A torrent of the whole season: the episode's file is chosen by
+        // its name once the file list arrives, and a pack without one is
+        // passed over.
+        _ if candidate.pack => match (year_in(&item.title), request.year) {
+            (Some(found), Some(began)) if found < began - 1 => {
+                (Confidence::Low, Some("earlier than the series".into()))
+            }
+            _ => (Confidence::High, None),
+        },
         c => c,
     };
     Some(candidate)
 }
 
+/// Whether `name` is a pack of the requested episode's season.
+fn pack(name: &str, request: &Request) -> bool {
+    request
+        .episode
+        .is_some_and(|(season, _)| season_pack(name, &request.title, season))
+}
+
 fn torznab_endpoint(http: &Http, endpoint: &Endpoint, request: &Request) -> Result<Vec<Candidate>> {
     let torznab = Torznab::new(http, &endpoint.url, endpoint.key.clone());
     let items = match (request.episode, &request.imdb) {
-        (Some((season, episode)), _) => torznab.search(&Query::Episode {
-            show: &request.title,
-            season,
-            episode,
-        })?,
+        (Some((season, episode)), _) => {
+            let show = &request.title;
+            // The season is asked at the same time, for its packs: an old
+            // series is often seeded only as whole seasons. Its requests are
+            // kept short so that a slow answer cannot hold the episode's own
+            // results past the search's deadline.
+            let (episodes, packs) = std::thread::scope(|scope| {
+                let packs = scope.spawn(|| {
+                    Torznab::new(http, &endpoint.url, endpoint.key.clone())
+                        .timeout(PACK_TIMEOUT)
+                        .search(&Query::Season { show, season })
+                });
+                let episodes = torznab.search(&Query::Episode {
+                    show,
+                    season,
+                    episode,
+                });
+                (episodes, packs.join())
+            });
+            let packs: Vec<Item> = match packs {
+                Ok(Ok(items)) => items
+                    .into_iter()
+                    .filter(|item| season_pack(&item.title, show, season))
+                    .collect(),
+                // Packs only add to what the episode's own search finds.
+                _ => Vec::new(),
+            };
+            match episodes {
+                Ok(mut items) => {
+                    items.extend(packs);
+                    items
+                }
+                Err(_) if !packs.is_empty() => packs,
+                Err(e) => return Err(e),
+            }
+        }
         (None, Some(imdb)) => torznab.search(&Query::Movie {
             imdb,
             title: &request.title,
@@ -856,6 +907,82 @@ mod tests {
         assert_eq!(good, Some(2));
         assert_eq!(feed, Some(0), "no feed item is this film");
         assert_eq!(bad, Some(Outcome::Unauthorized));
+    }
+
+    /// A Torznab answer listing magnets by name, with their seeders.
+    fn torznab_items(items: &[(&str, char, u32)]) -> Vec<u8> {
+        let mut xml = String::from(
+            r#"<?xml version="1.0"?><rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>"#,
+        );
+        for (title, hash, seeders) in items {
+            let hash = hash.to_string().repeat(40);
+            xml += &format!(
+                r#"<item><title>{title}</title><link>magnet:?xt=urn:btih:{hash}</link><torznab:attr name="seeders" value="{seeders}"/></item>"#
+            );
+        }
+        xml += "</channel></rss>";
+        xml.into_bytes()
+    }
+
+    #[test]
+    fn an_episode_search_also_finds_its_season_s_packs() {
+        let base = serve(|path, _| {
+            let query = path.split_once('?').map(|(_, q)| q).unwrap_or_default();
+            let body = if query.contains("ep=1") {
+                torznab_items(&[("Bosch S04E01 Ask the Dust 2160p AMZN WEB-DL", '1', 1)])
+            } else if query.contains("season=4") {
+                torznab_items(&[
+                    ("Bosch S04 1080p AMZN WEB-DL DDP5.1", '2', 240),
+                    ("Bosch S01-S07 Complete 720p", '3', 90),
+                    // Other episodes of the season, and a spin-off, are left out.
+                    ("Bosch S04E05 1080p WEB", '4', 30),
+                    ("Bosch Legacy S04 1080p", '5', 300),
+                ])
+            } else {
+                torznab_items(&[])
+            };
+            (200, Vec::new(), body)
+        });
+        let endpoint = Endpoint {
+            label: "idx".into(),
+            url: format!("{base}/x"),
+            key: Some("secret".into()),
+        };
+        let request = Request {
+            kind: Some(TitleKind::Series),
+            title: "Bosch".into(),
+            year: Some(2014),
+            episode: Some((4, 1)),
+            episode_name: Some("Ask the Dust".into()),
+            ..Default::default()
+        };
+        let http = Http::new(None).unwrap();
+        let found = torznab_endpoint(&http, &endpoint, &request).unwrap();
+        let names: Vec<(&str, bool, Confidence)> = found
+            .iter()
+            .map(|c| (c.name.as_str(), c.pack, c.confidence))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (
+                    "Bosch S04E01 Ask the Dust 2160p AMZN WEB-DL",
+                    false,
+                    Confidence::High
+                ),
+                ("Bosch S04 1080p AMZN WEB-DL DDP5.1", true, Confidence::High),
+                ("Bosch S01-S07 Complete 720p", true, Confidence::High),
+            ]
+        );
+        assert_eq!(found[1].seeders(), Some(240));
+
+        // A pack from before the series began is another show's.
+        let item = torznab::parse("torznab", &torznab_items(&[("Bosch 1990 S04", '6', 5)]))
+            .unwrap()
+            .remove(0);
+        let c = from_item(&item, "torznab", "idx", &request).unwrap();
+        assert!(c.pack);
+        assert_eq!(c.confidence, Confidence::Low);
     }
 
     #[test]

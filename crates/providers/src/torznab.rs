@@ -100,6 +100,12 @@ pub enum Query<'a> {
         season: u32,
         episode: u32,
     },
+    /// A whole season, which finds its packs. Indexers list a pack under
+    /// the season, not under each episode it holds.
+    Season {
+        show: &'a str,
+        season: u32,
+    },
 }
 
 /// The endpoint's address ending in `/api`. A query, which can hold the
@@ -122,6 +128,8 @@ pub struct Torznab<'a> {
     /// The endpoint, ending in `/api`.
     url: String,
     key: Option<String>,
+    /// How long each request may take.
+    timeout: Duration,
 }
 
 impl<'a> Torznab<'a> {
@@ -132,7 +140,14 @@ impl<'a> Torznab<'a> {
             http,
             url: endpoint(url),
             key,
+            timeout: INDEXER_TIMEOUT,
         }
+    }
+
+    /// Give each request at most `timeout` instead of [`INDEXER_TIMEOUT`].
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Ask by IMDb ID or season and episode first. An endpoint that does not
@@ -160,6 +175,15 @@ impl<'a> Torznab<'a> {
                     ("ep", episode.to_string()),
                 ],
                 format!("{show} S{season:02}E{episode:02}"),
+                TV,
+            ),
+            Query::Season { show, season } => (
+                vec![
+                    ("t", "tvsearch".into()),
+                    ("q", show.to_string()),
+                    ("season", season.to_string()),
+                ],
+                format!("{show} S{season:02}"),
                 TV,
             ),
         };
@@ -194,7 +218,7 @@ impl<'a> Torznab<'a> {
             .http
             .client()
             .get(&self.url)
-            .timeout(INDEXER_TIMEOUT)
+            .timeout(self.timeout)
             .query(params)
             .query(&[("cat", category)]);
         if let Some(key) = &self.key {

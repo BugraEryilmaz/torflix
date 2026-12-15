@@ -383,6 +383,9 @@ pub struct Candidate {
     pub language: Option<String>,
     /// Served over HTTP web seeds, so a missing swarm does not matter.
     pub web_seeded: bool,
+    /// A season pack, or several seasons: the episode is one of its files,
+    /// and its size is the whole pack's.
+    pub pack: bool,
     pub provenance: Vec<Provenance>,
     pub confidence: Confidence,
     /// Why matching doubts it, for the source picker.
@@ -403,6 +406,7 @@ impl Candidate {
             seconds: None,
             language: None,
             web_seeded: false,
+            pack: false,
             provenance: vec![provenance],
             confidence: Confidence::Medium,
             doubt: None,
@@ -517,6 +521,7 @@ impl Candidate {
         self.seconds = self.seconds.or(other.seconds);
         self.language = self.language.take().or(other.language);
         self.web_seeded |= other.web_seeded;
+        self.pack |= other.pack;
         if other.confidence > self.confidence {
             self.confidence = other.confidence;
             self.doubt = other.doubt;
@@ -702,6 +707,12 @@ fn trust(c: &Candidate, trusted: &[String]) -> Option<(i64, String)> {
 /// release's source type, less than a resolution step.
 const TRUST_POINTS: i64 = 60;
 
+/// What a season pack gives up against a release of the episode alone:
+/// as much as the seeders of a small swarm, so the release of the episode
+/// wins at the same quality unless the pack is far better seeded. Old
+/// series are often seeded only as packs.
+const PACK_POINTS: i64 = 60;
+
 fn score(
     index: usize,
     c: &Candidate,
@@ -879,8 +890,18 @@ fn score(
         }
     }
 
+    // A pack's size is the whole season's, so it says nothing of the
+    // episode's bitrate.
+    if c.pack {
+        score -= PACK_POINTS;
+        reasons.push("A season pack: only this episode's file is fetched".into());
+    }
+
     // Bitrate against the runtime: tiny files are clips, not the work.
-    if let (Some(size), Some(minutes)) = (c.size, want.runtime_minutes.filter(|m| *m > 0)) {
+    if let (Some(size), Some(minutes)) = (
+        c.size.filter(|_| !c.pack),
+        want.runtime_minutes.filter(|m| *m > 0),
+    ) {
         let bps = size.saturating_mul(8) / (u64::from(minutes) * 60);
         if bps < 200_000 {
             reject(
@@ -1331,6 +1352,44 @@ mod tests {
                 .iter()
                 .all(|r| matches!(r.tier, Tier::Rejected(_)))
         );
+    }
+
+    #[test]
+    fn a_well_seeded_pack_beats_a_starved_episode_but_not_a_seeded_one() {
+        let seeded = |name: &str, hash: char, seeders: u32| {
+            let mut c = listing("t", name, magnet(hash));
+            c.provenance[0].seeders = Some(seeders);
+            c
+        };
+        let mut pack = seeded("Show S04 1080p WEB", '1', 300);
+        pack.pack = true;
+        // A season's size, which would read as a huge bitrate.
+        pack.size = Some(40 << 30);
+        let want = Want {
+            runtime_minutes: Some(50),
+            ..Default::default()
+        };
+        let rank = |candidates: &[Candidate]| {
+            rank(
+                candidates,
+                &Preferences::default(),
+                &Capability::default(),
+                &want,
+            )
+        };
+        let starved = seeded("Show S04E01 1080p WEB", '2', 2);
+        let ranked = rank(&[starved, pack.clone()]);
+        assert_eq!(ranked[0].index, 1);
+        assert_eq!(
+            automatic(&ranked).map(|r| r.index),
+            Some(1),
+            "a pack is confident"
+        );
+        assert!(ranked[0].reasons.iter().any(|r| r.contains("season pack")));
+        assert!(!ranked[0].reasons.iter().any(|r| r.contains("Mbit")));
+
+        let healthy = seeded("Show S04E01 1080p WEB", '3', 120);
+        assert_eq!(rank(&[pack, healthy])[0].index, 1);
     }
 
     #[test]

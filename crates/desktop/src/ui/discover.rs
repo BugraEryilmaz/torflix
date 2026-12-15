@@ -20,7 +20,7 @@ use torflix_core::policy::release::{
     Candidate, Capability, Ranked, Tier, Verified, automatic, merge, rank,
 };
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
-use torflix_core::policy::torrent::{choose_video, named_video, videos};
+use torflix_core::policy::torrent::{named_video, videos};
 use torflix_providers::search::{self, Event as SearchEvent};
 use torflix_providers::tmdb::Hit;
 use torflix_store::{CatalogImported, CatalogLink, SavedCatalog};
@@ -1160,11 +1160,7 @@ impl Shell {
             return;
         }
         self.discover.cancel_adding();
-        let Some(view) = self.discover.title.as_mut() else {
-            return;
-        };
-        let episode = view.link().episode;
-        let Some(search) = view.search.as_mut() else {
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
             return;
         };
         let Some(candidate) = search.candidates.get(index).cloned() else {
@@ -1177,7 +1173,6 @@ impl Shell {
         let (http, config, device) = (self.http.clone(), self.config.clone(), self.device.clone());
         let (send, receive) = async_channel::bounded(1);
         let worker = cancel.clone();
-        let wanted = candidate.file.clone();
         std::thread::spawn(move || {
             let _ = send.send_blocking(sources::resolve(
                 &candidate, &http, &config, &device, &worker,
@@ -1191,7 +1186,7 @@ impl Shell {
                 if shell.discover.search_generation != generation || cancel.is_cancelled() {
                     return;
                 }
-                shell.candidate_resolved(resolved, wanted.as_deref(), episode, window, cx);
+                shell.candidate_resolved(resolved, window, cx);
             });
         })
         .detach();
@@ -1203,42 +1198,54 @@ impl Shell {
     fn candidate_resolved(
         &mut self,
         resolved: Result<Metainfo, String>,
-        wanted: Option<&str>,
-        episode: Option<(u32, u32)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match resolved {
-            Ok(metainfo) => match named_video(&metainfo.files, wanted)
-                .or_else(|| choose_video(&metainfo.files, episode))
-            {
-                Some(file) => self.check_candidate(Arc::new(metainfo), file, window, cx),
-                None => {
-                    let found = videos(&metainfo.files);
-                    if found.is_empty() {
-                        // Playing on activation tries the next source.
-                        self.candidate_failed(
-                            "That torrent has no .mkv or .mp4 file".into(),
-                            window,
-                            cx,
-                        );
-                        return;
-                    }
-                    let search = self.discover.title.as_mut().and_then(|t| t.search.as_mut());
-                    if let Some(search) = search
-                        && let Some(adding) = search.adding.as_mut()
-                    {
-                        search.status = "Choose the file that holds this title".into();
-                        adding.2 = Adding::ChoosingFile {
-                            metainfo: Arc::new(metainfo),
-                            videos: found,
-                            at: 0,
-                        };
-                    }
-                    cx.notify();
+        let metainfo = match resolved {
+            Ok(metainfo) => metainfo,
+            Err(e) => return self.candidate_failed(e, window, cx),
+        };
+        let Some(view) = self.discover.title.as_ref() else {
+            return;
+        };
+        let Some((candidate, ..)) = view.search.as_ref().and_then(|s| s.adding.as_ref()) else {
+            return;
+        };
+        let chosen = sources::video_for(
+            candidate,
+            &metainfo.files,
+            &view.catalog.title,
+            view.selected_episode(),
+        );
+        match chosen {
+            // A pack without this episode: playing on activation tries the
+            // next source.
+            Err(why) => self.candidate_failed(why, window, cx),
+            Ok(Some(file)) => self.check_candidate(Arc::new(metainfo), file, window, cx),
+            Ok(None) => {
+                let found = videos(&metainfo.files);
+                if found.is_empty() {
+                    // Playing on activation tries the next source.
+                    self.candidate_failed(
+                        "That torrent has no .mkv or .mp4 file".into(),
+                        window,
+                        cx,
+                    );
+                    return;
                 }
-            },
-            Err(e) => self.candidate_failed(e, window, cx),
+                let search = self.discover.title.as_mut().and_then(|t| t.search.as_mut());
+                if let Some(search) = search
+                    && let Some(adding) = search.adding.as_mut()
+                {
+                    search.status = "Choose the file that holds this title".into();
+                    adding.2 = Adding::ChoosingFile {
+                        metainfo: Arc::new(metainfo),
+                        videos: found,
+                        at: 0,
+                    };
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -1252,17 +1259,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(view) = self.discover.title.as_mut() else {
-            return;
-        };
-        let episode = view.link().episode;
-        let Some(search) = view.search.as_mut() else {
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
             return;
         };
         let candidate = search.candidates[index].clone();
-        let wanted = candidate.file.clone();
         search.adding = Some((candidate, true, Adding::Resolving, Cancel::new()));
-        self.candidate_resolved(Ok(metainfo), wanted.as_deref(), episode, window, cx);
+        self.candidate_resolved(Ok(metainfo), window, cx);
     }
 
     /// The viewer chose the file of an ambiguous torrent.
