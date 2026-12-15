@@ -1,5 +1,5 @@
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -18,12 +18,28 @@ use super::{Background, Command, Event, Providers, Setup};
 use crate::Config;
 use crate::platform::notify::Recorded;
 
-/// A catalog provider that returns what was saved, and two source
-/// providers that list the same release.
+/// A catalog provider that returns what was saved, and source providers
+/// that list what the test gives them.
 struct Fake {
-    torrent: PathBuf,
-    info_hash: String,
+    listings: Vec<(&'static str, Vec<Candidate>)>,
     searches: AtomicUsize,
+}
+
+/// A confident listing of a release.
+fn listing(name: &str, locator: Locator, provider: &str, info_hash: Option<&str>) -> Candidate {
+    let mut c = Candidate::new(
+        name,
+        locator,
+        Provenance {
+            provider: provider.into(),
+            host: format!("{provider}.example"),
+            seeders: Some(10),
+            ..Default::default()
+        },
+    );
+    c.info_hash = info_hash.map(str::to_owned);
+    c.confidence = Confidence::High;
+    c
 }
 
 impl Providers for Fake {
@@ -33,26 +49,11 @@ impl Providers for Fake {
 
     fn search(&self, _: &Request, _: &[String]) -> Vec<SearchEvent> {
         self.searches.fetch_add(1, Ordering::SeqCst);
-        let listing = |provider: &str| {
-            let mut c = Candidate::new(
-                "Show.S01E02.1080p.WEB.mkv",
-                Locator::File(self.torrent.to_string_lossy().into_owned()),
-                Provenance {
-                    provider: provider.into(),
-                    host: format!("{provider}.example"),
-                    seeders: Some(10),
-                    ..Default::default()
-                },
-            );
-            c.info_hash = Some(self.info_hash.clone());
-            c.confidence = Confidence::High;
-            c
-        };
-        ["torznab", "feed"]
-            .into_iter()
-            .map(|provider| SearchEvent::Results {
-                provider: provider.into(),
-                candidates: vec![listing(provider)],
+        self.listings
+            .iter()
+            .map(|(provider, candidates)| SearchEvent::Results {
+                provider: (*provider).into(),
+                candidates: candidates.clone(),
                 elapsed: Duration::from_millis(1),
             })
             .chain([SearchEvent::Done])
@@ -225,9 +226,20 @@ fn an_announced_episode_is_matched_and_prepared_in_the_background() {
             Ok((ids[0], ids[1], catalog))
         })
         .unwrap();
+    let file = Locator::File(torrent.to_string_lossy().into_owned());
+    let release = |provider| {
+        listing(
+            "Show.S01E02.1080p.WEB.mkv",
+            file.clone(),
+            provider,
+            Some(&info_hash),
+        )
+    };
     let providers = Arc::new(Fake {
-        torrent,
-        info_hash: info_hash.clone(),
+        listings: vec![
+            ("torznab", vec![release("torznab")]),
+            ("feed", vec![release("feed")]),
+        ],
         searches: AtomicUsize::new(0),
     });
     let notifier = Arc::new(Recorded::default());
@@ -383,4 +395,84 @@ fn an_announced_episode_is_matched_and_prepared_in_the_background() {
     });
     block_on(restarted.stop());
     assert_eq!(providers.searches.load(Ordering::SeqCst), 1);
+}
+
+/// An old series: the best release of the episode can no longer be
+/// fetched, and a season pack, seeded where the episode alone is not, is
+/// prepared instead from its file for the episode.
+#[test]
+fn a_season_pack_is_prepared_when_the_episode_s_own_torrent_is_gone() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../player/tests/fixtures/languages.mkv");
+    let seeds = tempfile::tempdir().unwrap();
+    let seeded = seeds.path().join("Show.S01E02.1080p.WEB.mkv");
+    std::fs::copy(&fixture, &seeded).unwrap();
+    let seeder = Engine::new(seeds.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+    let metainfo = seeder.seed(&seeded).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let torrent = data.path().join("Show.S01.torrent");
+    std::fs::write(&torrent, &metainfo).unwrap();
+    let config = Config {
+        peers: vec![seeder.listen_addr().unwrap()],
+        cache: Some(data.path().join("media")),
+        limit: None,
+    };
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        ..Default::default()
+    };
+    let info_hash = crate::torrents::read(&metainfo, &config, &device)
+        .unwrap()
+        .info_hash;
+
+    let store = Store::spawn(Db::open(&data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(move |r| {
+            let (title, episodes) = series(now_ms() - 60_000);
+            let catalog = r.save_catalog(&title, &episodes)?;
+            let id = r.create_profile("Ada")?.id;
+            let prepare = ProfileSettings {
+                prepare: true,
+                ..Default::default()
+            };
+            r.save_profile_settings(id, &prepare)?;
+            r.follow(id, catalog)?;
+            r.mark_episodes(id, catalog, &[(1, 1)], true)?;
+            Ok(id)
+        })
+        .unwrap();
+    // The episode's own release ranks first: the pack gives up a little.
+    let gone = data.path().join("gone.torrent");
+    let alone = listing(
+        "Show S01E02 1080p WEB-DL",
+        Locator::File(gone.to_string_lossy().into_owned()),
+        "torznab",
+        None,
+    );
+    let mut pack = listing(
+        "Show S01 1080p WEB",
+        Locator::File(torrent.to_string_lossy().into_owned()),
+        "torznab",
+        Some(&info_hash),
+    );
+    pack.pack = true;
+    let providers = Arc::new(Fake {
+        listings: vec![("torznab", vec![alone, pack])],
+        searches: AtomicUsize::new(0),
+    });
+    let notifier = Arc::new(Recorded::default());
+    let background = start(&store, &providers, &config, &notifier, ada);
+
+    until("the episode to be prepared from the pack", || {
+        readiness(&store, ada).iter().all(ready)
+    });
+    assert_eq!(
+        providers.searches.load(Ordering::SeqCst),
+        1,
+        "searched once"
+    );
+    let plans = store.run_blocking(|r| r.plans()).unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].info_hash, info_hash);
+    block_on(background.stop());
 }

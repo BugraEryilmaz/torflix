@@ -21,7 +21,7 @@ Each lookup is saved (migration 3, below). If TMDB cannot be reached, the last s
 | --- | --- | --- |
 | Internet Archive | On by default | Film items whose title matches, through their torrents and web seeds |
 | PeerTube | `video.blender.org`, `vod.newellijay.tv` and `fedi.video` by default, up to 8 | Each instance's videos, through their torrents and web seeds |
-| Torznab | None by default | Each endpoint the viewer adds, by IMDb ID or title, as a movie or TV search |
+| Torznab | None by default | Each endpoint the viewer adds, by IMDb ID or title, as a movie or TV search. An episode's season is searched at the same time, for its packs |
 | Feeds | None by default | The items of each RSS or Atom feed the viewer adds |
 | Your own source | Always | A magnet link or `http(s)` `.torrent` address pasted on the page |
 
@@ -36,6 +36,7 @@ The same torrent from more than one provider becomes one row, keyed by info hash
 Rows are ranked best first, and each row lists its reasons: quality, seeders, providers, bitrate and doubts.
 
 - **Match.** Each provider rates how surely the release is the title: a name that contains the title and year, or the matching IMDb ID from Torznab, is a confident match. An episode must also carry its number. Archive items without a year in their name are uncertain, and PeerTube videos usually are too.
+- **Season packs.** A Torznab or feed release of the episode's whole season, or of several seasons that include it, as in `Show S04`, `Show Season 4` or `Show S01-S07`, is a confident match too. Old series are often seeded only this way. Its name must end the show's name right before the season, so a spin-off such as `Show Legacy S04` is not one, and one dated before the series began is doubtful. Only the episode's file is fetched, and it must be named with the episode's number and pass the checks a release name does: a pack without such a file is passed over. A pack ranks a little below a release of the episode alone, by as much as the seeders of a small swarm, and its size is not read as the episode's bitrate.
 - **Quality.** Settings sets Automatic, 720p, 1080p or 2160p. Automatic prefers the tallest release this display shows. With **Only this quality** other resolutions are refused instead of ranked lower.
 - **HDR.** Automatic accepts HDR and notes when it would be tone mapped. Prefer ranks it higher. Avoid ranks it far below SDR.
 - **Language.** A release in the spoken language the profile prefers, or in the film's original language when it prefers Original, ranks higher, and so does one with several audio languages. One in another language says so.

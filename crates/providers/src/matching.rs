@@ -94,6 +94,30 @@ const NOISE: &[&str] = &[
     "colorized",
 ];
 
+/// A release tag rather than a title word: anything with a digit, or a
+/// word from [`NOISE`].
+fn tag(word: &str) -> bool {
+    word.chars().any(|c| c.is_ascii_digit()) || NOISE.contains(&word)
+}
+
+/// Release names end the show's name right before the episode or season
+/// number. More title words there name another show: Dark Hole for Dark,
+/// Doctor Who Confidential for Doctor Who, or Bosch Legacy for Bosch.
+fn another_show(before: &[String], show: &[String]) -> bool {
+    // The show's own words stay, so a name of numbers such as 9-1-1 is
+    // still seen.
+    let named: Vec<&String> = before
+        .iter()
+        .filter(|w| !tag(w) || show.contains(w))
+        .collect();
+    named.len() >= show.len()
+        && named.iter().any(|w| show.contains(w))
+        && !named[named.len() - show.len()..]
+            .iter()
+            .copied()
+            .eq(show.iter())
+}
+
 /// The episode a series search is looking for.
 pub struct EpisodeWant<'a> {
     pub show: &'a str,
@@ -125,7 +149,6 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
             return Some("different episode number");
         }
         let show = words(want.show);
-        let tag = |w: &String| w.chars().any(|c| c.is_ascii_digit()) || NOISE.contains(&w.as_str());
         // Where the number is among the words: one word like s04e01 or 1x03,
         // or two when a separator splits it, as in S04-E01.
         let token = (0..found.len()).find_map(|p| {
@@ -136,20 +159,10 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
                 (episode_in(&format!("{} {next}", found[p])) == Some(numbers)).then_some((p, p + 2))
             }
         });
-        // Release names end the show's name right before the number. More
-        // title words there name another show: Dark Hole for Dark, or
-        // Doctor Who Confidential for Doctor Who.
-        if let Some((start, _)) = token {
-            let named: Vec<&String> = found[..start].iter().filter(|w| !tag(w)).collect();
-            if named.len() >= show.len()
-                && named.iter().any(|w| show.contains(w))
-                && !named[named.len() - show.len()..]
-                    .iter()
-                    .copied()
-                    .eq(show.iter())
-            {
-                return Some("different show");
-            }
+        if let Some((start, _)) = token
+            && another_show(&found[..start], &show)
+        {
+            return Some("different show");
         }
         // They put the episode title right after the number and end it at
         // the first tag: Show.S04E01.Partners.in.Crime.720p.
@@ -178,18 +191,50 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
 }
 
 /// A season pack's name: the show and the season, with no episode number,
-/// as in `Show S01 Complete` or `Show Season 1`.
+/// as in `Show S01 Complete` or `Show Season 1`, or a pack of several
+/// seasons that holds it, as in `Show S01-S07` or `Show Seasons 1-7`.
 pub fn season_pack(candidate: &str, show: &str, season: u32) -> bool {
     if !contains_title(candidate, show) || episode_in(candidate).is_some() {
         return false;
     }
     let found = words(candidate);
-    found
-        .iter()
-        .any(|w| w.strip_prefix('s').and_then(|n| n.parse().ok()) == Some(season))
-        || found.windows(2).any(|w| {
-            matches!(w[0].as_str(), "season" | "temporada") && w[1].parse().ok() == Some(season)
-        })
+    let show = words(show);
+    let tagged = |w: &str| w.strip_prefix('s').and_then(season_number);
+    let named = |w: &str| matches!(w, "season" | "seasons" | "temporada" | "temporadas");
+    // A range ends past its start, and a year after a season is no end.
+    let holds = |from: u32, to: Option<u32>| match to {
+        Some(to) if to > from => (from..=to).contains(&season),
+        _ => from == season,
+    };
+    (0..found.len()).any(|i| {
+        if another_show(&found[..i], &show) {
+            return false;
+        }
+        let next = found.get(i + 1).map(String::as_str);
+        if let Some(from) = tagged(&found[i]) {
+            return holds(
+                from,
+                next.and_then(|n| tagged(n).or_else(|| season_number(n))),
+            );
+        }
+        if named(&found[i])
+            && let Some(from) = next.and_then(season_number)
+        {
+            let to = match found.get(i + 2).map(String::as_str) {
+                Some("to") => found.get(i + 3).and_then(|n| season_number(n)),
+                other => other.and_then(season_number),
+            };
+            return holds(from, to);
+        }
+        false
+    })
+}
+
+/// A season number as release names write it: one or two digits.
+fn season_number(text: &str) -> Option<u32> {
+    (!text.is_empty() && text.len() <= 2 && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
 }
 
 #[cfg(test)]
@@ -315,6 +360,39 @@ mod tests {
         assert!(season_pack("Dark - Season 1", "Dark", 1));
         assert!(!season_pack("Dark S02 Complete", "Dark", 1));
         assert!(!season_pack("Dark S01E01", "Dark", 1));
+        // Several seasons in one.
+        for name in [
+            "Bosch S01-S07 1080p AMZN WEB-DL",
+            "Bosch.S01-07.Complete.720p",
+            "Bosch Seasons 1-7",
+            "Bosch Season 1 to 7 Complete",
+        ] {
+            assert!(season_pack(name, "Bosch", 4), "{name}");
+            assert!(!season_pack(name, "Bosch", 8), "{name}");
+        }
+        // What follows a season is not always the end of a range.
+        assert!(season_pack("Bosch Season 4 2018 1080p", "Bosch", 4));
+        assert!(!season_pack("Bosch Season 4 2018 1080p", "Bosch", 5));
+        assert!(season_pack(
+            "Bosch.S04.2160p.AMZN.WEB-DL.DDP5.1",
+            "Bosch",
+            4
+        ));
+        // A spin-off is another show.
+        assert!(!season_pack("Bosch Legacy S02 1080p", "Bosch", 2));
+        assert!(!season_pack(
+            "Doctor Who Confidential Season 4",
+            "Doctor Who",
+            4
+        ));
+        // A show named in numbers keeps them.
+        assert!(!season_pack("9-1-1 Lone Star S04 1080p", "9-1-1", 4));
+        assert!(season_pack("9-1-1 S04 1080p", "9-1-1", 4));
+        assert!(season_pack(
+            "[Group] Doctor Who (2005) Complete Season 4",
+            "Doctor Who",
+            4
+        ));
         // 43 MiB is no 166-minute film; 700 MiB is.
         assert!(too_small(43 << 20, 166));
         assert!(!too_small(700 << 20, 166));

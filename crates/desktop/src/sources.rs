@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
 use torflix_core::policy::release::{Candidate, Locator, Preferences, Verified, Want};
+use torflix_core::policy::torrent::{TorrentFile, choose_video, named_video};
 use torflix_core::{DeviceSettings, ProfileSettings};
 use torflix_player::Source;
 use torflix_providers::Http;
+use torflix_providers::matching::{EpisodeWant, episode_mismatch};
 use torflix_providers::search::{Endpoint, FeedSource, Fetched, Request, Sources};
 use torflix_store::{NewSource, NewTorrent};
 use torflix_torrent::{Cache, Cancel, Engine, Metainfo};
@@ -256,6 +258,44 @@ pub fn resolve(
         0 => "It names no torrent".into(),
         _ => errors.join("; "),
     })
+}
+
+/// The video of a resolved candidate that holds the wanted film or episode:
+/// the file its provider named, else the episode's file by its number.
+/// `Ok(None)` leaves the choice to the viewer. A season pack must hold the
+/// episode under a name that passes the checks a release name does, such
+/// as another show's or another episode's title. Otherwise it is not this
+/// episode's release, and the error says why.
+pub fn video_for(
+    candidate: &Candidate,
+    files: &[TorrentFile],
+    title: &CatalogTitle,
+    episode: Option<&CatalogEpisode>,
+) -> Result<Option<usize>, String> {
+    let number = episode.and_then(|e| Some((e.season, e.number?)));
+    let chosen =
+        named_video(files, candidate.file.as_deref()).or_else(|| choose_video(files, number));
+    let (true, Some(episode), Some(number)) = (candidate.pack, episode, number) else {
+        return Ok(chosen);
+    };
+    let label = format!("S{:02}E{:02}", number.0, number.1);
+    let Some(file) = chosen else {
+        return Err(format!("The season pack holds no file named {label}"));
+    };
+    let want = EpisodeWant {
+        show: &title.name,
+        year: title.year.unwrap_or(0),
+        episode: number,
+        name: Some(episode.name.as_str()).filter(|n| !n.is_empty()),
+    };
+    let path = &files[file].path;
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match episode_mismatch(name, &want) {
+        None => Ok(Some(file)),
+        Some(why) => Err(format!(
+            "The season pack's {label} is not this episode: {why}"
+        )),
+    }
 }
 
 /// Whether the bytes start like the container the name promises.
@@ -990,5 +1030,88 @@ mod tests {
         assert_eq!(work_title(&film, None), "Show (2017)");
         let request = request(&film, None);
         assert_eq!((request.year, request.episode), (Some(2017), None));
+    }
+
+    #[test]
+    fn a_season_pack_plays_only_a_file_that_is_the_episode() {
+        let title = CatalogTitle {
+            kind: TitleKind::Series,
+            name: "Bosch".into(),
+            original_name: None,
+            year: Some(2014),
+            original_language: None,
+            overview: String::new(),
+            runtime: Some(50),
+            status: String::new(),
+            genres: Vec::new(),
+            poster: None,
+            ids: Vec::new(),
+            releases: Vec::new(),
+            credits: Vec::new(),
+            seasons: vec![1, 2, 3, 4],
+            network: None,
+            timezone: None,
+        };
+        let episode = CatalogEpisode {
+            season: 4,
+            number: Some(1),
+            name: "Ask the Dust".into(),
+            date: None,
+            stamp_ms: None,
+            special: false,
+            providers: Vec::new(),
+            conflict: None,
+        };
+        let mut pack = Candidate::new(
+            "Bosch S04 1080p",
+            Locator::Magnet("magnet:?xt=urn:btih:x".into()),
+            Default::default(),
+        );
+        pack.pack = true;
+        let files = |names: &[&str]| -> Vec<TorrentFile> {
+            names
+                .iter()
+                .map(|n| {
+                    let size = if n.contains("Sample") {
+                        40 << 20
+                    } else {
+                        2 << 30
+                    };
+                    TorrentFile::new(format!("Bosch.S04.1080p/{n}"), size)
+                })
+                .collect()
+        };
+        let video = |files: &[TorrentFile]| video_for(&pack, files, &title, Some(&episode));
+
+        let season = files(&[
+            "Bosch.S04E02.1080p.mkv",
+            "Bosch.S04E01.Sample.mkv",
+            "Bosch.S04E01.1080p.mkv",
+        ]);
+        assert_eq!(video(&season), Ok(Some(2)));
+        let titled = files(&["S04E01 - Ask the Dust.mkv"]);
+        assert_eq!(video(&titled), Ok(Some(0)));
+        // Listed as a pack, but the episode is not in it.
+        let error = video(&files(&["Bosch.S04E02.1080p.mkv"])).unwrap_err();
+        assert!(error.contains("no file named S04E01"), "{error}");
+        // Another show's season 4, with its own first episode.
+        let error = video(&files(&["Bosch.Legacy.S04E01.1080p.mkv"])).unwrap_err();
+        assert!(error.contains("different show"), "{error}");
+        let error = video(&files(&["S04E01 - The Smugglers.mkv"])).unwrap_err();
+        assert!(error.contains("different episode title"), "{error}");
+
+        // A release of the episode alone keeps its usual choice, and a
+        // torrent of several videos without one named for it is the
+        // viewer's to choose.
+        let alone = Candidate {
+            pack: false,
+            ..pack.clone()
+        };
+        let two = files(&["Part.A.mkv", "Part.B.mkv"]);
+        assert_eq!(video_for(&alone, &two, &title, Some(&episode)), Ok(None));
+        assert_eq!(
+            video_for(&alone, &season, &title, Some(&episode)),
+            Ok(Some(2))
+        );
     }
 }
