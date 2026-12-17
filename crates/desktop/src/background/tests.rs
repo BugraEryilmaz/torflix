@@ -1621,24 +1621,47 @@ fn live_following_report() {
             job.last_error.as_deref().unwrap_or("")
         );
     }
-    // The app is closed and opened again, `TORFLIX_FOLLOW_AGAIN` minutes
-    // long: work that had failed is tried at once, not at its later turn.
-    let again = std::env::var("TORFLIX_FOLLOW_AGAIN")
-        .ok()
-        .and_then(|m| m.parse::<u64>().ok())
-        .unwrap_or(0);
+    // The app stays closed for `TORFLIX_FOLLOW_AWAY` minutes and is opened
+    // again for `TORFLIX_FOLLOW_AGAIN`: work that had failed is tried at
+    // once, not at its later turn. A search is brought forward when it
+    // last ran half an hour ago or more, so the app has to stay closed
+    // that long for it to show.
+    let minutes_of = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|m| m.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let (away, again) = (
+        minutes_of("TORFLIX_FOLLOW_AWAY"),
+        minutes_of("TORFLIX_FOLLOW_AGAIN"),
+    );
     if again == 0 {
         return;
     }
-    let failed: Vec<(String, u32)> = jobs
-        .iter()
-        .filter(|j| j.attempts > 0)
-        .map(|j| (j.job.key(), j.attempts))
-        .collect();
+    println!("The app is closed for {away} min.");
+    std::thread::sleep(Duration::from_secs(away * 60));
     let (reopened, reopened_ms) = (Instant::now(), now_ms());
+    println!("The app is opened again. Work that had failed:");
+    let mut failed: Vec<(String, u32)> = Vec::new();
+    for job in jobs.iter().filter(|j| j.attempts > 0) {
+        let ago = job
+            .last_run_ms
+            .map(|ran| format!("{} min ago", (reopened_ms - ran) / 60_000))
+            .unwrap_or_else(|| "never".into());
+        let due = match (job.next_ms - reopened_ms) / 60_000 {
+            minutes if minutes > 0 => format!("in {minutes} min"),
+            _ => "by now".into(),
+        };
+        println!(
+            "  {}: last tried {ago}, its next turn was due {due}",
+            job.job.key()
+        );
+        failed.push((job.job.key(), job.attempts));
+    }
     let background = open();
     let mut tried: Vec<String> = Vec::new();
-    println!("The app is opened again. Changes:");
+    println!("Changes:");
     while reopened.elapsed() < Duration::from_secs(again * 60) {
         std::thread::sleep(Duration::from_secs(2));
         let at = reopened.elapsed().as_secs();
