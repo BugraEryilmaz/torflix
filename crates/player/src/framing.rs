@@ -30,6 +30,12 @@ pub enum Action {
     SubtitleDelay(i32),
     /// Set the subtitle delay to this many milliseconds.
     SubtitleDelayTo(i32),
+    /// Louder or quieter by this many percent.
+    Volume(i32),
+    /// Set how loud it plays, in percent.
+    VolumeTo(u8),
+    /// The sound off, or back on.
+    Mute,
     Reset,
     Quit,
 }

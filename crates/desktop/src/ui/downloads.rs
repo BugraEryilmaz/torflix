@@ -2,25 +2,112 @@
 //! pausing keeps what has arrived, and removing a shared download only
 //! deletes files when the last profile keeping it asks for that.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, PathPromptOptions, Role,
-    ScrollHandle, SharedString, Window, div, prelude::*, px, relative, rgb,
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, PathPromptOptions,
+    Role, ScrollHandle, SharedString, Window, div, img, prelude::*, px, relative, rgb,
 };
+use torflix_core::WorkKind;
 use torflix_core::policy::download::{Removal, State};
 use torflix_store::{Download, Released};
 use torflix_torrent::{Cancel, Downloaded};
 
 use crate::downloads::{self, Stopped};
-use crate::ui::card::{ACCENT, MUTED};
+use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::poster::Poster;
 use crate::ui::settings::size;
+use crate::ui::style;
+
+/// The poster cache's ID space for this page's thumbnails.
+const THUMB: u64 = 1 << 58;
+const THUMB_WIDTH: f32 = 46.;
+const THUMB_HEIGHT: f32 = 69.;
+/// The width of the page's one column, as on Activity.
+const COLUMN: f32 = 1040.;
 
 /// Progress reaches the page at most this often.
 const REPORT: Duration = Duration::from_millis(500);
 /// And the database this often, so a restart resumes near where it was.
 const SAVE: Duration = Duration::from_secs(5);
+
+/// A download that has brought nothing for this long gives the transfers
+/// back to the background, and takes them again when data comes: one that
+/// waits for hours on a swarm nobody shares does not hold new episodes up.
+const QUIET: Duration = Duration::from_secs(30);
+/// Slower than this, in bytes a second, it is bringing nothing.
+const TRICKLE: f64 = 1024.;
+
+/// Whether the running download holds the background's transfers: while it
+/// brings data, and for [`QUIET`] after it last did.
+struct Holding {
+    flowed: Instant,
+    held: bool,
+}
+
+impl Holding {
+    fn new(now: Instant) -> Self {
+        Self {
+            flowed: now,
+            held: true,
+        }
+    }
+
+    /// The download runs at `rate` bytes a second at `now`. `Some(true)`:
+    /// take the transfers. `Some(false)`: give them back.
+    fn step(&mut self, rate: f64, now: Instant) -> Option<bool> {
+        if rate >= TRICKLE {
+            self.flowed = now;
+        }
+        let hold = now.duration_since(self.flowed) < QUIET;
+        (hold != self.held).then(|| {
+            self.held = hold;
+            hold
+        })
+    }
+}
+
+/// What a running download is doing, in a few plain words, and whether it
+/// is trouble. `rate` is in bytes a second, `left` the bytes still to come,
+/// `peers` the connected peers (a web seed has none) and `status` the
+/// transfer's own line.
+fn doing(rate: f64, left: u64, peers: Option<usize>, status: &str) -> (String, bool) {
+    let from = match peers {
+        Some(1) => "from 1 peer".to_owned(),
+        Some(n) => format!("from {n} peers"),
+        None => "from a web seed".to_owned(),
+    };
+    if rate >= TRICKLE {
+        let mut parts = vec![style::rate((rate * 8.) as u64)];
+        // An estimate is only worth showing once it is under a day.
+        let seconds = left as f64 / rate;
+        if seconds < 86_400. {
+            let time = style::duration(seconds);
+            parts.push(if time.starts_with("under") {
+                format!("{time} left")
+            } else {
+                format!("about {time} left")
+            });
+        }
+        parts.push(from);
+        return (parts.join(" · "), false);
+    }
+    if status.contains("Stalled") {
+        return (
+            "Nobody is sending it right now. It carries on by itself when someone does.".into(),
+            true,
+        );
+    }
+    let words = match peers {
+        Some(0) => "Looking for peers".to_owned(),
+        Some(1) => "Connected to 1 peer, waiting for data".to_owned(),
+        Some(n) => format!("Connected to {n} peers, waiting for data"),
+        None => "Waiting for the web seed".to_owned(),
+    };
+    (words, false)
+}
 
 /// What happens to the running download once it stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,9 +137,11 @@ pub struct DownloadsPage {
     pub focus: FocusHandle,
     scroll: ScrollHandle,
     pub list: Vec<Download>,
-    pub usage: u64,
     /// The running download's latest progress.
     pub live: Option<(i64, Downloaded)>,
+    /// Unfinished downloads whose title plays from another source by now:
+    /// the one they fetch was given up for it.
+    replaced: HashSet<i64>,
     job: Option<Job>,
     /// The library was read at least once.
     loaded: bool,
@@ -64,8 +153,8 @@ impl DownloadsPage {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             list: Vec::new(),
-            usage: 0,
             live: None,
+            replaced: HashSet::new(),
             job: None,
             loaded: false,
         }
@@ -109,15 +198,27 @@ impl Shell {
     }
 
     pub(crate) fn reload_downloads(&mut self, cx: &mut Context<Self>) {
-        let reply = self
-            .store
-            .run(|r| Ok((r.downloads()?, r.download_usage()?)));
+        let reply = self.store.run(|r| {
+            let list = r.downloads()?;
+            let mut replaced = HashSet::new();
+            for d in list.iter().filter(|d| d.state != State::Complete) {
+                let Some(work) = d.work else { continue };
+                if let Some(WorkKind::Torrent {
+                    info_hash, file, ..
+                }) = r.work(work)?.map(|w| w.kind)
+                    && (!info_hash.eq_ignore_ascii_case(&d.info_hash) || file != d.file)
+                {
+                    replaced.insert(d.id);
+                }
+            }
+            Ok((list, replaced))
+        });
         cx.spawn(async move |this, cx| {
             let read = reply.await;
             let _ = this.update(cx, |shell, cx| match read {
-                Ok((list, usage)) => {
+                Ok((list, replaced)) => {
                     shell.downloads.list = list;
-                    shell.downloads.usage = usage;
+                    shell.downloads.replaced = replaced;
                     shell.downloads.loaded = true;
                     shell.pump_downloads(cx);
                     cx.notify();
@@ -151,7 +252,7 @@ impl Shell {
                 shell.notice = match started {
                     Ok((d, true)) => format!(
                         "Downloading “{title}” ({}) to {}. Downloads (G) shows its progress",
-                        human(d.size),
+                        style::size(d.size),
                         d.root.display()
                     )
                     .into(),
@@ -210,10 +311,16 @@ impl Shell {
             .detach();
         let background = self.background.clone();
         std::thread::spawn(move || {
-            // Background preparations wait while a download runs.
-            let _foreground = background.as_ref().map(|b| b.foreground());
+            // Background preparations wait while a download brings data.
+            let mut foreground = background.as_ref().map(|b| b.foreground());
+            let mut holding = Holding::new(Instant::now());
             let (mut reported, mut saved) = (Instant::now() - REPORT, Instant::now());
             let result = downloads::run(&store, &config, &device, &next, &cancel, |progress| {
+                match holding.step(progress.rate, Instant::now()) {
+                    Some(true) => foreground = background.as_ref().map(|b| b.foreground()),
+                    Some(false) => drop(foreground.take()),
+                    None => {}
+                }
                 if reported.elapsed() >= REPORT {
                     reported = Instant::now();
                     let _ = send.try_send(Report::Progress(progress.clone()));
@@ -224,6 +331,7 @@ impl Shell {
                     let _ = store.run_blocking(move |r| r.download_progress(id, done));
                 }
             });
+            drop(foreground);
             let _ = send.send_blocking(Report::Done(Box::new(result)));
         });
         cx.spawn(async move |this, cx| {
@@ -357,6 +465,36 @@ impl Shell {
         self.set_download(id, State::Queued, cx);
     }
 
+    /// Download the title from the source it plays from now, and let go of
+    /// the one that was given up, with what arrived of it.
+    pub(crate) fn switch_download(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let Some((work, root)) = self
+            .downloads
+            .list
+            .iter()
+            .find(|d| d.id == id)
+            .and_then(|d| Some((d.work?, d.root.clone())))
+        else {
+            return;
+        };
+        let reply = self
+            .store
+            .run(move |r| r.start_download(profile, work, &root));
+        cx.spawn(async move |this, cx| {
+            let started = reply.await;
+            let _ = this.update(cx, |shell, cx| match started {
+                // The old one goes once the new one is queued behind it.
+                Ok((new, _)) if new.id != id => shell.remove_download(id, true, cx),
+                Ok(_) => shell.report("It has no other source yet".into(), cx),
+                Err(e) => shell.report(format!("Cannot switch its source: {e:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
     /// Let this profile's copy go. Files are deleted only when `delete` is
     /// set and no other profile keeps it.
     pub(crate) fn remove_download(&mut self, id: i64, delete: bool, cx: &mut Context<Self>) {
@@ -487,7 +625,22 @@ impl Shell {
         }
     }
 
-    fn download_row(&self, d: &Download, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    /// How much of a download is on this computer, as its row says it: the
+    /// running one's latest count, which the database learns a little later.
+    fn download_done(&self, d: &Download) -> u64 {
+        self.downloads
+            .live
+            .as_ref()
+            .filter(|(id, _)| *id == d.id)
+            .map_or(d.usage(), |(_, p)| p.verified)
+    }
+
+    fn download_row(
+        &self,
+        d: &Download,
+        art: Poster,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let me = self.profile.as_ref().map(|p| p.id);
         let others = d.owners.iter().filter(|p| Some(**p) != me).count();
         let live = self
@@ -496,7 +649,7 @@ impl Shell {
             .as_ref()
             .filter(|(id, _)| *id == d.id)
             .map(|(_, p)| p);
-        let done = live.map_or(d.usage(), |p| p.verified);
+        let done = self.download_done(d);
         let fraction = if d.size == 0 {
             0.
         } else {
@@ -598,12 +751,32 @@ impl Shell {
                 }
             }
         }
-        let status = match (d.state, live) {
-            (State::Running, Some(p)) => p.status.clone(),
-            (State::Running, None) => "Starting".into(),
-            (State::Failed | State::Missing, _) => d.error.clone().unwrap_or_default(),
-            _ => String::new(),
+        // What the transfer is doing, in a few words; trouble stands out.
+        let (mut status, mut trouble) = match (d.state, live) {
+            (State::Running, Some(p)) => {
+                doing(p.rate, d.size.saturating_sub(done), p.peers, &p.status)
+            }
+            (State::Running, None) => ("Starting".into(), false),
+            (State::Failed | State::Missing, _) => (d.error.clone().unwrap_or_default(), true),
+            _ => (String::new(), false),
         };
+        // Its source was given up for another since: one press moves the
+        // download there, unless this one is still bringing data.
+        let flowing = live.is_some_and(|p| p.rate >= TRICKLE);
+        if self.downloads.replaced.contains(&id) && !flowing {
+            status = "This title plays from another source now: the one this download uses \
+                      was given up."
+                .into();
+            trouble = true;
+            actions = actions.child(
+                button(
+                    "switch",
+                    "Download from the new source",
+                    format!("Download {title} from the source it plays from now"),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
+            );
+        }
         let owners = match (d.owners.is_empty(), others) {
             (true, _) => "Kept by no profile. Delete its files when you no longer need them".into(),
             (false, 0) => String::new(),
@@ -611,67 +784,107 @@ impl Shell {
             (false, n) => format!("{n} other profiles keep it too"),
         };
         let percent = (fraction * 100.).floor();
+        let art = div()
+            .flex_none()
+            .w(px(THUMB_WIDTH))
+            .h(px(THUMB_HEIGHT))
+            .rounded_md()
+            .overflow_hidden()
+            .bg(rgb(SURFACE))
+            .when_some(
+                match art {
+                    Poster::Ready(image) => Some(image),
+                    _ => None,
+                },
+                |frame, image| frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
+            );
+        let words = div().flex_1().min_w_0().flex().flex_col().gap_2();
         div()
             .id(SharedString::from(format!("download-{id}")))
             .role(Role::ListItem)
+            // Trouble is part of its name; a rate that changes twice a
+            // second is not.
             .aria_label(SharedString::from(
-                format!("{title}, {}, {percent}%. {owners}", d.state.label())
-                    .trim_end_matches(". ")
-                    .to_owned(),
+                format!(
+                    "{title}, {}, {percent}%. {}{owners}",
+                    d.state.label(),
+                    if trouble && !status.is_empty() {
+                        format!("{} ", status.trim_end_matches('.').to_owned() + ".")
+                    } else {
+                        String::new()
+                    }
+                )
+                .trim_end()
+                .trim_end_matches('.')
+                .to_owned(),
             ))
             .flex()
-            .flex_col()
-            .gap_2()
+            .gap_4()
             .p_4()
             .rounded_lg()
-            .bg(rgb(0x16152a))
+            .bg(rgb(style::ROW))
+            .child(art)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                words
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("download-{id}-size"))
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "{} · {} of {}",
+                                        d.state.label(),
+                                        style::size(done),
+                                        style::size(d.size)
+                                    )),
+                            ),
                     )
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                        "{} · {} of {}",
-                        d.state.label(),
-                        human(done),
-                        human(d.size)
-                    ))),
-            )
-            .child(
-                div()
-                    .h(px(4.))
-                    .w_full()
-                    .rounded_full()
-                    .bg(rgb(0x2c2b3d))
                     .child(
                         div()
-                            .h_full()
+                            .h(px(4.))
+                            .w_full()
                             .rounded_full()
-                            .w(relative(fraction as f32))
-                            .bg(rgb(ACCENT)),
-                    ),
+                            .bg(rgb(0x2c2b3d))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(relative(fraction as f32))
+                                    .bg(rgb(ACCENT)),
+                            ),
+                    )
+                    .when(!status.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(if trouble { style::CAUTION } else { MUTED }))
+                                .child(status),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(d.dir().display().to_string()),
+                    )
+                    .when(!owners.is_empty(), |row| {
+                        row.child(div().text_xs().text_color(rgb(MUTED)).child(owners))
+                    })
+                    .child(actions),
             )
-            .when(!status.is_empty(), |row| {
-                row.child(div().text_sm().text_color(rgb(0xff956b)).child(status))
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(d.dir().display().to_string()),
-            )
-            .when(!owners.is_empty(), |row| {
-                row.child(div().text_xs().text_color(rgb(MUTED)).child(owners))
-            })
-            .child(actions)
     }
 
     pub(crate) fn downloads_view(
@@ -695,8 +908,21 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_3();
+        let scale = window.scale_factor();
         for d in &shown {
-            list = list.child(self.download_row(d, cx));
+            // Its title's poster, from the card the library has for it.
+            let artwork = d
+                .work
+                .and_then(|work| self.find(work.0 as u64))
+                .and_then(|(shelf, item)| self.shelves[shelf].works[item].artwork.clone());
+            let art = self.posters.get(
+                THUMB | d.work.map_or(d.id as u64, |work| work.0 as u64),
+                artwork.as_deref(),
+                (THUMB_WIDTH * scale).round() as u32,
+                (THUMB_HEIGHT * scale).round() as u32,
+                cx,
+            );
+            list = list.child(self.download_row(d, art, cx));
         }
         if shown.is_empty() && self.downloads.loaded {
             list = list.child(div().text_color(rgb(MUTED)).child(
@@ -704,11 +930,33 @@ impl Shell {
                  for offline viewing.",
             ));
         }
+        // The total is the rows' own numbers added up, so the two agree.
+        // What other profiles keep is on this computer too, and is said.
+        let taken: u64 = shown.iter().map(|d| self.download_done(d)).sum();
+        let all: u64 = self
+            .downloads
+            .list
+            .iter()
+            .map(|d| self.download_done(d))
+            .sum();
+        let others = match all.saturating_sub(taken) {
+            0 => String::new(),
+            more => format!(
+                " Other profiles' downloads take {} more.",
+                style::size(more)
+            ),
+        };
         let usage = format!(
-            "Downloads take {} on this computer, kept apart from the {} media cache.",
-            human(self.downloads.usage),
+            "Downloads take {} on this computer, kept apart from the {} media cache.{others}",
+            style::size(taken),
             size(self.config.limit.unwrap_or(self.device.cache_limit_mib))
         );
+        // The heading starts where the column under it starts.
+        let header = self
+            .page_header("downloads", "Downloads".into(), SharedString::default(), cx)
+            .w_full()
+            .max_w(px(COLUMN + 48.))
+            .mx_auto();
         div()
             .id("downloads")
             .key_context("Downloads")
@@ -720,39 +968,90 @@ impl Shell {
             .flex()
             .flex_col()
             .child(self.nav_bar(window, cx))
-            .child(self.page_header("downloads", "Downloads".into(), SharedString::default(), cx))
+            .child(header)
             .child(
                 div()
                     .id("downloads-scroll")
                     .flex_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.downloads.scroll)
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
+                    .px_6()
+                    .pb_6()
                     .child(
+                        // One readable column, in the middle of a wide window.
                         div()
-                            .id("downloads-usage")
-                            .role(Role::Status)
-                            .aria_label(SharedString::from(usage.clone()))
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child(usage),
-                    )
-                    .child(list),
+                            .w_full()
+                            .max_w(px(COLUMN))
+                            .mx_auto()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .id("downloads-usage")
+                                    .debug_selector(|| "downloads-usage".into())
+                                    .role(Role::Status)
+                                    .aria_label(SharedString::from(usage.clone()))
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(usage),
+                            )
+                            .child(list),
+                    ),
             )
             .into_any_element()
     }
 }
 
-fn human(bytes: u64) -> String {
-    const GIB: f64 = (1u64 << 30) as f64;
-    const MIB: f64 = (1u64 << 20) as f64;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.1} GiB", b / GIB)
-    } else {
-        format!("{:.0} MiB", b / MIB)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row says what a download is doing in words, and never "0 KB/s ·
+    /// 0 peers".
+    #[test]
+    fn a_running_download_says_what_it_is_doing() {
+        let mib = (1u64 << 20) as f64;
+        let (words, trouble) = doing(2. * mib, 1200 << 20, Some(12), "");
+        assert_eq!(words, "2.0 MB/s · about 10 min left · from 12 peers");
+        assert!(!trouble);
+        assert_eq!(
+            doing(4. * mib, 40 << 20, None, "").0,
+            "4.0 MB/s · under a minute left · from a web seed"
+        );
+        // Days away is no estimate.
+        assert_eq!(doing(2048., 5 << 30, Some(1), "").0, "2 KB/s · from 1 peer");
+        assert_eq!(doing(0., 1, Some(0), "").0, "Looking for peers");
+        assert_eq!(
+            doing(0., 1, Some(3), "Waiting 4 s for data").0,
+            "Connected to 3 peers, waiting for data"
+        );
+        let (words, trouble) = doing(0., 1, Some(1), "Stalled 60 s: peers are not sending");
+        assert!(
+            words.starts_with("Nobody is sending it right now"),
+            "{words}"
+        );
+        assert!(trouble);
+        // Data that still comes is not trouble, whatever was said before.
+        assert!(!doing(mib, 1, Some(1), "Stalled 60 s").1);
+    }
+
+    /// A download holds the background's transfers while it brings data.
+    /// One that has brought nothing for a while gives them back, so new
+    /// episodes are prepared meanwhile, and takes them again with its data.
+    #[test]
+    fn a_download_nobody_sends_lets_episodes_be_prepared() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut holding = Holding::new(start);
+        // Waiting for its first data, it keeps the transfers for a while.
+        assert_eq!(holding.step(0., at(10)), None);
+        assert_eq!(holding.step(0., at(30)), Some(false));
+        assert_eq!(holding.step(0., at(600)), None);
+        // Data: it takes them back, and keeps them through a short pause.
+        assert_eq!(holding.step(500_000., at(610)), Some(true));
+        assert_eq!(holding.step(0., at(620)), None);
+        assert_eq!(holding.step(500., at(639)), None);
+        assert_eq!(holding.step(500., at(640)), Some(false));
     }
 }

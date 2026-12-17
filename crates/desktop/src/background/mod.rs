@@ -19,10 +19,13 @@ mod live;
 mod prepare;
 pub mod readiness;
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle};
+use torflix_core::policy::follow::LOOKUP_EVERY_MS;
 use torflix_core::policy::jobs::{Job, LEASE_MS, TRANSFER_LEASE_MS, jitter};
 use torflix_core::{DeviceSettings, ProfileId, WorkId};
 use torflix_providers::Http;
@@ -118,11 +121,32 @@ pub struct Env {
     /// The profile on screen, read when a notification is shown.
     pub active: Arc<Mutex<Option<ProfileId>>>,
     pub events: async_channel::Sender<Event>,
+    shared: Arc<Shared>,
+    /// Whether the computer runs on battery.
+    battery: fn() -> Option<bool>,
 }
 
 impl Env {
     fn changed(&self) {
         let _ = self.events.try_send(Event::Changed);
+    }
+
+    /// Background transfers may run now, as far as the settings go.
+    fn transfers_wanted(&self) -> bool {
+        !self.device.background_paused
+            && self.transfers_allowed()
+            && !(self.device.pause_on_battery && (self.battery)() == Some(true))
+    }
+
+    /// Take the transfers for a search that reads the starts of the
+    /// sources it finds, the way playback takes them: a running
+    /// preparation stops first and none starts meanwhile. Nothing when
+    /// transfers may not run, or playback or a download has them.
+    pub(crate) fn measure(&self, cancel: &Cancel) -> Option<Measuring> {
+        if !self.transfers_wanted() {
+            return None;
+        }
+        self.shared.measure(cancel)
     }
 
     /// Torrent transfers may run: the viewer allowed them, or the command
@@ -159,12 +183,19 @@ struct Gate {
     foreground: u32,
     /// The running preparation.
     transfer: Option<Cancel>,
+    /// A search that is reading the starts of sources.
+    measuring: Option<Cancel>,
 }
 
 #[derive(Default)]
 struct Shared {
     gate: Mutex<Gate>,
     changed: Condvar,
+    /// The running preparation is a start that does not play yet.
+    starting: AtomicBool,
+    /// How long each start's swarm has stayed silent over its turns so far,
+    /// by job key. Gone once the swarm answers or is given up.
+    silence: Mutex<HashMap<String, Duration>>,
 }
 
 impl Shared {
@@ -173,6 +204,94 @@ impl Shared {
         if let Some(cancel) = &self.gate.lock().unwrap().transfer {
             cancel.cancel();
         }
+    }
+
+    /// How long the swarm of the start `key` has stayed silent so far.
+    pub(crate) fn silent_for(&self, key: &str) -> Duration {
+        self.silence
+            .lock()
+            .unwrap()
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The start `key` has had no answer for `silent` in all, or `None`: it
+    /// answered, or was given up.
+    pub(crate) fn set_silent(&self, key: &str, silent: Option<Duration>) {
+        let mut silence = self.silence.lock().unwrap();
+        match silent {
+            Some(silent) => silence.insert(key.to_owned(), silent),
+            None => silence.remove(key),
+        };
+    }
+
+    /// The starts whose swarms have not answered yet.
+    fn silent(&self) -> Vec<String> {
+        self.silence.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn measure(self: &Arc<Self>, cancel: &Cancel) -> Option<Measuring> {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.foreground > 0 || gate.measuring.is_some() {
+            return None;
+        }
+        // Playback stops the reading alone, not every check with it.
+        let cancel = cancel.child();
+        // From here on no other preparation starts.
+        gate.measuring = Some(cancel.clone());
+        // A start that does not play yet finishes its turn first: it is
+        // seconds from playing or from being given up, and the search
+        // reads right after it.
+        let patience = Instant::now() + prepare::start_wait();
+        while gate.transfer.is_some()
+            && self.starting.load(Ordering::Acquire)
+            && Instant::now() < patience
+        {
+            if gate.foreground > 0 || cancel.is_cancelled() {
+                gate.measuring = None;
+                drop(gate);
+                self.changed.notify_all();
+                return None;
+            }
+            gate = self
+                .changed
+                .wait_timeout(gate, Duration::from_millis(100))
+                .unwrap()
+                .0;
+        }
+        if let Some(transfer) = &gate.transfer {
+            transfer.cancel();
+        }
+        let until = Instant::now() + YIELD_WAIT;
+        while gate.transfer.is_some() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || gate.foreground > 0 {
+                gate.measuring = None;
+                drop(gate);
+                self.changed.notify_all();
+                return None;
+            }
+            gate = self.changed.wait_timeout(gate, left).unwrap().0;
+        }
+        Some(Measuring {
+            shared: self.clone(),
+            cancel,
+        })
+    }
+}
+
+/// Held by a search while it reads the starts of sources. No preparation
+/// runs meanwhile, and playback ends it through `cancel` before it starts.
+pub(crate) struct Measuring {
+    shared: Arc<Shared>,
+    pub cancel: Cancel,
+}
+
+impl Drop for Measuring {
+    fn drop(&mut self) {
+        self.shared.gate.lock().unwrap().measuring = None;
+        self.shared.changed.notify_all();
     }
 }
 
@@ -247,12 +366,13 @@ impl Background {
             device: setup.device,
             active: active.clone(),
             events: send,
+            shared: shared.clone(),
+            battery: setup.battery,
         };
         let coordinator = Coordinator {
             env,
             shared: shared.clone(),
             commands: commands.clone(),
-            battery: setup.battery,
         };
         std::thread::Builder::new()
             .name("torflix-background".into())
@@ -281,16 +401,17 @@ impl Background {
     }
 
     /// Hold background transfers for playback or a download. A running
-    /// preparation stops first, for at most a few seconds, so two engines
-    /// never write the same cache entry. Blocks: call it on a worker.
+    /// preparation, and a search reading the starts of sources, stop
+    /// first, for at most a few seconds, so two engines never write the
+    /// same cache entry. Blocks: call it on a worker.
     pub fn foreground(&self) -> Foreground {
         let mut gate = self.shared.gate.lock().unwrap();
         gate.foreground += 1;
-        if let Some(cancel) = &gate.transfer {
+        for cancel in gate.transfer.iter().chain(&gate.measuring) {
             cancel.cancel();
         }
         let until = Instant::now() + YIELD_WAIT;
-        while gate.transfer.is_some() {
+        while gate.transfer.is_some() || gate.measuring.is_some() {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 log::warn!("A preparation did not stop in time for playback");
@@ -319,7 +440,6 @@ struct Coordinator {
     env: Env,
     shared: Arc<Shared>,
     commands: mpsc::Sender<Command>,
-    battery: fn() -> Option<bool>,
 }
 
 impl Coordinator {
@@ -348,7 +468,7 @@ impl Coordinator {
                 Some(Command::Recheck) => pending.recheck = true,
                 Some(Command::Device(device)) => {
                     self.env.device = device;
-                    if !self.transfers_ok() {
+                    if !self.env.transfers_wanted() {
                         self.shared.cancel_transfer();
                     }
                     // A check in flight stops before it announces or
@@ -408,8 +528,9 @@ impl Coordinator {
                 }
                 continue;
             }
-            // Unplugging the charger stops a running preparation.
-            if transferring && !self.transfers_ok() {
+            // Unplugging the charger stops a running preparation. Playback
+            // and a search that reads sources stop it themselves.
+            if transferring && !self.env.transfers_wanted() {
                 self.shared.cancel_transfer();
             }
             if !checking {
@@ -452,11 +573,8 @@ impl Coordinator {
     }
 
     fn transfers_ok(&self) -> bool {
-        let device = &self.env.device;
-        !device.background_paused
-            && self.env.transfers_allowed()
-            && self.shared.gate.lock().unwrap().foreground == 0
-            && !(device.pause_on_battery && (self.battery)() == Some(true))
+        let gate = self.shared.gate.lock().unwrap();
+        self.env.transfers_wanted() && gate.foreground == 0 && gate.measuring.is_none()
     }
 
     /// Run maintenance on the checks lane.
@@ -466,10 +584,9 @@ impl Coordinator {
         std::thread::spawn(move || {
             let now = now_ms();
             if pending.recover {
-                match env
-                    .store
-                    .run_blocking(move |r| r.recover_jobs(now, |k| jitter(k, STARTUP_SPREAD_MS)))
-                {
+                match env.store.run_blocking(move |r| {
+                    r.recover_jobs(now, LOOKUP_EVERY_MS, |k| jitter(k, STARTUP_SPREAD_MS))
+                }) {
                     Ok(0) => {}
                     Ok(n) => log::info!("{n} background jobs were due"),
                     Err(e) => log::warn!("Cannot recover background jobs: {e:#}"),
@@ -502,7 +619,7 @@ impl Coordinator {
         // takes, so playback either waits for it or keeps it from starting.
         let cancel = if transfers {
             let mut gate = self.shared.gate.lock().unwrap();
-            if gate.foreground > 0 {
+            if gate.foreground > 0 || gate.measuring.is_some() {
                 return false;
             }
             let cancel = Cancel::new();
@@ -511,10 +628,16 @@ impl Coordinator {
         } else {
             cancel.clone()
         };
-        let claimed = self
-            .env
-            .store
-            .run_blocking(move |r| r.claim(transfers, now_ms(), lease));
+        // A start whose swarm has not answered yet goes behind the others
+        // on their first source.
+        let behind = if transfers {
+            self.shared.silent()
+        } else {
+            Vec::new()
+        };
+        let claimed = self.env.store.run_blocking(move |r| {
+            r.claim(transfers, now_ms(), lease, &behind, follow::SILENT_BEHIND)
+        });
         let job = match claimed {
             Ok(Some(job)) => Some(job.job),
             Ok(None) => None,
@@ -535,6 +658,9 @@ impl Coordinator {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let outcome = run(&env, &job, &cancel);
+            // A start that failed may need another source: plan again once
+            // the failure is recorded.
+            let replan = transfers && matches!(outcome, Outcome::Retry(..));
             let saved = env.store.run_blocking({
                 let job = job.clone();
                 move |r| {
@@ -557,6 +683,9 @@ impl Coordinator {
                 shared.changed.notify_all();
             }
             env.changed();
+            if replan {
+                let _ = commands.send(Command::Reconcile);
+            }
             let _ = commands.send(Command::Done { transfers });
         });
         true

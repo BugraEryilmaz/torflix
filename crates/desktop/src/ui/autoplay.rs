@@ -6,12 +6,13 @@
 use std::time::{Duration, Instant};
 
 use gpui::{Context, FontWeight, Role, SharedString, Task, Window, div, prelude::*, rgb};
-use torflix_core::policy::follow::{available_from, find, next_episode};
+use torflix_core::policy::follow::{available_from, episode_after, find, next_episode};
 use torflix_core::{ProfileId, WorkId};
+use torflix_player::Action;
 use torflix_store::{CatalogLink, Repo, TitleRef};
 
 use crate::ui::card::{ACCENT, MUTED};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{AfterStop, Page, Shell, button_style};
 use crate::ui::library::{Open, Work};
 
 pub struct Countdown {
@@ -24,12 +25,23 @@ pub struct Countdown {
     _ticks: Option<Task<()>>,
 }
 
-/// The next regular episode after `finished` for `profile`, if it has aired.
+/// Which episode comes after one.
+#[derive(Clone, Copy)]
+enum After {
+    /// The next one not watched yet: what an episode that ended offers.
+    Unwatched,
+    /// The one right after it, watched or not: the player's Next button.
+    Following,
+}
+
+/// The regular episode `after` the one `finished` is, for `profile`, if it
+/// has aired.
 fn next_card(
     r: &Repo,
     profile: ProfileId,
     finished: WorkId,
     now: i64,
+    after: After,
 ) -> anyhow::Result<Option<(Work, String)>> {
     let Some(link) = r.work_link(finished)? else {
         return Ok(None);
@@ -40,10 +52,16 @@ fn next_card(
     let Some(catalog) = r.catalog(link.id)? else {
         return Ok(None);
     };
-    let watched = r.watched_episodes(profile, catalog.id)?;
-    // Only an episode after the one that ended: one whose ending did not
-    // count as watched is not offered again.
-    let Some(number) = next_episode(&catalog.episodes, &watched).filter(|n| *n > ended) else {
+    let number = match after {
+        After::Unwatched => {
+            let watched = r.watched_episodes(profile, catalog.id)?;
+            // Only an episode after the one that ended: one whose ending
+            // did not count as watched is not offered again.
+            next_episode(&catalog.episodes, &watched).filter(|n| *n > ended)
+        }
+        After::Following => episode_after(&catalog.episodes, ended),
+    };
+    let Some(number) = number else {
         return Ok(None);
     };
     let Some(episode) = find(&catalog.episodes, number) else {
@@ -113,7 +131,7 @@ impl Shell {
         let now = torflix_store::now_ms();
         let reply = self
             .store
-            .run(move |r| next_card(r, profile, finished, now));
+            .run(move |r| next_card(r, profile, finished, now, After::Unwatched));
         cx.spawn_in(window, async move |this, cx| {
             let next = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match next {
@@ -185,6 +203,82 @@ impl Shell {
             _ticks: ticks,
         });
         cx.notify();
+    }
+
+    /// Find the episode after the one playing, for the bar's Next button.
+    pub(crate) fn find_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let playing = self.session.as_ref().and_then(|s| {
+            let saving = s.saving.as_ref()?;
+            Some((s.id, saving.profile, saving.work))
+        });
+        let Some((id, profile, work)) = playing else {
+            return;
+        };
+        let now = torflix_store::now_ms();
+        let reply = self
+            .store
+            .run(move |r| next_card(r, profile, work, now, After::Following));
+        cx.spawn_in(window, async move |this, cx| {
+            let next = reply.await;
+            let _ = this.update(cx, |shell, cx| {
+                let session = shell.session.as_mut().filter(|s| s.id == id);
+                if let (Ok(Some((_, line))), Some(session)) = (next, session) {
+                    session.next = Some(line);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Stop this episode and go on to the one after it.
+    pub(crate) fn play_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.as_ref().is_none_or(|s| s.next.is_none()) {
+            self.activity(window, cx);
+            return;
+        }
+        self.after_stop = AfterStop::Next;
+        self.send(Action::Quit);
+        cx.notify();
+    }
+
+    /// Play the episode after `work`, which just stopped: from its saved
+    /// source, or from its page, which finds one.
+    pub(crate) fn play_following(
+        &mut self,
+        profile: ProfileId,
+        work: WorkId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = torflix_store::now_ms();
+        let reply = self
+            .store
+            .run(move |r| next_card(r, profile, work, now, After::Following));
+        cx.spawn_in(window, async move |this, cx| {
+            let next = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                let next = next.unwrap_or_else(|e| {
+                    log::warn!("Cannot find the next episode: {e:#}");
+                    None
+                });
+                let here = shell.session.is_none()
+                    && shell.profile.as_ref().map(|p| p.id) == Some(profile);
+                match next.filter(|_| here) {
+                    Some((card, _)) => {
+                        // Its page finds a source in the window, not over
+                        // the whole screen.
+                        if card.source.is_none() && window.is_fullscreen() {
+                            window.toggle_fullscreen();
+                        }
+                        shell.play_card(&card, window, cx);
+                    }
+                    None if window.is_fullscreen() => window.toggle_fullscreen(),
+                    None => {}
+                }
+            });
+        })
+        .detach();
     }
 
     /// Play the offered episode now, or open its page to find a source.

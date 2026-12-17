@@ -21,6 +21,8 @@ pub struct WorkContext {
     pub imdb: Option<String>,
     /// ISO 639-1.
     pub original_language: Option<String>,
+    /// Minutes the film or an episode usually runs.
+    pub runtime: Option<u32>,
 }
 
 /// A subtitle fetched from a provider for a work.
@@ -158,6 +160,7 @@ impl Repo<'_> {
             episode: link.episode,
             imdb: saved.title.id(ids::IMDB).map(str::to_owned),
             original_language: saved.title.original_language.clone(),
+            runtime: saved.title.runtime,
         })
     }
 

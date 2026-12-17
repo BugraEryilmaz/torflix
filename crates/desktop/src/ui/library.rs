@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use gpui::SharedString;
 use torflix_core::policy::follow::Number;
+
+use crate::ui::style::Tone;
 use torflix_core::{Progress, WorkId, WorkKind};
 use torflix_store::{CatalogId, TitleRef};
 
@@ -32,6 +34,22 @@ pub struct Open {
     pub episode: Option<Number>,
 }
 
+/// A few words over a card's poster: Ready to play, New, Fri 14 Jan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Badge {
+    pub text: SharedString,
+    pub tone: Tone,
+}
+
+impl Badge {
+    pub fn new(text: impl Into<SharedString>, tone: Tone) -> Self {
+        Self {
+            text: text.into(),
+            tone,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Work {
     /// Stable card ID. Selects the poster and keys its cache entry. For a
@@ -41,6 +59,9 @@ pub struct Work {
     pub work: Option<WorkId>,
     pub title: SharedString,
     pub detail: SharedString,
+    /// What the card says under its title when the detail is too long for
+    /// it. The accessible name keeps the whole detail.
+    pub caption: Option<SharedString>,
     /// Samples have none.
     pub source: Option<Source>,
     /// The title came from a file or release name and is not confirmed.
@@ -55,6 +76,8 @@ pub struct Work {
     pub artwork: Option<String>,
     /// A suggestion the viewer can dismiss.
     pub suggestion: bool,
+    /// Its state, shown over the poster.
+    pub badge: Option<Badge>,
 }
 
 impl Work {
@@ -63,9 +86,65 @@ impl Work {
         Some((self.played / total).clamp(0., 1.) as f32)
     }
 
+    /// How much is left of a title that was started: "32 min left".
+    pub fn left(&self) -> Option<String> {
+        let total = self.duration.filter(|d| *d > 0.)?;
+        if self.watched || self.played <= 0. || self.played >= total {
+            return None;
+        }
+        Some(format!(
+            "{} left",
+            crate::ui::style::duration(total - self.played)
+        ))
+    }
+
+    /// The episode a saved work holds, with the series it belongs to.
+    fn episode(&self) -> Option<(&str, Number)> {
+        self.work?;
+        let open = self.open.as_ref()?;
+        Some((open.title.name.as_str(), open.episode?))
+    }
+
+    /// The title to show and the fact under it. A saved episode shows its
+    /// series, then its number and name. Without `room`, a started one
+    /// drops the name, so how much is left fits beside the number.
+    pub fn heading(&self, room: bool) -> (SharedString, String) {
+        match self.episode() {
+            Some((series, (season, number))) if self.detail.is_empty() => {
+                let code = format!("S{season} E{number}");
+                let name = self.title.split_once(" · ").map(|(_, name)| name);
+                let fact = match name {
+                    Some(name) if room || self.left().is_none() => format!("{code} · {name}"),
+                    _ => code,
+                };
+                (SharedString::from(series.to_owned()), fact)
+            }
+            _ => (self.title.clone(), self.detail.to_string()),
+        }
+    }
+
+    /// The two lines under the poster: the title, then its fact and how
+    /// much is left of it.
+    pub fn lines(&self) -> (SharedString, SharedString) {
+        let (title, fact) = self.heading(false);
+        let fact = self.caption.as_ref().map_or(fact, |c| c.to_string());
+        let caption = match (fact.is_empty(), self.left()) {
+            (_, None) => fact,
+            (true, Some(left)) => left,
+            (false, Some(left)) => format!("{fact} · {left}"),
+        };
+        (title, caption.into())
+    }
+
     /// The accessible name: the full title, never the truncated one.
     pub fn label(&self) -> SharedString {
-        let mut label = format!("{}, {}", self.title, self.detail);
+        let mut label = self.title.to_string();
+        if !self.detail.is_empty() {
+            label += &format!(", {}", self.detail);
+        }
+        if let Some(badge) = &self.badge {
+            label += &format!(", {}", badge.text);
+        }
         if let Some(progress) = self.progress().filter(|p| *p > 0.) {
             label += &format!(", {:.0}% watched", progress * 100.);
         }
@@ -92,6 +171,7 @@ impl Work {
             work: None,
             title: title.to_owned().into(),
             detail: detail.into(),
+            caption: None,
             source: None,
             provisional: false,
             played: 0.,
@@ -100,31 +180,27 @@ impl Work {
             artwork: open.title.poster.clone(),
             open: Some(open),
             suggestion: false,
+            badge: None,
         }
     }
 
     pub(crate) fn saved(work: &torflix_core::Work, progress: &Progress) -> Self {
-        let (kind, source) = match &work.kind {
-            WorkKind::LocalFile { path, .. } => ("Local file", Source::File(path.clone())),
+        let source = match &work.kind {
+            WorkKind::LocalFile { path, .. } => Source::File(path.clone()),
             WorkKind::Torrent {
                 info_hash, file, ..
-            } => (
-                "Torrent",
-                Source::Torrent {
-                    info_hash: info_hash.clone(),
-                    file: *file,
-                },
-            ),
+            } => Source::Torrent {
+                info_hash: info_hash.clone(),
+                file: *file,
+            },
         };
         Self {
             id: work.id.0 as u64,
             work: Some(work.id),
             title: work.title.clone().into(),
-            detail: if progress.watched {
-                format!("{kind} · Watched").into()
-            } else {
-                kind.into()
-            },
+            // The poster says Watched, and a started title how much is left.
+            detail: SharedString::default(),
+            caption: None,
             source: Some(source),
             provisional: work.provisional,
             played: progress.resume_at(),
@@ -133,6 +209,7 @@ impl Work {
             open: None,
             artwork: None,
             suggestion: false,
+            badge: None,
         }
     }
 }
@@ -149,6 +226,9 @@ pub struct Saved {
     pub library: Vec<(torflix_core::Work, Progress)>,
     /// The catalog titles of linked works.
     pub titles: std::collections::HashMap<WorkId, (torflix_store::CatalogLink, TitleRef)>,
+    /// How ready a followed series' episode is to go on, for the cards of
+    /// Continue Watching.
+    pub badges: std::collections::HashMap<WorkId, Badge>,
     pub up_next: Vec<Work>,
     pub newly: Vec<Work>,
     pub coming: Vec<Work>,
@@ -178,6 +258,7 @@ fn sample(id: u64, title: &str, detail: String) -> Work {
         work: None,
         title: title.to_owned().into(),
         detail: detail.into(),
+        caption: None,
         source: None,
         provisional: false,
         played: 0.,
@@ -186,6 +267,7 @@ fn sample(id: u64, title: &str, detail: String) -> Work {
         open: None,
         artwork: None,
         suggestion: false,
+        badge: None,
     }
 }
 
@@ -206,6 +288,7 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
                 episode: link.episode,
             });
         }
+        card.badge = saved.badges.get(&work.id).cloned();
         card
     };
     let mut continuing: Vec<Work> = saved.continuing.iter().map(card).collect();
@@ -355,8 +438,12 @@ mod tests {
         assert_eq!(first[0].id, 2);
         assert!(first[0].label().contains("25% watched"));
         assert!(shelves[1].works[0].label().ends_with(", watched"));
+        assert_eq!(first[0].lines().1, "1 min left");
         let torrent = &shelves[1].works[2];
-        assert_eq!(torrent.detail, "Torrent · Watched");
+        assert_eq!(
+            torrent.label(),
+            "C, watched, title from its file name, press E to correct"
+        );
         assert_eq!(
             torrent.source,
             Some(Source::Torrent {
@@ -394,6 +481,41 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), count, "ids are unique");
+    }
+
+    #[test]
+    fn a_saved_episode_shows_its_series_then_its_number() {
+        let (work, mut progress) = saved_work(7, "Bosch S04E01 · Ask the Dust", 0, false);
+        let mut card = Work::saved(&work, &progress);
+        card.open = Some(Open {
+            title: TitleRef {
+                kind: torflix_core::catalog::TitleKind::Series,
+                tmdb_id: 1,
+                name: "Bosch".into(),
+                year: Some(2014),
+                overview: String::new(),
+                poster: None,
+                genres: Vec::new(),
+            },
+            catalog: Some(1),
+            episode: Some((4, 1)),
+        });
+        assert_eq!(
+            card.lines(),
+            ("Bosch".into(), "S4 E1 · Ask the Dust".into())
+        );
+        // Started: how much is left matters more than the name.
+        progress.position_ms = 40_000;
+        let mut started = Work::saved(&work, &progress);
+        started.open = card.open.clone();
+        assert_eq!(started.lines().1, "S4 E1 · 1 min left");
+        // The whole library title stays the accessible name.
+        assert!(started.label().starts_with("Bosch S04E01 · Ask the Dust"));
+        // A card that says its own detail keeps it.
+        started.detail = "S4 E1 · Ask the Dust".into();
+        started.badge = Some(Badge::new("Ready to play", Tone::Good));
+        assert_eq!(started.lines().1, "S4 E1 · Ask the Dust · 1 min left");
+        assert!(started.label().contains(", Ready to play, "));
     }
 
     #[test]

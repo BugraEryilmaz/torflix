@@ -8,6 +8,10 @@
 //!
 //! A cached file that no longer decodes is stale: it is deleted and
 //! fetched again once, and the card keeps its placeholder if that fails.
+//!
+//! A backdrop is the same art out of focus, to sit behind a page's heading:
+//! the catalog keeps posters only, and a blurred poster carries a title's
+//! colours without competing with the text over it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,7 +35,16 @@ struct Key {
     id: u64,
     width: u32,
     height: u32,
+    /// Out of focus, for a backdrop.
+    soft: bool,
 }
+
+/// A backdrop is painted this many times smaller than it is shown, then
+/// blurred: detail it would lose anyway.
+const SOFT_SCALE: u32 = 8;
+/// Backdrop sizes are rounded up to this, so resizing a window does not
+/// paint a new one for every pixel.
+const SOFT_STEP: u32 = 160;
 
 enum Slot {
     Loading(#[allow(dead_code)] Task<()>),
@@ -94,7 +107,48 @@ impl Posters {
         height: u32,
         cx: &mut Context<Shell>,
     ) -> Poster {
-        let key = Key { id, width, height };
+        self.load(
+            Key {
+                id,
+                width,
+                height,
+                soft: false,
+            },
+            artwork,
+            cx,
+        )
+    }
+
+    /// The same art out of focus, to fill `width` × `height` device pixels
+    /// behind a heading. It is painted small and stretched by the caller.
+    pub fn backdrop(
+        &mut self,
+        id: u64,
+        artwork: Option<&str>,
+        width: u32,
+        height: u32,
+        cx: &mut Context<Shell>,
+    ) -> Poster {
+        let round = |v: u32| v.div_ceil(SOFT_STEP).max(1) * SOFT_STEP / SOFT_SCALE;
+        self.load(
+            Key {
+                id,
+                width: round(width),
+                height: round(height),
+                soft: true,
+            },
+            artwork,
+            cx,
+        )
+    }
+
+    fn load(&mut self, key: Key, artwork: Option<&str>, cx: &mut Context<Shell>) -> Poster {
+        let Key {
+            id,
+            width,
+            height,
+            soft,
+        } = key;
         self.seen.insert(key);
         match self.slots.get_mut(&key) {
             Some(Slot::Ready(image, used)) => {
@@ -121,12 +175,13 @@ impl Posters {
             }
             let image = cx
                 .background_spawn(async move {
-                    match art {
+                    let image = match art {
                         Some((path, folder, fetch)) => {
                             artwork_image(&folder, &path, fetch.as_deref(), width, height)
                         }
                         None => paint(id, width, height),
-                    }
+                    };
+                    if soft { image.and_then(soften) } else { image }
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
@@ -230,6 +285,18 @@ fn cover(image: RgbaImage, width: u32, height: u32) -> Option<RenderImage> {
         pixel.0.swap(0, 2);
     }
     Some(RenderImage::new(vec![Frame::new(scaled)]))
+}
+
+/// Blur a small image until no edge is left in it.
+fn soften(image: RenderImage) -> Option<RenderImage> {
+    let size = image.size(0);
+    let pixels = RgbaImage::from_raw(
+        size.width.0 as u32,
+        size.height.0 as u32,
+        image.as_bytes(0)?.to_vec(),
+    )?;
+    let blurred = image::imageops::blur(&pixels, 3.);
+    Some(RenderImage::new(vec![Frame::new(blurred)]))
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -347,6 +414,27 @@ mod tests {
         // Missing and offline: nothing is fetched.
         assert!(artwork_image(folder.path(), "/other.jpg", None, 4, 6).is_none());
         assert!(artwork_image(folder.path(), "/..", None, 4, 6).is_none());
+    }
+
+    #[test]
+    fn a_backdrop_keeps_the_colours_and_loses_the_edges() {
+        // Left half red, right half blue.
+        let mut sharp = RgbaImage::new(40, 20);
+        for (x, _, pixel) in sharp.enumerate_pixels_mut() {
+            pixel.0 = if x < 20 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+        }
+        let soft = soften(RenderImage::new(vec![Frame::new(sharp)])).unwrap();
+        let bytes = soft.as_bytes(0).unwrap();
+        assert_eq!(bytes.len(), 40 * 20 * 4);
+        let at = |x: usize| &bytes[(10 * 40 + x) * 4..][..3];
+        // The ends keep their colour; the middle is a mix of both.
+        assert!(at(0)[0] > 200 && at(0)[2] < 50, "{:?}", at(0));
+        assert!(at(39)[2] > 200 && at(39)[0] < 50, "{:?}", at(39));
+        assert!(at(20)[0] > 60 && at(20)[2] > 60, "{:?}", at(20));
     }
 
     #[test]

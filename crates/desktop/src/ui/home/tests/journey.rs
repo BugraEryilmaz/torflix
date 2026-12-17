@@ -195,12 +195,9 @@ fn home_lists_next_new_and_coming_episodes_offline(cx: &mut TestAppContext) {
     assert!(next.contains("S1 E2 · Lies"), "{next}");
     assert!(next.contains("opens its page"), "{next}");
     let newly = label(&shell, cx, "Newly Available", "Coastline");
-    assert!(
-        newly.contains("S1 E3 · The Pier · Source found · 1080p"),
-        "{newly}"
-    );
+    assert!(newly.contains("S1 E3 · The Pier · 1080p, New"), "{newly}");
     let coming = label(&shell, cx, "Coming Soon", "Harbour");
-    assert!(coming.contains("S1 E2 · Storm · Airs"), "{coming}");
+    assert!(coming.contains("Harbour, S1 E2 · Storm, "), "{coming}");
 
     // Enter on Up Next opens the series at that episode, from the database.
     choose(&shell, cx, "Up Next", "Coastline");
@@ -212,9 +209,12 @@ fn home_lists_next_new_and_coming_episodes_offline(cx: &mut TestAppContext) {
         assert_eq!(view.link().episode, Some((1, 2)));
     });
     let tree = a11y(cx);
-    assert!(tree.contains("E1 · Pilot · 2020-01-01 · Watched"), "{tree}");
+    assert!(
+        tree.contains("E1 · Pilot · Aired 1 Jan 2020 · Watched"),
+        "{tree}"
+    );
     assert!(tree.contains("E2 · Lies · "), "{tree}");
-    assert!(tree.contains("Source found"), "{tree}");
+    assert!(tree.contains("Available"), "{tree}");
 
     // T opens a Coming Soon card's page too.
     shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
@@ -226,6 +226,218 @@ fn home_lists_next_new_and_coming_episodes_offline(cx: &mut TestAppContext) {
         assert_eq!(view.catalog.title.name, "Harbour");
         assert_eq!(view.link().episode, Some((1, 2)));
     });
+}
+
+/// Up Next leads with what can be watched now. An episode nothing was found
+/// for waits behind one with a source, however recently its series was
+/// watched.
+#[gpui::test]
+fn up_next_leads_with_what_can_be_watched(cx: &mut TestAppContext) {
+    let now = torflix_store::now_ms();
+    let (store, ada) = ada_store(false);
+    store
+        .run_blocking(move |r| {
+            let episodes = [
+                episode(1, "Pilot", Some("2020-01-01"), None),
+                episode(2, "Lies", Some("2020-01-08"), None),
+            ];
+            let harbour = r.save_catalog(&series("Harbour", "200"), &episodes)?;
+            let coastline = r.save_catalog(&series("Coastline", "100"), &episodes)?;
+            // Harbour was watched last, and nothing was found for its next.
+            for id in [coastline, harbour] {
+                r.follow(ada, id)?;
+                r.mark_episodes(ada, id, &[(1, 1)], true)?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            r.save_find(
+                coastline,
+                (1, 2),
+                &Find {
+                    release: "Coastline.S01E02.1080p.WEB".into(),
+                    quality: "1080p".into(),
+                    providers: vec!["torznab".into()],
+                    info_hash: None,
+                    found_ms: now,
+                },
+            )
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let up_next: Vec<String> = shell.read_with(cx, |s, _| {
+        let shelf = s.shelves.iter().find(|x| x.title == "Up Next").unwrap();
+        shelf.works.iter().map(|w| w.label().to_string()).collect()
+    });
+    assert_eq!(up_next.len(), 2, "{up_next:?}");
+    assert!(
+        up_next[0].starts_with("Coastline, S1 E2 · Lies, Available"),
+        "{up_next:?}"
+    );
+    assert!(
+        up_next[1].starts_with("Harbour, S1 E2 · Lies, No source yet"),
+        "{up_next:?}"
+    );
+    // Home leads with the one that can be watched.
+    let tree = a11y(cx);
+    assert!(tree.contains("\"label\": \"Up Next: Coastline\""), "{tree}");
+}
+
+/// A followed episode that was started says how ready it is to go on, on
+/// its Continue Watching card, which leads Home.
+#[gpui::test]
+fn the_card_that_leads_home_says_how_ready_its_episode_is(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    store
+        .run_blocking(move |r| {
+            let ada = r.profiles()?[0].id;
+            let coastline = r.work_link(second)?.expect("a catalog title").id;
+            r.follow(ada, coastline)?;
+            r.mark_episodes(ada, coastline, &[(1, 1)], true)
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    let _ = first;
+    play_work(&shell, cx, second);
+    play_through(&shell, cx, &mut clock, 0., 200.);
+    end(&shell, cx, End::Stopped);
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.run_until_parked();
+    assert_eq!(shelf_titles(&shell, cx)[0], "Continue Watching");
+    let card = shell.read_with(cx, |s, _| s.shelves[0].works[0].clone());
+    let badge = card.badge.clone().expect("its state");
+    // Its source is known. Nothing is saved at the place it goes on from,
+    // so it is not called ready to play at once.
+    assert_eq!(badge.text.as_ref(), "Available", "{}", card.label());
+    assert!(card.left().is_some(), "{}", card.label());
+}
+
+/// Activity shows the episode being saved once: what is arriving for it is
+/// said on its own row, under the heading that uses its pill's words, and
+/// not in a second card above the list.
+#[gpui::test]
+fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
+    use crate::ui::activity::QueueRow;
+    use torflix_core::policy::follow::Readiness;
+    let (store, _first, second) = two_episodes();
+    store
+        .run_blocking(move |r| {
+            let ada = r.profiles()?[0].id;
+            let coastline = r.work_link(second)?.expect("a catalog title").id;
+            r.follow(ada, coastline)?;
+            r.mark_episodes(ada, coastline, &[(1, 1)], true)
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    // Its source is known and nothing of it is saved: it is available, and
+    // not called ready to play.
+    let tree = a11y(cx);
+    assert!(tree.contains("\"label\": \"Available\""), "{tree}");
+    assert!(!tree.contains("\"label\": \"Ready to play\""), "{tree}");
+    assert!(
+        tree.contains("Coastline · S1 E2 · Lies. Available. A source is known"),
+        "{tree}"
+    );
+
+    // Its start is being saved, as the background reports it.
+    shell.update(cx, |s, cx| {
+        let page = &mut s.activity;
+        assert_eq!(page.shows[0].work, Some(second));
+        page.shows[0].readiness = Readiness::Preparing {
+            done: 40,
+            total: 100,
+        };
+        page.queue = vec![QueueRow {
+            what: "Prepare the start of Coastline S01E02".into(),
+            work: Some(second),
+            next_ms: 0,
+            running: true,
+            error: None,
+        }];
+        page.progress("a".repeat(40), 1, 184 << 20, 310 << 20, 2 << 20);
+        cx.notify();
+    });
+    let tree = a11y(cx);
+    assert!(tree.contains("\"label\": \"Getting ready\""), "{tree}");
+    assert!(
+        tree.contains(
+            "Coastline · S1 E2 · Lies. Getting ready · 40%. Its first minute is being saved, \
+             so it starts at once. Being saved now · 184 MB of 310 MB · "
+        ),
+        "{tree}"
+    );
+    assert!(cx.debug_bounds("activity-arriving").is_some());
+    // No second card for the same episode.
+    assert!(!tree.contains("Getting ready: Coastline"), "{tree}");
+    assert!(cx.debug_bounds("activity-live").is_none());
+
+    // A preparation with no row here (another profile's series) is still
+    // said, in the card above the list.
+    shell.update(cx, |s, cx| {
+        s.activity.queue[0].work = None;
+        s.activity.queue[0].what = "Prepare the start of Harbour S01E01".into();
+        cx.notify();
+    });
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Getting ready: Harbour S01E01. 184 MB of 310 MB"),
+        "{tree}"
+    );
+    assert!(cx.debug_bounds("activity-arriving").is_none());
+}
+
+/// A series the viewer is caught up on opens at its top and says so: what
+/// that means, and that Play watches an episode again.
+#[gpui::test]
+fn a_series_the_viewer_caught_up_on_says_so_at_its_top(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    let saved = store
+        .run_blocking(move |r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            r.follow(ada, id)?;
+            r.mark_episodes(ada, id, &[(1, 1), (1, 2)], true)?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Caught up. You have watched every episode listed"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("Rewatch S1 E1: plays from the library or its best source"),
+        "{tree}"
+    );
+    assert!(!tree.contains("\"Play S1 E1"), "{tree}");
+    // The page opens at its top: its actions are in view.
+    let actions = cx.debug_bounds("title-sources").expect("its actions");
+    assert!(
+        actions.top() > px(0.) && actions.top() < px(400.),
+        "{actions:?}"
+    );
 }
 
 #[gpui::test]
@@ -285,6 +497,86 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
         let view = s.discover.title.as_ref().expect("the title page");
         assert_eq!(view.catalog.title.name, "Wing It");
     });
+    // Nothing was saved as related to it: its page offers what is suggested
+    // to the profile and shares a genre with it. None does here.
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    assert!(!a11y(cx).contains("You might also like"));
+    assert!(!a11y(cx).contains("More like this"));
+    // The series' page lists what was saved as related to it, and a click
+    // opens one of them.
+    let coastline = store
+        .run_blocking(|r| {
+            let id = r.catalog_by_id(ids::TMDB_TV, "100")?.expect("the series");
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let page = coastline.clone();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(page, None, false, window, cx)
+    });
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let tree = a11y(cx);
+    assert!(tree.contains("\"label\": \"More like this\""), "{tree}");
+    assert!(
+        tree.contains("Wing It, Movie · 2021, opens its page"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("Charge, Movie · 2021, opens its page"),
+        "{tree}"
+    );
+    assert!(
+        !tree.contains("Coastline, Series · 2021"),
+        "not itself: {tree}"
+    );
+    let first = cx.debug_bounds("related-0").expect("the first of them");
+    cx.simulate_click(first.center(), gpui::Modifiers::default());
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().expect("the title page");
+        assert_eq!(view.catalog.title.name, "Wing It");
+    });
+    // The keys reach the row too: R moves into it, the arrows along it,
+    // Escape gives the keys back and Enter opens the card they are on.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(coastline, None, false, window, cx)
+    });
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let at = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.discover.title.as_ref().unwrap().related_at)
+    };
+    cx.simulate_keystrokes("r right");
+    cx.run_until_parked();
+    assert_eq!(at(&shell, cx), Some(1));
+    cx.simulate_keystrokes("right");
+    assert_eq!(at(&shell, cx), Some(1), "the row ends at its last card");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(at(&shell, cx), None);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title, "still on the page")
+    });
+    cx.simulate_keystrokes("r enter");
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().expect("the title page");
+        assert_eq!(view.catalog.title.name, "Wing It");
+    });
     shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
     cx.run_until_parked();
 
@@ -305,7 +597,7 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("f");
     cx.run_until_parked();
     assert!(card(&shell, cx, "Recommended", "Wing It").is_none());
-    assert!(label(&shell, cx, "Favorites", "Wing It").contains("★ Favorite"));
+    assert!(card(&shell, cx, "Favorites", "Wing It").is_some());
     let feedback = store.run_blocking(move |r| r.feedback(ada)).unwrap();
     assert!(
         feedback
@@ -362,6 +654,53 @@ fn play_work(shell: &Entity<Shell>, cx: &mut VisualTestContext, work: torflix_co
     });
     cx.run_until_parked();
     assert_eq!(playing(shell, cx), Some(work));
+}
+
+/// The player's Next button goes on to the episode after the one playing,
+/// however little of this one was watched. The last episode has none.
+#[gpui::test]
+fn the_player_goes_on_to_the_next_episode(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next episode: Coastline · S1 E2 · Lies"),
+        "{tree}"
+    );
+    let next = cx.debug_bounds("next-episode").expect("the Next button");
+    cx.simulate_click(next.center(), gpui::Modifiers::default());
+    assert_eq!(sent.try_iter().last(), Some(Action::Quit));
+    // The player stopped: the next episode plays, and the first is not
+    // marked watched for it.
+    end(&shell, cx, End::Stopped);
+    assert_eq!(playing(&shell, cx), Some(second));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert!(s.autoplay.is_none());
+    });
+
+    // The last episode has no Next, and N does nothing but show the bar.
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    let tree = a11y(cx);
+    assert!(!tree.contains("Next episode"), "{tree}");
+    assert!(cx.debug_bounds("next-episode").is_none());
+    cx.simulate_keystrokes("n");
+    assert!(sent.try_recv().is_err());
+    assert_eq!(playing(&shell, cx), Some(second));
+    // From the keyboard, on the first again.
+    end(&shell, cx, End::Stopped);
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    cx.simulate_keystrokes("n");
+    assert_eq!(sent.try_iter().last(), Some(Action::Quit));
+    end(&shell, cx, End::Stopped);
+    assert_eq!(playing(&shell, cx), Some(second));
 }
 
 #[gpui::test]

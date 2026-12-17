@@ -359,7 +359,17 @@ pub enum Verified {
     Readable {
         /// Bits per second while reading the start.
         rate_bps: u64,
+        /// The bitrate its file plays at, when its length is known.
+        needed_bps: Option<u64>,
     },
+    /// Readable, but its swarm sent the start slower than the file plays.
+    Slow {
+        rate_bps: u64,
+        needed_bps: u64,
+    },
+    /// Its torrent had not answered when another release was chosen. It
+    /// may answer later, so it stays on offer.
+    Unanswered,
     Failed(String),
 }
 
@@ -622,6 +632,11 @@ pub struct Ranked {
     pub tier: Tier,
     /// Plain explanations, best reasons first.
     pub reasons: Vec<String>,
+    /// The ones among them that tell this release apart from the others or
+    /// warn about it: what a check found, a doubt, a pack, another cut or
+    /// language. They show without being asked for; the rest explain what
+    /// the columns already say.
+    pub notes: Vec<String>,
 }
 
 /// The resolution Auto aims for: the display's height up to 2160, or 1080
@@ -707,6 +722,15 @@ fn trust(c: &Candidate, trusted: &[String]) -> Option<(i64, String)> {
 /// release's source type, less than a resolution step.
 const TRUST_POINTS: i64 = 60;
 
+/// What a release gives up once its measured start proved slower than the
+/// file plays: more than a resolution step, so a healthy release one step
+/// down plays instead.
+const SLOW_POINTS: i64 = 220;
+
+/// What a release gives up while its torrent stays silent: it sorts below
+/// the ones that answered, and may still be chosen by hand.
+const UNANSWERED_POINTS: i64 = 150;
+
 /// What a season pack gives up against a release of the episode alone:
 /// as much as the seeders of a small swarm, so the release of the episode
 /// wins at the same quality unless the pack is far better seeded. Old
@@ -724,6 +748,12 @@ fn score(
     let t = c.traits();
     let mut score: i64 = 0;
     let mut reasons: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    // A reason that tells this release apart, or warns about it.
+    fn note(reasons: &mut Vec<String>, notes: &mut Vec<String>, why: String) {
+        notes.push(why.clone());
+        reasons.push(why);
+    }
     let mut rejected: Option<String> = None;
     let reject = |slot: &mut Option<String>, why: String| {
         slot.get_or_insert(why);
@@ -731,13 +761,49 @@ fn score(
 
     // Verification first: it settles what the claims only suggest.
     match &c.verified {
-        Some(Verified::Failed(why)) => reject(&mut rejected, format!("Could not be read: {why}")),
-        Some(Verified::Readable { rate_bps }) => {
+        // Why, as its own sentence: "No answer in 20 s: …".
+        Some(Verified::Failed(why)) => {
+            let mut letters = why.chars();
+            let why: String = match letters.next() {
+                Some(first) => first.to_uppercase().chain(letters).collect(),
+                None => "Could not be read".into(),
+            };
+            reject(&mut rejected, why)
+        }
+        Some(Verified::Readable {
+            rate_bps,
+            needed_bps,
+        }) => {
             score += 150;
-            reasons.push(format!(
-                "Verified: its start played back at {:.1} Mbit/\u{2060}s",
-                *rate_bps as f64 / 1e6
-            ));
+            let rate = *rate_bps as f64 / 1e6;
+            let why = match needed_bps {
+                Some(needed) => format!(
+                    "Checked just now: its start arrived at {rate:.1} Mbit/\u{2060}s, and it \
+                     needs {:.1}",
+                    *needed as f64 / 1e6
+                ),
+                None => {
+                    format!("Checked just now: its start arrived at {rate:.1} Mbit/\u{2060}s")
+                }
+            };
+            note(&mut reasons, &mut notes, why);
+        }
+        Some(Verified::Slow {
+            rate_bps,
+            needed_bps,
+        }) => {
+            score -= SLOW_POINTS;
+            let why = format!(
+                "Too slow right now: {:.1} of the {:.1} Mbit/\u{2060}s it needs",
+                *rate_bps as f64 / 1e6,
+                *needed_bps as f64 / 1e6
+            );
+            note(&mut reasons, &mut notes, why);
+        }
+        Some(Verified::Unanswered) => {
+            score -= UNANSWERED_POINTS;
+            let why = "No answer from its torrent when it was checked".to_owned();
+            note(&mut reasons, &mut notes, why);
         }
         None => {}
     }
@@ -779,7 +845,11 @@ fn score(
     if let Some(origin) = t.origin.filter(|o| *o != Origin::Camera) {
         let (points, why) = origin.score();
         score += points;
-        reasons.push(why.into());
+        if points < 0 {
+            note(&mut reasons, &mut notes, why.into());
+        } else {
+            reasons.push(why.into());
+        }
     }
 
     // HDR, scored apart from resolution.
@@ -787,7 +857,8 @@ fn score(
         match prefs.hdr {
             HdrChoice::Avoid => {
                 score -= 300;
-                reasons.push(format!("{}, which you avoid", hdr.label()));
+                let why = format!("{}, which you avoid", hdr.label());
+                note(&mut reasons, &mut notes, why);
             }
             HdrChoice::Prefer | HdrChoice::Auto => match capability.hdr_output {
                 Some(true) => {
@@ -797,18 +868,20 @@ fn score(
                 _ if prefs.hdr == HdrChoice::Prefer => {
                     score += 40;
                     reasons.push(format!(
-                        "{}, preferred, but this display may tone map it to SDR",
+                        "{}, which you prefer: this display shows it without HDR",
                         hdr.label()
                     ));
                 }
-                _ => reasons.push(format!("{}, tone mapped to SDR here", hdr.label())),
+                _ => reasons.push(format!(
+                    "{}: this display shows it without HDR",
+                    hdr.label()
+                )),
             },
         }
         if hdr == Hdr::DolbyVision {
             score -= 60;
-            reasons.push(
-                "Dolby Vision alone may not play correctly; an HDR10 release is safer".into(),
-            );
+            let why = "Dolby Vision alone may not play correctly: an HDR10 release is safer";
+            note(&mut reasons, &mut notes, why.into());
         }
     } else if prefs.hdr == HdrChoice::Prefer && capability.hdr_output == Some(true) {
         score -= 40;
@@ -818,7 +891,11 @@ fn score(
     match t.codec {
         Some(Codec::Other) => {
             score -= 80;
-            reasons.push("An old codec that may not play".into());
+            note(
+                &mut reasons,
+                &mut notes,
+                "An old codec that may not play".into(),
+            );
         }
         Some(Codec::Av1) => {
             score -= 10;
@@ -836,13 +913,24 @@ fn score(
     if !t.languages.is_empty() {
         let speaks = |l: &str| t.languages.iter().any(|x| x == l);
         match &wanted_audio {
+            Some(l) if speaks(l) && t.languages[0] != *l => {
+                // Named after another language: a dub that carries the
+                // wanted track beside its own, which may play first.
+                score += 50;
+                let why = format!(
+                    "Audio in {}, beside {}",
+                    crate::settings::language_name(l),
+                    crate::settings::language_name(&t.languages[0])
+                );
+                note(&mut reasons, &mut notes, why);
+            }
             Some(l) if speaks(l) => {
                 score += 60;
                 reasons.push(format!("Audio in {}", crate::settings::language_name(l)));
             }
             Some(_) if t.multi => {
                 score += 10;
-                reasons.push("Several audio languages".into());
+                note(&mut reasons, &mut notes, "Several audio languages".into());
             }
             Some(l) => {
                 let understood = t
@@ -850,26 +938,40 @@ fn score(
                     .iter()
                     .any(|x| prefs.understood.iter().any(|u| normalize_language(u) == *x));
                 score -= if understood { 20 } else { 60 };
-                reasons.push(format!(
+                let why = format!(
                     "Audio may be {} rather than {}",
                     crate::settings::language_name(&t.languages[0]),
                     crate::settings::language_name(l)
-                ));
+                );
+                note(&mut reasons, &mut notes, why);
             }
             None => {}
         }
+    } else if let (Some(wanted), Some(original)) = (
+        &wanted_audio,
+        want.original_language.as_deref().map(normalize_language),
+    ) && *wanted == original
+    {
+        // A release that names no language is in the original one. It must
+        // not rank below a dub that also carries the original track.
+        score += 60;
+        reasons.push(format!(
+            "Original audio ({})",
+            crate::settings::language_name(wanted)
+        ));
     } else if t.multi {
         score += 20;
-        reasons.push("Several audio languages".into());
+        note(&mut reasons, &mut notes, "Several audio languages".into());
     }
 
     if let (Some(edition), Some(wanted)) = (&t.edition, &want.edition)
         && edition != wanted
     {
         score -= 50;
-        reasons.push(format!("{}, not the {wanted} one", cut(edition)));
+        let why = format!("{}, not the {wanted} one", cut(edition));
+        note(&mut reasons, &mut notes, why);
     } else if let Some(edition) = &t.edition {
-        reasons.push(cut(edition));
+        note(&mut reasons, &mut notes, cut(edition));
     }
 
     // Availability. Counts are hints; web seeds serve without a swarm.
@@ -880,7 +982,7 @@ fn score(
         match c.seeders() {
             Some(0) => {
                 score -= 100;
-                reasons.push("No seeders reported".into());
+                note(&mut reasons, &mut notes, "No seeders reported".into());
             }
             Some(n) => {
                 score += (((n as f64).log2() * 15.) as i64).min(100);
@@ -894,7 +996,8 @@ fn score(
     // episode's bitrate.
     if c.pack {
         score -= PACK_POINTS;
-        reasons.push("A season pack: only this episode's file is fetched".into());
+        let why = "A season pack: only this episode's file is fetched".to_owned();
+        note(&mut reasons, &mut notes, why);
     }
 
     // Bitrate against the runtime: tiny files are clips, not the work.
@@ -933,7 +1036,7 @@ fn score(
     // The viewer's trust in the indexer settles otherwise similar releases.
     if let Some((points, why)) = trust(c, &prefs.trusted) {
         score += points;
-        reasons.push(why);
+        note(&mut reasons, &mut notes, why);
     }
 
     // Confidence decides whether it may be chosen without asking.
@@ -946,13 +1049,12 @@ fn score(
             } else {
                 300
             };
-            reasons.insert(
-                0,
-                match &c.doubt {
-                    Some(doubt) => format!("Uncertain match: {doubt}"),
-                    None => "Uncertain match".into(),
-                },
-            );
+            let why = match &c.doubt {
+                Some(doubt) => format!("Uncertain match: {doubt}"),
+                None => "Uncertain match".into(),
+            };
+            notes.insert(0, why.clone());
+            reasons.insert(0, why);
             Tier::Uncertain
         }
     };
@@ -961,12 +1063,18 @@ fn score(
         score,
         tier,
         reasons,
+        notes,
     }
 }
 
 /// The candidate that may be played without asking, if any.
 pub fn automatic(ranked: &[Ranked]) -> Option<&Ranked> {
     ranked.first().filter(|r| r.tier == Tier::Recommended)
+}
+
+/// Every candidate that may be played without asking, best first.
+pub fn confident(ranked: &[Ranked]) -> impl Iterator<Item = &Ranked> {
+    ranked.iter().filter(|r| r.tier == Tier::Recommended)
 }
 
 #[cfg(test)]
@@ -1399,6 +1507,7 @@ mod tests {
         let mut read = listing("t", "Film 1080p", magnet('2'));
         read.verified = Some(Verified::Readable {
             rate_bps: 9_000_000,
+            needed_bps: Some(4_000_000),
         });
         let mut broken = listing("t", "Film 1080p", magnet('3'));
         broken.verified = Some(Verified::Failed("not a video container".into()));
@@ -1410,7 +1519,11 @@ mod tests {
         );
         assert_eq!(ranked[0].index, 1);
         assert_eq!(automatic(&ranked).map(|r| r.index), Some(1));
-        assert!(matches!(&ranked[2].tier, Tier::Rejected(why) if why.contains("not a video")));
+        assert!(
+            matches!(&ranked[2].tier, Tier::Rejected(why) if why == "Not a video container"),
+            "the reason reads as its own sentence: {:?}",
+            ranked[2].tier
+        );
     }
 
     #[test]
@@ -1430,6 +1543,94 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("rather than French"))
         );
+    }
+
+    /// Lanterns S01E01: the Italian dub that also carries English must not
+    /// outrank the original release for a viewer who wants the original.
+    #[test]
+    fn an_untagged_release_is_the_original_and_not_below_a_dub() {
+        let seeded = |name: &str, hash: char, seeders: u32| {
+            let mut c = listing("t", name, magnet(hash));
+            c.provenance[0].seeders = Some(seeders);
+            c
+        };
+        let dub = seeded(
+            "Show.S01E01.2160p.AMZN.WEB-DL.ITA.ENG.DDP5.1.H.265",
+            '1',
+            63,
+        );
+        let original = seeded("Show S01E01 2160p AMZN WEB-DL DDP5 1 H 265-GRP", '2', 147);
+        let want = Want {
+            original_language: Some("en".into()),
+            ..Default::default()
+        };
+        let ranked = rank(
+            &[dub.clone(), original.clone()],
+            &Preferences::default(),
+            &Capability::default(),
+            &want,
+        );
+        assert_eq!(ranked[0].index, 1, "the original release leads");
+        assert!(
+            ranked[0]
+                .reasons
+                .iter()
+                .any(|r| r == "Original audio (English)")
+        );
+        assert!(
+            ranked[1]
+                .reasons
+                .iter()
+                .any(|r| r == "Audio in English, beside Italian")
+        );
+        // A viewer who prefers a dub is not told an untagged release has it.
+        let dubbed = Preferences {
+            audio: Some("it".into()),
+            ..Default::default()
+        };
+        let ranked = rank(&[dub, original], &dubbed, &Capability::default(), &want);
+        assert_eq!(ranked[0].index, 0);
+        assert!(!ranked[1].reasons.iter().any(|r| r.contains("audio")));
+    }
+
+    /// Bosch S04E01: a 2160p release measured at a fraction of its bitrate
+    /// gives way to a healthy 720p one, and the row says why.
+    #[test]
+    fn a_measured_slow_release_ranks_below_a_healthy_lower_resolution() {
+        let prefs = Preferences {
+            quality: Quality::P2160,
+            ..Default::default()
+        };
+        let mut starved = listing("t", "Show S04E01 2160p WEB-DL", magnet('1'));
+        starved.provenance[0].seeders = Some(6);
+        let mut healthy = listing("t", "Show.S04E01.720p.WEB.H264", magnet('2'));
+        healthy.provenance[0].seeders = Some(64);
+        let rank =
+            |list: &[Candidate]| rank(list, &prefs, &Capability::default(), &Want::default());
+        // By its listing alone, the preferred resolution leads.
+        assert_eq!(rank(&[starved.clone(), healthy.clone()])[0].index, 0);
+        starved.verified = Some(Verified::Slow {
+            rate_bps: 1_200_000,
+            needed_bps: 15_000_000,
+        });
+        let ranked = rank(&[starved.clone(), healthy.clone()]);
+        assert_eq!(ranked[0].index, 1, "the one that can play leads");
+        assert_eq!(ranked[1].tier, Tier::Recommended, "still offered");
+        assert!(
+            ranked[1]
+                .reasons
+                .iter()
+                .any(|r| r.starts_with("Too slow right now: 1.2 of the 15.0 Mbit"))
+        );
+        // A torrent that stayed silent sorts below one that answered, and
+        // stays on offer too.
+        let mut silent = healthy.clone();
+        silent.verified = Some(Verified::Unanswered);
+        silent.provenance[0].seeders = Some(400);
+        let ranked = rank(&[silent, healthy]);
+        assert_eq!(ranked[0].index, 1);
+        assert_eq!(ranked[1].tier, Tier::Recommended);
+        assert_eq!(confident(&ranked).count(), 2);
     }
 
     #[test]

@@ -2,29 +2,82 @@
 //! schedules, checking feeds and searching for aired episodes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use anyhow::Result;
 use torflix_core::catalog::CatalogEpisode;
 use torflix_core::policy::follow::{
-    FEED_EVERY_MS, Number, available_from, find, latest_aired, lookup_delay, next_episode,
-    release_key, schedule_delay,
+    FEED_EVERY_MS, Number, RECENT_MS, available_from, find, latest_aired, lookup_delay,
+    next_episode, release_key, schedule_delay,
 };
 use torflix_core::policy::health::Health;
 use torflix_core::policy::jobs::{Job, retry_delay};
 use torflix_core::policy::names::contains_title;
 use torflix_core::policy::prefetch;
-use torflix_core::policy::release::{Capability, Tier, automatic, merge, rank};
-use torflix_core::{ProfileId, WorkKind};
+use torflix_core::policy::release::{Capability, Verified, automatic, confident, merge, rank};
+use torflix_core::{ProfileId, Work, WorkKind};
 use torflix_providers::search::Event as SearchEvent;
 use torflix_store::{CatalogLink, Find, Follow, PlanState, Repo, SavedCatalog, now_ms};
 use torflix_torrent::Cancel;
 
 use super::{Env, Event, Outcome};
-use crate::sources;
+use crate::{sources, torrents};
 
-/// Confident sources one search tries, best first, until one's torrent
-/// arrives and holds the episode. Each may take a minute to fetch.
-const LOOKUP_TRIES: usize = 3;
+/// A source whose start failed this many times for another reason than
+/// its swarm gives way to another.
+const REPLACE_AFTER: u32 = 2;
+/// How far behind the others an episode goes for each source of it that was
+/// given up, in the seconds preparations are ordered by: further than any
+/// two dates lie apart, so no series watched or aired however long ago goes
+/// behind it. Its next source waits for the starts that have not had a
+/// turn, so one title with only slow sources never holds the others up.
+const REPLACED_BEHIND: i64 = 100_000_000_000;
+/// A start whose swarm has not answered yet counts as this much less urgent:
+/// behind every start still on its first source, also one of a series last
+/// watched or aired years before, and ahead of the ones whose source was
+/// given up.
+pub(super) const SILENT_BEHIND: i64 = REPLACED_BEHIND / 2;
+
+/// The order a start is prepared in, higher first: the series watched most
+/// recently, then the newest release, each behind the ones whose first
+/// source still stands.
+pub(super) fn urgency(recent_ms: i64, sources: usize) -> i64 {
+    recent_ms / 1000 - sources.saturating_sub(1) as i64 * REPLACED_BEHIND
+}
+
+/// Whether the source `work` plays from could not be prepared and another
+/// should take its place: nobody sent its start, or its swarm is too slow
+/// to play it, or it is not the video it claims to be, or it failed
+/// repeatedly. Another source only takes its place once one answers, so
+/// a connection that is down replaces nothing.
+fn needs_replacing(r: &Repo, work: &Work) -> Result<bool> {
+    let WorkKind::Torrent {
+        info_hash, file, ..
+    } = &work.kind
+    else {
+        return Ok(false);
+    };
+    let Some(plan) = r.plan(info_hash, *file)? else {
+        return Ok(false);
+    };
+    if plan.state != PlanState::Failed {
+        return Ok(false);
+    }
+    if plan
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with(prefetch::TOO_SLOW) || e.starts_with(prefetch::NO_DATA))
+    {
+        return Ok(true);
+    }
+    let job = Job::Prepare {
+        info_hash: info_hash.clone(),
+        file: *file,
+    };
+    // A start that is not a video fails once and has no retry queued.
+    Ok(r.queued_job(&job)?
+        .is_none_or(|job| job.attempts >= REPLACE_AFTER))
+}
 
 /// Who follows a series and what each one is at.
 struct Follower {
@@ -115,10 +168,17 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     let preparers: Vec<&&Follower> =
                         next_for.iter().filter(|p| p.prepare).collect();
                     let found = finds.contains_key(&number);
+                    // A saved source that cannot be prepared gives way to
+                    // another one.
+                    let replace = match &work {
+                        Some(work) if !preparers.is_empty() && allowed => needs_replacing(r, work)?,
+                        _ => false,
+                    };
                     // Search until a source is found, and until a preparing
                     // profile has a library title to prepare. Before it airs,
                     // the search waits for the air time.
-                    let search = !found || (!preparers.is_empty() && work.is_none() && allowed);
+                    let search =
+                        !found || replace || (!preparers.is_empty() && work.is_none() && allowed);
                     if search && let Some(at) = available_from(episode) {
                         let job = Job::Lookup {
                             catalog: id,
@@ -148,13 +208,18 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     else {
                         continue;
                     };
-                    let runtime = r
-                        .sources(work.id)?
+                    let sources = r.sources(work.id)?;
+                    let tried = sources.len();
+                    let runtime = sources
                         .into_iter()
                         .find(|s| s.current)
                         .and_then(|s| s.duration_ms)
                         .map(|ms| ms / 1000)
-                        .or(catalog.title.runtime.map(|m| u64::from(m) * 60));
+                        .or(catalog.title.runtime.map(|m| u64::from(m) * 60))
+                        // A series with no stated runtime: a usual episode,
+                        // as the source's rate is judged. Otherwise a small
+                        // file's start would be most of the file.
+                        .or(Some(sources::EPISODE_SECONDS));
                     let entry =
                         wanted
                             .entry((info_hash.clone(), *file))
@@ -164,18 +229,16 @@ pub fn reconcile(env: &Env) -> Result<()> {
                                 runtime,
                                 minutes: 0,
                                 owners: BTreeSet::new(),
-                                priority: 0,
+                                priority: i64::MIN,
                             });
                     for person in preparers {
                         entry.owners.insert(person.follow.profile);
                         entry.minutes = entry.minutes.max(person.minutes);
-                        // The series watched most recently goes first, then
-                        // the newest release.
                         let recent = person
                             .last_played
                             .or(available_from(episode))
                             .unwrap_or_default();
-                        entry.priority = entry.priority.max(recent / 1000);
+                        entry.priority = entry.priority.max(urgency(recent, tried));
                     }
                 }
             }
@@ -201,11 +264,17 @@ pub fn reconcile(env: &Env) -> Result<()> {
                         saved.updated_ms + schedule_delay(&[], now),
                         want.priority,
                     )?,
+                    // One that plays at once is still to be filled.
+                    PlanState::Ready if saved.ready_seconds < saved.plan.seconds => {
+                        r.ensure_job(&job, now, want.priority)?
+                    }
                     // A failed one retries on its own schedule.
                     PlanState::Failed | PlanState::Ready => {}
                 }
                 // A ready or failed start keeps a retry it already has.
-                let settled = matches!(saved.state, PlanState::Ready | PlanState::Failed);
+                let settled = matches!(saved.state, PlanState::Failed)
+                    || (saved.state == PlanState::Ready
+                        && saved.ready_seconds >= saved.plan.seconds);
                 if !settled || r.queued_job(&job)?.is_some() {
                     keep.insert(job.key());
                 }
@@ -334,10 +403,13 @@ pub(super) fn feed(env: &Env, label: &str) -> Outcome {
     Outcome::Done(Some(next))
 }
 
-/// Search the enabled providers for an aired episode. A confident match is
-/// recorded and announced once per interested profile, however many
-/// providers list it. When a profile prepares the episode, its torrent is
-/// fetched and saved as the episode's library title.
+/// Search the enabled providers for an aired episode. The confident
+/// matches are asked for their torrents at once, and the best one that
+/// answers is recorded: a listing nobody shares any more is not a find. It
+/// is announced once per interested profile, however many providers list
+/// it. When a profile prepares the episode, the torrent is saved as the
+/// episode's library title. A saved source that could not be prepared is
+/// replaced by the next one that answers.
 pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -> Outcome {
     let state = env.store.run_blocking(move |r| {
         let Some(saved) = r.catalog(catalog)? else {
@@ -350,6 +422,16 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
             episode: Some(number),
         };
         let work = r.work_for(&link)?;
+        // The sources that already failed for it, when one must give way.
+        let failed: Option<Vec<String>> = match &work {
+            Some(work) if needs_replacing(r, work)? => Some(
+                r.sources(work.id)?
+                    .into_iter()
+                    .map(|s| s.info_hash.to_ascii_lowercase())
+                    .collect(),
+            ),
+            _ => None,
+        };
         let find = r.finds(catalog)?.remove(&number);
         let health = r.health()?;
         let mut settings = HashMap::new();
@@ -359,9 +441,9 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
                 r.profile_settings(person.follow.profile)?,
             );
         }
-        Ok(Some((saved, people, work, find, health, settings)))
+        Ok(Some((saved, people, work, failed, find, health, settings)))
     });
-    let (saved, people, work, find, health, settings) = match state {
+    let (saved, people, work, failed, find, health, settings) = match state {
         Ok(Some(state)) => state,
         Ok(None) => return Outcome::Done(None),
         Err(e) => return Outcome::Retry(format!("{e:#}"), retry_delay),
@@ -382,7 +464,8 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         .iter()
         .filter(|p| p.prepare && p.next == Some(number))
         .collect();
-    if find.is_some() && (preparers.is_empty() || work.is_some()) {
+    let replacing = failed.is_some() && !preparers.is_empty();
+    if find.is_some() && !replacing && (preparers.is_empty() || work.is_some()) {
         return Outcome::Done(None);
     }
     let skip: Vec<String> = health
@@ -394,18 +477,19 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     let mut candidates = Vec::new();
     let mut healths: Vec<Health> = Vec::new();
     for event in env.providers.search(&request, &skip) {
-        let (provider, outcome) = match event {
+        let (provider, outcome, answered) = match event {
             SearchEvent::Results {
                 provider,
                 candidates: found,
-                ..
+                elapsed,
             } => {
                 candidates.extend(found);
-                (provider, torflix_core::policy::health::Outcome::Ok)
+                let ok = torflix_core::policy::health::Outcome::Ok;
+                (provider, ok, Some(elapsed))
             }
             SearchEvent::Failed {
                 provider, outcome, ..
-            } => (provider, outcome),
+            } => (provider, outcome, None),
             SearchEvent::Done => continue,
         };
         let mut record = health
@@ -414,6 +498,10 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
             .cloned()
             .unwrap_or_else(|| Health::new(&provider));
         record.record(&outcome, now_ms());
+        // Play does not wait for an indexer that is always slow.
+        if let Some(elapsed) = answered {
+            record.answered(elapsed.as_millis() as i64);
+        }
         healths.push(record);
     }
     let _ = env.store.run_blocking(move |r| {
@@ -425,7 +513,17 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     if cancel.is_cancelled() {
         return Outcome::Yield(now_ms(), None);
     }
-    let candidates = merge(candidates);
+    let mut candidates = merge(candidates);
+    let failed = failed.filter(|_| replacing).unwrap_or_default();
+    for candidate in &mut candidates {
+        if candidate
+            .info_hash
+            .as_ref()
+            .is_some_and(|hash| failed.contains(&hash.to_ascii_lowercase()))
+        {
+            candidate.verified = Some(Verified::Failed("It could not be prepared".into()));
+        }
+    }
     // The profile that prepares, or else followed, first chooses.
     let lead = preparers
         .first()
@@ -444,65 +542,148 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     let Some(best) = automatic(&ranked) else {
         let why = if candidates.is_empty() {
             "No source listed yet"
+        } else if replacing {
+            "No other source listed yet"
         } else {
             "No confident source yet"
         };
         return Outcome::Retry(why.into(), lookup_delay);
     };
     let title = sources::work_title(&saved.title, Some(&episode));
-    if find.is_none() {
-        announce(
-            env,
-            catalog,
-            number,
-            &candidates[best.index],
-            &title,
-            &people,
-        );
-    }
-    if preparers.is_empty() || work.is_some() {
-        return Outcome::Done(None);
-    }
+    let news = available_from(&episode).is_some_and(|at| now - at <= RECENT_MS);
     if !env.transfers_allowed() {
-        // Fetched once transfers are allowed. Reconcile queues it again.
+        // Nothing may be asked of a swarm: the best listing is the find.
+        // Its torrent is fetched once transfers are allowed, when reconcile
+        // queues this search again.
+        if find.is_none() {
+            announce(
+                env,
+                catalog,
+                number,
+                &candidates[best.index],
+                &title,
+                &people,
+                news,
+            );
+        }
         return Outcome::Done(None);
     }
-    // The confident sources in their order, so a torrent nobody seeds any
-    // more does not hold the episode back: the next one is tried.
-    let confident = ranked
-        .iter()
-        .filter(|r| r.tier == Tier::Recommended)
-        .take(LOOKUP_TRIES);
-    let mut failures = Vec::new();
-    let mut found = None;
-    for ranked in confident {
-        let candidate = &candidates[ranked.index];
-        let metainfo =
-            match sources::resolve(candidate, &env.http, &env.config, &env.device, cancel) {
-                Ok(metainfo) => metainfo,
-                Err(_) if cancel.is_cancelled() => return Outcome::Yield(now_ms(), None),
-                Err(e) => {
-                    failures.push(format!("Cannot fetch its torrent: {e}"));
-                    continue;
-                }
-            };
-        match sources::video_for(candidate, &metainfo.files, &saved.title, Some(&episode)) {
-            Ok(Some(file)) => {
-                found = sources::new_source(candidate, &metainfo, file);
-                break;
-            }
-            // Never prepared on a guess.
-            Ok(None) => failures.push(
-                "Its torrent holds several videos. Choose the file under Find sources.".into(),
-            ),
-            Err(why) => failures.push(why),
-        }
-    }
-    let Some(source) = found else {
-        return match failures.into_iter().next() {
-            Some(first) => Outcome::Retry(first, retry_delay),
-            None => Outcome::Done(None),
+    // Whoever prepares the episode wants a source that plays. The search
+    // then reads the starts of the sources as Play does, and keeps one
+    // that arrives fast enough, in one go. Without the transfers
+    // (playback has them, or the computer runs on battery) the torrents
+    // are only asked for, and preparing the episode judges its source.
+    let measuring = (!preparers.is_empty())
+        .then(|| env.measure(cancel))
+        .flatten();
+    let (index, metainfo, file) = if let Some(hold) = &measuring {
+        // Read without the background limit, as Play reads: under the limit
+        // a swarm that plays a file and one that only fills the limit look
+        // alike. Each read lasts seconds and is all the preparation gets to
+        // judge a 2160p file by.
+        let fetch = sources::Fetch {
+            http: &env.http,
+            config: &env.config,
+            device: &env.device,
+            limit: env.config.limit.unwrap_or(env.device.cache_limit_mib),
+            patient: true,
         };
+        let chosen = sources::choose(
+            &candidates,
+            &ranked,
+            &saved.title,
+            Some(&episode),
+            &fetch,
+            &hold.cancel,
+            &mut |_| {},
+        );
+        match chosen {
+            sources::Chosen::Play(picked) => match picked.verified {
+                // The least slow of sources that are all too slow: playing
+                // it would only buffer.
+                Verified::Slow {
+                    rate_bps,
+                    needed_bps,
+                } => {
+                    return Outcome::Retry(
+                        format!(
+                            "No source is fast enough to play right now: the best sends {:.1} \
+                             of the {:.1} Mbit/s it needs",
+                            rate_bps as f64 / 1e6,
+                            needed_bps as f64 / 1e6
+                        ),
+                        lookup_delay,
+                    );
+                }
+                _ => (picked.index, picked.metainfo, picked.file),
+            },
+            sources::Chosen::Nothing(_) => {
+                return Outcome::Retry(
+                    "Nobody is sharing it right now: no source sent any of it".into(),
+                    lookup_delay,
+                );
+            }
+            // Playback took the transfers, or background work was paused.
+            sources::Chosen::Cancelled => return Outcome::Yield(now_ms(), None),
+        }
+    } else {
+        // Ask the confident sources for their torrents, a few at once, so
+        // one nobody shares any more does not hold the episode back. A
+        // torrent that is asked for is only listed: none of its data is
+        // fetched and nothing is written to the cache, so this engine and
+        // a preparation running beside it never share a cache entry.
+        let engine = match torrents::engine(&env.config, &env.device) {
+            Ok(engine) => Arc::new(engine),
+            Err(e) => return Outcome::Retry(e, retry_delay),
+        };
+        let picks: Vec<(usize, i64)> = confident(&ranked)
+            .map(|r| (r.index, r.score))
+            .take(sources::ASK_MAX)
+            .collect();
+        let mut race = sources::Race::start(
+            &engine,
+            &picks,
+            &candidates,
+            &saved.title,
+            Some(&episode),
+            &env.http,
+            &env.config,
+            cancel,
+        );
+        let found = loop {
+            match race.next(cancel) {
+                // Paused, or torrents withdrawn, while they were asked.
+                Err(()) => return Outcome::Yield(now_ms(), None),
+                Ok(None) => break None,
+                // A torrent URL only shows which torrent it is once fetched.
+                Ok(Some((_, metainfo, _)))
+                    if failed.contains(&metainfo.info_hash.to_ascii_lowercase()) => {}
+                Ok(Some(answer)) => break Some(answer),
+            }
+        };
+        let (asked, _) = race.counts();
+        drop(race);
+        sources::stop(engine);
+        let Some(found) = found else {
+            return Outcome::Retry(
+                format!("Nobody is sharing it right now: none of {asked} sources answered"),
+                lookup_delay,
+            );
+        };
+        found
+    };
+    // The search keeps the transfers until its find is queued: the start it
+    // found is then weighed against the ones that already wait.
+    let _measuring = measuring;
+    let candidate = &candidates[index];
+    if find.is_none() || replacing {
+        announce(env, catalog, number, candidate, &title, &people, news);
+    }
+    if preparers.is_empty() || (work.is_some() && !replacing) {
+        return Outcome::Done(None);
+    }
+    let Some(source) = sources::new_source(candidate, &metainfo, file) else {
+        return Outcome::Done(None);
     };
     // Paused, or torrents withdrawn, while the torrent was fetched.
     if cancel.is_cancelled() {
@@ -512,11 +693,23 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         id: catalog,
         episode: Some(number),
     };
-    let saved = env
-        .store
-        .run_blocking(move |r| r.add_catalog_torrent(&link, &title, &source));
+    let saved = env.store.run_blocking(move |r| {
+        let imported = r.add_catalog_torrent(&link, &title, &source)?;
+        if replacing {
+            // The title plays from the source that answered from now on.
+            r.use_source(
+                imported.work().id,
+                &source.torrent.info_hash,
+                source.torrent.file,
+            )?;
+        }
+        Ok(imported)
+    });
     match saved {
         Ok(imported) => {
+            if replacing {
+                log::info!("Replaced a source that could not be prepared");
+            }
             let _ = env.events.try_send(Event::Library(imported.work().id));
             if let Err(e) = reconcile(env) {
                 log::warn!("Cannot plan background work: {e:#}");
@@ -528,7 +721,9 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
 }
 
 /// Record the find and notify each profile that follows the series and
-/// wants release notifications, once per profile and episode.
+/// wants release notifications, once per profile and episode. Only `news`
+/// is announced: an episode that aired long ago and that a profile has
+/// merely reached is recorded without a notification.
 fn announce(
     env: &Env,
     catalog: i64,
@@ -536,6 +731,7 @@ fn announce(
     candidate: &torflix_core::policy::release::Candidate,
     title: &str,
     people: &[Follower],
+    news: bool,
 ) {
     let find = Find {
         release: candidate.name.clone(),
@@ -561,6 +757,9 @@ fn announce(
     let fresh = env.store.run_blocking(move |r| {
         r.save_find(catalog, number, &find)?;
         let mut fresh = Vec::new();
+        if !news {
+            return Ok(fresh);
+        }
         // Read now: a slow search may end after someone unfollowed.
         for profile in profiles {
             let notify = r.follow_of(profile, catalog)?.is_some_and(|f| f.notify);

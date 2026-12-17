@@ -1,9 +1,16 @@
-//! The look every page shares: surface colours and the standard button.
+//! The look every page shares: surface colours, the standard button, status
+//! pills and how sizes are written.
 
-use gpui::{Bounds, ElementId, Pixels, Role, SharedString, Stateful, canvas, div, prelude::*, rgb};
+use gpui::{
+    Bounds, ElementId, FontWeight, Pixels, Role, SharedString, Stateful, canvas, div, prelude::*,
+    px, rgb, rgba,
+};
 
 use crate::ui::home::button_style;
+use crate::ui::icons::{Icon, icon};
 
+/// The page behind everything.
+pub const BG: u32 = 0x100f1c;
 /// Buttons, chips and selected tabs.
 pub const RAISED: u32 = 0x282837;
 pub const HOVER: u32 = 0x37364d;
@@ -11,28 +18,102 @@ pub const PRESSED: u32 = 0x1f1e2c;
 /// The primary button under the pointer, and pressed.
 pub const ACCENT_HOVER: u32 = 0xff7a4d;
 pub const ACCENT_PRESSED: u32 = 0xd94f22;
+/// Sections of a page.
+pub const PANEL: u32 = 0x16152a;
 /// Rows and cards on the page.
 pub const ROW: u32 = 0x1b1a2a;
 pub const ROW_HOVER: u32 = 0x262539;
 /// The row chosen with the keyboard, and its ring while the page has focus.
 pub const SELECTED: u32 = 0x2f2d4a;
 pub const FOCUS: u32 = 0xf6f5ff;
+/// Text that is read after everything else: dates, counts, file names.
+pub const FAINT: u32 = 0x8a88a6;
 /// Status lines that need attention.
 pub const WARNING: u32 = 0xff956b;
 pub const GOOD: u32 = 0x7ee2a8;
+/// Not wrong, but worth a look: slow, uncertain, waiting on the viewer.
+pub const CAUTION: u32 = 0xffc46b;
+/// Tracks behind progress bars.
+pub const TRACK: u32 = 0x2c2b3d;
 /// Panels over the video: dark and slightly see-through.
 pub const PANEL_GLASS: u32 = 0x14131feb;
 /// Menus over other content.
 pub const OVERLAY: u32 = 0x16152a;
 
-/// A labelled button. `primary` is the page's main action.
+/// A labelled button. `primary` is the page's main action. With no `text`
+/// the caller draws its face (an icon, or an icon and a word) and names it.
 pub fn button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<gpui::Div> {
     button_style(primary)
         .id(id)
         .role(Role::Button)
         .aria_label(SharedString::from(text.to_owned()))
         .active(move |s| s.bg(rgb(if primary { ACCENT_PRESSED } else { PRESSED })))
+        .when(!text.is_empty(), |button| button.child(text.to_owned()))
+}
+
+/// A button with no surface until the pointer is on it: for actions that
+/// stay out of the way of the page's main one. With no `text` the caller
+/// draws its face.
+pub fn quiet(id: impl Into<ElementId>, text: &str) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(SharedString::from(text.to_owned()))
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .cursor_pointer()
+        .text_color(rgb(crate::ui::card::MUTED))
+        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(0xffffff)))
+        .active(|s| s.bg(rgb(PRESSED)))
+        .when(!text.is_empty(), |button| button.child(text.to_owned()))
+}
+
+/// An icon and the word beside it, on one line.
+pub fn labelled(mark: Icon, text: &str, color: u32) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .child(icon(mark, 16., color))
         .child(text.to_owned())
+}
+
+/// A quiet on/off button: Following, Favorite. `name` is what it is called
+/// either way; `shown` is what it reads now, beside its `mark`. It stays
+/// quiet when on: the accent is for the one thing to press, Play.
+pub fn toggle(
+    id: &'static str,
+    name: &str,
+    mark: Icon,
+    shown: &str,
+    on: bool,
+) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .role(Role::CheckBox)
+        .aria_label(SharedString::from(name.to_owned()))
+        .aria_toggled(if on {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .cursor_pointer()
+        .bg(rgb(RAISED))
+        .border_1()
+        .border_color(rgb(if on {
+            0x4a4868
+        } else {
+            crate::ui::card::SURFACE
+        }))
+        .text_color(rgb(0xf4f3ff))
+        .hover(|s| s.bg(rgb(HOVER)))
+        .active(|s| s.bg(rgb(PRESSED)))
+        .child(labelled(mark, shown, 0xf4f3ff))
 }
 
 /// A button that cannot act right now: flat, dim, no hover, and it says
@@ -57,17 +138,107 @@ pub fn unavailable(id: impl Into<ElementId>, text: &str, why: &'static str) -> S
 /// Text on a control that cannot act right now.
 pub const DISABLED_TEXT: u32 = 0x6d6b85;
 
-/// A small rounded label: Watched, Next, In library.
-pub fn badge(text: impl Into<SharedString>, color: u32) -> gpui::Div {
+/// What a status says at a glance, before its words are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// It plays now.
+    Good,
+    /// New, or under way.
+    Accent,
+    /// It needs the viewer, or it is not working.
+    Caution,
+    /// A plain fact: a date, a count.
+    Quiet,
+}
+
+impl Tone {
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Good => GOOD,
+            Self::Accent => crate::ui::card::ACCENT,
+            Self::Caution => CAUTION,
+            Self::Quiet => 0xd2d1e4,
+        }
+    }
+}
+
+/// A filled status pill on a page surface: Ready to play, Airs Friday.
+pub fn pill(text: impl Into<SharedString>, tone: Tone) -> gpui::Div {
+    let color = tone.color();
+    div()
+        .flex_none()
+        .px(px(10.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(rgba((color << 8) | 0x26))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(color))
+        .child(text.into())
+}
+
+/// A status pill over artwork, where a tint alone would not read.
+pub fn pill_over(text: impl Into<SharedString>, tone: Tone) -> gpui::Div {
     div()
         .flex_none()
         .px_2()
+        .py(px(2.))
         .rounded_full()
-        .border_1()
-        .border_color(rgb(color))
+        .bg(rgba(0x100f1ce0))
         .text_xs()
-        .text_color(rgb(color))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(tone.color()))
         .child(text.into())
+}
+
+/// A progress bar: `fraction` of a rounded track.
+pub fn progress(fraction: f32, color: u32) -> gpui::Div {
+    div()
+        .h(px(4.))
+        .w_full()
+        .rounded_full()
+        .bg(rgb(TRACK))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .rounded_full()
+                .w(gpui::relative(fraction.clamp(0., 1.)))
+                .bg(rgb(color)),
+        )
+}
+
+/// A size as file managers write it: "1.4 GB", "350 MB".
+pub fn size(bytes: u64) -> String {
+    const GB: f64 = (1u64 << 30) as f64;
+    const MB: f64 = (1u64 << 20) as f64;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else {
+        format!("{:.0} MB", b / MB)
+    }
+}
+
+/// A transfer rate, from bits per second: "2.4 MB/s", "350 KB/s".
+pub fn rate(bits_per_second: u64) -> String {
+    let bytes = bits_per_second as f64 / 8.;
+    if bytes >= (1u64 << 20) as f64 {
+        format!("{:.1} MB/s", bytes / (1u64 << 20) as f64)
+    } else {
+        format!("{:.0} KB/s", bytes / 1024.)
+    }
+}
+
+/// A playing time: "1 h 12 min", "8 min", "under a minute".
+pub fn duration(seconds: f64) -> String {
+    let minutes = (seconds / 60.).round() as u64;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "under a minute".into(),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
 }
 
 /// Where keyed elements were last laid out.
@@ -86,4 +257,22 @@ pub fn record(laid: &Laid, key: u64) -> impl IntoElement + use<> {
     .top_0()
     .left_0()
     .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_times_read_like_a_file_manager() {
+        assert_eq!(size(350 << 20), "350 MB");
+        assert_eq!(size(3 << 29), "1.5 GB");
+        assert_eq!(size(0), "0 MB");
+        assert_eq!(rate(20 << 20), "2.5 MB/s");
+        assert_eq!(rate(2_400_000), "293 KB/s");
+        assert_eq!(duration(20.), "under a minute");
+        assert_eq!(duration(8. * 60.), "8 min");
+        assert_eq!(duration(3600.), "1 h");
+        assert_eq!(duration(72. * 60.), "1 h 12 min");
+    }
 }

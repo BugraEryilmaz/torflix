@@ -1,7 +1,7 @@
 //! The reusable poster card used by every shelf.
 
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Role,
+    App, ClickEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Pixels, Role,
     SharedString, Window, div, img, prelude::*, px, rgb,
 };
 
@@ -10,13 +10,31 @@ use crate::ui::poster::Poster;
 
 pub const CARD_WIDTH: f32 = 168.;
 pub const POSTER_HEIGHT: f32 = 252.;
-/// The poster keeps its size; the two title lines and the detail under it
-/// grow with the interface text size.
+/// The poster keeps its size; the title and the line under it grow with
+/// the interface text size.
 pub fn card_height(rem: gpui::Pixels) -> gpui::Pixels {
-    px(POSTER_HEIGHT) + rem * (70. / 16.)
+    px(POSTER_HEIGHT) + rem * (54. / 16.)
 }
 pub const GAP: f32 = 16.;
 pub const STRIDE: f32 = CARD_WIDTH + GAP;
+
+/// A grid of cards in a row `room` wide: how many fit, and how wide each is
+/// so that they fill the row to its end. A card is never narrower than on a
+/// shelf, and a lone one in a narrow window does not grow out of proportion.
+pub fn fill(room: f32) -> (usize, f32) {
+    let per_row = (((room + GAP) / STRIDE).floor() as usize).max(1);
+    let width = ((room - GAP * (per_row as f32 - 1.)) / per_row as f32).floor();
+    (per_row, width.clamp(CARD_WIDTH, CARD_WIDTH * 1.35))
+}
+
+/// The size a poster is decoded at for a card `width` wide at `scale`. It
+/// moves in steps, so resizing the window does not decode every poster
+/// again at each pixel.
+pub fn poster_size(width: f32, scale: f32) -> (u32, u32) {
+    const STEP: f32 = 24.;
+    let wide = ((width * scale / STEP).ceil() * STEP) as u32;
+    (wide, wide * 3 / 2)
+}
 
 pub const ACCENT: u32 = 0xff602d;
 pub const MUTED: u32 = 0xb2b1c6;
@@ -39,6 +57,9 @@ pub struct PosterCard {
     on_menu: Option<MenuHandler>,
     /// Extra children over the card, such as a bounds recorder.
     extra: Vec<gpui::AnyElement>,
+    /// Its width in a grid that fills its row. A shelf's card keeps
+    /// [`CARD_WIDTH`].
+    width: f32,
 }
 
 impl PosterCard {
@@ -54,7 +75,14 @@ impl PosterCard {
             on_click: None,
             on_menu: None,
             extra: Vec::new(),
+            width: CARD_WIDTH,
         }
+    }
+
+    /// As wide as this, with its poster in proportion.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
     }
 
     /// Right click: the card's menu.
@@ -93,6 +121,44 @@ impl PosterCard {
     }
 }
 
+/// As many whole words of `text` as fit in `width`, then an ellipsis: a
+/// line under a poster never ends in the middle of a word. One word wider
+/// than the card is left to the element's own ellipsis.
+pub fn fit(
+    text: SharedString,
+    size: Pixels,
+    weight: FontWeight,
+    width: Pixels,
+    window: &Window,
+) -> SharedString {
+    let mut style = window.text_style();
+    style.font_weight = weight;
+    let wide = |text: &str| {
+        let run = style.to_run(text.len());
+        window
+            .text_system()
+            .shape_line(SharedString::from(text.to_owned()), size, &[run], None)
+            .width
+    };
+    if text.contains('\n') || wide(&text) <= width {
+        return text;
+    }
+    let mut end = text.len();
+    while let Some(cut) = text[..end].rfind(char::is_whitespace) {
+        let kept =
+            text[..cut].trim_end_matches(|c: char| c.is_whitespace() || ",:;·-–—(".contains(c));
+        if kept.is_empty() {
+            break;
+        }
+        let short = format!("{kept}…");
+        if wide(&short) <= width {
+            return short.into();
+        }
+        end = cut;
+    }
+    text
+}
+
 fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
     let initial: String = title.chars().next().into_iter().collect();
     div()
@@ -123,6 +189,13 @@ impl RenderOnce for PosterCard {
         let selected = self.selected;
         let group = SharedString::from(format!("card-{:?}", self.id));
         let progress = self.work.progress();
+        let (title, caption) = self.work.lines();
+        let width = self.width;
+        let poster_height = (width * POSTER_HEIGHT / CARD_WIDTH).round();
+        let room = px(width);
+        let title = fit(title, rem * 0.875, FontWeight::MEDIUM, room, window);
+        let caption = fit(caption, rem * 0.75, FontWeight::NORMAL, room, window);
+        let badge = self.work.badge.clone();
         let art = match self.poster {
             Poster::Ready(image) => img(image)
                 .size_full()
@@ -139,8 +212,8 @@ impl RenderOnce for PosterCard {
             .aria_position_in_set(self.position + 1)
             .aria_size_of_set(self.count)
             .when(self.selected, |card| card.aria_active_descendant())
-            .w(px(CARD_WIDTH))
-            .h(card_height(rem))
+            .w(px(width))
+            .h(card_height(rem) + px(poster_height - POSTER_HEIGHT))
             .flex()
             .flex_col()
             .gap_2()
@@ -152,7 +225,7 @@ impl RenderOnce for PosterCard {
                     .id("poster")
                     .relative()
                     .w_full()
-                    .h(px(POSTER_HEIGHT))
+                    .h(px(poster_height))
                     .rounded_lg()
                     .overflow_hidden()
                     .bg(rgb(SURFACE))
@@ -164,6 +237,18 @@ impl RenderOnce for PosterCard {
                     // Pressed: the poster dims under the pointer.
                     .group_active(group.clone(), |s| s.opacity(0.8))
                     .child(art)
+                    .when_some(badge, |frame, badge| {
+                        frame.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_2()
+                                .max_w(px(width - 20.))
+                                .child(
+                                    crate::ui::style::pill_over(badge.text, badge.tone).truncate(),
+                                ),
+                        )
+                    })
                     .when(self.work.watched, |frame| {
                         frame.child(
                             div()
@@ -185,30 +270,36 @@ impl RenderOnce for PosterCard {
                                 .bottom_0()
                                 .left_0()
                                 .w_full()
-                                .h(px(5.))
+                                .h(px(4.))
                                 .bg(rgb(0x2c2b3d))
                                 .child(div().h_full().w(gpui::relative(progress)).bg(rgb(ACCENT))),
                         )
                     }),
             )
             .child(
-                // Two lines, then an ellipsis. The full title is the accessible name.
                 div()
-                    .h(rem * 2.25)
-                    .text_sm()
-                    .line_height(rem * 1.125)
                     .w_full()
-                    .line_clamp(2)
-                    .text_ellipsis()
-                    .text_color(rgb(if self.selected { 0xffffff } else { 0xe6e5f5 }))
-                    .child(self.work.title.clone()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .truncate()
-                    .child(self.work.detail.clone()),
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    // One line of whole words, then an ellipsis: the poster
+                    // carries the title too, and the full one is the
+                    // accessible name.
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .text_color(rgb(if self.selected { 0xffffff } else { 0xe6e5f5 }))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .truncate()
+                            .child(caption),
+                    ),
             );
         if let Some(handler) = self.on_click {
             card = card.on_click(handler);

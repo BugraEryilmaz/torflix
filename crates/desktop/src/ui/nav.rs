@@ -165,6 +165,9 @@ impl Shell {
                 .aria_label(text)
                 .aria_selected(active)
                 .when_some(key, |t, key| t.aria_keyshortcuts(key))
+                .flex()
+                .items_center()
+                .gap(px(6.))
                 .px(px(if compact { 8. } else { 12. }))
                 .py(px(6.))
                 .rounded_md()
@@ -194,6 +197,12 @@ impl Shell {
             .as_ref()
             .map(|p| p.name.clone())
             .unwrap_or_default();
+        // News the viewer has not seen yet: a dot on the Activity tab.
+        let unread = if current == Page::Activity {
+            0
+        } else {
+            self.activity.unread
+        };
         let add_open = self
             .menu
             .as_ref()
@@ -266,6 +275,17 @@ impl Shell {
                             letters.then_some("A"),
                             Page::Activity,
                         )
+                        .when(unread > 0, |tab| {
+                            tab.aria_label(SharedString::from(format!("Activity, {unread} new")))
+                                .child(
+                                    div()
+                                        .debug_selector(|| "activity-unread".into())
+                                        .flex_none()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(rgb(ACCENT)),
+                                )
+                        })
                         .on_click(cx.listener(|this, _, w, cx| this.show_activity(w, cx))),
                     )
                     .child(
@@ -316,7 +336,14 @@ impl Shell {
                 )
             })
             .child(
-                style::button("add-menu", if compact { "+" } else { "+ Add" }, false)
+                style::button("add-menu", "", false)
+                    .child(if compact {
+                        crate::ui::icons::icon(crate::ui::icons::Icon::Plus, 16., 0xf4f3ff)
+                            .into_any_element()
+                    } else {
+                        style::labelled(crate::ui::icons::Icon::Plus, "Add", 0xf4f3ff)
+                            .into_any_element()
+                    })
                     .aria_label("Add files or a torrent")
                     .aria_expanded(add_open)
                     .debug_selector(|| "add-menu".into())
@@ -410,7 +437,9 @@ impl Shell {
         }
     }
 
-    /// Back, the page's heading and its status line.
+    /// Back, the page's heading and its status line. A page with a tab of
+    /// its own shows Back only when it was reached from a title or the
+    /// player: between tabs the tabs are the way back, and Escape still is.
     pub(crate) fn page_header(
         &mut self,
         id: &'static str,
@@ -420,6 +449,11 @@ impl Shell {
     ) -> gpui::Div {
         let target = self.back_target();
         let to = self.page_name(target);
+        let tabbed = matches!(
+            self.page,
+            Page::Discover | Page::Downloads | Page::Activity | Page::Settings
+        );
+        let back = !tabbed || matches!(target, Page::Title | Page::Player);
         // A status too long for the room beside the heading takes a line
         // of its own below it and wraps there, never cut.
         let said = !status.is_empty();
@@ -431,22 +465,24 @@ impl Shell {
             .gap_x_4()
             .gap_y_1()
             .px_6()
-            .pt_4()
+            .pt_5()
             .pb_2()
-            .child(
-                style::button(
-                    SharedString::from(format!("{id}-back")),
-                    &format!("‹ {to}"),
-                    false,
+            .when(back, |header| {
+                header.child(
+                    style::button(
+                        SharedString::from(format!("{id}-back")),
+                        &format!("‹ {to}"),
+                        false,
+                    )
+                    .aria_label(SharedString::from(format!("Back to {to}")))
+                    .debug_selector(move || format!("{id}-back"))
+                    .aria_keyshortcuts("Escape")
+                    .max_w(px(240.))
+                    .truncate()
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, w, cx| this.go_back(w, cx))),
                 )
-                .aria_label(SharedString::from(format!("Back to {to}")))
-                .debug_selector(move || format!("{id}-back"))
-                .aria_keyshortcuts("Escape")
-                .max_w(px(240.))
-                .truncate()
-                .text_sm()
-                .on_click(cx.listener(|this, _, w, cx| this.go_back(w, cx))),
-            )
+            })
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-heading")))

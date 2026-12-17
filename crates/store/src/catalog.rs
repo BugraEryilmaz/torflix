@@ -623,7 +623,8 @@ impl Repo<'_> {
 
     pub fn health(&self) -> Result<Vec<Health>> {
         let mut statement = self.tx.prepare_cached(
-            "SELECT provider, ok_ms, failure, failure_ms, failures, cooldown_until_ms
+            "SELECT provider, ok_ms, failure, failure_ms, failures, cooldown_until_ms,
+                    answer_ms
              FROM provider_health ORDER BY provider",
         )?;
         let rows = statement.query_map([], |r| {
@@ -634,6 +635,7 @@ impl Repo<'_> {
                 failure_ms: r.get(3)?,
                 failures: r.get(4)?,
                 cooldown_until_ms: r.get(5)?,
+                answer_ms: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -642,18 +644,20 @@ impl Repo<'_> {
     pub fn save_health(&self, health: &Health) -> Result<()> {
         self.tx.execute(
             "INSERT INTO provider_health (provider, ok_ms, failure, failure_ms, failures,
-                                          cooldown_until_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                                          cooldown_until_ms, answer_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (provider) DO UPDATE SET ok_ms = excluded.ok_ms,
                  failure = excluded.failure, failure_ms = excluded.failure_ms,
-                 failures = excluded.failures, cooldown_until_ms = excluded.cooldown_until_ms",
+                 failures = excluded.failures, cooldown_until_ms = excluded.cooldown_until_ms,
+                 answer_ms = excluded.answer_ms",
             params![
                 health.provider,
                 health.ok_ms,
                 health.failure,
                 health.failure_ms,
                 health.failures,
-                health.cooldown_until_ms
+                health.cooldown_until_ms,
+                health.answer_ms
             ],
         )?;
         Ok(())
@@ -947,12 +951,15 @@ mod tests {
             h.record(&Outcome::Failed("HTTP 500".into()), 1000);
             r.save_health(&h)?;
             h.record(&Outcome::Failed("timeout".into()), 2000);
+            h.answered(9_300);
             r.save_health(&h)?;
             r.save_health(&Health::new("peertube"))?;
             let saved = r.health()?;
             assert_eq!(saved.len(), 2);
             assert_eq!(saved[0], h);
             assert_eq!(saved[0].failures, 2);
+            assert_eq!(saved[0].answer_ms, Some(9_300));
+            assert_eq!(saved[1].answer_ms, None);
             assert_eq!(r.feed_cursor("feed-1")?, None);
             r.save_feed_cursor("feed-1", Some("\"abc\""), None)?;
             r.save_feed_cursor(

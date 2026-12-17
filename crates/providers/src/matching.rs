@@ -166,18 +166,21 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
         }
         // They put the episode title right after the number and end it at
         // the first tag: Show.S04E01.Partners.in.Crime.720p.
-        let titled = match token {
+        let titled: Vec<&String> = match token {
             Some((_, after)) => found[after..]
                 .iter()
                 .take_while(|w| !tag(w))
                 .filter(|w| !show.contains(w))
-                .count(),
+                .collect(),
             None => found
                 .iter()
                 .filter(|w| !tag(w) && !show.contains(w))
-                .count(),
+                .collect(),
         };
-        return (want.name.is_some() && titled >= 2 && !by_name)
+        let near = want
+            .name
+            .is_some_and(|name| near_title(&titled, &words(name)));
+        return (want.name.is_some() && titled.len() >= 2 && !by_name && !near)
             .then_some("different episode title");
     }
     // "Episode 1" without a season counts only for the first season.
@@ -188,6 +191,37 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
             .windows(2)
             .any(|w| w[0] == "episode" && w[1] == number);
     (!by_number && !by_name).then_some("not the episode")
+}
+
+/// Whether the title words of a file name are the wanted episode title but
+/// for a slip of whoever named the file: nearly every wanted word is there,
+/// a letter apart at most, and little else. `All's Wells That Ends Wells`
+/// is `All's Well That Ends Wells`.
+fn near_title(titled: &[&String], want: &[String]) -> bool {
+    let close = |a: &str, b: &str| a == b || (a.len().min(b.len()) >= 4 && one_edit(a, b));
+    let hits = want
+        .iter()
+        .filter(|w| titled.iter().any(|t| close(t, w)))
+        .count();
+    want.len() >= 2 && hits * 4 >= want.len() * 3 && titled.len() <= want.len() + 1
+}
+
+/// Whether one letter added, dropped or changed turns `a` into `b`.
+fn one_edit(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if long.len() - short.len() > 1 {
+        return false;
+    }
+    let same = short.iter().zip(&long).take_while(|(x, y)| x == y).count();
+    if same == short.len() {
+        return true;
+    }
+    if short.len() == long.len() {
+        short[same + 1..] == long[same + 1..]
+    } else {
+        short[same..] == long[same + 1..]
+    }
 }
 
 /// A season pack's name: the show and the season, with no episode number,
@@ -307,6 +341,29 @@ mod tests {
         assert_eq!(
             episode_mismatch("Doctor Who S04-E01 The Smugglers", &who),
             Some("different episode title")
+        );
+        // A slip in the title is still the episode, as in a season pack of
+        // The Flash.
+        let flash = EpisodeWant {
+            show: "The Flash",
+            year: 2014,
+            episode: (7, 1),
+            name: Some("All's Well That Ends Wells"),
+        };
+        assert_eq!(
+            episode_mismatch(
+                "The.Flash.S07E01.All's.Wells.That.Ends.Wells.1080p.10bit.BluRay.AAC5.1.HEVC-Vyndros.mkv",
+                &flash
+            ),
+            None
+        );
+        assert_eq!(
+            episode_mismatch("The.Flash.S07E01.Fast.Enough.1080p.BluRay.mkv", &flash),
+            Some("different episode title")
+        );
+        assert_eq!(
+            episode_mismatch("S04E01 - Partner in Crimes.mp4", &who),
+            None
         );
         assert_eq!(
             episode_mismatch("Doctor Who Confidential S04E01", &who),

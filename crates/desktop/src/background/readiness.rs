@@ -5,13 +5,16 @@
 use torflix_core::policy::download::State as DownloadState;
 use torflix_core::policy::follow::{Number, Readiness, available_from, find, next_episode};
 use torflix_core::policy::jobs::Job;
+use torflix_core::policy::prefetch;
 use torflix_core::{DeviceSettings, ProfileId, WorkId};
-use torflix_store::{CatalogLink, Follow, PlanState, Repo};
+use torflix_store::{CatalogLink, Follow, PlanState, Repo, TitleRef};
 
 /// One followed series for a profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Show {
     pub follow: Follow,
+    /// The series, for its artwork and its page.
+    pub title: Option<TitleRef>,
     /// The episode to watch next.
     pub next: Option<Number>,
     pub episode: String,
@@ -43,6 +46,7 @@ pub fn shows(
         let next = next_episode(&catalog.episodes, &watched);
         let episode = next.and_then(|n| find(&catalog.episodes, n));
         let mut show = Show {
+            title: TitleRef::of_catalog(&catalog.title),
             next,
             episode: episode.map(|e| e.name.clone()).unwrap_or_default(),
             readiness: Readiness::CaughtUp,
@@ -114,13 +118,22 @@ fn aired(
                 PlanState::Partial => Readiness::Partial {
                     seconds: plan.ready_seconds,
                 },
+                // Until it plays at once, how much of what that takes is
+                // there: its first minute and the end of the file.
                 PlanState::Running => Readiness::Preparing {
                     done: plan.done,
-                    total: plan.plan.ranges.iter().map(|(a, b)| b - a).sum(),
+                    total: prefetch::to_play(&plan.plan),
                 },
                 PlanState::Stale => Readiness::Stale,
                 PlanState::Failed => {
                     Readiness::Unavailable(plan.error.unwrap_or_else(|| "it failed".into()))
+                }
+                // Part of it is there and the rest waits for its turn.
+                PlanState::Waiting if plan.error.is_none() && plan.done > 0 => {
+                    Readiness::Preparing {
+                        done: plan.done,
+                        total: prefetch::to_play(&plan.plan),
+                    }
                 }
                 PlanState::Waiting => waiting(),
             });
@@ -133,6 +146,11 @@ fn aired(
     })?;
     let found = r.finds(catalog)?.remove(&number);
     Ok(match found {
+        // The viewer's own source for it is in the library: one is known,
+        // whatever the background has found.
+        None if work.is_some() => Readiness::Found {
+            release: String::new(),
+        },
         None => Readiness::Searching {
             checked_ms: lookup.and_then(|j| j.last_run_ms),
         },

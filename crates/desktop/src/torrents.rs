@@ -60,7 +60,17 @@ pub fn resolve(
     device: &DeviceSettings,
     cancel: &Cancel,
 ) -> Result<Metainfo, String> {
-    let engine = engine(config, device)?;
+    resolve_on(&engine(config, device)?, input, config, cancel)
+}
+
+/// As [`resolve`], through an engine that may be resolving others at the
+/// same time.
+pub fn resolve_on(
+    engine: &Engine,
+    input: &str,
+    config: &Config,
+    cancel: &Cancel,
+) -> Result<Metainfo, String> {
     let started = Instant::now();
     let metainfo = engine
         .resolve(input, config.peers.clone(), cancel)
@@ -120,11 +130,17 @@ pub fn check_space(folder: &Path, floor: u64) -> Result<(), String> {
 }
 
 /// Parse `.torrent` bytes fetched from a provider.
+#[cfg(test)]
 pub fn read(bytes: &[u8], config: &Config, device: &DeviceSettings) -> Result<Metainfo, String> {
+    read_on(&engine(config, device)?, bytes)
+}
+
+/// As [`read`], through an engine at hand.
+pub fn read_on(engine: &Engine, bytes: &[u8]) -> Result<Metainfo, String> {
     if bytes.len() as u64 > torflix_torrent::METAINFO_MAX_BYTES {
         return Err("The torrent file is larger than 16 MiB".into());
     }
-    let metainfo = engine(config, device)?.read(bytes).map_err(describe)?;
+    let metainfo = engine.read(bytes).map_err(describe)?;
     if default_video(&metainfo.files).is_none() {
         return Err("This torrent has no .mkv or .mp4 file".into());
     }
@@ -198,6 +214,10 @@ pub struct Opened {
     pub subtitles: Vec<PathBuf>,
     pub engine: Engine,
     pub cache: Cache,
+    /// What the stream has received, for whoever watches its start.
+    pub transfer: Box<dyn Fn(bool) -> torflix_torrent::Transfer + Send>,
+    /// Ends the player's reads, so a source nobody sends can be given up.
+    pub interrupt: Box<dyn Fn() + Send + Sync>,
 }
 
 /// Open file `file` of the saved `metainfo` and fetch its subtitle sidecars.
@@ -248,6 +268,8 @@ fn open_with(
         }
     }
     Ok(Opened {
+        transfer: Box::new(stream.transfer()),
+        interrupt: Box::new(stream.interrupt()),
         source: into_source(stream),
         subtitles,
         engine,

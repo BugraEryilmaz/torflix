@@ -148,8 +148,9 @@ const KEYS: &[(&str, Action)] = &[
     ("d", Action::Pan(1, 0)),
     ("w", Action::Pan(0, -1)),
     ("s", Action::Pan(0, 1)),
-    ("up", Action::Subtitle(5)),
-    ("down", Action::Subtitle(-5)),
+    ("up", Action::Volume(5)),
+    ("down", Action::Volume(-5)),
+    ("m", Action::Mute),
     ("z", Action::SubtitleDelay(-100)),
     ("x", Action::SubtitleDelay(100)),
     ("q", Action::Quit),
@@ -207,6 +208,9 @@ pub struct Snapshot {
     pub subtitle_delay_ms: i64,
     /// The file is loaded and its subtitle files were tried.
     pub loaded: bool,
+    /// How loud it plays, in percent, once the player says.
+    pub volume: Option<u8>,
+    pub muted: bool,
 }
 
 fn mapping(source: &str, target: &str) -> &'static str {
@@ -338,7 +342,20 @@ fn sample(
             .map(|d| (d * 1000.).round() as i64)
             .unwrap_or(0),
         loaded: false,
+        volume: get("volume")
+            .parse::<f64>()
+            .ok()
+            .map(|v| v.round().clamp(0., 100.) as u8),
+        muted: get("mute") == "yes",
     }
+}
+
+/// Set how loud it plays, from 0 to 100 percent. Changing it turns the
+/// sound back on.
+fn set_volume(mpv: &Mpv, percent: f64) -> Result<(), String> {
+    let percent = format!("{:.0}", percent.clamp(0., 100.));
+    mpv.command(&["set", "volume", &percent])?;
+    mpv.command(&["set", "mute", "no"])
 }
 
 /// Apply crop, fill, zoom, pan and subtitle position for a frame of
@@ -383,6 +400,12 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
         Action::SubtitleDelayTo(ms) => {
             mpv.command(&["set", "sub-delay", &format!("{:.3}", ms as f64 / 1000.)])
         }
+        Action::Volume(step) => {
+            let now = mpv.get("volume").parse::<f64>().unwrap_or(100.);
+            set_volume(mpv, now + f64::from(step))
+        }
+        Action::VolumeTo(percent) => set_volume(mpv, f64::from(percent)),
+        Action::Mute => mpv.command(&["cycle", "mute"]),
         // The host window owns fullscreen. The video follows its element.
         Action::Fullscreen | Action::Windowed => Ok(()),
         Action::Quit => unreachable!(),

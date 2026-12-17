@@ -43,6 +43,11 @@ impl SeedKind {
             Self::Following => format!("Because you follow {name}"),
         }
     }
+
+    /// The same in the few words that fit under a poster.
+    fn short(self, name: &str) -> String {
+        format!("Like {name}")
+    }
 }
 
 /// A title of the profile's own that suggestions start from.
@@ -83,6 +88,8 @@ pub struct Taste {
 pub struct Suggestion {
     pub key: Key,
     pub reason: String,
+    /// The reason in the few words that fit under a poster.
+    pub short: String,
     pub score: f64,
 }
 
@@ -185,10 +192,16 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
             (None, None) if candidate.popular.is_some() => "Popular now".into(),
             (None, None) => "Matches genres you watch".into(),
         };
+        let short = match best {
+            Some((_, seed)) => seed.kind.short(&seed.name),
+            None if chosen.is_none() && candidate.popular.is_none() => "Your genres".into(),
+            None => reason.clone(),
+        };
         scored.push((
             Suggestion {
                 key: candidate.key,
                 reason,
+                short,
                 score,
             },
             best.map(|(_, s)| s.key),
@@ -284,6 +297,8 @@ mod tests {
         let keys: Vec<u64> = picked.iter().map(|s| s.key.1).collect();
         assert_eq!(keys, [11, 10, 12], "a recent seed outweighs an old one");
         assert_eq!(picked[0].reason, "Because you finished Night Train");
+        assert_eq!(picked[0].short, "Like Night Train");
+        assert_eq!(picked[2].short, "Popular now");
         assert_eq!(picked[2].reason, "Popular now");
     }
 

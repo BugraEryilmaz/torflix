@@ -149,6 +149,11 @@ fn queued(row: &Row) -> rusqlite::Result<Option<QueuedJob>> {
 const JOB_COLUMNS: &str =
     "key, next_ms, priority, lease_until_ms, attempts, last_error, last_run_ms";
 
+/// 1 for a preparation whose start already plays at once, 0 for any other
+/// job. The key of a preparation is `prepare:<info hash>:<file>`.
+const PLAYS: &str = "EXISTS (SELECT 1 FROM prefetch_plans p
+     WHERE p.state = 'ready' AND 'prepare:' || p.info_hash || ':' || p.file_index = jobs.key)";
+
 impl Repo<'_> {
     // Follows
 
@@ -400,13 +405,37 @@ impl Repo<'_> {
     }
 
     /// Claim the most urgent due job of the transfer lane or the other one,
-    /// leasing it until `now + lease`.
-    pub fn claim(&self, transfers: bool, now: i64, lease: i64) -> Result<Option<QueuedJob>> {
+    /// leasing it until `now + lease`. A start that already plays at once
+    /// comes after every one that does not yet: the rest of it can wait.
+    /// Claim the most urgent due job of a lane. The jobs in `behind` count
+    /// as `by` less urgent than they are queued.
+    pub fn claim(
+        &self,
+        transfers: bool,
+        now: i64,
+        lease: i64,
+        behind: &[String],
+        by: i64,
+    ) -> Result<Option<QueuedJob>> {
         let lane = if transfers {
             "kind = 'prepare'"
         } else {
             "kind <> 'prepare'"
         };
+        let urgency = if behind.is_empty() {
+            "priority".to_owned()
+        } else {
+            let marks: Vec<String> = (0..behind.len()).map(|i| format!("?{}", i + 2)).collect();
+            format!(
+                "(priority - CASE WHEN key IN ({}) THEN {by} ELSE 0 END)",
+                marks.join(", ")
+            )
+        };
+        let values = std::iter::once(rusqlite::types::Value::Integer(now)).chain(
+            behind
+                .iter()
+                .map(|key| rusqlite::types::Value::Text(key.clone())),
+        );
         let found = self
             .tx
             .query_row(
@@ -414,9 +443,9 @@ impl Repo<'_> {
                     "SELECT {JOB_COLUMNS} FROM jobs
                      WHERE {lane} AND next_ms <= ?1
                          AND (lease_until_ms IS NULL OR lease_until_ms < ?1)
-                     ORDER BY priority DESC, next_ms, key LIMIT 1"
+                     ORDER BY {PLAYS}, {urgency} DESC, next_ms, key LIMIT 1"
                 ),
-                [now],
+                rusqlite::params_from_iter(values),
                 queued,
             )
             .optional()?
@@ -492,6 +521,27 @@ impl Repo<'_> {
         Ok(())
     }
 
+    /// Whether another preparation than `job` is due and not running. With
+    /// `starting`, only one whose start does not play at once yet counts.
+    pub fn preparation_waits(&self, job: &Job, now: i64, starting: bool) -> Result<bool> {
+        let which = if starting { PLAYS } else { "0" };
+        Ok(self
+            .tx
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM jobs
+                     WHERE kind = 'prepare' AND key <> ?1 AND next_ms <= ?2
+                         AND (lease_until_ms IS NULL OR lease_until_ms < ?2)
+                         AND {which} <> 1
+                     LIMIT 1"
+                ),
+                params![job.key(), now],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     pub fn drop_job(&self, job: &Job) -> Result<()> {
         self.tx
             .execute("DELETE FROM jobs WHERE key = ?1", [job.key()])?;
@@ -538,10 +588,23 @@ impl Repo<'_> {
     }
 
     /// At startup or after waking: release leases left by a crash and
-    /// spread overdue jobs over the next moments with `jitter`.
-    pub fn recover_jobs(&self, now: i64, jitter: impl Fn(&str) -> i64) -> Result<usize> {
+    /// spread overdue jobs over the next moments with `jitter`. A search
+    /// that found nothing and last ran more than `search_again_ms` ago is
+    /// due too: a viewer who opens the app does not wait out the rest of
+    /// a long pause between searches.
+    pub fn recover_jobs(
+        &self,
+        now: i64,
+        search_again_ms: i64,
+        jitter: impl Fn(&str) -> i64,
+    ) -> Result<usize> {
         self.tx
             .execute("UPDATE jobs SET lease_until_ms = NULL, again = 0", [])?;
+        self.tx.execute(
+            "UPDATE jobs SET next_ms = ?1
+             WHERE kind = 'lookup' AND attempts > 0 AND next_ms > ?1 AND last_run_ms <= ?2",
+            params![now, now - search_again_ms],
+        )?;
         let overdue: Vec<String> = self
             .tx
             .prepare("SELECT key FROM jobs WHERE next_ms <= ?1")?
@@ -633,7 +696,8 @@ impl Repo<'_> {
             Some(saved) if saved == ranges => {
                 self.tx.execute(
                     "UPDATE prefetch_plans SET work_id = ?3, seconds = ?4,
-                         ready_seconds = CASE WHEN state = 'ready' THEN ?4 ELSE ready_seconds END
+                         ready_seconds = CASE WHEN state = 'ready' AND ready_seconds = seconds
+                             THEN ?4 ELSE ready_seconds END
                      WHERE info_hash = ?1 AND file_index = ?2",
                     params![info_hash, file as i64, work.0, plan.seconds],
                 )?;
@@ -971,11 +1035,11 @@ mod tests {
             r.enqueue(&transfer, 50, 0)?;
             assert_eq!(r.jobs()?.len(), 2);
             assert_eq!(r.next_due(false)?, Some(100));
-            assert!(r.claim(false, 99, 1000)?.is_none(), "not due yet");
-            let claimed = r.claim(false, 100, 1000)?.unwrap();
+            assert!(r.claim(false, 99, 1000, &[], 0)?.is_none(), "not due yet");
+            let claimed = r.claim(false, 100, 1000, &[], 0)?.unwrap();
             assert_eq!(claimed.job, job);
-            assert!(r.claim(false, 200, 1000)?.is_none(), "leased");
-            assert_eq!(r.claim(true, 200, 1000)?.unwrap().job, transfer);
+            assert!(r.claim(false, 200, 1000, &[], 0)?.is_none(), "leased");
+            assert_eq!(r.claim(true, 200, 1000, &[], 0)?.unwrap().job, transfer);
             // Asked for again while it runs: due once it finishes.
             r.enqueue(&job, 10_000_000, 0)?;
             r.finish_job(&job, Some(now_ms() + 3_600_000))?;
@@ -990,11 +1054,56 @@ mod tests {
             // A crash leaves a lease. Recovery releases it and spreads
             // overdue work.
             let now = now_ms() + 10_000_000;
-            r.claim(false, now, 1000)?.unwrap();
-            assert_eq!(r.recover_jobs(now, |k| jitter(k, 30_000))?, 2);
+            r.claim(false, now, 1000, &[], 0)?.unwrap();
+            assert_eq!(r.recover_jobs(now, 60_000, |k| jitter(k, 30_000))?, 2);
             assert!(r.jobs()?.iter().all(|j| !j.running && j.next_ms >= now));
+            // A search that found nothing waits hours for its next try.
+            // Opening the app brings it forward, unless it just ran.
+            let search = Job::Lookup {
+                catalog: 1,
+                season: 1,
+                number: 1,
+            };
+            r.enqueue(&search, now, 0)?;
+            assert_eq!(r.fail_job(&search, "nothing", |_| 6 * 3_600_000)?, 1);
+            let ran = r.queued_job(&search)?.unwrap().last_run_ms.unwrap();
+            assert_eq!(r.recover_jobs(ran + 30_000, 60_000, |_| 0)?, 0);
+            assert!(r.queued_job(&search)?.unwrap().next_ms > ran + 3_600_000);
+            assert_eq!(r.recover_jobs(ran + 60_000, 60_000, |_| 0)?, 1);
+            assert_eq!(r.queued_job(&search)?.unwrap().next_ms, ran + 60_000);
+            r.finish_job(&search, None)?;
             r.finish_job(&job, None)?;
             assert!(r.queued_job(&job)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The most urgent start goes first, unless its swarm has not answered
+    /// yet: then it counts as that much less urgent, behind the ones about
+    /// as urgent and still ahead of the ones far behind.
+    #[test]
+    fn a_start_nobody_answered_goes_behind_the_others() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let start = |letter: &str| Job::Prepare {
+                info_hash: letter.repeat(40),
+                file: 0,
+            };
+            let (urgent, other, far) = (start("a"), start("b"), start("c"));
+            r.enqueue(&urgent, 10, 900)?;
+            r.enqueue(&other, 10, 800)?;
+            r.enqueue(&far, 10, 100)?;
+            let silent = [urgent.key()];
+            let next = |r: &Repo, behind: &[String]| -> Result<Job> {
+                let job = r.claim(true, 100, 1000, behind, 500)?.unwrap().job;
+                r.yield_job(&job, 10, None)?;
+                Ok(job)
+            };
+            assert_eq!(next(r, &[])?, urgent);
+            assert_eq!(next(r, &silent)?, other);
+            r.drop_job(&other)?;
+            assert_eq!(next(r, &silent)?, urgent, "still ahead of the far one");
             Ok(())
         })
         .unwrap();

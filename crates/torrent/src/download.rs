@@ -85,7 +85,7 @@ impl Engine {
         mut progress: impl FnMut(&Downloaded),
     ) -> anyhow::Result<PathBuf> {
         let path = file_path_in(partial, metainfo, index)?;
-        self.runtime.block_on(async {
+        self.runtime().block_on(async {
             let listing = self
                 .list(AddTorrent::from_bytes(metainfo.to_vec()), &[], cancel)
                 .await?;
@@ -151,6 +151,7 @@ async fn fetch(
             verified: position,
             size,
             rate: mbit,
+            received,
             peers,
             waiting: (!done).then(|| now - last_data),
             cache: String::new(),

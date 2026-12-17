@@ -75,6 +75,9 @@ pub struct Saving {
     pub revision: Option<i64>,
 }
 
+/// A source measured this recently is not judged again as it starts.
+const MEASURED_MS: i64 = 5 * 60_000;
+
 pub struct Session {
     pub id: u64,
     pub actions: mpsc::Sender<Action>,
@@ -93,6 +96,10 @@ pub struct Session {
     /// Other sources of this title, and a switch in progress.
     pub switcher: Switcher,
     pub captions: Captions,
+    /// The episode after this one, as the bar's Next button names it:
+    /// "Coastline · S1 E3 · The Pier". None for a film, the last episode
+    /// and one that has not aired.
+    pub next: Option<String>,
 }
 
 impl Session {
@@ -114,6 +121,7 @@ impl Session {
             space: None,
             switcher: Switcher::new(mpsc::channel().0),
             captions,
+            next: None,
         }
     }
 }
@@ -176,6 +184,7 @@ impl Shell {
             return;
         }
         self.autoplay = None;
+        self.discover.replace = None;
         let Some(source) = work.source.clone() else {
             self.notice = format!("“{}” is a sample card with no source", work.title).into();
             cx.notify();
@@ -251,7 +260,10 @@ impl Shell {
             let rules = settings.with_rule(&prepared.rule.clone().unwrap_or_default());
             options.audio_languages =
                 audio_tags(&rules, prepared.context.original_language.as_deref());
+            // A source measured moments ago was chosen knowing its rate.
+            let runtime = prepared.runtime.filter(|_| !prepared.measured);
             let mut prepared = Some(prepared);
+            let mut watch = None;
             let opened = match source {
                 Source::File(path) => {
                     let origin = Origin::File(path);
@@ -271,6 +283,14 @@ impl Shell {
                             let opened =
                                 torrents::open(&metainfo, file, &config, &device, limit, &opening)?;
                             subtitle_files.extend(opened.subtitles);
+                            // A source nobody sends, or sends too slowly to
+                            // play, ends here so another can be found.
+                            watch = Some(sources::watch_start(
+                                opened.transfer,
+                                opened.interrupt,
+                                runtime,
+                                device.download_bps(),
+                            ));
                             options.read_ahead = true;
                             // Switch targets and rollbacks share this engine.
                             *keep.lock().unwrap() = Some((Arc::new(opened.engine), opened.cache));
@@ -305,14 +325,18 @@ impl Shell {
                     )
                 }
             });
+            let gave_up = watch.and_then(sources::StartWatch::finish);
             // Stop every transfer, release the cache entries, then return
             // idle usage to the target.
             sources::release(&keep);
             drop(foreground);
-            // Stopping while it opened is a stop, not a failure.
-            let result = match result {
-                Err(_) if opening.is_cancelled() => Ok(End::Stopped),
-                result => result,
+            let result = match (result, gave_up) {
+                // Stopping while it opened is a stop, not a failure.
+                (Err(_), _) if opening.is_cancelled() => Ok(End::Stopped),
+                // The watch ended it: that is why, whatever the player made
+                // of its interrupted read.
+                (_, Some(why)) => Err(why),
+                (result, None) => result,
             };
             // libmpv is destroyed by now and has left the host surface.
             let _ = send.send_blocking(Event::Ended(result));
@@ -346,6 +370,7 @@ impl Shell {
             space,
             switcher,
             captions: Captions::new(&self.settings),
+            next: None,
         });
         if let Some(updater) = &self.updater {
             updater.set_playing(true);
@@ -353,6 +378,7 @@ impl Shell {
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
         self.show_controls(window, cx);
+        self.find_next(window, cx);
     }
 
     /// Start a session with no libmpv behind it: history is read as a real
@@ -382,6 +408,7 @@ impl Shell {
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
         self.show_controls(window, cx);
+        self.find_next(window, cx);
     }
 
     /// Queue a checkpoint. The store applies writes in order, so the last one
@@ -611,19 +638,33 @@ impl Shell {
                     self.notice =
                         format!("Playback failed: {error}. Enter retries; {remedy}.").into();
                 }
-                // Leave fullscreen and hand focus back to the card.
-                if window.is_fullscreen() {
-                    window.toggle_fullscreen();
-                }
-                // Played on activation and never showed a frame: the title
-                // page tries the best release instead.
-                // The player reports a duration once the file is open.
-                let unplayed = session.state.duration.is_none();
                 let after = if self.quitting || self.quit_after_play {
                     AfterStop::Quit
                 } else {
                     std::mem::replace(&mut self.after_stop, AfterStop::Return)
                 };
+                // A failure is told where it happened, not skipped past.
+                let after = if after == AfterStop::Next && result.is_err() {
+                    AfterStop::Return
+                } else {
+                    after
+                };
+                // Leave fullscreen and hand focus back to the card. The next
+                // episode keeps the screen this one was watched on.
+                if window.is_fullscreen() && after != AfterStop::Next {
+                    window.toggle_fullscreen();
+                }
+                // Where the viewer left the volume is where the next title
+                // starts.
+                if let Some(volume) = session.state.volume
+                    && volume != self.settings.volume
+                {
+                    self.change_profile(move |s| s.volume = volume, window, cx);
+                }
+                // Played on activation and never showed a frame: the title
+                // page tries the best release instead.
+                // The player reports a duration once the file is open.
+                let unplayed = session.state.duration.is_none();
                 // Settings or the profile picker stay open if the viewer is there.
                 // Otherwise playback returns to the page it started from.
                 let was_playing = self.page == Page::Player;
@@ -641,11 +682,15 @@ impl Shell {
                 }
                 let card = session.card;
                 if let Err(error) = &result
-                    && unplayed
+                    && (unplayed || sources::gave_up(error))
                     && after == AfterStop::Return
                 {
-                    // The title page takes it from here.
-                    self.saved_source_failed(card, &error.to_string(), window, cx);
+                    // The title page takes it from here: where it played
+                    // from, or opened for it when it played from Home.
+                    if !self.saved_source_failed(card, error, window, cx) && sources::gave_up(error)
+                    {
+                        self.replace_source(card, error, window, cx);
+                    }
                 }
                 if self.discover.direct == Some(card) {
                     // It played: a later failure is not a failed start.
@@ -656,6 +701,7 @@ impl Shell {
                     (Ok(End::Natural), Some(saving)) => Some(saving.work),
                     _ => None,
                 };
+                let stopped = session.saving.as_ref().map(|s| (s.profile, s.work));
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(saved) = last {
                         saved.await;
@@ -667,6 +713,16 @@ impl Shell {
                     let _ = this.update_in(cx, |shell, window, cx| match after {
                         AfterStop::Quit => shell.shutdown(cx),
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
+                        AfterStop::Next => {
+                            shell.refresh(Some(card), window, cx);
+                            match stopped {
+                                Some((profile, work)) => {
+                                    shell.play_following(profile, work, window, cx)
+                                }
+                                None if window.is_fullscreen() => window.toggle_fullscreen(),
+                                None => {}
+                            }
+                        }
                         AfterStop::Return => {
                             shell.refresh(Some(card), window, cx);
                             // A title page shows the episodes just watched.
@@ -734,8 +790,19 @@ pub(crate) fn prepare(
         return (prepared, source, Vec::new());
     };
     let media = prepared.media.clone();
+    let torrent = match &source {
+        Source::Torrent { info_hash, file } => Some((info_hash.clone(), *file)),
+        Source::File(_) => None,
+    };
     let library = store.run_blocking(move |r| {
         let context = r.work_context(work)?;
+        let playing = match &torrent {
+            Some((hash, file)) => r
+                .sources(work)?
+                .into_iter()
+                .find(|s| s.info_hash == *hash && s.file == *file),
+            None => None,
+        };
         let rule = match (context.series, context.catalog_id) {
             (true, Some(series)) => r.track_rule(profile, series)?,
             _ => None,
@@ -743,15 +810,30 @@ pub(crate) fn prepare(
         let delays = r.subtitle_delays(&media)?;
         let matches = r.subtitle_matches(work)?;
         let download = r.download_for_work(work)?;
-        Ok((context, rule, delays, matches, download))
+        Ok((context, rule, delays, matches, download, playing))
     });
-    let (context, rule, delays, matches, download) = match library {
+    let (context, rule, delays, matches, download, playing) = match library {
         Ok(found) => found,
         Err(e) => {
             log::warn!("Cannot read subtitles and downloads for this title: {e:#}");
             return (prepared, source, Vec::new());
         }
     };
+    // What this source's own length was found to be, else the catalog's,
+    // else a usual one.
+    prepared.runtime = playing
+        .as_ref()
+        .and_then(|s| s.duration_ms)
+        .map(|ms| ms / 1000)
+        .or(context.runtime.map(|minutes| u64::from(minutes) * 60))
+        .filter(|seconds| *seconds > 0)
+        .or(context.catalog_id.map(|_| match context.series {
+            true => sources::EPISODE_SECONDS,
+            false => sources::FILM_SECONDS,
+        }));
+    prepared.measured = playing
+        .and_then(|s| s.verified_ms)
+        .is_some_and(|at| torflix_store::now_ms() - at < MEASURED_MS);
     prepared.context = context;
     prepared.rule = rule;
     prepared.delays = delays;

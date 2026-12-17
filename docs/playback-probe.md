@@ -43,7 +43,9 @@ Run `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D 
 | B | Set the 3840×2160 example crop of 276 rows at each end. This is a manual preset. |
 | Edge buttons | Trim or restore four source pixels at a time on each edge |
 | = and −, W A S D | Zoom by tenths of a doubling, pan by 5% steps |
-| Up, Down | Raise or lower embedded text subtitles in 5% steps |
+| Up, Down, M | Volume up or down in 5% steps, sound off or on |
+| Shift+Up, Shift+Down | Raise or lower embedded text subtitles in 5% steps |
+| N | The next episode of a series |
 | R | Reset crop, Fit, zoom, pan and subtitle position |
 
 The [mpv output controls](https://mpv.io/manual/master/#options-video-crop) apply crop before fit without a software video filter. Check the 3840×1608 picture on a 3440×1440 viewport. After B it should occupy about 3439×1440. Check R on the full-frame 16:9 source to make sure real picture content is preserved.

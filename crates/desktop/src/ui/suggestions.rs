@@ -9,16 +9,17 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{Context, SharedString, Window};
 use torflix_core::catalog::{TitleKind, ids};
-use torflix_core::policy::follow::{RECENT_MS, available_from, find, next_episode};
+use torflix_core::policy::follow::{RECENT_MS, Readiness, available_from, find, next_episode};
 use torflix_core::policy::suggest::{self, Candidate, Key, Seed, SeedKind, Taste};
 use torflix_core::{ProfileId, ProfileSettings};
 use torflix_store::{CatalogLink, POPULAR, Repo, TitleRef, seed_key, seed_name};
 
 use crate::background::readiness::shows;
-use crate::ui::activity::{describe, when};
 use crate::ui::home::Shell;
-use crate::ui::library::{Open, Saved, TRANSIENT, Work};
+use crate::ui::library::{Badge, Open, Saved, TRANSIENT, Work};
 use crate::ui::settings::TMDB;
+use crate::ui::status::{day, said};
+use crate::ui::style::Tone;
 
 /// Recommended holds at most this many cards.
 const RECOMMENDED: usize = 40;
@@ -28,7 +29,7 @@ const RELATED_EVERY_MS: i64 = 3 * 86_400_000;
 const POPULAR_EVERY_MS: i64 = 86_400_000;
 
 /// A stable card ID for a title on one shelf.
-fn card_id(shelf: u64, key: Key, episode: Option<(u32, u32)>) -> u64 {
+pub(crate) fn card_id(shelf: u64, key: Key, episode: Option<(u32, u32)>) -> u64 {
     let (season, number) = episode.unwrap_or_default();
     let mut x = (key.1)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -43,7 +44,7 @@ fn card_id(shelf: u64, key: Key, episode: Option<(u32, u32)>) -> u64 {
     TRANSIENT + (shelf << 36) + (x & ((1 << 36) - 1))
 }
 
-fn kind_name(kind: TitleKind) -> &'static str {
+pub(crate) fn kind_name(kind: TitleKind) -> &'static str {
     match kind {
         TitleKind::Movie => "Movie",
         TitleKind::Series => "Series",
@@ -126,6 +127,7 @@ pub(crate) fn load(
     }
     let mut coming = Vec::new();
     let mut newly = Vec::new();
+    let mut up_next: Vec<(u8, Work)> = Vec::new();
     for id in series {
         let Some(catalog) = r.catalog(id)? else {
             continue;
@@ -151,13 +153,33 @@ pub(crate) fn load(
                         episode: Some(number),
                     };
                     let work = r.work_for(&link)?;
-                    let readiness = followed
-                        .get(&id)
-                        .map(|s| describe(&s.readiness))
-                        .filter(|_| work.is_none());
+                    // How ready a followed series' episode is, over its
+                    // poster. One that aired these days is news: it says so.
+                    let fresh = now - at <= RECENT_MS;
+                    let badge = followed.get(&id).map(|s| {
+                        let said = said(&s.readiness, now);
+                        if fresh {
+                            Badge::new(format!("New · {}", said.short), said.tone)
+                        } else {
+                            Badge::new(said.short, said.tone)
+                        }
+                    });
                     let card = match work {
-                        // Continue Watching already shows it.
-                        Some(work) if continuing.contains(&work.id) => None,
+                        // Continue Watching already shows it, and says there
+                        // how ready it is to go on.
+                        Some(work) if continuing.contains(&work.id) => {
+                            let resume = saved
+                                .continuing
+                                .iter()
+                                .find(|(w, _)| w.id == work.id)
+                                .map_or(0., |(_, progress)| progress.resume_at());
+                            if let Some(show) = followed.get(&id) {
+                                saved
+                                    .badges
+                                    .insert(work.id, resumed(&show.readiness, resume, now));
+                            }
+                            None
+                        }
                         Some(work) => {
                             let progress = r.progress(profile, work.id)?;
                             let mut card = Work::saved(&work, &progress);
@@ -170,24 +192,26 @@ pub(crate) fn load(
                         None => Some(Work::opening(
                             card_id(1, title.key(), Some(number)),
                             &title.name,
-                            format!(
-                                "{name} · {}",
-                                readiness.unwrap_or_else(|| "Find sources".into())
-                            ),
+                            name,
                             open(number),
                         )),
                     };
-                    saved.up_next.extend(card);
+                    let order = followed.get(&id).map_or(1, |s| order(&s.readiness));
+                    up_next.extend(card.map(|mut card| {
+                        card.badge = badge;
+                        (order, card)
+                    }));
                 }
-                Some(at) => coming.push((
-                    at,
-                    Work::opening(
+                Some(at) => {
+                    let mut card = Work::opening(
                         card_id(3, title.key(), Some(number)),
                         &title.name,
-                        format!("{name} · Airs {}", when(at, episode.stamp_ms.is_none())),
+                        name,
                         open(number),
-                    ),
-                )),
+                    );
+                    card.badge = Some(Badge::new(day(at), Tone::Quiet));
+                    coming.push((at, card));
+                }
                 None => {}
             }
         }
@@ -204,22 +228,27 @@ pub(crate) fn load(
                 if now - at > RECENT_MS || watched.contains(&number) || Some(number) == next {
                     continue;
                 }
-                let mut detail = format!("{} · Source found", episode_name(number, &episode.name));
+                let mut detail = episode_name(number, &episode.name);
                 if !found.quality.is_empty() {
                     detail += &format!(" · {}", found.quality);
                 }
-                newly.push((
-                    at,
-                    Work::opening(
-                        card_id(2, title.key(), Some(number)),
-                        &title.name,
-                        detail,
-                        open(number),
-                    ),
-                ));
+                let mut card = Work::opening(
+                    card_id(2, title.key(), Some(number)),
+                    &title.name,
+                    detail,
+                    open(number),
+                );
+                card.badge = Some(Badge::new("New", Tone::Accent));
+                newly.push((at, card));
             }
         }
     }
+    // What can be watched now leads, and what has no source yet is last.
+    // Within each, the series watched most recently stays first.
+    up_next.sort_by_key(|(order, _)| *order);
+    saved
+        .up_next
+        .extend(up_next.into_iter().map(|(_, card)| card));
     coming.sort_by_key(|(at, card)| (*at, card.id));
     saved.coming = coming.into_iter().map(|(_, c)| c).collect();
     newly.sort_by_key(|(at, card)| (std::cmp::Reverse(*at), card.id));
@@ -235,7 +264,7 @@ pub(crate) fn load(
         let mut card = Work::opening(
             card_id(5, f.title.key(), None),
             &f.title.name,
-            format!("{}{year} · ★ Favorite", kind_name(f.title.kind)),
+            format!("{}{year}", kind_name(f.title.kind)),
             Open {
                 title: f.title.clone(),
                 catalog: catalog_of(&f.title)?,
@@ -303,10 +332,46 @@ pub(crate) fn load(
             },
         );
         card.suggestion = true;
+        card.caption = Some(suggestion.short.into());
         saved.recommended.push(card);
     }
     saved.fresh = !settings.started && !r.has_history(profile)?;
     Ok(())
+}
+
+/// Where an aired next episode stands in Up Next: the ones that play at
+/// once, then the ones with a source, then the ones whose source gave out,
+/// then the ones nothing was found for.
+fn order(readiness: &Readiness) -> u8 {
+    match readiness {
+        Readiness::Ready { .. } | Readiness::Downloaded => 0,
+        Readiness::Searching { .. } => 3,
+        Readiness::Unavailable(_) => 2,
+        _ if crate::ui::status::replacing(readiness) => 2,
+        _ => 1,
+    }
+}
+
+/// The state of an episode that was started, for its card in Continue
+/// Watching. A saved start says nothing of the place it goes on from: past
+/// what is saved, it is a source that is known, which starts in seconds.
+fn resumed(readiness: &Readiness, resume: f64, now: i64) -> Badge {
+    let past = matches!(
+        readiness,
+        Readiness::Ready { seconds } | Readiness::Partial { seconds }
+            if resume >= f64::from(*seconds)
+    ) || matches!(readiness, Readiness::Preparing { .. } | Readiness::Stale)
+        || matches!(readiness, Readiness::Waiting(why) if why == "queued");
+    let said = match past {
+        true => said(
+            &Readiness::Found {
+                release: String::new(),
+            },
+            now,
+        ),
+        false => said(readiness, now),
+    };
+    Badge::new(said.short, said.tone)
 }
 
 /// Which suggestion lists are due, for the profile's seeds.

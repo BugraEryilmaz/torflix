@@ -25,6 +25,9 @@ pub struct Health {
     pub failures: u32,
     /// Skip the provider until then.
     pub cooldown_until_ms: Option<i64>,
+    /// How long its answers take, in milliseconds: the slowest lately. A
+    /// slow answer is remembered, and fades as faster ones follow.
+    pub answer_ms: Option<i64>,
 }
 
 const FIRST_COOLDOWN_MS: i64 = 30_000;
@@ -65,6 +68,15 @@ impl Health {
                 self.cooldown_until_ms = Some(now_ms.saturating_add(wait.min(MAX_COOLDOWN_MS)));
             }
         }
+    }
+
+    /// Record how long an answer took. A slow one is remembered: each
+    /// faster answer after it takes a quarter off what is remembered, so a
+    /// provider that is slow whenever it has to look is known as slow, and
+    /// one that had a bad moment is not for long.
+    pub fn answered(&mut self, elapsed_ms: i64) {
+        let remembered = self.answer_ms.map_or(0, |ms| ms - ms / 4);
+        self.answer_ms = Some(elapsed_ms.max(remembered));
     }
 
     /// Whether the provider should be skipped at `now_ms`.
@@ -119,6 +131,29 @@ mod tests {
         assert!(!h.cooling(101));
         assert_eq!(h.failures, 0);
         assert_eq!(h.describe(101), "Working");
+    }
+
+    #[test]
+    fn a_slow_answer_is_remembered_and_fades() {
+        let mut h = Health::new("torznab:slow");
+        assert_eq!(h.answer_ms, None);
+        h.answered(300);
+        assert_eq!(h.answer_ms, Some(300));
+        // One slow answer is remembered over the quick ones after it,
+        h.answered(10_000);
+        h.answered(0);
+        assert_eq!(h.answer_ms, Some(7_500));
+        // less each time,
+        h.answered(0);
+        h.answered(0);
+        h.answered(0);
+        assert_eq!(h.answer_ms, Some(3_165));
+        // and a slower one replaces what is remembered at once.
+        h.answered(9_000);
+        assert_eq!(h.answer_ms, Some(9_000));
+        // A failure says nothing of how long answers take.
+        h.record(&Outcome::Failed("timeout".into()), 0);
+        assert_eq!(h.answer_ms, Some(9_000));
     }
 
     #[test]

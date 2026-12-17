@@ -4,6 +4,7 @@
 //! whether two encodes can be switched between, which episode of a followed
 //! series comes next, how background jobs retry and what to prepare.
 
+pub mod availability;
 pub mod download;
 pub mod follow;
 pub mod health;
