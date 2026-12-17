@@ -477,18 +477,19 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     let mut candidates = Vec::new();
     let mut healths: Vec<Health> = Vec::new();
     for event in env.providers.search(&request, &skip) {
-        let (provider, outcome) = match event {
+        let (provider, outcome, answered) = match event {
             SearchEvent::Results {
                 provider,
                 candidates: found,
-                ..
+                elapsed,
             } => {
                 candidates.extend(found);
-                (provider, torflix_core::policy::health::Outcome::Ok)
+                let ok = torflix_core::policy::health::Outcome::Ok;
+                (provider, ok, Some(elapsed))
             }
             SearchEvent::Failed {
                 provider, outcome, ..
-            } => (provider, outcome),
+            } => (provider, outcome, None),
             SearchEvent::Done => continue,
         };
         let mut record = health
@@ -497,6 +498,10 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
             .cloned()
             .unwrap_or_else(|| Health::new(&provider));
         record.record(&outcome, now_ms());
+        // Play does not wait for an indexer that is always slow.
+        if let Some(elapsed) = answered {
+            record.answered(elapsed.as_millis() as i64);
+        }
         healths.push(record);
     }
     let _ = env.store.run_blocking(move |r| {

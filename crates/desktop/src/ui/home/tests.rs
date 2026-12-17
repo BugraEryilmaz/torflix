@@ -2814,6 +2814,81 @@ fn a_source_given_up_from_home_is_replaced_on_its_title_page(cx: &mut TestAppCon
     });
 }
 
+/// Play does not spend its wait on an indexer that is always slower than
+/// the wait: with a confident source known it starts when the others have
+/// answered. It still waits for one that usually answers in time, and for
+/// one it has never timed.
+#[gpui::test]
+fn play_does_not_wait_for_an_indexer_that_is_always_slow(cx: &mut TestAppContext) {
+    use crate::ui::discover::ProviderState;
+    use torflix_core::policy::health::Health;
+    use torflix_core::policy::release::Confidence;
+    use torflix_providers::search::Event as SearchEvent;
+    let (shell, cx, _sent) = film_in_library(cx);
+    // A search of two indexers, of which the quick one answers with a
+    // confident source. Whether Play started on it without the other.
+    let mut starts = |usual: Option<i64>| {
+        shell.update_in(cx, |s, window, cx| {
+            s.find_sources(window, cx);
+            s.health.clear();
+            if let Some(usual) = usual {
+                let mut health = Health::new("torznab:slow");
+                health.answered(usual);
+                s.health.insert("torznab:slow".into(), health);
+            }
+            let view = s.discover.title.as_mut().unwrap();
+            (view.autoplay, view.trouble) = (true, None);
+            let search = view.search.as_mut().unwrap();
+            search.done = false;
+            search.providers = ["torznab:quick", "torznab:slow"]
+                .map(|name| (name.to_owned(), ProviderState::Searching))
+                .to_vec();
+            s.apply_search(
+                SearchEvent::Results {
+                    provider: "torznab:quick".into(),
+                    candidates: vec![candidate(
+                        "Sprite.Fright.2021.1080p.WEB",
+                        'b',
+                        "torznab",
+                        40,
+                        Confidence::High,
+                    )],
+                    elapsed: Duration::from_millis(300),
+                },
+                window,
+                cx,
+            );
+            let view = s.discover.title.as_ref().unwrap();
+            let search = view.search.as_ref().unwrap();
+            assert_eq!(
+                search.providers[1],
+                ("torznab:slow".to_owned(), ProviderState::Searching),
+                "the slow one is still asked: its answer joins the list when it comes"
+            );
+            // The test store allows no transfers, so a start ends by saying
+            // so where Play was pressed. A wait says nothing.
+            let said = view.trouble.as_deref().unwrap_or_default();
+            assert_eq!(
+                said.starts_with("Allow torrent transfers first"),
+                !view.autoplay,
+                "{said}"
+            );
+            // The quick one's time is remembered for the next search.
+            assert_eq!(s.health["torznab:quick"].answer_ms, Some(300));
+            !view.autoplay
+        })
+    };
+    assert!(
+        starts(Some(10_100)),
+        "an indexer that lately took ten seconds is not waited for"
+    );
+    assert!(
+        !starts(Some(1_200)),
+        "one that answers within Play's wait is waited for"
+    );
+    assert!(!starts(None), "and so is one never timed");
+}
+
 /// From a card on Home to a film that plays, when its saved source has gone
 /// silent: the start is given up, the title page opens to find another, the
 /// one that was given up is marked and passed over, and the other is saved

@@ -1044,12 +1044,17 @@ impl Shell {
         if !view.autoplay || search.adding.is_some() {
             return;
         }
-        let searching = !search.done
-            && search
-                .providers
-                .iter()
-                .any(|(_, state)| *state == ProviderState::Searching);
-        if sources::play_starts(&search.ranked, searching, search.started.elapsed()) {
+        let pending = |awaited: bool| {
+            !search.done
+                && search.providers.iter().any(|(name, state)| {
+                    *state == ProviderState::Searching
+                        && (!awaited || sources::awaited(self.health.get(name)))
+                })
+        };
+        let searching = pending(false);
+        // An indexer that is always slower than Play's wait is not waited
+        // for once a confident source is known.
+        if sources::play_starts(&search.ranked, pending(true), search.started.elapsed()) {
             view.autoplay = false;
             self.play_best(window, cx);
         } else if !searching {
@@ -1282,12 +1287,23 @@ impl Shell {
         cx.notify();
     }
 
-    fn record_health(&mut self, provider: &str, outcome: &Outcome, cx: &mut Context<Self>) {
+    /// Record how a provider's call ended and, for an answer, how long it
+    /// took: Play does not wait for one that is always slow.
+    fn record_health(
+        &mut self,
+        provider: &str,
+        outcome: &Outcome,
+        answered: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
         let health = self
             .health
             .entry(provider.to_owned())
             .or_insert_with(|| Health::new(provider));
         health.record(outcome, torflix_store::now_ms());
+        if let Some(elapsed) = answered {
+            health.answered(elapsed.as_millis() as i64);
+        }
         let saved = health.clone();
         let reply = self.store.run(move |r| r.save_health(&saved));
         cx.background_executor()
@@ -1313,7 +1329,7 @@ impl Shell {
                 candidates,
                 elapsed,
             } => {
-                self.record_health(&provider, &Outcome::Ok, cx);
+                self.record_health(&provider, &Outcome::Ok, Some(elapsed), cx);
                 if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
                     set_state(
                         &mut search.providers,
@@ -1335,7 +1351,7 @@ impl Shell {
                 outcome,
                 ..
             } => {
-                self.record_health(&provider, &outcome, cx);
+                self.record_health(&provider, &outcome, None, cx);
                 if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
                     set_state(
                         &mut search.providers,

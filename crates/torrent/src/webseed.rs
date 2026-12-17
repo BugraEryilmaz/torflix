@@ -12,7 +12,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 /// Read ahead as far as librqbit's stream window.
 const WINDOW: u64 = 32 << 20;
 /// Concurrent range requests per torrent.
-const REQUESTS: usize = 4;
+pub(crate) const REQUESTS: usize = 4;
 /// Attempts per piece across all seeds before a read fails.
 const ATTEMPTS: usize = 3;
 
@@ -235,6 +235,29 @@ fn sparse(file: &File) {
 #[cfg(not(windows))]
 fn sparse(_: &File) {}
 
+/// Whether an engine may still write below its cache folders. It closes as
+/// the engine stops: a write in progress finishes first, and none starts
+/// after. Another engine can then open the same folders, whatever is left
+/// of this one's threads.
+#[derive(Default)]
+pub(crate) struct Gate(RwLock<bool>);
+
+impl Gate {
+    /// Held while writing. An error once the engine has stopped.
+    pub fn enter(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
+        let closed = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Err(io::Error::other("the torrent engine has stopped"));
+        }
+        Ok(closed)
+    }
+
+    /// Wait for the writes in progress and refuse the rest.
+    pub fn close(&self) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+}
+
 /// A torrent's files below one folder, at the paths librqbit uses, opened as
 /// they are needed.
 pub(crate) struct Tree {
@@ -243,6 +266,8 @@ pub(crate) struct Tree {
     /// files are only read and missing ones are reported as such.
     write: bool,
     open: HashMap<usize, File>,
+    /// The gate of the engine that writes here, if one does.
+    gate: Option<Arc<Gate>>,
 }
 
 impl Tree {
@@ -251,11 +276,26 @@ impl Tree {
             folder: folder.to_owned(),
             write,
             open: HashMap::new(),
+            gate: None,
         }
+    }
+
+    /// Writes, and the opening of files that can create them, pass `gate`.
+    pub fn behind(mut self, gate: Arc<Gate>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// File `index`, or None if it is missing and the tree is read only.
     pub fn file(&mut self, layout: &Layout, index: usize) -> io::Result<Option<&mut File>> {
+        // Opening a file for writing creates it when it is missing.
+        let gate = self.gate.clone().filter(|_| self.write);
+        let _open = gate.as_ref().map(|gate| gate.enter()).transpose()?;
+        self.opened(layout, index)
+    }
+
+    /// As [`Tree::file`], for a caller that holds the gate.
+    fn opened(&mut self, layout: &Layout, index: usize) -> io::Result<Option<&mut File>> {
         if !self.open.contains_key(&index) {
             let path = layout.path_in(&self.folder, index)?;
             let file = if self.write {
@@ -336,6 +376,8 @@ impl Tree {
         data: &[u8],
         only: Option<usize>,
     ) -> io::Result<()> {
+        let gate = self.gate.clone();
+        let _open = gate.as_ref().map(|gate| gate.enter()).transpose()?;
         let (start, end) = layout.piece_range(piece);
         for (index, f) in layout.files.iter().enumerate() {
             let (a, b) = (start.max(f.offset), end.min(f.offset + f.len));
@@ -343,7 +385,7 @@ impl Tree {
                 continue;
             }
             let file = self
-                .file(layout, index)?
+                .opened(layout, index)?
                 .ok_or_else(|| io::Error::other("the folder is read only"))?;
             file.seek(SeekFrom::Start(a - f.offset))?;
             file.write_all(&data[(a - start) as usize..(b - start) as usize])?;
@@ -413,17 +455,18 @@ pub(crate) struct WebSeed {
 }
 
 impl WebSeed {
+    /// `store` keeps the verified pieces: the torrent's cache folder, behind
+    /// the gate of the engine that opens it.
     pub fn new(
         layout: Layout,
         seeds: Vec<String>,
         file: usize,
         whole: bool,
-        folder: &Path,
+        mut store: Tree,
         runtime: Handle,
         user_agent: &str,
     ) -> io::Result<Arc<Self>> {
         layout.check()?;
-        let mut store = Tree::new(folder, true);
         store.file(&layout, file)?;
         let client = reqwest::Client::builder()
             .user_agent(user_agent)
@@ -799,6 +842,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_closed_gate_refuses_writes_and_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            name: "clip.mkv".into(),
+            multi: false,
+            files: vec![Span {
+                path: vec!["clip.mkv".into()],
+                offset: 0,
+                len: 8,
+                padding: false,
+            }],
+            piece_length: 4,
+            hashes: vec![[0; 20]; 2],
+        };
+        let gate = Arc::new(Gate::default());
+        let mut tree = Tree::new(dir.path(), true).behind(gate.clone());
+        tree.write_piece(&layout, 0, b"abcd", None).unwrap();
+        // Closing waits for a write in progress: here one holds the gate
+        // for a moment on another thread.
+        let (holding, held) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let gate = gate.clone();
+            move || {
+                let _open = gate.enter().unwrap();
+                holding.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        held.recv().unwrap();
+        let started = std::time::Instant::now();
+        gate.close();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        writer.join().unwrap();
+        // Nothing is written after, and no file is made.
+        assert!(tree.write_piece(&layout, 1, b"efgh", None).is_err());
+        let mut late = Tree::new(&dir.path().join("late"), true).behind(gate);
+        assert!(late.file(&layout, 0).is_err());
+        assert!(!dir.path().join("late").exists());
+        // What was written before is there, and a tree of its own reads it.
+        let mut plain = Tree::new(dir.path(), false);
+        let mut start = [0; 4];
+        plain.read_at(&layout, 0, 0, &mut start).unwrap();
+        assert_eq!(&start, b"abcd");
+    }
+
+    #[test]
     fn reads_url_lists() {
         let list = b"d8:announce3:x/a8:url-listl12:http://a.b/c11:udp://nope/e4:infod4:name1:xee";
         assert_eq!(web_seeds(list), vec!["http://a.b/c"]);
@@ -830,7 +919,7 @@ mod tests {
                 vec![],
                 0,
                 false,
-                dir.path(),
+                Tree::new(dir.path(), true),
                 runtime.handle().clone(),
                 "t",
             )

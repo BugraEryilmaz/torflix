@@ -19,6 +19,7 @@ use torflix_core::policy::availability::{
     DEADLINE_MS, GRACE_MS, Probe, SETTLE_MS, START_SILENCE_MS, Slow, Start, Verdict, WAVE_MS,
     WIDTH, bitrate, decide, keeps_up, least_slow, start, worth_measuring,
 };
+use torflix_core::policy::health::Health;
 use torflix_core::policy::prefetch::TOO_SLOW;
 use torflix_core::policy::release::{
     Candidate, Locator, Preferences, Ranked, Verified, Want, confident,
@@ -920,12 +921,23 @@ pub fn choose(
 /// two; one that takes ten should not hold Play.
 pub const PLAY_WAIT: Duration = Duration::from_secs(4);
 
+/// Whether Play waits for an indexer that has not answered yet. One whose
+/// answers lately took longer than Play waits would not make it anyway, so
+/// Play does not spend its wait on it: every start would be seconds later
+/// for nothing. Its answer still joins the list when it comes.
+pub fn awaited(health: Option<&Health>) -> bool {
+    let wait = PLAY_WAIT.as_millis() as i64;
+    health
+        .and_then(|health| health.answer_ms)
+        .is_none_or(|usual| usual <= wait)
+}
+
 /// Whether Play starts choosing now, `waited` after the click: a confident
-/// source is known, and every indexer has answered or Play's wait is over.
-/// The choice is made on the list as it is at that moment.
-pub fn play_starts(ranked: &[Ranked], searching: bool, waited: Duration) -> bool {
-    torflix_core::policy::release::automatic(ranked).is_some()
-        && (!searching || waited >= PLAY_WAIT)
+/// source is known, and every indexer Play waits for (see [`awaited`]) has
+/// answered or Play's wait is over. `awaiting` says that one has not. The
+/// choice is made on the list as it is at that moment.
+pub fn play_starts(ranked: &[Ranked], awaiting: bool, waited: Duration) -> bool {
+    torflix_core::policy::release::automatic(ranked).is_some() && (!awaiting || waited >= PLAY_WAIT)
 }
 
 /// The releases [`choose`] asks, in the order it asks them: candidate
@@ -1912,6 +1924,15 @@ mod tests {
             limit: None,
         };
         let mut unplayable = Vec::new();
+        // How long each indexer's answers take, as the app remembers it
+        // from one search to the next.
+        let mut health: std::collections::HashMap<String, Health> = store
+            .run_blocking(|r| r.health())
+            .unwrap()
+            .into_iter()
+            .map(|health| (health.provider.clone(), health))
+            .collect();
+        let names = provider_names(&sources(&device, &saved));
         for pick in std::env::var("TORFLIX_PICK").unwrap_or_default().split(',') {
             let mut parts = pick.trim().split(':').map(|p| p.parse::<u32>().ok());
             let (Some(Some(catalog)), season, number) =
@@ -1935,9 +1956,9 @@ mod tests {
             let name = work_title(&entry.title, episode);
             println!("\n## {name}");
             // The click. The search runs beside the probe as it runs beside
-            // the page, and the choice starts by Play's own rule: when
-            // every indexer has answered, or after Play's wait once a
-            // confident source is known, on the list as it is then.
+            // the page, and the choice starts by Play's own rule: once a
+            // confident source is known, when every indexer Play waits for
+            // has answered or its wait is over, on the list as it is then.
             let click = Instant::now();
             let (answers, answered) = std::sync::mpsc::channel();
             let events = search(
@@ -1960,11 +1981,16 @@ mod tests {
             };
             let mut listed = Vec::new();
             let mut searching = true;
+            let mut heard: Vec<String> = Vec::new();
             let (found, ranked) = loop {
                 let found = merge(listed.clone());
                 let ranked = rank(&found, &prefs, &capability, &want(&entry.title));
+                let awaiting = searching
+                    && names
+                        .iter()
+                        .any(|name| !heard.contains(name) && awaited(health.get(name)));
                 // Without playing, the whole search is listed.
-                let starts = play && play_starts(&ranked, searching, click.elapsed());
+                let starts = play && play_starts(&ranked, awaiting, click.elapsed());
                 if starts || !searching {
                     break (found, ranked);
                 }
@@ -1984,29 +2010,50 @@ mod tests {
                         candidates,
                         elapsed,
                     }) => {
-                        if !candidates.is_empty() {
-                            println!(
-                                "  {provider}: {} in {:.1} s",
-                                candidates.len(),
-                                elapsed.as_secs_f64()
-                            );
-                        }
+                        println!(
+                            "  {provider}: {} in {:.1} s",
+                            candidates.len(),
+                            elapsed.as_secs_f64()
+                        );
                         listed.extend(candidates);
+                        health
+                            .entry(provider.clone())
+                            .or_insert_with(|| Health::new(&provider))
+                            .answered(elapsed.as_millis() as i64);
+                        heard.push(provider);
                     }
                     Some(Event::Failed {
                         provider, message, ..
-                    }) => println!("  {provider}: failed, {message}"),
+                    }) => {
+                        println!("  {provider}: failed, {message}");
+                        heard.push(provider);
+                    }
                     Some(Event::Done) | None => searching = false,
                 }
             };
             let began = click.elapsed().as_secs_f64();
+            // The ones that had not answered, with what is remembered of
+            // how long their answers take.
+            let late: Vec<String> = names
+                .iter()
+                .filter(|name| searching && !heard.contains(name))
+                .map(|name| match health.get(name).and_then(|h| h.answer_ms) {
+                    Some(usual) => format!("{name} (lately {:.1} s)", usual as f64 / 1e3),
+                    None => format!("{name} (not timed yet)"),
+                })
+                .collect();
             println!(
                 "  {} releases {began:.1} s after the click, {}",
                 found.len(),
-                if searching {
-                    "with indexers still answering: Play's wait was over"
+                if late.is_empty() {
+                    "every indexer having answered".to_owned()
+                } else if click.elapsed() >= PLAY_WAIT {
+                    format!("Play's wait being over, without {}", late.join(", "))
                 } else {
-                    "every indexer having answered"
+                    format!(
+                        "every indexer Play waits for having answered, without {}",
+                        late.join(", ")
+                    )
                 }
             );
             let describe = |r: &Ranked| {
@@ -2211,8 +2258,79 @@ mod tests {
                 }
                 Chosen::Cancelled => unreachable!("nothing cancels it"),
             }
+            // The search goes on beside the player as it does in the app,
+            // which is how a slow indexer's time is learnt for next time.
+            while searching {
+                match answered.recv().ok() {
+                    Some(Event::Results {
+                        provider,
+                        candidates,
+                        elapsed,
+                    }) => {
+                        println!(
+                            "  after Play had started, {provider}: {} in {:.1} s",
+                            candidates.len(),
+                            elapsed.as_secs_f64()
+                        );
+                        health
+                            .entry(provider.clone())
+                            .or_insert_with(|| Health::new(&provider))
+                            .answered(elapsed.as_millis() as i64);
+                    }
+                    Some(Event::Failed {
+                        provider, message, ..
+                    }) => println!("  after Play had started, {provider}: failed, {message}"),
+                    Some(Event::Done) | None => searching = false,
+                }
+            }
         }
         assert!(unplayable.is_empty(), "{unplayable:#?}");
+    }
+
+    #[test]
+    fn play_waits_for_indexers_that_answer_in_time_and_not_for_a_slow_one() {
+        use torflix_core::policy::release::{Tier, automatic};
+        let ranked = |tier: Tier| {
+            vec![Ranked {
+                index: 0,
+                score: 300,
+                tier,
+                reasons: Vec::new(),
+                notes: Vec::new(),
+            }]
+        };
+        let confident = ranked(Tier::Recommended);
+        assert!(automatic(&confident).is_some());
+        let soon = Duration::from_millis(900);
+        // Every indexer answered: Play starts at once.
+        assert!(play_starts(&confident, false, soon));
+        // One it waits for has not: it waits, but no longer than its wait.
+        assert!(!play_starts(&confident, true, soon));
+        assert!(play_starts(&confident, true, PLAY_WAIT));
+        // Without a confident source nothing starts by itself, however
+        // long it has been.
+        assert!(!play_starts(&ranked(Tier::Uncertain), false, PLAY_WAIT));
+        assert!(!play_starts(&[], false, PLAY_WAIT));
+
+        // Which indexers it waits for: one never timed, and one whose
+        // answers come within the wait.
+        assert!(awaited(None));
+        let mut health = Health::new("torznab:one");
+        assert!(awaited(Some(&health)));
+        health.answered(1_300);
+        assert!(awaited(Some(&health)));
+        // One whose answers lately took longer would not make it anyway.
+        health.answered(10_100);
+        assert!(!awaited(Some(&health)));
+        // A quick answer or two (the same search again, from the indexer's
+        // own cache) do not make it quick,
+        health.answered(0);
+        health.answered(0);
+        assert!(!awaited(Some(&health)));
+        // but several in a row do, and it is waited for again.
+        health.answered(0);
+        health.answered(0);
+        assert!(awaited(Some(&health)));
     }
 
     #[test]

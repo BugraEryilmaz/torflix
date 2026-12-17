@@ -109,6 +109,12 @@ impl Cache {
         }
     }
 
+    /// Where `key`'s folder is, or would be.
+    #[cfg(test)]
+    pub(crate) fn entry_path(&self, key: &str) -> PathBuf {
+        self.root.join(key)
+    }
+
     /// Entry folders not in use.
     fn idle(&self) -> io::Result<Vec<PathBuf>> {
         let active = self.active.lock().unwrap().clone();

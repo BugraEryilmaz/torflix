@@ -30,8 +30,8 @@ use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, ConnectionOptions,
     CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerOptions, ManagedTorrent,
-    PeerConnectionOptions, Session, SessionOptions, ValidatedTorrentMetaV1Info, create_torrent,
-    spawn_utils::BlockingSpawner,
+    ManagedTorrentState, PeerConnectionOptions, Session, SessionOptions,
+    ValidatedTorrentMetaV1Info, create_torrent, spawn_utils::BlockingSpawner,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::runtime::{Handle, Runtime};
@@ -150,11 +150,43 @@ fn files(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> Vec<TorrentFile> {
 /// peers unless it is a test seeder.
 pub struct Engine {
     session: Arc<Session>,
-    runtime: Runtime,
+    /// There until the engine is dropped.
+    runtime: Option<Runtime>,
     discovery: Discovery,
-    /// Cache folders in use. Declared last so they are released only after
-    /// the runtime has dropped every task and file the session held.
+    /// Cache folders in use. They are released only after the runtime has
+    /// dropped every task and file the session held: see [`Ending`].
     entries: Mutex<Vec<Entry>>,
+    /// Closed as the engine stops, so that nothing of it writes after.
+    gate: Arc<webseed::Gate>,
+}
+
+/// How long a stopping engine waits for its runtime to end once nothing of
+/// it can write any more. Ending takes a few milliseconds, unless one of
+/// the runtime's threads is stuck in the operating system: the lookup of a
+/// tracker's name can take many seconds there, and cannot be interrupted.
+const STOP_WAIT: Duration = Duration::from_millis(250);
+
+/// What is left of a stopped engine, dropped in this order: the cache
+/// folders are released only after the runtime has ended every task and
+/// every thread, and with them closed every file the session held.
+struct Ending {
+    session: Arc<Session>,
+    runtime: Runtime,
+    entries: Vec<Entry>,
+}
+
+impl Ending {
+    /// End it, waiting for every thread of the runtime.
+    fn end(self) {
+        let Self {
+            session,
+            runtime,
+            entries,
+        } = self;
+        drop(session);
+        drop(runtime);
+        drop(entries);
+    }
 }
 
 impl Engine {
@@ -230,9 +262,16 @@ impl Engine {
         Ok(Self {
             session,
             entries: Mutex::default(),
-            runtime,
+            runtime: Some(runtime),
             discovery,
+            gate: Arc::default(),
         })
+    }
+
+    fn runtime(&self) -> &Runtime {
+        self.runtime
+            .as_ref()
+            .expect("an engine has its runtime until it is dropped")
     }
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {
@@ -248,7 +287,7 @@ impl Engine {
             .context("file has no parent folder")?
             .to_string_lossy()
             .into_owned();
-        self.runtime.block_on(async {
+        self.runtime().block_on(async {
             let torrent = create_torrent(
                 file,
                 CreateTorrentOptions::default(),
@@ -335,13 +374,13 @@ impl Engine {
             }
             AddTorrent::from_bytes(std::fs::read(input).context("cannot read the torrent file")?)
         };
-        let listing = self.runtime.block_on(self.list(add, &peers, cancel))?;
+        let listing = self.runtime().block_on(self.list(add, &peers, cancel))?;
         Ok(Metainfo::from_listing(&listing))
     }
 
     /// Parse saved metainfo. Needs no network.
     pub fn read(&self, metainfo: &[u8]) -> anyhow::Result<Metainfo> {
-        let listing = self.runtime.block_on(self.list(
+        let listing = self.runtime().block_on(self.list(
             AddTorrent::from_bytes(metainfo.to_vec()),
             &[],
             &Cancel::new(),
@@ -381,7 +420,7 @@ impl Engine {
         cache: &Cache,
         cancel: &Cancel,
     ) -> anyhow::Result<Stream> {
-        self.runtime.block_on(async {
+        self.runtime().block_on(async {
             let listing = self
                 .list(AddTorrent::from_bytes(metainfo.to_vec()), &[], cancel)
                 .await?;
@@ -398,7 +437,8 @@ impl Engine {
                 folder,
                 cache: cache.clone(),
                 source: opened.source,
-                runtime: self.runtime.handle().clone(),
+                runtime: self.runtime().handle().clone(),
+                gate: self.gate.clone(),
                 reader: opened.reader,
                 state: opened.state,
             })
@@ -431,8 +471,8 @@ impl Engine {
                 seeds.clone(),
                 index,
                 download,
-                folder,
-                self.runtime.handle().clone(),
+                webseed::Tree::new(folder, true).behind(self.gate.clone()),
+                self.runtime().handle().clone(),
                 USER_AGENT,
             )?;
             return Ok(Opened {
@@ -444,7 +484,7 @@ impl Engine {
                 reader: Reader {
                     cancel: seed.stop(),
                     stream: Box::new(webseed::WebSeedFile::new(seed)),
-                    runtime: self.runtime.handle().clone(),
+                    runtime: self.runtime().handle().clone(),
                     state: state.clone(),
                 },
                 state,
@@ -489,7 +529,7 @@ impl Engine {
             source: Source::Swarm { handle, index },
             reader: Reader {
                 stream: Box::new(stream),
-                runtime: self.runtime.handle().clone(),
+                runtime: self.runtime().handle().clone(),
                 cancel: CancellationToken::new(),
                 state: state.clone(),
             },
@@ -500,8 +540,71 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Close peer connections and storage before the runtime stops.
-        self.runtime.block_on(self.session.stop());
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        let session = self.session.clone();
+        // Stop every torrent and every task of the session. librqbit's own
+        // `Session::stop` does the same and then sleeps a second in the
+        // hope that its tasks have ended; here the runtime is ended next,
+        // which ends them for certain.
+        let paused = runtime.block_on(async {
+            let torrents: Vec<_> =
+                session.with_torrents(|all| all.map(|(_, torrent)| torrent.clone()).collect());
+            let mut paused = true;
+            for torrent in &torrents {
+                // One that is paused already, or failed, has nothing to stop.
+                let _ = session.pause(torrent).await;
+                // Pausing takes a running torrent's files from its tasks:
+                // a write in progress finishes first, and one that comes
+                // after finds no file. One still checking its files only
+                // notes the request.
+                paused &= torrent.with_state(|state| {
+                    matches!(
+                        state,
+                        ManagedTorrentState::Paused(_) | ManagedTorrentState::Error(_)
+                    )
+                });
+            }
+            session.cancellation_token().cancel();
+            // A turn for the tasks to see it and let go of their sockets.
+            tokio::task::yield_now().await;
+            paused
+        });
+        // The same for what this crate writes itself: pieces from web seeds.
+        self.gate.close();
+        let listening = session.listen_addr().is_some();
+        let ending = Ending {
+            session,
+            runtime,
+            entries: std::mem::take(&mut *self.entries.lock().unwrap()),
+        };
+        if !paused || listening {
+            // A torrent still checking its files can write to them, and a
+            // listener's port is free only once its task has ended: wait
+            // for the runtime, however long it takes.
+            return ending.end();
+        }
+        // From here nothing of this engine writes below its cache folders,
+        // so another engine may open them. Ending the runtime waits for
+        // every thread it started, and the lookup of a tracker's name can
+        // sit in the operating system for many seconds. Every Play, every
+        // search and every turn of a preparation stops an engine: none of
+        // them waits for that. The rest ends on a thread of its own, and
+        // the cache folders stay in use until it has.
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        let end = move || {
+            let _done = done;
+            ending.end();
+        };
+        // A thread that cannot start drops the closure here, and with it
+        // what is left of the engine, in the same order.
+        let spawned = std::thread::Builder::new()
+            .name("torflix-torrent-stop".into())
+            .spawn(end);
+        if spawned.is_ok() {
+            let _ = ended.recv_timeout(STOP_WAIT);
+        }
     }
 }
 
@@ -564,6 +667,8 @@ pub struct Stream {
     cache: Cache,
     source: Source,
     runtime: Handle,
+    /// Its engine's, for what it writes below the cache folder.
+    gate: Arc<webseed::Gate>,
     reader: Reader,
     state: Arc<ReadState>,
 }
@@ -800,7 +905,7 @@ impl Stream {
                         seeds.clone(),
                         index,
                         false,
-                        &self.folder,
+                        webseed::Tree::new(&self.folder, true).behind(self.gate.clone()),
                         self.runtime.clone(),
                         USER_AGENT,
                     )?))
@@ -901,6 +1006,105 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::time::Instant;
 
+    /// A thread of `engine`'s runtime that sits in a call nobody can
+    /// interrupt, as the lookup of a dead tracker's name does, until the
+    /// sender it returns is dropped.
+    fn stuck_thread(engine: &Engine) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel();
+        engine.runtime().spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        });
+        running.recv().unwrap();
+        release
+    }
+
+    /// An engine holding `key`'s cache folder as an open stream does, with
+    /// data in it for a cache that keeps nothing to delete.
+    fn holding(cache: &Cache, key: &str, engine: &Engine) {
+        let entry = cache.entry(key).unwrap();
+        std::fs::write(entry.path().join("data"), vec![1; 1 << 20]).unwrap();
+        engine.entries.lock().unwrap().push(entry);
+    }
+
+    /// Whether the cache may delete `key`'s folder now.
+    fn trimmed(cache: &Cache, key: &str) -> bool {
+        cache.trim().unwrap();
+        !cache.entry_path(key).exists()
+    }
+
+    /// Stopping an engine does not wait for a thread of its runtime that is
+    /// stuck in the operating system. Nothing of the engine writes once the
+    /// stop returns, and its cache folder stays in use until the runtime
+    /// has really ended.
+    #[test]
+    fn a_stop_does_not_wait_for_a_stuck_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(&dir.path().join("cache"), 0).unwrap();
+        let key = "a".repeat(40);
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        holding(&cache, &key, &engine);
+        let gate = engine.gate.clone();
+        assert!(gate.enter().is_ok(), "a running engine writes");
+        let release = stuck_thread(&engine);
+        let started = Instant::now();
+        drop(engine);
+        let took = started.elapsed();
+        assert!(took >= STOP_WAIT, "it waits a moment first: {took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        // Nothing of it writes any more,
+        assert!(gate.enter().is_err());
+        // and the cache leaves its folder alone while its runtime ends.
+        assert!(!trimmed(&cache, &key));
+        drop(release);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !trimmed(&cache, &key) {
+            assert!(Instant::now() < until, "the folder was never released");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// With nothing stuck, a stopped engine ends in a moment, and its
+    /// folder is the cache's to trim again.
+    #[test]
+    fn a_stopped_engine_lets_go_of_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(&dir.path().join("cache"), 0).unwrap();
+        let key = "b".repeat(40);
+        let engine = Engine::new(dir.path(), None, None).unwrap();
+        holding(&cache, &key, &engine);
+        assert!(!trimmed(&cache, &key), "in use while the engine runs");
+        let gate = engine.gate.clone();
+        drop(engine);
+        assert!(gate.enter().is_err());
+        // Usually at once. On a busy machine the runtime may take longer
+        // to end than the stop waits for it.
+        let until = Instant::now() + Duration::from_secs(10);
+        while !trimmed(&cache, &key) {
+            assert!(Instant::now() < until, "the folder was never released");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// An engine that listens is waited for however long it takes: its port
+    /// is free only once its runtime has ended.
+    #[test]
+    fn a_listening_engine_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let listen = Some((Ipv4Addr::LOCALHOST, 0).into());
+        let engine = Engine::new(dir.path(), listen, None).unwrap();
+        let release = stuck_thread(&engine);
+        let wait = STOP_WAIT * 3;
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            drop(release);
+        });
+        drop(engine);
+        assert!(started.elapsed() >= wait, "{:?}", started.elapsed());
+    }
+
     #[test]
     fn rates_are_sustained_over_the_window() {
         let start = Instant::now();
@@ -993,6 +1197,50 @@ mod tests {
         reader.seek(SeekFrom::Start(0)).unwrap();
         reader.read_to_end(&mut all).unwrap();
         assert!(all == bytes);
+    }
+
+    /// What Play does when a tracker's name is slow to look up: the engine
+    /// that chose the source stops while a thread of it is still stuck, and
+    /// the player's engine opens the same cache folder at once. The first
+    /// no longer writes there, its open files do not keep the second out,
+    /// and what it saved is kept.
+    #[test]
+    fn another_engine_plays_from_the_folder_of_one_still_ending() {
+        let source = tempfile::tempdir().unwrap();
+        let (path, bytes) = fixture(source.path(), 6 << 20);
+        let seeder =
+            Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        let torrent = source.path().join("clip.torrent");
+        std::fs::write(&torrent, seeder.seed(&path).unwrap()).unwrap();
+        let peer = seeder.listen_addr().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let first = Engine::new(dir.path(), None, None).unwrap();
+        let stream = first
+            .open(torrent.to_str().unwrap(), vec![peer], &cache)
+            .unwrap();
+        let folder = stream.folder().to_owned();
+        let mut reader = stream.into_reader();
+        let mut head = vec![0; 1 << 20];
+        reader.read_exact(&mut head).unwrap();
+        assert!(head == bytes[..1 << 20]);
+        // Its torrent is running, with its files open, when it is stopped.
+        let release = stuck_thread(&first);
+        let started = Instant::now();
+        drop(reader);
+        drop(first);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let second = Engine::new(dir.path(), None, None).unwrap();
+        let stream = second
+            .open(torrent.to_str().unwrap(), vec![peer], &cache)
+            .unwrap();
+        assert_eq!(stream.folder(), folder, "the same cache folder");
+        let mut all = Vec::new();
+        stream.into_reader().read_to_end(&mut all).unwrap();
+        assert!(all == bytes);
+        drop(release);
     }
 
     #[test]
@@ -1441,12 +1689,18 @@ mod tests {
         assert!(head == video[..8 * piece]);
         // The whole file fits in the read-ahead window, so all 64 pieces
         // are queued at once. The eight being read must be sent first.
-        let mut first: Vec<usize> = requests.lock().unwrap()[..8]
+        // Slots are given in reading order, a few at a time, and each
+        // request first looks on disk for its piece, so requests in flight
+        // together reach the server in any order: the one that arrives
+        // `n`th is for one of the first `n` pieces or of those in flight
+        // with them, never for one from further into the window.
+        let first: Vec<usize> = requests.lock().unwrap()[..8]
             .iter()
             .map(|(_, start)| start / piece)
             .collect();
-        first.sort();
-        assert_eq!(first, (0..8).collect::<Vec<_>>());
+        for (n, piece) in first.iter().enumerate() {
+            assert!(*piece < n + webseed::REQUESTS, "{first:?}");
+        }
     }
 
     #[test]
