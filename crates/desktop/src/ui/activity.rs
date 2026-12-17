@@ -603,7 +603,7 @@ impl Shell {
                     Group::Ready => ("activity-ready", "Ready to play"),
                     Group::Preparing => ("activity-preparing", "Getting ready"),
                     Group::Available => ("activity-available", "Available"),
-                    Group::Waiting => ("activity-waiting", "Aired, no source yet"),
+                    Group::Waiting => ("activity-waiting", "Looking for a source"),
                     _ => ("activity-coming", "Coming up"),
                 };
                 followed = followed.child(section(id, title).mb_1());
