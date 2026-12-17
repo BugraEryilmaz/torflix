@@ -1834,11 +1834,96 @@ fn film_with_sources(
             cx,
         );
         s.apply_search(SearchEvent::Done, window, cx);
-        let view = s.discover.title.as_mut().unwrap();
-        view.autoplay = true;
-        view.tries = 3;
+        s.discover.title.as_mut().unwrap().autoplay = true;
     });
     (shell, cx, sent)
+}
+
+/// Play finds the best source that works by itself and says what it is
+/// doing in the viewer's words: what it is checking, which source it is
+/// starting, that one is too slow, and, when nothing answers, why nothing
+/// plays and what to do. Never an engine's error text.
+#[gpui::test]
+fn play_says_what_it_is_doing_and_why_nothing_plays(cx: &mut TestAppContext) {
+    use crate::sources::{Chosen, Step};
+    use torflix_core::policy::release::Verified;
+    let (shell, cx, _sent) = film_with_sources(cx);
+    cx.simulate_accessibility_activation();
+    let asked = shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        view.search.as_ref().unwrap().candidates.clone()
+    });
+    let step = |cx: &mut VisualTestContext, step: Step| {
+        shell.update_in(cx, |s, window, cx| {
+            s.choosing_step(&asked, step, window, cx)
+        });
+        cx.run_until_parked();
+        a11y(cx)
+    };
+    let tree = step(cx, Step::Asking(2));
+    assert!(
+        tree.contains("Checking the 2 best sources at once"),
+        "{tree}"
+    );
+    let tree = step(cx, Step::Measuring(0));
+    assert!(
+        tree.contains("Starting 1080p · WEB-DL from torznab.example"),
+        "{tree}"
+    );
+    // A source that failed quietly beside the one being started does not
+    // take over what is said.
+    let tree = step(cx, Step::Marked(1, Verified::Unanswered));
+    assert!(
+        tree.contains("Starting 1080p · WEB-DL from torznab.example"),
+        "{tree}"
+    );
+    let tree = step(
+        cx,
+        Step::Measured(
+            0,
+            Verified::Slow {
+                rate_bps: 1_200_000,
+                needed_bps: 15_000_000,
+            },
+        ),
+    );
+    assert!(
+        tree.contains(
+            "1080p · WEB-DL from torznab.example is too slow right now (1.2 of 15.0 Mbit/s). Trying another."
+        ),
+        "{tree}"
+    );
+    let tree = step(cx, Step::Asking(12));
+    assert!(
+        tree.contains("The first choices did not answer. Checking 12 sources."),
+        "{tree}"
+    );
+
+    // Nothing answered: said where Play was pressed, and the list opens
+    // with each source marked by what was found.
+    let why = "Nobody is sharing this film right now: none of the 2 best sources answered. \
+               Try again later, or choose another source below.";
+    shell.update_in(cx, |s, window, cx| {
+        s.chosen(&asked, Chosen::Nothing(why.into()), window, cx)
+    });
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains(why), "{tree}");
+    assert!(
+        tree.contains("Too slow right now: 1.2 of the 15.0 Mbit"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("No answer from its torrent when it was checked"),
+        "{tree}"
+    );
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        assert!(!view.autoplay, "nothing is left waiting");
+        assert!(view.search.as_ref().unwrap().adding.is_none());
+        assert_eq!(s.discover.status.as_ref(), why);
+        assert!(s.session.is_none());
+    });
 }
 
 fn film_file(hash: char) -> torflix_torrent::Metainfo {
@@ -2135,6 +2220,81 @@ fn a_saved_source_that_fails_to_open_falls_back_to_the_best_release(cx: &mut Tes
     });
     shell.read_with(cx, |s, _| {
         assert!(s.notice.contains("Playback failed"), "{}", s.notice)
+    });
+}
+
+/// A saved source that nobody sends any more is given up as it starts.
+/// The title page says so in plain words and plays the best of the others:
+/// the one that just failed is marked, and not tried again.
+#[gpui::test]
+fn a_saved_source_nobody_sends_gives_way_to_another(cx: &mut TestAppContext) {
+    use torflix_core::policy::release::Verified;
+    let (shell, cx, _sent) = film_in_library(cx);
+    shell.update_in(cx, |s, window, cx| s.play_title(window, cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.session.is_some(), "the saved source opens first");
+        // What the watch over a playing start ends it with.
+        let error = "no data in 15 s: nobody seems to be sharing it now";
+        assert!(crate::sources::gave_up(error));
+        s.handle(Event::Ended(Err(error.into())), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(s.session.is_none());
+        assert!(!s.notice.contains("Playback failed"), "{}", s.notice);
+        let view = s.discover.title.as_ref().unwrap();
+        let (hash, why) = view.avoid.as_ref().expect("the saved source is set aside");
+        assert_eq!(*hash, "a".repeat(40));
+        assert_eq!(why, "nobody is sharing it right now");
+        let search = view.search.as_ref().unwrap();
+        let failed = search
+            .candidates
+            .iter()
+            .find(|c| c.info_hash.as_deref() == Some(hash.as_str()))
+            .expect("it is still listed");
+        assert_eq!(
+            failed.verified,
+            Some(Verified::Failed(
+                "It did not play just now: nobody is sharing it right now".into()
+            ))
+        );
+        // The other release is the one Play goes on with.
+        let best = &search.candidates[search.ranked[0].index];
+        assert_eq!(best.info_hash.as_deref(), Some("b".repeat(40).as_str()));
+    });
+}
+
+/// The same from Home: a source too slow to play is given up as it starts,
+/// and the title page opens to find another. It is not started again.
+#[gpui::test]
+fn a_source_given_up_from_home_is_replaced_on_its_title_page(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_in_library(cx);
+    let card = shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        view.work.as_ref().unwrap().id.0 as u64
+    });
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.run_until_parked();
+    let (shelf, item) = shell
+        .read_with(cx, |s, _| s.find(card))
+        .expect("the film has a card on Home");
+    let _sent = session_on(&shell, cx, shelf, item);
+    shell.update_in(cx, |s, window, cx| {
+        let error = "Too slow to play: its swarm sends 1.2 of the 15.0 Mbit/s it needs";
+        assert!(crate::sources::gave_up(error));
+        s.handle(Event::Ended(Err(error.into())), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title, "its title page takes over");
+        assert!(s.session.is_none(), "the slow source is not started again");
+        assert!(s.discover.replace.is_none());
+        let view = s.discover.title.as_ref().unwrap();
+        let (hash, why) = view.avoid.as_ref().expect("the saved source is set aside");
+        assert_eq!(*hash, "a".repeat(40));
+        assert_eq!(why, "its swarm sends 1.2 of the 15.0 Mbit/s it needs");
     });
 }
 

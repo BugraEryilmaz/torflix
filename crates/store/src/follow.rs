@@ -538,10 +538,23 @@ impl Repo<'_> {
     }
 
     /// At startup or after waking: release leases left by a crash and
-    /// spread overdue jobs over the next moments with `jitter`.
-    pub fn recover_jobs(&self, now: i64, jitter: impl Fn(&str) -> i64) -> Result<usize> {
+    /// spread overdue jobs over the next moments with `jitter`. A search
+    /// that found nothing and last ran more than `search_again_ms` ago is
+    /// due too: a viewer who opens the app does not wait out the rest of
+    /// a long pause between searches.
+    pub fn recover_jobs(
+        &self,
+        now: i64,
+        search_again_ms: i64,
+        jitter: impl Fn(&str) -> i64,
+    ) -> Result<usize> {
         self.tx
             .execute("UPDATE jobs SET lease_until_ms = NULL, again = 0", [])?;
+        self.tx.execute(
+            "UPDATE jobs SET next_ms = ?1
+             WHERE kind = 'lookup' AND attempts > 0 AND next_ms > ?1 AND last_run_ms <= ?2",
+            params![now, now - search_again_ms],
+        )?;
         let overdue: Vec<String> = self
             .tx
             .prepare("SELECT key FROM jobs WHERE next_ms <= ?1")?
@@ -991,8 +1004,23 @@ mod tests {
             // overdue work.
             let now = now_ms() + 10_000_000;
             r.claim(false, now, 1000)?.unwrap();
-            assert_eq!(r.recover_jobs(now, |k| jitter(k, 30_000))?, 2);
+            assert_eq!(r.recover_jobs(now, 60_000, |k| jitter(k, 30_000))?, 2);
             assert!(r.jobs()?.iter().all(|j| !j.running && j.next_ms >= now));
+            // A search that found nothing waits hours for its next try.
+            // Opening the app brings it forward, unless it just ran.
+            let search = Job::Lookup {
+                catalog: 1,
+                season: 1,
+                number: 1,
+            };
+            r.enqueue(&search, now, 0)?;
+            assert_eq!(r.fail_job(&search, "nothing", |_| 6 * 3_600_000)?, 1);
+            let ran = r.queued_job(&search)?.unwrap().last_run_ms.unwrap();
+            assert_eq!(r.recover_jobs(ran + 30_000, 60_000, |_| 0)?, 0);
+            assert!(r.queued_job(&search)?.unwrap().next_ms > ran + 3_600_000);
+            assert_eq!(r.recover_jobs(ran + 60_000, 60_000, |_| 0)?, 1);
+            assert_eq!(r.queued_job(&search)?.unwrap().next_ms, ran + 60_000);
+            r.finish_job(&search, None)?;
             r.finish_job(&job, None)?;
             assert!(r.queued_job(&job)?.is_none());
             Ok(())

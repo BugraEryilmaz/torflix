@@ -75,6 +75,9 @@ pub struct Saving {
     pub revision: Option<i64>,
 }
 
+/// A source measured this recently is not judged again as it starts.
+const MEASURED_MS: i64 = 5 * 60_000;
+
 pub struct Session {
     pub id: u64,
     pub actions: mpsc::Sender<Action>,
@@ -176,6 +179,7 @@ impl Shell {
             return;
         }
         self.autoplay = None;
+        self.discover.replace = None;
         let Some(source) = work.source.clone() else {
             self.notice = format!("“{}” is a sample card with no source", work.title).into();
             cx.notify();
@@ -251,7 +255,10 @@ impl Shell {
             let rules = settings.with_rule(&prepared.rule.clone().unwrap_or_default());
             options.audio_languages =
                 audio_tags(&rules, prepared.context.original_language.as_deref());
+            // A source measured moments ago was chosen knowing its rate.
+            let runtime = prepared.runtime.filter(|_| !prepared.measured);
             let mut prepared = Some(prepared);
+            let mut watch = None;
             let opened = match source {
                 Source::File(path) => {
                     let origin = Origin::File(path);
@@ -271,6 +278,14 @@ impl Shell {
                             let opened =
                                 torrents::open(&metainfo, file, &config, &device, limit, &opening)?;
                             subtitle_files.extend(opened.subtitles);
+                            // A source nobody sends, or sends too slowly to
+                            // play, ends here so another can be found.
+                            watch = Some(sources::watch_start(
+                                opened.transfer,
+                                opened.interrupt,
+                                runtime,
+                                device.download_bps(),
+                            ));
                             options.read_ahead = true;
                             // Switch targets and rollbacks share this engine.
                             *keep.lock().unwrap() = Some((Arc::new(opened.engine), opened.cache));
@@ -305,14 +320,18 @@ impl Shell {
                     )
                 }
             });
+            let gave_up = watch.and_then(sources::StartWatch::finish);
             // Stop every transfer, release the cache entries, then return
             // idle usage to the target.
             sources::release(&keep);
             drop(foreground);
-            // Stopping while it opened is a stop, not a failure.
-            let result = match result {
-                Err(_) if opening.is_cancelled() => Ok(End::Stopped),
-                result => result,
+            let result = match (result, gave_up) {
+                // Stopping while it opened is a stop, not a failure.
+                (Err(_), _) if opening.is_cancelled() => Ok(End::Stopped),
+                // The watch ended it: that is why, whatever the player made
+                // of its interrupted read.
+                (_, Some(why)) => Err(why),
+                (result, None) => result,
             };
             // libmpv is destroyed by now and has left the host surface.
             let _ = send.send_blocking(Event::Ended(result));
@@ -641,11 +660,15 @@ impl Shell {
                 }
                 let card = session.card;
                 if let Err(error) = &result
-                    && unplayed
+                    && (unplayed || sources::gave_up(error))
                     && after == AfterStop::Return
                 {
-                    // The title page takes it from here.
-                    self.saved_source_failed(card, &error.to_string(), window, cx);
+                    // The title page takes it from here: where it played
+                    // from, or opened for it when it played from Home.
+                    if !self.saved_source_failed(card, error, window, cx) && sources::gave_up(error)
+                    {
+                        self.replace_source(card, error, window, cx);
+                    }
                 }
                 if self.discover.direct == Some(card) {
                     // It played: a later failure is not a failed start.
@@ -734,8 +757,19 @@ pub(crate) fn prepare(
         return (prepared, source, Vec::new());
     };
     let media = prepared.media.clone();
+    let torrent = match &source {
+        Source::Torrent { info_hash, file } => Some((info_hash.clone(), *file)),
+        Source::File(_) => None,
+    };
     let library = store.run_blocking(move |r| {
         let context = r.work_context(work)?;
+        let playing = match &torrent {
+            Some((hash, file)) => r
+                .sources(work)?
+                .into_iter()
+                .find(|s| s.info_hash == *hash && s.file == *file),
+            None => None,
+        };
         let rule = match (context.series, context.catalog_id) {
             (true, Some(series)) => r.track_rule(profile, series)?,
             _ => None,
@@ -743,15 +777,30 @@ pub(crate) fn prepare(
         let delays = r.subtitle_delays(&media)?;
         let matches = r.subtitle_matches(work)?;
         let download = r.download_for_work(work)?;
-        Ok((context, rule, delays, matches, download))
+        Ok((context, rule, delays, matches, download, playing))
     });
-    let (context, rule, delays, matches, download) = match library {
+    let (context, rule, delays, matches, download, playing) = match library {
         Ok(found) => found,
         Err(e) => {
             log::warn!("Cannot read subtitles and downloads for this title: {e:#}");
             return (prepared, source, Vec::new());
         }
     };
+    // What this source's own length was found to be, else the catalog's,
+    // else a usual one.
+    prepared.runtime = playing
+        .as_ref()
+        .and_then(|s| s.duration_ms)
+        .map(|ms| ms / 1000)
+        .or(context.runtime.map(|minutes| u64::from(minutes) * 60))
+        .filter(|seconds| *seconds > 0)
+        .or(context.catalog_id.map(|_| match context.series {
+            true => sources::EPISODE_SECONDS,
+            false => sources::FILM_SECONDS,
+        }));
+    prepared.measured = playing
+        .and_then(|s| s.verified_ms)
+        .is_some_and(|at| torflix_store::now_ms() - at < MEASURED_MS);
     prepared.context = context;
     prepared.rule = rule;
     prepared.delays = delays;

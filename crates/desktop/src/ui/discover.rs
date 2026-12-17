@@ -17,7 +17,7 @@ use gpui::{
 use torflix_core::catalog::{CatalogEpisode, TitleKind, ids};
 use torflix_core::policy::health::{Health, Outcome};
 use torflix_core::policy::release::{
-    Candidate, Capability, Ranked, Tier, Verified, automatic, merge, rank,
+    Candidate, Capability, Ranked, Tier, Verified, automatic, confident, merge, rank,
 };
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
 use torflix_core::policy::torrent::{named_video, videos};
@@ -43,9 +43,6 @@ const SHOWN: usize = 12;
 /// Playing on activation waits this long for slower providers once a
 /// confident source is known, then plays the best so far.
 const AUTOPLAY_WAIT: Duration = Duration::from_secs(6);
-/// Sources tried in turn when one fails its check while playing on
-/// activation.
-const AUTOPLAY_TRIES: u8 = 3;
 /// Artwork larger than this is not cached.
 const ARTWORK_MAX: usize = 5 << 20;
 
@@ -64,6 +61,8 @@ pub enum ProviderState {
 
 /// Choosing, resolving, checking and saving one candidate.
 pub enum Adding {
+    /// Finding the best source that works: several are asked at once.
+    Choosing,
     Resolving,
     /// The torrent has several videos and none is clearly the work.
     ChoosingFile {
@@ -155,8 +154,9 @@ pub struct TitleView {
     pub following: crate::ui::following::Following,
     /// Play the selected movie or episode once its best source is known.
     pub autoplay: bool,
-    /// Sources left to try when the chosen one fails its check.
-    pub tries: u8,
+    /// The saved source that just failed to play, by info hash, with why:
+    /// Play does not try it again.
+    pub avoid: Option<(String, String)>,
     /// The library's local file did not open: offer to locate it.
     pub missing_file: bool,
 }
@@ -221,6 +221,9 @@ pub struct DiscoverPage {
     /// The library title playing on activation, so a saved source that
     /// fails to open can fall back to the best release.
     pub direct: Option<u64>,
+    /// A library title whose source was given up as it started somewhere
+    /// else, with why: its title page finds another instead of playing it.
+    pub replace: Option<(u64, String)>,
     /// The query of the search on its way, and of the results shown: the
     /// heading names what was searched, not what is typed since.
     asking: String,
@@ -298,6 +301,7 @@ impl DiscoverPage {
             asking: String::new(),
             searched: String::new(),
             direct: None,
+            replace: None,
             generation: 0,
             search_generation: 0,
         }
@@ -311,7 +315,6 @@ impl DiscoverPage {
         self.direct = None;
         if let Some(view) = self.title.as_mut() {
             view.autoplay = false;
-            view.tries = 0;
         }
     }
 
@@ -359,6 +362,26 @@ pub fn poster(
     std::fs::write(&partial, &bytes).ok()?;
     std::fs::rename(&partial, &file).ok()?;
     Some(file)
+}
+
+/// A source named for the viewer: what it is and where it is listed, not
+/// its release name. "1080p · WEB-DL from 1337x".
+pub(crate) fn source_label(candidate: &Candidate) -> String {
+    let t = candidate.traits();
+    let mut what = match t.height {
+        Some(h) => format!("{h}p"),
+        None => "a source".into(),
+    };
+    if let Some(origin) = t.origin {
+        what = format!("{what} · {}", origin.label());
+    }
+    if candidate.pack {
+        what += " (season pack)";
+    }
+    match candidate.providers() {
+        from if from.is_empty() => what,
+        from => format!("{what} from {from}"),
+    }
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -628,7 +651,7 @@ impl Shell {
             search: None,
             following: Default::default(),
             autoplay: play,
-            tries: AUTOPLAY_TRIES,
+            avoid: None,
             missing_file: false,
         });
         if self.notice.starts_with("Opening") {
@@ -696,8 +719,18 @@ impl Shell {
         if let Some(work) = &view.work {
             let card = work.id.0 as u64;
             view.autoplay = false;
-            self.play_saved(card, window, cx);
             self.discover.direct = Some(card);
+            match self
+                .discover
+                .replace
+                .take_if(|(given_up, _)| *given_up == card)
+            {
+                // It was given up a moment ago: not started again.
+                Some((_, error)) => {
+                    self.saved_source_failed(card, &error, window, cx);
+                }
+                None => self.play_saved(card, window, cx),
+            }
             return;
         }
         if view.search.is_none() {
@@ -739,12 +772,14 @@ impl Shell {
         if !view.searchable() {
             return false;
         }
+        let why = sources::plain(error);
+        if let torflix_core::WorkKind::Torrent { info_hash, .. } = &work.kind {
+            view.avoid = Some((info_hash.clone(), why.clone()));
+        }
         self.notice = SharedString::default();
         view.autoplay = true;
-        view.tries = AUTOPLAY_TRIES;
         let status: SharedString =
-            format!("The saved source did not play ({error}). Trying the best release instead.")
-                .into();
+            format!("The saved source did not play: {why}. Finding another.").into();
         if view.search.is_none() {
             self.find_sources(window, cx);
         }
@@ -755,6 +790,22 @@ impl Shell {
         self.autoplay_check(window, cx);
         cx.notify();
         true
+    }
+
+    /// A source that played from Home, or anywhere but its title page, was
+    /// given up as it started: open the title page, which finds another.
+    pub(crate) fn replace_source(
+        &mut self,
+        card: u64,
+        error: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.card(card).and_then(|work| work.open) else {
+            return;
+        };
+        self.discover.replace = Some((card, error.to_owned()));
+        self.open_card(open, true, window, cx);
     }
 
     /// Playing on activation, as sources arrive: play the best one once it
@@ -779,7 +830,6 @@ impl Shell {
         let waited = search.started.elapsed() >= AUTOPLAY_WAIT;
         if confident && (!searching || waited) {
             view.autoplay = false;
-            view.tries = view.tries.saturating_sub(1);
             self.play_best(window, cx);
         } else if !searching {
             view.autoplay = false;
@@ -797,7 +847,6 @@ impl Shell {
         self.discover.cancel_adding();
         if let Some(view) = self.discover.title.as_mut() {
             view.autoplay = false;
-            view.tries = 0;
             if let Some(search) = view.search.as_mut() {
                 search.status = "Stopped. Choose a source below.".into();
             }
@@ -823,7 +872,6 @@ impl Shell {
     pub fn select_season(&mut self, season: u32, cx: &mut Context<Self>) {
         if let Some(view) = self.discover.title.as_mut() {
             view.autoplay = false;
-            view.tries = 0;
             view.season = Some(season);
             view.episode = None;
             view.work = None;
@@ -839,7 +887,6 @@ impl Shell {
             // A play request belongs to the episode it was made for.
             if view.episode != Some(index) {
                 view.autoplay = false;
-                view.tries = 0;
             }
             view.episode = Some(index);
             view.work = None;
@@ -914,7 +961,6 @@ impl Shell {
         if none {
             // Nothing will answer, so nothing can start on its own.
             view.autoplay = false;
-            view.tries = 0;
         }
         view.search = Some(SourceSearch {
             candidates: Vec::new(),
@@ -1109,25 +1155,273 @@ impl Shell {
         cx.notify();
     }
 
-    /// Play the best source if it is confident enough, else say why not.
+    /// Whether torrents may transfer. Otherwise says so where Play was
+    /// pressed, and nothing more is tried on its own.
+    fn transfers_allowed(&mut self, play: bool, cx: &mut Context<Self>) -> bool {
+        if !self.config.peers.is_empty() || self.device.torrents_allowed {
+            return true;
+        }
+        if let Some(view) = self.discover.title.as_mut() {
+            view.autoplay = false;
+            if let Some(search) = view.search.as_mut() {
+                search.status =
+                    format!("{}. See Peers below.", crate::torrents::NOT_ALLOWED).into();
+            }
+        }
+        if play {
+            // Said where Play was pressed, not only down in Sources.
+            self.discover.status = format!(
+                "Cannot play yet. {}. Peers, at the end of this page, allows them.",
+                crate::torrents::NOT_ALLOWED
+            )
+            .into();
+        }
+        cx.notify();
+        false
+    }
+
+    /// Play the best source that works, if any is a confident match: the
+    /// best ones are asked at once, and the first whose start arrives fast
+    /// enough plays. Else say why not.
     pub fn play_best(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The source that just failed to play is not the one to try.
+        let capability = self.capability(window, cx);
+        if let Some(view) = self.discover.title.as_mut()
+            && let Some((hash, why)) = &view.avoid
+            && let Some(search) = view.search.as_mut()
+        {
+            let mut marked = false;
+            for candidate in &mut search.candidates {
+                let same = candidate
+                    .info_hash
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(hash));
+                if same && !matches!(candidate.verified, Some(Verified::Failed(_))) {
+                    candidate.verified =
+                        Some(Verified::Failed(format!("It did not play just now: {why}")));
+                    marked = true;
+                }
+            }
+            if marked {
+                self.rerank(capability);
+            }
+        }
         let Some(search) = self.discover.title.as_ref().and_then(|t| t.search.as_ref()) else {
             return;
         };
-        match automatic(&search.ranked).map(|r| r.index) {
-            Some(index) => self.add_candidate(index, true, window, cx),
+        let Some(best) = automatic(&search.ranked).map(|r| r.index) else {
             // With nothing found, the search's own status says why and what
             // to do; it stays.
-            None if search.ranked.is_empty() => {}
-            None => {
-                if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
-                    search.status =
-                        "No source is a confident match. Choose one below after reading why."
-                            .into();
-                }
+            if !search.ranked.is_empty()
+                && let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut())
+            {
+                search.status =
+                    "No source is a confident match. Choose one below after reading why.".into();
                 cx.notify();
             }
+            return;
+        };
+        if !self.transfers_allowed(true, cx) {
+            return;
         }
+        self.discover.cancel_adding();
+        let Some(view) = self.discover.title.as_mut() else {
+            return;
+        };
+        let (title, episode) = (view.catalog.title.clone(), view.selected_episode().cloned());
+        let Some(search) = view.search.as_mut() else {
+            return;
+        };
+        let snapshot = Arc::new(search.candidates.clone());
+        let ranked = search.ranked.clone();
+        let cancel = Cancel::new();
+        search.adding = Some((
+            snapshot[best].clone(),
+            true,
+            Adding::Choosing,
+            cancel.clone(),
+        ));
+        search.status = "Checking which sources answer".into();
+        let generation = self.discover.search_generation;
+        let (http, config, device) = (self.http.clone(), self.config.clone(), self.device.clone());
+        let limit = self.config.limit.unwrap_or(self.device.cache_limit_mib);
+        let (send, receive) = async_channel::unbounded();
+        let (worker, asked) = (cancel.clone(), snapshot.clone());
+        let background = self.background.clone();
+        std::thread::spawn(move || {
+            // A preparation gives way while starts are read: it would
+            // share the line with them, and the cache entry with one.
+            let _foreground = background.as_ref().map(|b| b.foreground());
+            let fetch = sources::Fetch {
+                http: &http,
+                config: &config,
+                device: &device,
+                limit,
+                patient: false,
+            };
+            let steps = send.clone();
+            let chosen = sources::choose(
+                &asked,
+                &ranked,
+                &title,
+                episode.as_ref(),
+                &fetch,
+                &worker,
+                &mut |step| {
+                    let _ = steps.send_blocking(Ok(step));
+                },
+            );
+            let _ = send.send_blocking(Err(chosen));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(reply) = receive.recv().await {
+                let current = this.update_in(cx, |shell, window, cx| {
+                    if shell.discover.search_generation != generation || cancel.is_cancelled() {
+                        return false;
+                    }
+                    match reply {
+                        Ok(step) => shell.choosing_step(&snapshot, step, window, cx),
+                        Err(chosen) => shell.chosen(&snapshot, chosen, window, cx),
+                    }
+                    true
+                });
+                if !matches!(current, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Finding the best source that works moved on: say so, and mark the
+    /// release it learned about. `asked` are the candidates as they were
+    /// when it began; rows may have moved since.
+    pub(crate) fn choosing_step(
+        &mut self,
+        asked: &[Candidate],
+        step: sources::Step,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let capability = self.capability(window, cx);
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+            return;
+        };
+        let measured = matches!(step, sources::Step::Measured(..));
+        match step {
+            sources::Step::Asking(count) => {
+                search.status = match count {
+                    1 => "Checking the best source".into(),
+                    n if n <= torflix_core::policy::availability::WIDTH => {
+                        format!("Checking the {n} best sources at once").into()
+                    }
+                    n => format!("The first choices did not answer. Checking {n} sources.").into(),
+                };
+            }
+            sources::Step::Measuring(index) => {
+                let Some(candidate) = asked.get(index) else {
+                    return;
+                };
+                search.status = format!("Starting {}", source_label(candidate)).into();
+                if let Some(adding) = search.adding.as_mut() {
+                    adding.0 = candidate.clone();
+                }
+            }
+            sources::Step::Marked(index, verified) | sources::Step::Measured(index, verified) => {
+                let Some(candidate) = asked.get(index) else {
+                    return;
+                };
+                // Only a start that was being read changes what is said: the
+                // others failed quietly beside it.
+                match (&verified, measured) {
+                    (
+                        Verified::Slow {
+                            rate_bps,
+                            needed_bps,
+                        },
+                        true,
+                    ) => {
+                        search.status = format!(
+                            "{} is too slow right now ({:.1} of {:.1} Mbit/s). Trying another.",
+                            source_label(candidate),
+                            *rate_bps as f64 / 1e6,
+                            *needed_bps as f64 / 1e6
+                        )
+                        .into();
+                    }
+                    (Verified::Failed(_), true) => {
+                        search.status =
+                            format!("{} sent nothing. Trying another.", source_label(candidate))
+                                .into();
+                    }
+                    _ => {}
+                }
+                if let Some(row) = search
+                    .candidates
+                    .iter_mut()
+                    .find(|c| c.same_release(candidate))
+                {
+                    row.verified = Some(verified);
+                }
+                self.rerank(capability);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Finding the best source that works ended: save and play it, or say
+    /// why nothing plays.
+    pub(crate) fn chosen(
+        &mut self,
+        asked: &[Candidate],
+        chosen: sources::Chosen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.discover.title.as_mut() else {
+            return;
+        };
+        let Some(search) = view.search.as_mut() else {
+            return;
+        };
+        match chosen {
+            sources::Chosen::Play(picked) => {
+                let Some(candidate) = asked.get(picked.index) else {
+                    search.adding = None;
+                    return;
+                };
+                if let Some(adding) = search.adding.as_mut() {
+                    adding.0 = candidate.clone();
+                    adding.2 = Adding::Checking;
+                }
+                if let Verified::Slow {
+                    rate_bps,
+                    needed_bps,
+                } = &picked.verified
+                {
+                    // Nothing kept up: the least slow plays, and says so.
+                    self.notice = format!(
+                        "Every source is slow right now. Playing the best of them at {:.1} of \
+                         the {:.1} Mbit/s it needs, so expect pauses.",
+                        *rate_bps as f64 / 1e6,
+                        *needed_bps as f64 / 1e6
+                    )
+                    .into();
+                }
+                self.save_candidate(picked.verified, &picked.metainfo, picked.file, window, cx);
+            }
+            sources::Chosen::Nothing(why) => {
+                search.adding = None;
+                search.status = why.clone().into();
+                view.autoplay = false;
+                // Said where Play was pressed, not only down in Sources.
+                self.discover.status = why.into();
+                self.reveal_sources();
+            }
+            sources::Chosen::Cancelled => search.adding = None,
+        }
+        cx.notify();
     }
 
     /// Resolve candidate `index`, choose its file, check its stream, save
@@ -1139,24 +1433,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.config.peers.is_empty() && !self.device.torrents_allowed {
-            if let Some(view) = self.discover.title.as_mut() {
-                // Nothing more is tried on its own until transfers are allowed.
-                view.autoplay = false;
-                if let Some(search) = view.search.as_mut() {
-                    search.status =
-                        format!("{}. See Peers below.", crate::torrents::NOT_ALLOWED).into();
-                }
-            }
-            if play {
-                // Said where Play was pressed, not only down in Sources.
-                self.discover.status = format!(
-                    "Cannot play yet. {}. Peers, at the end of this page, allows them.",
-                    crate::torrents::NOT_ALLOWED
-                )
-                .into();
-            }
-            cx.notify();
+        if !self.transfers_allowed(play, cx) {
             return;
         }
         self.discover.cancel_adding();
@@ -1168,7 +1445,7 @@ impl Shell {
         };
         let cancel = Cancel::new();
         search.adding = Some((candidate.clone(), play, Adding::Resolving, cancel.clone()));
-        search.status = format!("Fetching the file list of “{}”", candidate.name).into();
+        search.status = format!("Asking for {}", source_label(&candidate)).into();
         let generation = self.discover.search_generation;
         let (http, config, device) = (self.http.clone(), self.config.clone(), self.device.clone());
         let (send, receive) = async_channel::bounded(1);
@@ -1218,14 +1495,12 @@ impl Shell {
             view.selected_episode(),
         );
         match chosen {
-            // A pack without this episode: playing on activation tries the
-            // next source.
+            // A pack without this episode.
             Err(why) => self.candidate_failed(why, window, cx),
             Ok(Some(file)) => self.check_candidate(Arc::new(metainfo), file, window, cx),
             Ok(None) => {
                 let found = videos(&metainfo.files);
                 if found.is_empty() {
-                    // Playing on activation tries the next source.
                     self.candidate_failed(
                         "That torrent has no .mkv or .mp4 file".into(),
                         window,
@@ -1289,30 +1564,29 @@ impl Shell {
         }
     }
 
+    /// The source the viewer chose did not work: say why in their words,
+    /// and mark its row. Nothing else starts in its place.
     fn candidate_failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
         let capability = self.capability(window, cx);
-        let mut retry = false;
         if let Some(view) = self.discover.title.as_mut()
             && let Some(search) = view.search.as_mut()
         {
-            search.status = format!("Not added: {error}").into();
-            if let Some((added, play, ..)) = search.adding.take() {
-                // Playing on activation tries the next best source.
-                retry = play && view.tries > 0;
-                if let Some(candidate) = search
+            search.status = format!(
+                "That source did not work: {}. Choose another below, or Play picks the best \
+                 one that answers.",
+                sources::plain(&error)
+            )
+            .into();
+            if let Some((added, ..)) = search.adding.take()
+                && let Some(candidate) = search
                     .candidates
                     .iter_mut()
                     .find(|c| c.same_release(&added))
-                {
-                    candidate.verified = Some(Verified::Failed(error));
-                }
+            {
+                candidate.verified = Some(Verified::Failed(error));
             }
         }
         self.rerank(capability);
-        if retry && let Some(view) = self.discover.title.as_mut() {
-            view.autoplay = true;
-            self.autoplay_check(window, cx);
-        }
         cx.notify();
     }
 
@@ -1324,15 +1598,25 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+        let Some(view) = self.discover.title.as_mut() else {
             return;
         };
-        let Some((_, _, adding, cancel)) = search.adding.as_mut() else {
+        let title = &view.catalog.title;
+        let Some(search) = view.search.as_mut() else {
+            return;
+        };
+        let Some((candidate, _, adding, cancel)) = search.adding.as_mut() else {
             return;
         };
         *adding = Adding::Checking;
         let cancel = cancel.clone();
-        search.status = "Checking that its video can be read".into();
+        search.status = "Checking that it plays".into();
+        let needed = metainfo.files.get(file).and_then(|f| {
+            torflix_core::policy::availability::bitrate(
+                f.size,
+                sources::runtime_seconds(candidate, title),
+            )
+        });
         let generation = self.discover.search_generation;
         let (config, device) = (self.config.clone(), self.device.clone());
         let limit = self.config.limit.unwrap_or(self.device.cache_limit_mib);
@@ -1341,7 +1625,7 @@ impl Shell {
         let checked = metainfo.clone();
         std::thread::spawn(move || {
             let _ = send.send_blocking(sources::verify(
-                &checked, file, &config, &device, limit, &worker,
+                &checked, file, needed, &config, &device, limit, &worker,
             ));
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1354,6 +1638,19 @@ impl Shell {
                 }
                 match verified {
                     Verified::Failed(why) => shell.candidate_failed(why, window, cx),
+                    // The viewer chose it: a slow one plays too, and says so.
+                    Verified::Slow {
+                        rate_bps,
+                        needed_bps,
+                    } => {
+                        shell.notice = format!(
+                            "This source is slow right now: {:.1} of the {:.1} Mbit/s it                              needs, so expect pauses.",
+                            rate_bps as f64 / 1e6,
+                            needed_bps as f64 / 1e6
+                        )
+                        .into();
+                        shell.save_candidate(verified, &metainfo, file, window, cx)
+                    }
                     readable => shell.save_candidate(readable, &metainfo, file, window, cx),
                 }
             });
@@ -1774,7 +2071,6 @@ impl Shell {
                 if play {
                     // The viewer's own choice: no other is tried after it.
                     view.autoplay = false;
-                    view.tries = 0;
                 }
                 self.add_candidate(index, play, window, cx);
                 return true;
@@ -2386,7 +2682,6 @@ impl Shell {
             return;
         }
         view.autoplay = true;
-        view.tries = AUTOPLAY_TRIES;
         if view.work.is_some() || view.search.is_none() {
             self.continue_autoplay(window, cx);
         } else {
@@ -2419,7 +2714,6 @@ impl Shell {
             return;
         }
         view.autoplay = true;
-        view.tries = AUTOPLAY_TRIES;
         // A new selection asks the library first; the answer continues.
         if same {
             if view.search.is_some() && view.work.is_none() {
@@ -3251,7 +3545,16 @@ impl Shell {
             .flex_col()
             .gap_2();
         let shown = if search.show_all { usize::MAX } else { SHOWN };
-        let best = automatic(&search.ranked).map(|r| r.index);
+        // The best release whose check has not failed: a row is never both
+        // the recommendation and marked as not working.
+        let best = confident(&search.ranked)
+            .find(|r| {
+                !search.candidates[r.index]
+                    .verified
+                    .as_ref()
+                    .is_some_and(unusable)
+            })
+            .map(|r| r.index);
         let chosen = search.cursor_at();
         // Too narrow for the fact columns: they flow as one line instead.
         let narrow = window.viewport_size().width / window.rem_size() < 52.;
@@ -3404,8 +3707,14 @@ fn set_state(providers: &mut Vec<(String, ProviderState)>, provider: &str, state
     }
 }
 
-/// One release: its name, then quality, size, seeders and indexer in
-/// aligned columns, then why it ranks where it does.
+/// A check found that the release cannot be played now.
+fn unusable(verified: &Verified) -> bool {
+    matches!(
+        verified,
+        Verified::Slow { .. } | Verified::Failed(_) | Verified::Unanswered
+    )
+}
+
 /// Whether a source row has the keys.
 #[derive(Clone, Copy, PartialEq)]
 enum Cursor {
@@ -3415,6 +3724,8 @@ enum Cursor {
     Focused,
 }
 
+/// One release: its name, then quality, size, seeders and indexer in
+/// aligned columns, then why it ranks where it does.
 fn source_row(
     ranked: &Ranked,
     candidate: &Candidate,
@@ -3426,11 +3737,15 @@ fn source_row(
 ) -> impl IntoElement + use<> {
     let index = ranked.index;
     let rejected = matches!(ranked.tier, Tier::Rejected(_));
-    let (badge, color) = match &ranked.tier {
+    let (badge, color) = match (&ranked.tier, &candidate.verified) {
+        (Tier::Rejected(_), _) => ("Not offered".to_owned(), 0xff7b7b),
+        (_, Some(Verified::Slow { .. })) => ("Too slow right now".to_owned(), 0xffc46b),
+        (_, Some(Verified::Failed(_) | Verified::Unanswered)) => {
+            ("Not working right now".to_owned(), 0xffc46b)
+        }
         _ if best => ("★ Best match".to_owned(), ACCENT),
-        Tier::Recommended => ("Recommended".to_owned(), style::GOOD),
-        Tier::Uncertain => ("Uncertain match".to_owned(), 0xffc46b),
-        Tier::Rejected(_) => ("Not offered".to_owned(), 0xff7b7b),
+        (Tier::Recommended, _) => ("Recommended".to_owned(), style::GOOD),
+        (Tier::Uncertain, _) => ("Uncertain match".to_owned(), 0xffc46b),
     };
     let quality = candidate.quality();
     let size = candidate
@@ -3499,7 +3814,6 @@ fn source_row(
                         // The viewer's own choice: no other is tried after it.
                         if let Some(view) = this.discover.title.as_mut() {
                             view.autoplay = false;
-                            view.tries = 0;
                         }
                         this.add_candidate(index, true, w, cx)
                     })),

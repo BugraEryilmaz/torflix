@@ -18,6 +18,14 @@ pub const ASSUMED_BPS: u64 = 8_000_000;
 /// target, so the title playing keeps room.
 pub const SHARE_PERCENT: u64 = 50;
 
+/// How the error of a start begins when its swarm sent it slower than the
+/// file plays. Such a source gives way to another one.
+pub const TOO_SLOW: &str = "Too slow to play";
+
+/// How the error of a start begins when nobody sent any of it. Such a
+/// source gives way to another one too.
+pub const NO_DATA: &str = "No data for";
+
 /// What to fetch for one file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {

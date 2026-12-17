@@ -6,15 +6,23 @@
 //! the OS credential store as one JSON secret, never in the database or the
 //! logs. PeerTube instances and the Archive switch are device settings.
 
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
-use torflix_core::policy::release::{Candidate, Locator, Preferences, Verified, Want};
+use torflix_core::policy::availability::{
+    DEADLINE_MS, GRACE_MS, Probe, START_SILENCE_MS, Slow, Start, Verdict, WAVE_MS, WIDTH, bitrate,
+    decide, keeps_up, least_slow, start, worth_measuring,
+};
+use torflix_core::policy::prefetch::TOO_SLOW;
+use torflix_core::policy::release::{
+    Candidate, Locator, Preferences, Ranked, Verified, Want, confident,
+};
 use torflix_core::policy::torrent::{TorrentFile, choose_video, named_video};
 use torflix_core::{DeviceSettings, ProfileSettings};
 use torflix_player::Source;
@@ -31,10 +39,38 @@ use crate::torrents;
 /// The credential that holds the viewer's Torznab endpoints and feeds.
 pub const SECRET: &str = "sources";
 
-/// Verification reads at most this much of the start of a file.
+/// Verification checks the container in this much of the start of a file.
 const VERIFY_BYTES: usize = 2 << 20;
 /// Verification gives up after this long without the bytes it needs.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(45);
+/// A swarm that has sent nothing at all after this long is not sharing the
+/// file now.
+const FIRST_BYTE: Duration = Duration::from_secs(10);
+/// As [`FIRST_BYTE`] for a search nobody waits on. A swarm's peers may
+/// take a second try to connect.
+const FIRST_BYTE_PATIENT: Duration = Duration::from_secs(30);
+/// The rate is measured for at least this long after the first byte, and
+/// no longer than [`MEASURE_MAX`]: a swarm that keeps up is known early.
+const MEASURE_MIN: Duration = Duration::from_millis(1500);
+const MEASURE_MAX: Duration = Duration::from_secs(6);
+/// While measuring, at most this much is read past the start.
+const MEASURE_BYTES: u64 = 96 << 20;
+/// Releases one search for something to play asks at most.
+pub const ASK_MAX: usize = WIDTH * 3;
+/// Starts measured before settling for the least slow one.
+const MEASURE_TRIES: usize = 6;
+/// A start that has sent nothing after this long gets company: the next
+/// release that answered is read beside it.
+const HEDGE: Duration = Duration::from_secs(3);
+/// Starts read at the same time at most.
+const READS: usize = 3;
+/// A start's rate is also taken over its last seconds: a swarm speeds up
+/// as its peers connect.
+const RECENT: Duration = Duration::from_secs(2);
+/// An episode and a film whose runtime nobody states are taken to run this
+/// long, to estimate the bitrate a file needs.
+pub const EPISODE_SECONDS: u64 = 45 * 60;
+pub const FILM_SECONDS: u64 = 100 * 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedEndpoint {
@@ -227,17 +263,39 @@ pub fn resolve(
     device: &DeviceSettings,
     cancel: &Cancel,
 ) -> Result<Metainfo, String> {
+    let engine = torrents::engine(config, device)?;
+    resolve_on(&|| Ok(&engine), candidate, http, config, cancel)
+}
+
+/// As [`resolve`], through an engine that may be fetching others at the
+/// same time. The engine is asked for only while it is used, so a slow
+/// download of a torrent file does not keep it alive.
+fn resolve_on<E: std::ops::Deref<Target = Engine>>(
+    engine: &dyn Fn() -> Result<E, String>,
+    candidate: &Candidate,
+    http: &Http,
+    config: &Config,
+    cancel: &Cancel,
+) -> Result<Metainfo, String> {
     let mut errors = Vec::new();
     for locator in &candidate.locators {
         if cancel.is_cancelled() {
             return Err("Cancelled".into());
         }
         let found = match locator {
-            Locator::Magnet(link) => torrents::resolve(link, config, device, cancel),
-            Locator::File(path) => torrents::resolve(path, config, device, cancel),
+            Locator::Magnet(link) => {
+                engine().and_then(|engine| torrents::resolve_on(&engine, link, config, cancel))
+            }
+            Locator::File(path) => {
+                engine().and_then(|engine| torrents::resolve_on(&engine, path, config, cancel))
+            }
             Locator::Torrent(url) => match torflix_providers::search::fetch_torrent(http, url) {
-                Ok(Fetched::Torrent(bytes)) => torrents::read(&bytes, config, device),
-                Ok(Fetched::Magnet(link)) => torrents::resolve(&link, config, device, cancel),
+                Ok(Fetched::Torrent(bytes)) => {
+                    engine().and_then(|engine| torrents::read_on(&engine, &bytes))
+                }
+                Ok(Fetched::Magnet(link)) => {
+                    engine().and_then(|engine| torrents::resolve_on(&engine, &link, config, cancel))
+                }
                 Err(e) => Err(e.to_string()),
             },
         };
@@ -293,8 +351,128 @@ pub fn video_for(
     match episode_mismatch(name, &want) {
         None => Ok(Some(file)),
         Some(why) => Err(format!(
-            "The season pack's {label} is not this episode: {why}"
+            "The season pack's {label} is not this episode: {why} (“{name}”)"
         )),
+    }
+}
+
+/// An engine or provider error in the viewer's words. What nobody could act
+/// on, such as a deadline's internals, is left out.
+pub fn plain(error: &str) -> String {
+    let lower = error.to_lowercase();
+    if lower.contains("timed out resolving") {
+        "nobody answered for its torrent, so it is probably not shared any more".into()
+    } else if lower.contains("no data in") || lower.contains("no answer in") {
+        "nobody is sharing it right now".into()
+    } else if let Some(rate) = error
+        .strip_prefix(TOO_SLOW)
+        .and_then(|rest| rest.strip_prefix(": "))
+    {
+        // "its swarm sends 1.2 of the 15.0 Mbit/s it needs"
+        rate.to_owned()
+    } else if lower.contains("cancelled") {
+        "stopped".into()
+    } else if lower.contains("not the one listed") {
+        "the indexer sent a different torrent than it listed".into()
+    } else if lower.contains("dns") || lower.contains("connect") || lower.contains("network") {
+        "the indexer could not be reached".into()
+    } else {
+        let text = error.trim().trim_end_matches('.');
+        let mut chars = text.chars();
+        match chars.next() {
+            Some(first) => first.to_lowercase().chain(chars).collect(),
+            None => "it could not be opened".into(),
+        }
+    }
+}
+
+/// What [`watch_start`] says when nobody sends a source that plays.
+const SILENT_START: &str = "no data in";
+
+/// Whether playback ended because its source was given up at the start,
+/// so another should be found: nobody sent it, or too slowly to play.
+pub fn gave_up(error: &str) -> bool {
+    error.starts_with(SILENT_START) || error.starts_with(TOO_SLOW)
+}
+
+/// Watching the start of a torrent source as it plays.
+pub struct StartWatch {
+    done: Arc<AtomicBool>,
+    verdict: Arc<Mutex<Option<String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StartWatch {
+    /// Stop watching. Why the source was given up, if it was.
+    pub fn finish(mut self) -> Option<String> {
+        self.done.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.verdict.lock().unwrap().take()
+    }
+}
+
+/// Watch the start of a torrent source as it plays. When nobody sends it,
+/// or it arrives slower than the `runtime_seconds` it plays in while the
+/// player waits, its reads are interrupted so that playback ends and
+/// another source can take its place. With no runtime, only silence is
+/// judged. `limit_bps` is the viewer's own download limit in bytes a
+/// second: a source is not slow because of it.
+pub fn watch_start(
+    transfer: Box<dyn Fn(bool) -> torflix_torrent::Transfer + Send>,
+    interrupt: Box<dyn Fn() + Send + Sync>,
+    runtime_seconds: Option<u64>,
+    limit_bps: Option<u32>,
+) -> StartWatch {
+    let done = Arc::new(AtomicBool::new(false));
+    let verdict: Arc<Mutex<Option<String>>> = Arc::default();
+    let thread = {
+        let (done, verdict) = (done.clone(), verdict.clone());
+        std::thread::spawn(move || {
+            let mut first: Option<Instant> = None;
+            while !done.load(Ordering::Acquire) {
+                let now = transfer(false);
+                if first.is_none() && now.received > 0 {
+                    first = Some(Instant::now());
+                }
+                let needed = runtime_seconds
+                    .and_then(|seconds| bitrate(now.size, seconds))
+                    .filter(|needed| limit_bps.is_none_or(|limit| u64::from(limit) * 8 > *needed));
+                let why = match start(
+                    now.received,
+                    first.map(|at| at.elapsed().as_millis() as u64),
+                    now.waiting.map(|waited| waited.as_millis() as u64),
+                    needed,
+                ) {
+                    Start::Wait => {
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    Start::Fine => return,
+                    Start::Silent => format!(
+                        "{SILENT_START} {} s: nobody seems to be sharing it now",
+                        START_SILENCE_MS / 1000
+                    ),
+                    Start::Slow {
+                        rate_bps,
+                        needed_bps,
+                    } => format!(
+                        "{TOO_SLOW}: its swarm sends {:.1} of the {:.1} Mbit/s it needs",
+                        rate_bps as f64 / 1e6,
+                        needed_bps as f64 / 1e6
+                    ),
+                };
+                *verdict.lock().unwrap() = Some(why);
+                interrupt();
+                return;
+            }
+        })
+    };
+    StartWatch {
+        done,
+        verdict,
+        thread: Some(thread),
     }
 }
 
@@ -317,85 +495,757 @@ pub fn container_ok(name: &str, head: &[u8]) -> Result<(), String> {
     Err("not an .mkv or .mp4 file".into())
 }
 
-/// Read the start of file `file` through the engine and check it is the
-/// container its name says. Measures the rate while reading.
+/// How long the wanted film or episode runs, to estimate the bitrate a
+/// file needs: what a provider states, else the catalog, else a usual
+/// length.
+pub fn runtime_seconds(candidate: &Candidate, title: &CatalogTitle) -> u64 {
+    candidate
+        .seconds
+        .map(u64::from)
+        .or(title.runtime.map(|m| u64::from(m) * 60))
+        .filter(|s| *s > 0)
+        .unwrap_or(match title.kind {
+            TitleKind::Series => EPISODE_SECONDS,
+            TitleKind::Movie => FILM_SECONDS,
+        })
+}
+
+/// What became of a release that was asked for its torrent.
+enum Asked {
+    Pending(Instant),
+    /// Its metainfo and the video file in it, until taken.
+    Answered(Box<Metainfo>, usize),
+    /// Taken, or failed. Why it failed, until reported.
+    Over(Option<String>),
+}
+
+/// What a [`Race`] has for its caller.
+pub enum Next {
+    /// The release to use next: its candidate index, metainfo and video
+    /// file.
+    Ready(usize, Box<Metainfo>, usize),
+    Waiting,
+    /// None of the releases can answer any more.
+    Exhausted,
+}
+
+type Answer = (usize, Result<(Metainfo, usize), String>);
+
+/// Releases being asked for their torrents at the same time, through one
+/// engine: [`WIDTH`] at first, and the next ones beside them while the
+/// caller has found nothing to play. They keep being asked while the
+/// caller tries the ones that have answered, until this is dropped.
+pub struct Race {
+    engine: Weak<Engine>,
+    http: Arc<Http>,
+    config: Config,
+    title: CatalogTitle,
+    episode: Option<CatalogEpisode>,
+    /// Candidates with their index and ranking score, best first.
+    picks: Vec<(usize, i64, Candidate)>,
+    /// The first of `picks`, which have been asked.
+    asked: Vec<Asked>,
+    answered: usize,
+    /// When the last ones were asked.
+    wave: Instant,
+    send: std::sync::mpsc::Sender<Answer>,
+    receive: std::sync::mpsc::Receiver<Answer>,
+    racers: Cancel,
+}
+
+impl Race {
+    /// A race over `picks`, candidate indexes with their ranking scores,
+    /// best first. The first are asked when it is first polled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        engine: &Arc<Engine>,
+        picks: &[(usize, i64)],
+        candidates: &[Candidate],
+        title: &CatalogTitle,
+        episode: Option<&CatalogEpisode>,
+        http: &Arc<Http>,
+        config: &Config,
+        cancel: &Cancel,
+    ) -> Self {
+        let (send, receive) = std::sync::mpsc::channel();
+        Self {
+            engine: Arc::downgrade(engine),
+            http: http.clone(),
+            config: config.clone(),
+            title: title.clone(),
+            episode: episode.cloned(),
+            picks: picks
+                .iter()
+                .map(|(index, score)| (*index, *score, candidates[*index].clone()))
+                .collect(),
+            asked: Vec::new(),
+            answered: 0,
+            wave: Instant::now(),
+            send,
+            receive,
+            racers: cancel.child(),
+        }
+    }
+
+    /// Ask the next [`WIDTH`] releases.
+    fn ask_more(&mut self) {
+        let from = self.asked.len();
+        for place in from..(from + WIDTH).min(self.picks.len()) {
+            let candidate = self.picks[place].2.clone();
+            let (engine, http, config) =
+                (self.engine.clone(), self.http.clone(), self.config.clone());
+            let (title, episode) = (self.title.clone(), self.episode.clone());
+            let (send, cancel) = (self.send.clone(), self.racers.clone());
+            std::thread::spawn(move || {
+                let engine = || engine.upgrade().ok_or_else(|| "Cancelled".to_owned());
+                let answer =
+                    resolve_on(&engine, &candidate, &http, &config, &cancel).and_then(|metainfo| {
+                        match video_for(&candidate, &metainfo.files, &title, episode.as_ref()) {
+                            Ok(Some(file)) => Ok((metainfo, file)),
+                            // Never played on a guess.
+                            Ok(None) => Err(
+                                "Its torrent holds several videos and none is clearly this one"
+                                    .into(),
+                            ),
+                            Err(why) => Err(why),
+                        }
+                    });
+                let _ = send.send((place, answer));
+            });
+            self.asked.push(Asked::Pending(Instant::now()));
+        }
+        self.wave = Instant::now();
+    }
+
+    /// Take in what the releases answered, give up the ones silent for
+    /// too long and ask the next ones when their time has come.
+    pub fn advance(&mut self) {
+        while let Ok((place, answer)) = self.receive.try_recv() {
+            self.asked[place] = match answer {
+                Ok((metainfo, file)) => {
+                    self.answered += 1;
+                    Asked::Answered(Box::new(metainfo), file)
+                }
+                Err(why) => Asked::Over(Some(why)),
+            };
+        }
+        for asked in &mut self.asked {
+            if let Asked::Pending(since) = asked
+                && since.elapsed().as_millis() as u64 >= DEADLINE_MS
+            {
+                *asked = Asked::Over(Some(format!(
+                    "no answer in {} s: nobody seems to be sharing it now",
+                    DEADLINE_MS / 1000
+                )));
+            }
+        }
+        let live = self.asked.iter().any(|a| !matches!(a, Asked::Over(_)));
+        if self.asked.len() < self.picks.len()
+            && (!live || self.wave.elapsed().as_millis() as u64 >= WAVE_MS)
+        {
+            self.ask_more();
+        }
+    }
+
+    /// The release to use next, if [`decide`] has settled on one: the
+    /// best-ranked that has answered and was not taken before.
+    pub fn poll(&mut self) -> Next {
+        self.advance();
+        let scores: Vec<i64> = self.picks[..self.asked.len()]
+            .iter()
+            .map(|(_, score, _)| *score)
+            .collect();
+        let probes: Vec<Probe> = self
+            .asked
+            .iter()
+            .map(|asked| match asked {
+                Asked::Pending(since) => Probe::Pending(since.elapsed().as_millis() as u64),
+                Asked::Answered(..) => Probe::Answered,
+                Asked::Over(_) => Probe::Dead,
+            })
+            .collect();
+        match decide(&scores, &probes) {
+            Verdict::Wait => Next::Waiting,
+            // `advance` asked more when none was left alive.
+            Verdict::Nothing => Next::Exhausted,
+            Verdict::Use(place) => {
+                match std::mem::replace(&mut self.asked[place], Asked::Over(None)) {
+                    Asked::Answered(metainfo, file) => {
+                        Next::Ready(self.picks[place].0, metainfo, file)
+                    }
+                    _ => unreachable!("decide uses a release that answered"),
+                }
+            }
+        }
+    }
+
+    /// Wait for the release to use next: its candidate index, metainfo and
+    /// video file. `Ok(None)` once none of the releases can answer any
+    /// more. `Err` when cancelled.
+    #[allow(clippy::result_unit_err)]
+    pub fn next(&mut self, cancel: &Cancel) -> Result<Option<(usize, Metainfo, usize)>, ()> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(());
+            }
+            match self.poll() {
+                Next::Ready(index, metainfo, file) => return Ok(Some((index, *metainfo, file))),
+                Next::Exhausted => return Ok(None),
+                Next::Waiting => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+
+    /// The releases found to have failed since this was last asked, by
+    /// candidate index, with why.
+    pub fn failures(&mut self) -> Vec<(usize, String)> {
+        let mut failures = Vec::new();
+        for (place, asked) in self.asked.iter_mut().enumerate() {
+            if let Asked::Over(why) = asked
+                && let Some(why) = why.take()
+            {
+                failures.push((self.picks[place].0, why));
+            }
+        }
+        failures
+    }
+
+    /// The releases still silent after the time a healthy torrent needs.
+    pub fn silent(&self) -> Vec<usize> {
+        self.asked
+            .iter()
+            .enumerate()
+            .filter(|(_, asked)| {
+                matches!(asked, Asked::Pending(since)
+                    if since.elapsed().as_millis() as u64 >= GRACE_MS)
+            })
+            .map(|(place, _)| self.picks[place].0)
+            .collect()
+    }
+
+    /// How many releases have been asked, and how many of them answered.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.asked.len(), self.answered)
+    }
+}
+
+impl Drop for Race {
+    fn drop(&mut self) {
+        self.racers.cancel();
+    }
+}
+
+/// Stop an engine that others were using. They let go of it within a
+/// moment of being cancelled, and it must have stopped before another
+/// engine opens the same cache entries.
+pub fn stop(mut engine: Arc<Engine>) {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Arc::try_unwrap(engine) {
+            Ok(engine) => return drop(engine),
+            Err(shared) if Instant::now() < until => {
+                engine = shared;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return log::warn!("A torrent engine is stopping late"),
+        }
+    }
+}
+
+/// What [`choose`] reports while it works, for the viewer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// This many releases have been asked for their torrents so far.
+    Asking(usize),
+    /// Reading the start of this candidate.
+    Measuring(usize),
+    /// What reading a candidate's start showed.
+    Measured(usize, Verified),
+    /// A candidate's torrent failed or stayed silent when it was asked.
+    Marked(usize, Verified),
+}
+
+/// The release [`choose`] settled on, read and measured.
+#[derive(Clone, Debug)]
+pub struct Picked {
+    /// Index into the candidates.
+    pub index: usize,
+    pub metainfo: Metainfo,
+    pub file: usize,
+    /// `Readable`, or `Slow` when nothing kept up and this came closest.
+    pub verified: Verified,
+}
+
+#[derive(Clone, Debug)]
+pub enum Chosen {
+    Play(Picked),
+    /// Nothing can play now: why, in the viewer's words.
+    Nothing(String),
+    Cancelled,
+}
+
+/// What [`choose`] works with.
+pub struct Fetch<'a> {
+    pub http: &'a Arc<Http>,
+    pub config: &'a Config,
+    pub device: &'a DeviceSettings,
+    /// The cache target in MiB.
+    pub limit: u64,
+    /// Nobody is waiting: a silent start gets longer before another is
+    /// read instead.
+    pub patient: bool,
+}
+
+/// A start being read to see whether it plays.
+struct Trial {
+    index: usize,
+    metainfo: Box<Metainfo>,
+    file: usize,
+    needed: Option<u64>,
+    started: Instant,
+    /// Set once its first byte arrived.
+    first: Arc<AtomicBool>,
+    cancel: Cancel,
+}
+
+/// Find the release to play without asking: the best-ranked confident one
+/// whose torrent answers and whose start arrives fast enough to play.
+/// Releases are asked [`WIDTH`] at a time and keep being asked while the
+/// start of the best that answered is read through the same engine. A dead
+/// one is passed over in seconds, and one too slow for its bitrate gives
+/// way to a healthier or lighter one. When nothing keeps up, the least slow
+/// plays, marked as slow.
+pub fn choose(
+    candidates: &[Candidate],
+    ranked: &[Ranked],
+    title: &CatalogTitle,
+    episode: Option<&CatalogEpisode>,
+    fetch: &Fetch,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(Step),
+) -> Chosen {
+    let picks: Vec<(usize, i64)> = confident(ranked)
+        // Failed, silent or slow before: not asked again on its own.
+        .filter(|r| {
+            matches!(
+                candidates[r.index].verified,
+                None | Some(Verified::Readable { .. })
+            )
+        })
+        .map(|r| (r.index, r.score))
+        .take(ASK_MAX)
+        .collect();
+    if picks.is_empty() {
+        return Chosen::Nothing("No source is left to try. Search again later.".into());
+    }
+    // One engine asks them all and reads the starts, so it looks for peers
+    // once.
+    let (engine, cache) = match torrents::session(fetch.config, fetch.device, fetch.limit) {
+        Ok((engine, cache)) => (Arc::new(engine), cache),
+        Err(e) => return Chosen::Nothing(e),
+    };
+    // Cancels what is still being read when a choice is made.
+    let reads = cancel.child();
+    let chosen = choose_on(
+        &engine, &cache, &picks, candidates, title, episode, fetch, &reads, progress,
+    );
+    reads.cancel();
+    // The player opens its own engine on the same cache next.
+    stop(engine);
+    match chosen {
+        _ if cancel.is_cancelled() => Chosen::Cancelled,
+        chosen => chosen,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_on(
+    engine: &Arc<Engine>,
+    cache: &Cache,
+    picks: &[(usize, i64)],
+    candidates: &[Candidate],
+    title: &CatalogTitle,
+    episode: Option<&CatalogEpisode>,
+    fetch: &Fetch,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(Step),
+) -> Chosen {
+    let mut race = Race::start(
+        engine,
+        picks,
+        candidates,
+        title,
+        episode,
+        fetch.http,
+        fetch.config,
+        cancel,
+    );
+    let (send, receive) = std::sync::mpsc::channel::<(usize, Result<u64, String>)>();
+    let mut trials: Vec<Trial> = Vec::new();
+    let mut slow: Vec<(Slow, Picked)> = Vec::new();
+    let (mut announced, mut measured, mut exhausted) = (0, 0, false);
+    loop {
+        if cancel.is_cancelled() {
+            return Chosen::Cancelled;
+        }
+        race.advance();
+        for (index, why) in race.failures() {
+            progress(Step::Marked(index, Verified::Failed(why)));
+        }
+        let (asked, _) = race.counts();
+        // Not over the news that a start is being read.
+        if asked > announced && trials.is_empty() {
+            announced = asked;
+            progress(Step::Asking(asked));
+        }
+        // Another start is read when none is, or when the ones being read
+        // have sent nothing for a while: a torrent that answers may still
+        // have nobody who sends it.
+        let quiet = trials
+            .iter()
+            .all(|t| !t.first.load(Ordering::Acquire) && t.started.elapsed() >= HEDGE);
+        if quiet && !exhausted && measured < MEASURE_TRIES && trials.len() < READS {
+            match race.poll() {
+                Next::Waiting => {}
+                Next::Exhausted => exhausted = true,
+                Next::Ready(index, metainfo, file) => {
+                    let candidate = &candidates[index];
+                    let needed =
+                        bitrate(metainfo.files[file].size, runtime_seconds(candidate, title));
+                    let known: Vec<Slow> = slow.iter().map(|(s, _)| *s).collect();
+                    if !worth_measuring(candidate.seeders(), candidate.web_seeded, needed, &known) {
+                        continue;
+                    }
+                    measured += 1;
+                    progress(Step::Measuring(index));
+                    let trial = Trial {
+                        index,
+                        metainfo,
+                        file,
+                        needed,
+                        started: Instant::now(),
+                        first: Arc::default(),
+                        cancel: cancel.child(),
+                    };
+                    let (engine, cache) = (engine.clone(), cache.clone());
+                    let peers = fetch.config.peers.clone();
+                    let bytes = trial.metainfo.bytes.clone();
+                    let size = trial.metainfo.files[file].size;
+                    let (first, cancel) = (trial.first.clone(), trial.cancel.clone());
+                    let send = send.clone();
+                    let silence = if fetch.patient {
+                        FIRST_BYTE_PATIENT
+                    } else {
+                        FIRST_BYTE
+                    };
+                    std::thread::spawn(move || {
+                        let measured = engine
+                            .open_file(&bytes, file, peers, &cache, &cancel)
+                            .map_err(torrents::describe)
+                            .and_then(|stream| {
+                                measure(stream, size, needed, silence, &first, &cancel)
+                            });
+                        drop(engine);
+                        let _ = send.send((index, measured));
+                    });
+                    trials.push(trial);
+                    continue;
+                }
+            }
+        }
+        if trials.is_empty() && (exhausted || measured == MEASURE_TRIES) {
+            break;
+        }
+        let Ok((index, measured)) = receive.recv_timeout(Duration::from_millis(50)) else {
+            continue;
+        };
+        let Some(place) = trials.iter().position(|t| t.index == index) else {
+            continue;
+        };
+        let trial = trials.swap_remove(place);
+        if cancel.is_cancelled() {
+            return Chosen::Cancelled;
+        }
+        let verified = judge(measured, trial.needed, fetch.device);
+        progress(Step::Measured(index, verified.clone()));
+        let picked = Picked {
+            index,
+            metainfo: *trial.metainfo,
+            file: trial.file,
+            verified: verified.clone(),
+        };
+        match verified {
+            Verified::Readable { .. } => {
+                for index in race.silent() {
+                    progress(Step::Marked(index, Verified::Unanswered));
+                }
+                return Chosen::Play(picked);
+            }
+            Verified::Slow {
+                rate_bps,
+                needed_bps,
+            } => slow.push((
+                Slow {
+                    seeders: candidates[index].seeders(),
+                    rate_bps,
+                    needed_bps,
+                },
+                picked,
+            )),
+            Verified::Failed(_) | Verified::Unanswered => {}
+        }
+    }
+    let known: Vec<Slow> = slow.iter().map(|(s, _)| *s).collect();
+    if let Some(best) = least_slow(&known) {
+        return Chosen::Play(slow.swap_remove(best).1);
+    }
+    let (asked, answered) = race.counts();
+    let what = match episode {
+        Some(_) => "this episode",
+        None => "this film",
+    };
+    Chosen::Nothing(if answered == 0 {
+        format!(
+            "Nobody is sharing {what} right now: none of the {asked} best sources answered. \
+             Try again later, or choose another source below."
+        )
+    } else {
+        format!(
+            "{answered} of the {asked} best sources of {what} answered, but none sent any \
+             video. Try again later, or choose another source below."
+        )
+    })
+}
+
+/// A measured rate against the bitrate the file plays at, when known. The
+/// viewer's own download limit must not make a healthy swarm look slow.
+fn judge(
+    measured: Result<u64, String>,
+    needed_bps: Option<u64>,
+    device: &DeviceSettings,
+) -> Verified {
+    let needed_bps = needed_bps.filter(|needed| {
+        device
+            .download_bps()
+            .is_none_or(|limit| u64::from(limit) * 8 > *needed)
+    });
+    match (measured, needed_bps) {
+        (Ok(rate_bps), Some(needed_bps)) if !keeps_up(rate_bps, needed_bps) => Verified::Slow {
+            rate_bps,
+            needed_bps,
+        },
+        (Ok(rate_bps), _) => Verified::Readable { rate_bps },
+        (Err(why), _) => Verified::Failed(why),
+    }
+}
+
+/// Read the start of file `file` through an engine of its own, check it is
+/// the container its name says, and measure how fast its swarm or web seed
+/// sends it. `needed_bps` is the bitrate the file plays at, when known: a
+/// start that arrives slower is `Slow`.
 pub fn verify(
     metainfo: &Metainfo,
     file: usize,
+    needed_bps: Option<u64>,
     config: &Config,
     device: &DeviceSettings,
     limit: u64,
     cancel: &Cancel,
 ) -> Verified {
-    match verify_inner(metainfo, file, config, device, limit, cancel) {
-        Ok(rate_bps) => Verified::Readable { rate_bps },
-        Err(why) => Verified::Failed(why),
-    }
+    let measured = torrents::open_stream(&metainfo.bytes, file, config, device, limit, cancel)
+        .and_then(|streaming| {
+            let torrents::Streaming {
+                stream,
+                engine: _engine,
+                cache: _cache,
+                ..
+            } = streaming;
+            measure(
+                stream,
+                metainfo.files[file].size,
+                needed_bps,
+                FIRST_BYTE,
+                &Arc::default(),
+                cancel,
+            )
+        });
+    judge(measured, needed_bps, device)
 }
 
-fn verify_inner(
-    metainfo: &Metainfo,
-    file: usize,
-    config: &Config,
-    device: &DeviceSettings,
-    limit: u64,
+/// Why a measurement stopped.
+enum Stop {
+    Cancelled,
+    /// Nothing arrived in time.
+    Silent(Duration),
+    /// The rate in bits per second, measured from the first byte.
+    Measured(u64),
+    /// The start came from the cache: there was nothing to measure.
+    Cached,
+}
+
+/// Read the start of a stream of `size` bytes: its container, then how
+/// fast it arrives, in bits per second from the first byte. Stops as soon
+/// as the rate is known to reach `needed_bps`, or after [`MEASURE_MAX`].
+/// A start that stays silent for `silence` is given up. `first` is set
+/// when the first byte arrives.
+fn measure(
+    stream: torflix_torrent::Stream,
+    size: u64,
+    needed_bps: Option<u64>,
+    silence: Duration,
+    first: &Arc<AtomicBool>,
     cancel: &Cancel,
 ) -> Result<u64, String> {
-    let torrents::Streaming {
-        stream,
-        engine: _engine,
-        cache: _cache,
-        ..
-    } = torrents::open_stream(&metainfo.bytes, file, config, device, limit, cancel)?;
     let name = stream.name.clone();
     let interrupt = stream.interrupt();
+    let transfer = stream.transfer();
     let done = Arc::new(AtomicBool::new(false));
+    let head_read = Arc::new(AtomicBool::new(false));
+    let stop: Arc<Mutex<Option<Stop>>> = Arc::default();
     let watchdog = {
-        let done = done.clone();
-        let cancel = cancel.clone();
+        let (done, head_read, stop) = (done.clone(), head_read.clone(), stop.clone());
+        let (cancel, arrived) = (cancel.clone(), first.clone());
         std::thread::spawn(move || {
             let started = Instant::now();
+            // When the first byte arrived, and the count then.
+            let mut first: Option<(Instant, u64)> = None;
+            // The counts of the last seconds.
+            let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
             while !done.load(Ordering::Acquire) {
-                if started.elapsed() >= VERIFY_TIMEOUT || cancel.is_cancelled() {
+                let now = Instant::now();
+                let received = transfer(false).received;
+                if first.is_none() && received > 0 {
+                    first = Some((now, received));
+                    arrived.store(true, Ordering::Release);
+                }
+                let head = head_read.load(Ordering::Acquire);
+                let rate = first.map(|(since, base)| {
+                    let seconds = now.duration_since(since);
+                    let per = |bytes: u64, time: Duration| {
+                        (bytes as f64 * 8. / time.as_secs_f64().max(0.001)) as u64
+                    };
+                    samples.push_back((now, received));
+                    while samples
+                        .front()
+                        .is_some_and(|(at, _)| now.duration_since(*at) > RECENT)
+                    {
+                        samples.pop_front();
+                    }
+                    // A swarm still speeding up is judged by where it got to.
+                    let recent = samples
+                        .front()
+                        .filter(|(at, _)| now.duration_since(*at) >= RECENT * 3 / 4)
+                        .map_or(0, |(at, was)| {
+                            per(received.saturating_sub(*was), now.duration_since(*at))
+                        });
+                    (
+                        seconds,
+                        per(received.saturating_sub(base), seconds).max(recent),
+                    )
+                });
+                let reason = if cancel.is_cancelled() {
+                    Some(Stop::Cancelled)
+                } else {
+                    match rate {
+                        None if head => Some(Stop::Cached),
+                        None => (started.elapsed() >= silence).then_some(Stop::Silent(silence)),
+                        Some((seconds, rate)) => {
+                            let enough = needed_bps.is_none_or(|needed| rate >= needed);
+                            if head
+                                && ((seconds >= MEASURE_MIN && enough) || seconds >= MEASURE_MAX)
+                            {
+                                Some(Stop::Measured(rate))
+                            } else if !head
+                                && seconds >= MEASURE_MAX
+                                && needed_bps.is_some_and(|needed| !keeps_up(rate, needed))
+                            {
+                                // Too slow to even send the start in time.
+                                Some(Stop::Measured(rate))
+                            } else {
+                                (!head && started.elapsed() >= VERIFY_TIMEOUT)
+                                    .then_some(Stop::Silent(VERIFY_TIMEOUT))
+                            }
+                        }
+                    }
+                };
+                if let Some(reason) = reason {
+                    *stop.lock().unwrap() = Some(reason);
                     interrupt();
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
         })
     };
     let started = Instant::now();
     let mut reader = stream.into_reader();
-    let wanted = VERIFY_BYTES.min(metainfo.files[file].size as usize);
+    let wanted = VERIFY_BYTES.min(size as usize);
     let mut head = vec![0; wanted];
     let mut read = 0;
+    let mut checked = None;
+    let mut scratch = vec![0; 256 << 10];
+    let mut total = 0u64;
+    // The start, for the container check, then on while the rate is
+    // measured. What is read stays in the cache for the player.
     let result = loop {
-        if read >= wanted {
+        if read < wanted {
+            match reader.read(&mut head[read..]) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    read += n;
+                    total += n as u64;
+                }
+                Err(e) => break Err(e.to_string()),
+            }
+            continue;
+        }
+        if checked.is_none() {
+            checked = Some(container_ok(&name, &head[..read]));
+            if matches!(checked, Some(Err(_))) {
+                break Ok(());
+            }
+            head_read.store(true, Ordering::Release);
+        }
+        if total >= size.min(MEASURE_BYTES) {
             break Ok(());
         }
-        match reader.read(&mut head[read..]) {
+        match reader.read(&mut scratch) {
             Ok(0) => break Ok(()),
-            Ok(n) => read += n,
-            Err(e) => {
-                break Err(if cancel.is_cancelled() {
-                    "Cancelled".to_owned()
-                } else if started.elapsed() >= VERIFY_TIMEOUT {
-                    format!(
-                        "no data in {} s: peers or the web seed did not send it",
-                        VERIFY_TIMEOUT.as_secs()
-                    )
-                } else {
-                    e.to_string()
-                });
-            }
+            Ok(n) => total += n as u64,
+            // The watchdog ends the measurement by interrupting the read.
+            Err(_) => break Ok(()),
         }
     };
+    let seconds = started.elapsed().as_secs_f64().max(0.001);
     done.store(true, Ordering::Release);
     let _ = watchdog.join();
+    let stop = stop.lock().unwrap().take();
+    if cancel.is_cancelled() || matches!(stop, Some(Stop::Cancelled)) {
+        return Err("Cancelled".into());
+    }
+    if let Some(Stop::Silent(waited)) = stop {
+        return Err(format!(
+            "no data in {} s: nobody seems to be sharing it now",
+            waited.as_secs()
+        ));
+    }
+    // A start too slow to arrive in time has a rate and no container yet.
+    if let (Some(Stop::Measured(rate)), false) = (&stop, head_read.load(Ordering::Acquire))
+        && checked.is_none()
+    {
+        return Ok(*rate);
+    }
     result?;
-    container_ok(&name, &head[..read])?;
-    let seconds = started.elapsed().as_secs_f64().max(0.001);
-    Ok((read as f64 * 8. / seconds) as u64)
+    match checked {
+        Some(checked) => checked?,
+        // A file shorter than the start that was asked for.
+        None => container_ok(&name, &head[..read])?,
+    }
+    Ok(match stop {
+        Some(Stop::Measured(rate)) => rate,
+        // Read whole or from the cache: the rate it was read at.
+        _ => (total as f64 * 8. / seconds) as u64,
+    })
 }
 
 /// What the store saves for a chosen, checked candidate.
@@ -433,7 +1283,9 @@ pub fn new_source(candidate: &Candidate, metainfo: &Metainfo, file: usize) -> Op
         edition: traits.edition,
         provenance: serde_json::Value::Array(provenance).to_string(),
         verified: match &candidate.verified {
-            Some(Verified::Readable { rate_bps }) => Some((torflix_store::now_ms(), *rate_bps)),
+            Some(Verified::Readable { rate_bps } | Verified::Slow { rate_bps, .. }) => {
+                Some((torflix_store::now_ms(), *rate_bps))
+            }
             _ => None,
         },
     })
@@ -881,7 +1733,8 @@ mod tests {
             metainfo.files[file].path,
             metainfo.files.len()
         );
-        let verified = verify(&metainfo, file, &config, &device, 2048, &cancel);
+        let needed = bitrate(metainfo.files[file].size, runtime_seconds(best, &title));
+        let verified = verify(&metainfo, file, needed, &config, &device, 2048, &cancel);
         println!("Verified: {verified:?}");
         assert!(
             matches!(verified, Verified::Readable { .. }),
@@ -892,6 +1745,198 @@ mod tests {
         let source = new_source(&checked, &metainfo, file).unwrap();
         assert!(source.verified.is_some());
         assert!(!source.provenance.contains("apikey"));
+    }
+
+    /// What the picker chooses for real titles, against the viewer's own
+    /// providers, through the code Play runs. `TORFLIX_PICK_DB` names a
+    /// copy of a Torflix database and `TORFLIX_PICK` lists its saved titles
+    /// as `catalog` or `catalog:season:episode`, separated by commas. With
+    /// `TORFLIX_PICK_PLAY=1` it also asks the best releases for their
+    /// torrents and reads the start of the one it settles on, as Play does,
+    /// and fails unless every title gets a source that can play. Uses the
+    /// network, the OS credential store and, when playing, public swarms,
+    /// so it only runs when asked:
+    /// `cargo test -p torflix-desktop live_selection -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "uses the network, the credential store and public swarms"]
+    fn live_selection_report() {
+        use torflix_core::policy::release::{Capability, Tier, merge, rank};
+        use torflix_providers::search::{Event, search};
+
+        let Ok(db) = std::env::var("TORFLIX_PICK_DB") else {
+            println!("Set TORFLIX_PICK_DB to a copy of a Torflix database");
+            return;
+        };
+        let store = torflix_store::Store::inline(
+            torflix_store::Db::open(std::path::Path::new(&db)).unwrap(),
+        );
+        let credentials = Credentials::os();
+        let saved = Saved::load(&credentials);
+        let (mut device, settings) = store
+            .run_blocking(|r| {
+                let profile = r.profiles()?.first().map(|p| p.id).expect("a profile");
+                Ok((r.device_settings()?, r.profile_settings(profile)?))
+            })
+            .unwrap();
+        device.free_space_floor_mib = 0;
+        let mut prefs = preferences(&settings);
+        prefs.trusted = trusted(&saved);
+        println!(
+            "Preferences: {:?}, HDR {:?}, {} Torznab endpoints",
+            prefs.quality,
+            prefs.hdr,
+            saved.torznab.len()
+        );
+        let http = Arc::new(Http::new(None).unwrap());
+        let play = std::env::var("TORFLIX_PICK_PLAY").is_ok();
+        let data = tempfile::tempdir().unwrap();
+        let config = Config {
+            peers: Vec::new(),
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let mut unplayable = Vec::new();
+        for pick in std::env::var("TORFLIX_PICK").unwrap_or_default().split(',') {
+            let mut parts = pick.trim().split(':').map(|p| p.parse::<u32>().ok());
+            let (Some(Some(catalog)), season, number) =
+                (parts.next(), parts.next().flatten(), parts.next().flatten())
+            else {
+                continue;
+            };
+            let Some(entry) = store
+                .run_blocking(move |r| r.catalog(i64::from(catalog)))
+                .unwrap()
+            else {
+                println!("\nNo saved title {catalog}");
+                continue;
+            };
+            let episode = season.zip(number).and_then(|(s, n)| {
+                entry
+                    .episodes
+                    .iter()
+                    .find(|e| e.season == s && e.number == Some(n))
+            });
+            let name = work_title(&entry.title, episode);
+            println!("\n## {name}");
+            let started = Instant::now();
+            let mut found = Vec::new();
+            for event in search(
+                http.clone(),
+                sources(&device, &saved),
+                request(&entry.title, episode),
+                Duration::from_secs(75),
+                |_| false,
+            ) {
+                match event {
+                    Event::Results {
+                        provider,
+                        candidates,
+                        elapsed,
+                    } => {
+                        if !candidates.is_empty() {
+                            println!(
+                                "  {provider}: {} in {:.1} s",
+                                candidates.len(),
+                                elapsed.as_secs_f64()
+                            );
+                        }
+                        found.extend(candidates);
+                    }
+                    Event::Failed {
+                        provider, message, ..
+                    } => println!("  {provider}: failed, {message}"),
+                    Event::Done => break,
+                }
+            }
+            let found = merge(found);
+            let capability = Capability {
+                hdr_output: Some(true),
+                display_height: Some(1440),
+            };
+            let ranked = rank(&found, &prefs, &capability, &want(&entry.title));
+            println!(
+                "  {} releases in {:.1} s",
+                found.len(),
+                started.elapsed().as_secs_f64()
+            );
+            let describe = |r: &Ranked| {
+                let c = &found[r.index];
+                let tier = match &r.tier {
+                    Tier::Recommended => "ok".to_owned(),
+                    Tier::Uncertain => "unsure".to_owned(),
+                    Tier::Rejected(why) => format!("no: {why}"),
+                };
+                format!(
+                    "{:>5} {:<7} {:>5} seeds {:>8} MB {}{} [{}]",
+                    r.score,
+                    tier,
+                    c.seeders().map_or("?".into(), |n| n.to_string()),
+                    c.size.map_or("?".into(), |b| (b / 1_000_000).to_string()),
+                    if c.pack { "PACK " } else { "" },
+                    c.name,
+                    c.providers(),
+                )
+            };
+            for (place, r) in ranked.iter().enumerate().take(10) {
+                println!("  {:>2}. {}", place + 1, describe(r));
+            }
+            if !play {
+                continue;
+            }
+            let started = Instant::now();
+            let fetch = Fetch {
+                http: &http,
+                config: &config,
+                device: &device,
+                limit: 4096,
+                patient: false,
+            };
+            let chosen = choose(
+                &found,
+                &ranked,
+                &entry.title,
+                episode,
+                &fetch,
+                &Cancel::new(),
+                &mut |step| {
+                    let at = started.elapsed().as_secs_f64();
+                    match step {
+                        Step::Asking(n) => println!("  {at:>5.1} s  {n} asked so far"),
+                        Step::Measuring(i) => {
+                            println!("  {at:>5.1} s  reading the start of {}", found[i].name)
+                        }
+                        Step::Marked(i, verified) | Step::Measured(i, verified) => {
+                            println!("  {at:>5.1} s  {verified:?}: {}", found[i].name)
+                        }
+                    }
+                },
+            );
+            let took = started.elapsed().as_secs_f64();
+            match chosen {
+                Chosen::Play(picked) => {
+                    let c = &found[picked.index];
+                    let place = ranked.iter().position(|r| r.index == picked.index);
+                    println!(
+                        "  PLAYS after {took:.1} s: #{} {} [{}], file {} ({} MB), {:?}",
+                        place.map_or(0, |p| p + 1),
+                        c.name,
+                        c.providers(),
+                        picked.metainfo.files[picked.file].path,
+                        picked.metainfo.files[picked.file].size / 1_000_000,
+                        picked.verified
+                    );
+                    if !matches!(picked.verified, Verified::Readable { .. }) {
+                        unplayable.push(format!("{name}: only a slow source"));
+                    }
+                }
+                Chosen::Nothing(why) => {
+                    println!("  NOTHING after {took:.1} s: {why}");
+                    unplayable.push(format!("{name}: {why}"));
+                }
+                Chosen::Cancelled => unreachable!("nothing cancels it"),
+            }
+        }
+        assert!(unplayable.is_empty(), "{unplayable:#?}");
     }
 
     #[test]
@@ -1113,5 +2158,335 @@ mod tests {
             video_for(&alone, &season, &title, Some(&episode)),
             Ok(Some(2))
         );
+    }
+
+    fn film() -> CatalogTitle {
+        CatalogTitle {
+            kind: TitleKind::Movie,
+            name: "Film".into(),
+            original_name: None,
+            year: Some(2020),
+            original_language: None,
+            overview: String::new(),
+            // One minute, so a few megabytes are a high bitrate.
+            runtime: Some(1),
+            status: String::new(),
+            genres: Vec::new(),
+            poster: None,
+            ids: Vec::new(),
+            releases: Vec::new(),
+            credits: Vec::new(),
+            seasons: Vec::new(),
+            network: None,
+            timezone: None,
+        }
+    }
+
+    /// A seeder of one file under `name`, optionally slowed to `upload_bps`
+    /// bytes a second, and the file's torrent saved in `folder`.
+    fn seeded(
+        folder: &std::path::Path,
+        name: &str,
+        content: &[u8],
+        upload_bps: Option<u32>,
+    ) -> (Engine, Locator) {
+        let seeds = folder.join(format!("seeds-{name}"));
+        std::fs::create_dir_all(&seeds).unwrap();
+        let file = seeds.join(name);
+        std::fs::write(&file, content).unwrap();
+        let seeder = Engine::new(
+            &seeds,
+            Some((std::net::Ipv4Addr::LOCALHOST, 0).into()),
+            upload_bps.and_then(std::num::NonZeroU32::new),
+        )
+        .unwrap();
+        let torrent = folder.join(format!("{name}.torrent"));
+        std::fs::write(&torrent, seeder.seed(&file).unwrap()).unwrap();
+        (
+            seeder,
+            Locator::File(torrent.to_string_lossy().into_owned()),
+        )
+    }
+
+    fn recommended(scores: &[i64]) -> Vec<Ranked> {
+        scores
+            .iter()
+            .enumerate()
+            .map(|(index, score)| Ranked {
+                index,
+                score: *score,
+                tier: torflix_core::policy::release::Tier::Recommended,
+                reasons: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// What Play does for an old title: the release ranked first never
+    /// answers. It is asked beside the next one and passed over in
+    /// seconds, not after its timeout.
+    #[test]
+    fn play_passes_over_a_release_nobody_shares() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../player/tests/fixtures/pattern-a.mkv");
+        let data = tempfile::tempdir().unwrap();
+        let (seeder, alive) = seeded(
+            data.path(),
+            "Film.2020.720p.WEB.mkv",
+            &std::fs::read(fixture).unwrap(),
+            None,
+        );
+        let config = Config {
+            peers: vec![seeder.listen_addr().unwrap()],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        // Accepts and never replies, as a tracker site that hangs does.
+        let silent = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let hangs = Locator::Torrent(format!(
+            "http://{}/film.torrent",
+            silent.local_addr().unwrap()
+        ));
+        let candidates = vec![
+            Candidate::new("Film 2020 1080p WEB-DL", hangs, Default::default()),
+            Candidate::new("Film 2020 720p WEB", alive, Default::default()),
+        ];
+        let http = Arc::new(Http::new(None).unwrap());
+        let fetch = Fetch {
+            http: &http,
+            config: &config,
+            device: &device,
+            limit: 2048,
+            patient: false,
+        };
+        let mut steps = Vec::new();
+        let started = Instant::now();
+        let chosen = choose(
+            &candidates,
+            &recommended(&[400, 300]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |step| steps.push(step),
+        );
+        let waited = started.elapsed();
+        let Chosen::Play(picked) = chosen else {
+            panic!("nothing played: {chosen:?}, after {steps:?}");
+        };
+        assert_eq!(picked.index, 1, "{steps:?}");
+        assert!(
+            matches!(picked.verified, Verified::Readable { .. }),
+            "{:?}",
+            picked.verified
+        );
+        assert!(
+            waited < Duration::from_secs(15),
+            "a dead release cost {waited:?}"
+        );
+        // The viewer is told what is going on, and the dead release is
+        // marked for the list.
+        assert_eq!(steps[0], Step::Asking(2));
+        assert!(steps.contains(&Step::Measuring(1)), "{steps:?}");
+        assert!(
+            steps.contains(&Step::Marked(0, Verified::Unanswered)),
+            "{steps:?}"
+        );
+
+        // With nothing but a release that cannot be fetched, the viewer is
+        // told so in plain words rather than shown an engine error.
+        let gone = Locator::File(data.path().join("gone.torrent").to_string_lossy().into());
+        let chosen = choose(
+            &[Candidate::new(
+                "Film 2020 1080p WEB",
+                gone,
+                Default::default(),
+            )],
+            &recommended(&[400]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |_| {},
+        );
+        let Chosen::Nothing(why) = chosen else {
+            panic!("{chosen:?}");
+        };
+        assert!(
+            why.starts_with("Nobody is sharing this film right now"),
+            "{why}"
+        );
+    }
+
+    /// The best release answers, but its swarm sends a fraction of what the
+    /// file needs to play. A lighter release that keeps up plays instead,
+    /// and when there is no other, the slow one plays, marked as slow.
+    #[test]
+    fn play_gives_up_a_release_too_slow_for_its_bitrate() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../player/tests/fixtures/pattern-a.mkv");
+        let data = tempfile::tempdir().unwrap();
+        // 12 MiB for a film of one minute: 1.6 Mbit/s, from a seeder that
+        // uploads 0.4 Mbit/s.
+        let mut heavy = vec![0x1a, 0x45, 0xdf, 0xa3];
+        heavy.extend((0..12u32 << 20).map(|i| (i.wrapping_mul(31) % 251) as u8));
+        let (slow, heavy) = seeded(
+            data.path(),
+            "Film.2020.2160p.WEB.mkv",
+            &heavy,
+            Some(48 << 10),
+        );
+        let (fast, light) = seeded(
+            data.path(),
+            "Film.2020.720p.WEB.mkv",
+            &std::fs::read(fixture).unwrap(),
+            None,
+        );
+        let config = Config {
+            peers: vec![slow.listen_addr().unwrap(), fast.listen_addr().unwrap()],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let candidates = vec![
+            Candidate::new("Film 2020 2160p WEB-DL", heavy, Default::default()),
+            Candidate::new("Film 2020 720p WEB", light, Default::default()),
+        ];
+        let http = Arc::new(Http::new(None).unwrap());
+        let fetch = Fetch {
+            http: &http,
+            config: &config,
+            device: &device,
+            limit: 2048,
+            patient: false,
+        };
+        let mut steps = Vec::new();
+        let chosen = choose(
+            &candidates,
+            &recommended(&[500, 300]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |step| steps.push(step),
+        );
+        let Chosen::Play(picked) = chosen else {
+            panic!("nothing played: {chosen:?}, after {steps:?}");
+        };
+        assert_eq!(picked.index, 1, "{steps:?}");
+        assert!(matches!(picked.verified, Verified::Readable { .. }));
+        // The heavy one was read first. Unless its seeder took long to
+        // connect, it was measured and found too slow before the light
+        // one played. It was never found readable.
+        assert_eq!(steps.get(1), Some(&Step::Measuring(0)), "{steps:?}");
+        for step in &steps {
+            if let Step::Measured(0, verdict) = step {
+                assert!(matches!(verdict, Verified::Slow { .. }), "{steps:?}");
+            }
+        }
+
+        // Alone, a slow one still plays: slow beats nothing, and the viewer
+        // is told how slow. Another copy with a seeder of its own, which
+        // owes nothing to the engine above, and may need a second try to
+        // connect.
+        let mut other = vec![0x1a, 0x45, 0xdf, 0xa3];
+        other.extend((0..12u32 << 20).map(|i| (i.wrapping_mul(37) % 251) as u8));
+        let (alone, other) = seeded(
+            data.path(),
+            "Film.2020.2160p.BluRay.mkv",
+            &other,
+            Some(48 << 10),
+        );
+        let config = Config {
+            peers: vec![alone.listen_addr().unwrap()],
+            ..config.clone()
+        };
+        let fetch = Fetch {
+            config: &config,
+            patient: true,
+            ..fetch
+        };
+        let candidates = [Candidate::new(
+            "Film 2020 2160p BluRay",
+            other,
+            Default::default(),
+        )];
+        let chosen = choose(
+            &candidates,
+            &recommended(&[500]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |_| {},
+        );
+        let Chosen::Play(picked) = chosen else {
+            panic!("{chosen:?}");
+        };
+        let Verified::Slow {
+            rate_bps,
+            needed_bps,
+        } = picked.verified
+        else {
+            panic!("{:?}", picked.verified);
+        };
+        assert_eq!(needed_bps / 100_000, 16, "1.6 Mbit/s");
+        assert!(rate_bps < needed_bps / 2, "{rate_bps} of {needed_bps}");
+    }
+
+    /// A saved source that nobody sends any more ends its own playback:
+    /// the player's read is interrupted, and the reason is one the title
+    /// page answers by finding another source.
+    #[test]
+    fn a_playing_start_nobody_sends_is_interrupted() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../player/tests/fixtures/pattern-a.mkv");
+        let data = tempfile::tempdir().unwrap();
+        let (seeder, torrent) = seeded(
+            data.path(),
+            "Film.2020.720p.WEB.mkv",
+            &std::fs::read(fixture).unwrap(),
+            None,
+        );
+        let Locator::File(torrent) = torrent else {
+            unreachable!()
+        };
+        let metainfo = std::fs::read(torrent).unwrap();
+        // Its only peer has left.
+        let gone = seeder.listen_addr().unwrap();
+        drop(seeder);
+        let config = Config {
+            peers: vec![gone],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let opened = torrents::open(&metainfo, 0, &config, &device, 2048, &Cancel::new()).unwrap();
+        let started = Instant::now();
+        let watch = watch_start(opened.transfer, opened.interrupt, Some(60), None);
+        // What the player does first.
+        let mut source = opened.source;
+        let mut head = [0; 4096];
+        let read = source.reader.read(&mut head);
+        let waited = started.elapsed();
+        assert!(read.is_err(), "the read is interrupted: {read:?}");
+        let why = watch.finish().expect("the source is given up");
+        assert!(gave_up(&why), "{why}");
+        assert_eq!(plain(&why), "nobody is sharing it right now");
+        assert!(
+            waited >= Duration::from_secs(14) && waited < Duration::from_secs(25),
+            "{waited:?}"
+        );
+        drop(source);
+        drop(opened.engine);
     }
 }

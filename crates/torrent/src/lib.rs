@@ -75,6 +75,11 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
+
+    /// A token that ends with this one. Cancelling it leaves this one be.
+    pub fn child(&self) -> Self {
+        Self(self.0.child_token())
+    }
 }
 
 /// The error of an operation stopped by its [`Cancel`].
@@ -451,6 +456,12 @@ impl Engine {
                 .add_torrent(
                     AddTorrent::from_bytes(listing.torrent_bytes.clone()),
                     Some(AddTorrentOptions {
+                        // Paused until its stream exists. A peer that
+                        // connects before then has nothing the torrent
+                        // needs yet: librqbit drops it and leaves it alone
+                        // for ten seconds or more, which makes a torrent
+                        // with few peers look dead.
+                        paused: true,
                         only_files: Some(if download { vec![index] } else { Vec::new() }),
                         output_folder: Some(folder.to_string_lossy().into_owned()),
                         overwrite: true,
@@ -462,6 +473,10 @@ impl Engine {
                 .into_handle()
                 .context("torrent was not added")?;
             let stream = handle.clone().stream(index).await?;
+            // Not when the session already had it running.
+            if handle.is_paused() {
+                self.session.unpause(&handle).await?;
+            }
             anyhow::Ok((handle, stream))
         };
         // Checking cached pieces can take a while. Quitting must not wait.
@@ -597,6 +612,9 @@ pub struct Transfer {
     pub size: u64,
     /// Mbit/s over the last few seconds.
     pub rate: f64,
+    /// Bytes peers or the web seed have sent since the stream opened,
+    /// whether or not their pieces are complete yet.
+    pub received: u64,
     /// Connected peers. A web seed has none.
     pub peers: Option<usize>,
     /// How long the current read has waited for data.
@@ -711,6 +729,7 @@ impl Stream {
                 verified,
                 size,
                 rate,
+                received: counter,
                 peers,
                 waiting,
                 cache: cache.status(verified),
@@ -904,6 +923,7 @@ mod tests {
             verified: 2_000_000,
             size: 10_000_000,
             rate: 1.25,
+            received: 2_000_000,
             peers: Some(0),
             waiting: Some(Duration::from_secs(25)),
             cache: "Cache   1 of 2048 MiB".into(),

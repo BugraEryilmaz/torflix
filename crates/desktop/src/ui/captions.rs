@@ -41,6 +41,11 @@ pub struct Prepared {
     pub offline: bool,
     /// Something the viewer should know before it plays.
     pub notice: Option<String>,
+    /// Seconds the title runs, known or usual, to tell a source too slow
+    /// to play it. None for a title outside the catalog.
+    pub runtime: Option<u64>,
+    /// Its source was measured moments ago, and chosen knowing its rate.
+    pub measured: bool,
 }
 
 /// Looking for subtitles online.

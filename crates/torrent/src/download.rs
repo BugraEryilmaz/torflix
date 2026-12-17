@@ -151,6 +151,7 @@ async fn fetch(
             verified: position,
             size,
             rate: mbit,
+            received,
             peers,
             waiting: (!done).then(|| now - last_data),
             cache: String::new(),
