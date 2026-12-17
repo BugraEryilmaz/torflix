@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
@@ -717,6 +718,24 @@ fn follow_series(store: &Store, ada: ProfileId) {
         .unwrap();
 }
 
+/// Ada follows a second series, "Other", whose first episode she watched
+/// before whatever she watches next: preparations are ordered by the second
+/// a series was last watched in, so this returns in a later one.
+fn watched_before(store: &Store, ada: ProfileId) -> i64 {
+    let other = store
+        .run_blocking(move |r| {
+            let (mut title, episodes) = series_named("Other", "2", now_ms() - 120_000);
+            title.runtime = Some(1);
+            let catalog = r.save_catalog(&title, &episodes)?;
+            r.follow(ada, catalog)?;
+            r.mark_episodes(ada, catalog, &[(1, 1)], true)?;
+            Ok(catalog)
+        })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    other
+}
+
 /// The hashes of the sources the episode has, and of the one it plays.
 fn sources_of(store: &Store, ada: ProfileId) -> (Vec<String>, Vec<String>) {
     let work = readiness(store, ada)[0]
@@ -741,6 +760,10 @@ fn sources_of(store: &Store, ada: ProfileId) -> (Vec<String>, Vec<String>) {
 #[test]
 fn a_search_that_prepares_keeps_the_source_that_plays() {
     let releases = releases();
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        ..Default::default()
+    };
     let store = Store::spawn(Db::open(&releases.data.path().join("torflix.db")).unwrap());
     let ada = store
         .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
@@ -758,7 +781,7 @@ fn a_search_that_prepares_keeps_the_source_that_plays() {
         searches: AtomicUsize::new(0),
     });
     let notifier = Arc::new(Recorded::default());
-    let background = start(&store, &providers, &releases.config, &notifier, ada);
+    let background = start_on(&store, &providers, &releases.config, &notifier, ada, device);
 
     until("the episode to be prepared", || {
         readiness(&store, ada).iter().all(ready)
@@ -772,6 +795,46 @@ fn a_search_that_prepares_keeps_the_source_that_plays() {
     assert_eq!(plans[0].info_hash, releases.plays.1);
     let jobs = store.run_blocking(|r| r.jobs()).unwrap();
     assert!(jobs.iter().all(|j| j.attempts == 0), "{jobs:?}");
+    block_on(background.stop());
+}
+
+/// The background limit is below what the only source's file plays at. Its
+/// start is still read at full speed, as Play reads it, so a swarm too slow
+/// to play it is not taken for one that only fills the limit: nothing is
+/// prepared from it, and the search says why and looks again later.
+#[test]
+fn a_search_tells_a_slow_source_under_a_low_background_limit() {
+    // The file plays at 1.7 Mbit/s and its seeder uploads 0.8: its start
+    // arrives at once, only too slowly. The limit is 1 Mbit/s.
+    let releases = releases_at(100 << 10);
+    let store = Store::spawn(Db::open(&releases.data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    follow_series(&store, ada);
+    let providers = Arc::new(Fake {
+        listings: vec![("torznab", vec![releases.slow.0.clone()])],
+        searches: AtomicUsize::new(0),
+    });
+    let notifier = Arc::new(Recorded::default());
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        background_limit_mbps: 1,
+        ..Default::default()
+    };
+    let background = start_on(&store, &providers, &releases.config, &notifier, ada, device);
+    let mut why = None;
+    until("the search to judge its only source", || {
+        why = store
+            .run_blocking(|r| r.jobs())
+            .unwrap()
+            .into_iter()
+            .find_map(|j| j.last_error);
+        why.is_some() || !store.run_blocking(|r| r.plans()).unwrap().is_empty()
+    });
+    let why = why.expect("judged, not prepared");
+    assert!(why.contains("of the 1.7 Mbit/s it needs"), "{why}");
+    assert!(store.run_blocking(|r| r.plans()).unwrap().is_empty());
     block_on(background.stop());
 }
 
@@ -810,9 +873,14 @@ fn replaced_on(releases: &Releases, first: &(Candidate, String), device: DeviceS
 
     // Why the first source's start was given up, as its plan said it.
     let mut why: Vec<String> = Vec::new();
+    // The order each source's preparation was queued in.
+    let mut order: HashMap<String, i64> = HashMap::new();
     until(
         "the episode to be prepared from the source that plays",
         || {
+            for job in store.run_blocking(|r| r.jobs()).unwrap() {
+                order.insert(job.job.key(), job.priority);
+            }
             for plan in store.run_blocking(|r| r.plans()).unwrap() {
                 if let Some(error) = plan.error
                     && !why.contains(&error)
@@ -834,6 +902,18 @@ fn replaced_on(releases: &Releases, first: &(Candidate, String), device: DeviceS
     // The one given up failed once: it was not tried again first.
     let jobs = store.run_blocking(|r| r.jobs()).unwrap();
     assert!(jobs.iter().all(|j| j.attempts <= 1), "{jobs:?}");
+    // The source that took its place is queued behind a first source: an
+    // episode that was already given a turn waits for the ones that were
+    // not.
+    let queued = |hash: &str| {
+        order
+            .iter()
+            .find(|(key, _)| key.starts_with("prepare:") && key.contains(hash))
+            .map(|(_, priority)| *priority)
+    };
+    if let (Some(was), Some(now)) = (queued(&first.1), queued(&releases.plays.1)) {
+        assert!(now < was, "{order:?}");
+    }
     // One "New episode", although two sources were found for it.
     let shown = notifier.0.lock().unwrap().clone();
     let news = shown
@@ -867,18 +947,9 @@ fn a_long_preparation_takes_turns_with_the_next() {
     let ada = store
         .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
         .unwrap();
-    // "Show" aired last, so it goes first.
+    // "Show" was watched last, so it goes first.
+    let other = watched_before(&store, ada);
     follow_series(&store, ada);
-    let other = store
-        .run_blocking(move |r| {
-            let (mut title, episodes) = series_named("Other", "2", now_ms() - 120_000);
-            title.runtime = Some(1);
-            let catalog = r.save_catalog(&title, &episodes)?;
-            r.follow(ada, catalog)?;
-            r.mark_episodes(ada, catalog, &[(1, 1)], true)?;
-            Ok(catalog)
-        })
-        .unwrap();
     let mut quick = releases.plays.0.clone();
     quick.name = "Other S01E02 720p WEB".into();
     let providers = Arc::new(Fake {
@@ -923,15 +994,354 @@ fn a_long_preparation_takes_turns_with_the_next() {
         .expect("the first's plan");
     assert!(kept.done > 0 && kept.error.is_none(), "{kept:?}");
     assert!(
-        matches!(kept.state, PlanState::Waiting | PlanState::Running),
+        matches!(
+            kept.state,
+            PlanState::Waiting | PlanState::Running | PlanState::Ready
+        ),
         "{kept:?}"
     );
     block_on(background.stop());
 }
 
-/// The background limit is below what the file plays at, so no swarm could
-/// keep up with the file here. One that sends a fraction of the limit itself
-/// is still seen to be slow, and replaced, instead of holding the queue.
+/// Two followed series each have a start of several minutes to prepare.
+/// Both play at once before either is filled to its full length: a start
+/// gives the transfers away once its first minute is in and another does
+/// not play yet, says it is ready, and is filled afterwards. What is shown
+/// as saved never falls back.
+#[test]
+fn every_start_plays_at_once_before_any_is_filled() {
+    use torflix_core::policy::prefetch::START_SECONDS;
+    let fixture = |megabytes: u32, salt: u32| {
+        let mut bytes = vec![0x1a, 0x45, 0xdf, 0xa3];
+        bytes.extend((0..megabytes << 20).map(|i| (i.wrapping_mul(31 + salt) % 251) as u8));
+        bytes
+    };
+    let data = tempfile::tempdir().unwrap();
+    // 60 MiB that run ten minutes, of which eight are prepared: the first
+    // minute and the end of the file are 14 MiB, the rest of the start 42,
+    // more than is read ahead of the first minute.
+    let seed = |name: &str, salt: u32| {
+        let seeds = data.path().join(format!("seeds-{name}"));
+        std::fs::create_dir_all(&seeds).unwrap();
+        let file = seeds.join(name);
+        std::fs::write(&file, fixture(60, salt)).unwrap();
+        let seeder = Engine::new(&seeds, Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        let metainfo = seeder.seed(&file).unwrap();
+        let torrent = data.path().join(format!("{name}.torrent"));
+        std::fs::write(&torrent, &metainfo).unwrap();
+        (seeder, metainfo, torrent)
+    };
+    let (show_seeder, show_metainfo, show_torrent) = seed("Show.S01E02.1080p.WEB.mkv", 0);
+    let (other_seeder, other_metainfo, other_torrent) = seed("Other.S01E02.1080p.WEB.mkv", 7);
+    let config = Config {
+        peers: vec![
+            show_seeder.listen_addr().unwrap(),
+            other_seeder.listen_addr().unwrap(),
+        ],
+        cache: Some(data.path().join("media")),
+        limit: None,
+    };
+    // No background limit: the seeders set the pace.
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        background_limit_mbps: 0,
+        ..Default::default()
+    };
+    let release = |name: &str, torrent: &Path, metainfo: &[u8]| {
+        listing(
+            name,
+            Locator::File(torrent.to_string_lossy().into_owned()),
+            "torznab",
+            Some(
+                &crate::torrents::read(metainfo, &config, &device)
+                    .unwrap()
+                    .info_hash,
+            ),
+        )
+    };
+    let listings = vec![
+        release("Show S01E02 1080p WEB-DL", &show_torrent, &show_metainfo),
+        release("Other S01E02 1080p WEB-DL", &other_torrent, &other_metainfo),
+    ];
+
+    let store = Store::spawn(Db::open(&data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    store
+        .run_blocking(move |r| {
+            let prepare = ProfileSettings {
+                prepare: true,
+                prepare_minutes: 8,
+                ..Default::default()
+            };
+            r.save_profile_settings(ada, &prepare)?;
+            for (name, id, aired) in [("Show", "1", 60_000), ("Other", "2", 120_000)] {
+                let (mut title, episodes) = series_named(name, id, now_ms() - aired);
+                title.runtime = Some(10);
+                let catalog = r.save_catalog(&title, &episodes)?;
+                r.follow(ada, catalog)?;
+                r.mark_episodes(ada, catalog, &[(1, 1)], true)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let providers = Arc::new(Fake {
+        listings: vec![("torznab", listings)],
+        searches: AtomicUsize::new(0),
+    });
+    let notifier = Arc::new(Recorded::default());
+    let background = start_on(&store, &providers, &config, &notifier, ada, device);
+    // Both sources are found before either is prepared.
+    let playing = background.foreground();
+    background.send(Command::Reconcile);
+    until("both sources to be found", || {
+        store.run_blocking(|r| r.plans()).unwrap().len() == 2
+    });
+    drop(playing);
+
+    // What each plan showed as saved, to see that it never fell back; which
+    // played first, and how far it was filled when the other played too.
+    let mut shown: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut first: Option<String> = None;
+    let mut filled_when_both_played = None;
+    until("both starts to be filled", || {
+        let plans = store.run_blocking(|r| r.plans()).unwrap();
+        for plan in &plans {
+            let before = shown.entry(plan.info_hash.clone()).or_default();
+            assert!(
+                plan.done >= *before,
+                "{} fell back to {}",
+                before,
+                plan.done
+            );
+            *before = plan.done;
+        }
+        let playing: Vec<_> = plans
+            .iter()
+            .filter(|p| p.state == PlanState::Ready)
+            .collect();
+        if let [only] = playing[..] {
+            first.get_or_insert(only.info_hash.clone());
+        }
+        if let ([_, _], Some(first)) = (&playing[..], &first) {
+            let seconds = playing
+                .iter()
+                .find(|p| &p.info_hash == first)
+                .map(|p| p.ready_seconds);
+            filled_when_both_played.get_or_insert(seconds.expect("the first"));
+        }
+        playing.len() == 2 && playing.iter().all(|p| p.ready_seconds == p.plan.seconds)
+    });
+    let seconds = filled_when_both_played.expect("one played before the other");
+    assert!(
+        (START_SECONDS..8 * 60).contains(&seconds),
+        "the first was filled to {seconds} of 480 s before the other played"
+    );
+    // Each was announced once, when it began to play at once.
+    let said = notifier.0.lock().unwrap().clone();
+    let ready = said
+        .iter()
+        .filter(|(title, _)| title.starts_with("Ready to play"))
+        .count();
+    assert_eq!(ready, 2, "{said:?}");
+    let jobs = store.run_blocking(|r| r.jobs()).unwrap();
+    assert!(jobs.iter().all(|j| j.attempts == 0), "{jobs:?}");
+    block_on(background.stop());
+}
+
+/// The series watched most recently is prepared first, and an episode whose
+/// source was given up goes behind every one still on its first source,
+/// however recently it was watched.
+#[test]
+fn an_episode_whose_source_was_given_up_waits_for_the_others() {
+    use super::follow::{SILENT_BEHIND, urgency};
+    let day = 86_400_000;
+    let now = 1_800_000_000_000;
+    // An episode never played counts from the day it aired: one of 1950.
+    let long_ago = -631_152_000_000;
+    assert!(urgency(now, 1) > urgency(now - day, 1));
+    assert!(urgency(now, 2) < urgency(now - 3 * 365 * day, 1));
+    assert!(urgency(now, 2) < urgency(long_ago, 1));
+    assert!(urgency(now, 3) < urgency(now, 2));
+    // A start nobody has answered yet goes behind every first source, and
+    // ahead of the ones whose source was given up.
+    assert!(urgency(now, 1) - SILENT_BEHIND < urgency(long_ago, 1));
+    assert!(urgency(long_ago, 1) - SILENT_BEHIND > urgency(now, 2));
+}
+
+/// A preparation gives the transfers to one that waits once it has run a
+/// while, or sooner once its swarm sent some of the start and went quiet. A
+/// swarm that has sent nothing gives them away after a first look, and the
+/// next time keeps them until it answers or is given up.
+#[test]
+fn a_quiet_swarm_gives_its_turn_away_early() {
+    use super::prepare::had_its_turn;
+    let seconds = Duration::from_secs;
+    assert!(!had_its_turn(seconds(1), Some(seconds(1)), false));
+    assert!(had_its_turn(seconds(1), Some(seconds(3)), false));
+    assert!(had_its_turn(seconds(4), Some(Duration::ZERO), false));
+    assert!(!had_its_turn(seconds(1), None, false));
+    assert!(had_its_turn(seconds(2), None, false), "its first look");
+    assert!(
+        !had_its_turn(seconds(3), None, true),
+        "not asked again and again while silent"
+    );
+    assert!(had_its_turn(seconds(4), None, true));
+}
+
+/// Two followed series have an episode to prepare. The source of the one
+/// that goes first has lost its swarm. It does not hold the other up until
+/// it is given up: after a first look with no answer the other is prepared,
+/// and the silent one is given up afterwards.
+#[test]
+fn a_start_nobody_answers_lets_the_next_go_first() {
+    let releases = releases();
+    let store = Store::spawn(Db::open(&releases.data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    let mut quick = releases.plays.0.clone();
+    quick.name = "Other S01E02 720p WEB".into();
+    let providers = Arc::new(Fake {
+        listings: vec![("torznab", vec![releases.lost.0.clone(), quick])],
+        searches: AtomicUsize::new(0),
+    });
+    let notifier = Arc::new(Recorded::default());
+    let background = start(&store, &providers, &releases.config, &notifier, ada);
+    // Both sources are found while playback has the transfers, so neither
+    // is read yet. "Show" was watched last, so it goes first.
+    let playing = background.foreground();
+    let other = watched_before(&store, ada);
+    follow_series(&store, ada);
+    background.send(Command::Reconcile);
+    until("both sources to be found", || {
+        store.run_blocking(|r| r.plans()).unwrap().len() == 2
+    });
+    drop(playing);
+
+    let silent = |plans: &[torflix_store::PrefetchPlan]| {
+        plans
+            .iter()
+            .find(|p| p.info_hash == releases.lost.1)
+            .cloned()
+            .expect("the first series' plan")
+    };
+    let (mut tried_first, mut given_up_first) = (false, false);
+    until("the other series' episode to be prepared", || {
+        let plans = store.run_blocking(|r| r.plans()).unwrap();
+        let first = silent(&plans);
+        let prepared = readiness(&store, ada)
+            .iter()
+            .any(|s| s.follow.catalog == other && ready(s));
+        tried_first |= first.state == PlanState::Running && !prepared;
+        given_up_first |= first.state == PlanState::Failed && !prepared;
+        prepared
+    });
+    assert!(tried_first, "the series watched last was tried first");
+    assert!(
+        !given_up_first,
+        "the other waited until the silent one was given up"
+    );
+    // The silent one is given up in its next turn, and says why.
+    let mut why = None;
+    until("the silent source to be given up", || {
+        why = silent(&store.run_blocking(|r| r.plans()).unwrap()).error;
+        why.is_some()
+    });
+    let why = why.unwrap();
+    assert!(
+        why.starts_with(torflix_core::policy::prefetch::NO_DATA),
+        "{why}"
+    );
+    block_on(background.stop());
+}
+
+/// A search that wants to read the starts of sources lets a start that does
+/// not play yet finish its turn, and no other preparation starts meanwhile.
+/// It takes the transfers once the start plays, and after a while whatever
+/// the start does.
+#[test]
+fn a_search_waits_for_a_start_that_does_not_play_yet() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::spawn(Db::open(&data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    let providers = Arc::new(Fake {
+        listings: Vec::new(),
+        searches: AtomicUsize::new(0),
+    });
+    // No peers and no torrents allowed: the runner starts no transfer of
+    // its own.
+    let config = Config {
+        peers: Vec::new(),
+        cache: Some(data.path().join("media")),
+        limit: None,
+    };
+    let notifier = Arc::new(Recorded::default());
+    let background = start(&store, &providers, &config, &notifier, ada);
+    let shared = background.shared.clone();
+    let checks = torflix_torrent::Cancel::new();
+    let starting = |on: bool| {
+        shared
+            .starting
+            .store(on, std::sync::atomic::Ordering::SeqCst)
+    };
+    // A start is running that does not play yet.
+    let running = || {
+        let transfer = torflix_torrent::Cancel::new();
+        shared.gate.lock().unwrap().transfer = Some(transfer.clone());
+        starting(true);
+        transfer
+    };
+    let search = || {
+        let (shared, checks) = (shared.clone(), checks.clone());
+        std::thread::spawn(move || shared.measure(&checks).is_some())
+    };
+    let stopped = |search: std::thread::JoinHandle<bool>| {
+        shared.gate.lock().unwrap().transfer = None;
+        shared.changed.notify_all();
+        assert!(search.join().unwrap(), "the search read its sources");
+    };
+
+    let transfer = running();
+    let reading = search();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !transfer.is_cancelled(),
+        "the start keeps the transfers until it plays"
+    );
+    assert!(
+        shared.gate.lock().unwrap().measuring.is_some(),
+        "nothing else starts meanwhile"
+    );
+    // It plays now: the rest of it gives way.
+    starting(false);
+    until("the search to take the transfers", || {
+        transfer.is_cancelled()
+    });
+    stopped(reading);
+
+    // One that takes long to play is not waited for without end.
+    let transfer = running();
+    let asked = Instant::now();
+    let reading = search();
+    until("the search to stop waiting", || transfer.is_cancelled());
+    assert!(
+        asked.elapsed() >= Duration::from_secs(2),
+        "it waited {:?}",
+        asked.elapsed()
+    );
+    starting(false);
+    stopped(reading);
+    block_on(background.stop());
+}
+
+/// The background limit is below what the file plays at. The part of a
+/// start that makes it play at once is fetched as Play would fetch it, so
+/// its swarm is judged against the file: one too slow to play it is seen to
+/// be slow, and replaced, instead of holding the queue.
 #[test]
 fn a_slow_source_is_replaced_under_a_low_background_limit() {
     // The file plays at 1.7 Mbit/s, the limit is 1 Mbit/s and its seeder

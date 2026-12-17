@@ -67,7 +67,8 @@ pub fn quiet(id: impl Into<ElementId>, text: &str) -> Stateful<gpui::Div> {
 }
 
 /// A quiet on/off button: Following, Favorite. `name` is what it is called
-/// either way; `shown` is what it reads now. On, its words take the accent.
+/// either way; `shown` is what it reads now, with its mark. It stays quiet
+/// when on: the accent is for the one thing to press, Play.
 pub fn toggle(id: &'static str, name: &str, shown: &str, on: bool) -> Stateful<gpui::Div> {
     div()
         .id(id)
@@ -85,12 +86,12 @@ pub fn toggle(id: &'static str, name: &str, shown: &str, on: bool) -> Stateful<g
         .cursor_pointer()
         .bg(rgb(RAISED))
         .border_1()
-        .border_color(rgb(crate::ui::card::SURFACE))
-        .text_color(rgb(if on {
-            crate::ui::card::ACCENT
+        .border_color(rgb(if on {
+            0x4a4868
         } else {
-            0xf4f3ff
+            crate::ui::card::SURFACE
         }))
+        .text_color(rgb(0xf4f3ff))
         .hover(|s| s.bg(rgb(HOVER)))
         .active(|s| s.bg(rgb(PRESSED)))
         .child(shown.to_owned())

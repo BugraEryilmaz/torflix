@@ -54,8 +54,11 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("R", "Reset framing"),
             (
                 "Up, Down",
-                "Raise or lower subtitles; with a panel open, move in it",
+                "Volume up or down; with a panel open, move in it",
             ),
+            ("M", "Sound off or on"),
+            ("N", "Next episode"),
+            ("Shift+Up, Shift+Down", "Raise or lower subtitles"),
             ("Enter", "Choose the option moved to in a panel"),
             ("Z, X", "Subtitles 100 ms earlier or later"),
             ("L", "Audio tracks"),

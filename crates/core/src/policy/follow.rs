@@ -56,6 +56,15 @@ pub fn next_episode(episodes: &[CatalogEpisode], watched: &HashSet<Number>) -> O
         .find(|n| !watched.contains(n))
 }
 
+/// The regular episode right after `number`, watched or not, crossing
+/// season boundaries. `None` after the last one listed.
+pub fn episode_after(episodes: &[CatalogEpisode], number: Number) -> Option<Number> {
+    let list = regular(episodes);
+    let of = |e: &CatalogEpisode| (e.season, e.number.unwrap_or_default());
+    let at = list.iter().position(|e| of(e) == number)?;
+    list.get(at + 1).map(|e| of(e))
+}
+
 /// Unix milliseconds of 00:00 UTC on a YYYY-MM-DD date.
 pub fn date_ms(date: &str) -> Option<i64> {
     let mut parts = date.split('-').map(|p| p.parse::<i64>().ok());
@@ -259,6 +268,11 @@ mod tests {
         );
         assert_eq!(next_episode(&episodes, &watched(&[(2, 2)])), None);
         assert_eq!(next_episode(&[], &watched(&[])), None);
+        // The one right after an episode, whatever was watched.
+        assert_eq!(episode_after(&episodes, (1, 1)), Some((1, 2)));
+        assert_eq!(episode_after(&episodes, (1, 2)), Some((2, 1)));
+        assert_eq!(episode_after(&episodes, (2, 2)), None);
+        assert_eq!(episode_after(&episodes, (9, 9)), None);
     }
 
     #[test]

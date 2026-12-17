@@ -59,6 +59,10 @@ pub struct Chrome {
     pub hover: Option<f32>,
     /// While dragging the seek bar: where it will seek on release.
     pub scrub: Option<f32>,
+    /// Where the volume track was laid out.
+    pub volume_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// While dragging along the volume track: the level set last.
+    pub volume_drag: Option<u8>,
     /// Hides the pointer after a quiet spell in fullscreen.
     pub cursor_task: Option<Task<()>>,
     /// The panel option Up and Down last moved to. None until they are
@@ -250,11 +254,27 @@ impl Shell {
             Action::Windowed if window.is_fullscreen() => window.toggle_fullscreen(),
             Action::Windowed => {}
             action => {
-                if let (Action::Seek(_) | Action::SeekTo(_), Some(session)) =
-                    (action, self.session.as_mut())
-                {
-                    // Samples cannot tell a seek clamped at the end from playback.
-                    session.watch.seeked();
+                let starting = self.settings.volume;
+                if let Some(session) = self.session.as_mut() {
+                    let level = session.state.volume.unwrap_or(starting);
+                    match action {
+                        // Samples cannot tell a seek clamped at the end
+                        // from playback.
+                        Action::Seek(_) | Action::SeekTo(_) => session.watch.seeked(),
+                        // Shown at once: the player's next sample confirms
+                        // it. Changing the volume turns the sound back on.
+                        Action::Volume(step) => {
+                            let level = (i32::from(level) + step).clamp(0, 100);
+                            session.state.volume = Some(level as u8);
+                            session.state.muted = false;
+                        }
+                        Action::VolumeTo(level) => {
+                            session.state.volume = Some(level.min(100));
+                            session.state.muted = false;
+                        }
+                        Action::Mute => session.state.muted = !session.state.muted,
+                        _ => {}
+                    }
                 }
                 self.send(action)
             }
@@ -502,6 +522,13 @@ impl Shell {
             "l" => self.toggle_panel(Panel::Audio, window, cx),
             "v" => self.toggle_panel(Panel::Subtitles, window, cx),
             "o" => self.toggle_panel(Panel::Sources, window, cx),
+            "n" => self.play_next(window, cx),
+            "up" if event.keystroke.modifiers.shift => {
+                self.perform(Action::Subtitle(5), window, cx)
+            }
+            "down" if event.keystroke.modifiers.shift => {
+                self.perform(Action::Subtitle(-5), window, cx)
+            }
             "home" => self.perform(Action::SeekTo(0), window, cx),
             "left" if event.keystroke.modifiers.shift => {
                 self.perform(Action::Seek(-60), window, cx)
@@ -730,10 +757,174 @@ impl Shell {
             )
     }
 
+    /// Set the volume from a pointer at `position` along its track.
+    fn volume_at(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bounds) = self.chrome.volume_bounds.get() else {
+            return;
+        };
+        let level = (fraction(bounds, position.x) * 100.).round() as u8;
+        if self.chrome.volume_drag != Some(level) {
+            self.chrome.volume_drag = Some(level);
+            self.perform(Action::VolumeTo(level), window, cx);
+        }
+    }
+
+    /// The speaker and how loud it plays. The speaker turns the sound off
+    /// and back on; a click or a drag along the track sets the volume.
+    /// `track` is false where the bar has no room for one.
+    fn volume_control(
+        &mut self,
+        track: bool,
+        inset: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let session = self.session.as_ref().expect("a session");
+        let level = session
+            .state
+            .volume
+            .unwrap_or(self.settings.volume)
+            .min(100);
+        let muted = session.state.muted;
+        let level = self.chrome.volume_drag.unwrap_or(level);
+        let shown = if muted { 0. } else { f32::from(level) / 100. };
+        let bounds = self.chrome.volume_bounds.clone();
+        let dragging = self.chrome.volume_drag.is_some();
+        let shell = cx.entity().downgrade();
+        let step = |by: i32| {
+            let shell = shell.clone();
+            move |_: Option<&gpui::accesskit::ActionData>, window: &mut Window, cx: &mut App| {
+                shell
+                    .update(cx, |this, cx| this.perform(Action::Volume(by), window, cx))
+                    .ok();
+            }
+        };
+        let speaker = bar_button(
+            "mute",
+            if muted || level == 0 {
+                Icon::Muted
+            } else {
+                Icon::Volume
+            },
+            None,
+            false,
+        )
+        .debug_selector(|| "mute".into())
+        .px(inset)
+        .aria_label(if muted {
+            "Turn the sound on"
+        } else {
+            "Turn the sound off"
+        })
+        .aria_keyshortcuts("M")
+        .on_click(cx.listener(|this, _, window, cx| this.perform(Action::Mute, window, cx)));
+        let slider = div()
+            .id("volume")
+            .debug_selector(|| "volume".into())
+            .role(Role::Slider)
+            .aria_label("Volume")
+            .aria_value(SharedString::from(if muted {
+                format!("{level}%, sound off")
+            } else {
+                format!("{level}%")
+            }))
+            .aria_numeric_value(f64::from(level))
+            .aria_min_numeric_value(0.)
+            .aria_max_numeric_value(100.)
+            .aria_keyshortcuts("Up Down")
+            .on_a11y_action(gpui::accesskit::Action::Increment, step(5))
+            .on_a11y_action(gpui::accesskit::Action::Decrement, step(-5))
+            .relative()
+            .flex_none()
+            .w(px(72.))
+            .h(px(20.))
+            .mr_2()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.chrome.volume_drag = None;
+                    this.volume_at(event.position, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(rgba(0xffffff40))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .rounded_full()
+                            .w(relative(shown))
+                            .bg(rgb(0xffffff)),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .left(relative(shown))
+                    .ml(px(-6.))
+                    .size(px(12.))
+                    .rounded_full()
+                    .bg(rgb(0xffffff)),
+            )
+            // Records where the track is, and while dragging follows the
+            // pointer anywhere in the window until the button comes up.
+            .child(
+                canvas(
+                    move |laid, _, _| bounds.set(Some(laid)),
+                    move |_, _, window, _| {
+                        if !dragging {
+                            return;
+                        }
+                        let moved = shell.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = moved
+                                    .update(cx, |s, cx| s.volume_at(event.position, window, cx));
+                            }
+                        });
+                        let released = shell.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                let _ = released.update(cx, |s, cx| {
+                                    s.chrome.volume_drag = None;
+                                    let in_bar = s.chrome.pointer_in_bar;
+                                    s.pointer_moved(in_bar, window, cx);
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .child(speaker)
+            .when(track, |row| row.child(slider))
+    }
+
     fn bar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let session = self.session.as_ref().expect("a session");
         let s = &session.state;
         let title = session.title.clone();
+        let next = session.next.clone();
         let progress = match (s.time, s.duration) {
             (Some(time), Some(total)) if total > 0. => (time / total).clamp(0., 1.) as f32,
             _ => 0.,
@@ -749,10 +940,25 @@ impl Shell {
         );
         let seek = self.seek_bar(progress, cx);
         // Names beside the icons while there is room for them.
-        let roomy = window.viewport_size().width >= window.rem_size() * 56.;
-        // The narrowest windows keep every control by standing them closer.
-        let tight = window.viewport_size().width < px(520.);
+        let roomy = window.viewport_size().width >= window.rem_size() * 68.;
+        // The narrowest windows keep every control by standing them closer,
+        // and the volume by its speaker alone.
+        let tight = window.viewport_size().width < px(600.);
         let inset = px(if tight { 5. } else { 10. });
+        let volume = self.volume_control(window.viewport_size().width >= px(700.), inset, cx);
+        let next = next.map(|line| {
+            bar_button(
+                "next-episode",
+                Icon::Next,
+                roomy.then_some("Next episode"),
+                false,
+            )
+            .debug_selector(|| "next-episode".into())
+            .px(inset)
+            .aria_label(SharedString::from(format!("Next episode: {line}")))
+            .aria_keyshortcuts("N")
+            .on_click(cx.listener(|this, _, window, cx| this.play_next(window, cx)))
+        });
         let panels = [
             (
                 Panel::Subtitles,
@@ -959,6 +1165,8 @@ impl Shell {
                             }))
                             .child(skip_glyph(Icon::Forward)),
                     )
+                    .children(next)
+                    .child(volume)
                     .child(div().flex_1().min_w_0())
                     .children(panels)
                     .child(if fullscreen {
@@ -1062,9 +1270,10 @@ impl Shell {
             .child(label(&s.display))
             .child(div().text_color(rgb(0xff956b)).child(s.notice.clone()))
             .child(label(
-                "Space pause · ←/→ seek · F fullscreen · Esc leave fullscreen · 1/2 Fit/Fill · \
-                 B bars · R reset · =/− zoom · WASD pan · ↑/↓ subtitles · Z/X subtitle delay · L audio · \
-                 V subtitle tracks · O sources · I details · H Home · Q stop",
+                "Space pause · ←/→ seek · ↑/↓ volume · M sound off · N next episode · F fullscreen · \
+                 Esc leave fullscreen · 1/2 Fit/Fill · B bars · R reset · =/− zoom · WASD pan · \
+                 Shift+↑/↓ subtitles · Z/X subtitle delay · L audio · V subtitle tracks · O sources · \
+                 I details · H Home · Q stop",
             ))
     }
 

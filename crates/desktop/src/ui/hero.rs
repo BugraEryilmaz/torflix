@@ -21,6 +21,39 @@ const COMPACT_REMS: f32 = 44.;
 const ART_WIDTH: f32 = 140.;
 const ART_HEIGHT: f32 = 210.;
 
+/// The longest overview the lead shows, in characters: two lines of it.
+const ABOUT: usize = 160;
+
+/// The start of an overview that fits the lead: whole sentences while they
+/// fit, or else whole words and an ellipsis. Never a word cut in two.
+fn brief(overview: &str) -> String {
+    let overview = overview.split_whitespace().collect::<Vec<_>>().join(" ");
+    if overview.chars().count() <= ABOUT {
+        return overview;
+    }
+    let mut kept = 0;
+    for (at, _) in overview.match_indices(". ") {
+        if overview[..=at].chars().count() > ABOUT {
+            break;
+        }
+        kept = at + 1;
+    }
+    if kept > 0 {
+        return overview[..kept].to_owned();
+    }
+    let mut short = String::new();
+    for word in overview.split(' ') {
+        if short.chars().count() + word.chars().count() + 1 > ABOUT {
+            break;
+        }
+        if !short.is_empty() {
+            short.push(' ');
+        }
+        short.push_str(word);
+    }
+    format!("{}…", short.trim_end_matches([',', ';', ':', '-', '–']))
+}
+
 impl Shell {
     /// The shelf whose first card Home leads with, and whether that card
     /// is all the shelf holds.
@@ -136,6 +169,27 @@ impl Shell {
                     .text_color(rgb(0xd2d1e4))
                     .truncate()
                     .child(fact),
+            );
+        }
+        // What it is about, in two lines: the lead is the one place on Home
+        // with room to say it.
+        let about = work
+            .open
+            .as_ref()
+            .map(|open| brief(&open.title.overview))
+            .filter(|about| !about.is_empty() && !compact);
+        if let Some(about) = about {
+            words = words.child(
+                div()
+                    .id("lead-about")
+                    .debug_selector(|| "lead-about".into())
+                    .max_w(px(620.))
+                    .text_sm()
+                    .line_height(gpui::relative(1.5))
+                    .text_color(rgb(0xb9b8cc))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(SharedString::from(about)),
             );
         }
         if let (Some(progress), Some(left)) = (progress, left.clone()) {
@@ -273,5 +327,28 @@ impl Shell {
                 .child(card)
                 .into_any_element()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::brief;
+
+    #[test]
+    fn the_lead_says_what_a_title_is_about_in_whole_sentences() {
+        assert_eq!(brief("  A short  one. "), "A short one.");
+        let long = "Harry Bosch, an LAPD homicide detective, stands trial for the fatal shooting \
+                    of a serial murder suspect. A cold case involving the remains of a missing \
+                    boy forces Bosch to confront his past. As daring as it is.";
+        assert_eq!(
+            brief(long),
+            "Harry Bosch, an LAPD homicide detective, stands trial for the fatal shooting of a \
+             serial murder suspect."
+        );
+        // One sentence longer than the lead has room for: whole words.
+        let endless = "word ".repeat(80);
+        let cut = brief(&endless);
+        assert!(cut.ends_with("word…"), "{cut}");
+        assert!(cut.chars().count() <= 161, "{cut}");
     }
 }

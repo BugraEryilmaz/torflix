@@ -1,7 +1,7 @@
 //! The reusable poster card used by every shelf.
 
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Role,
+    App, ClickEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Pixels, Role,
     SharedString, Window, div, img, prelude::*, px, rgb,
 };
 
@@ -93,6 +93,44 @@ impl PosterCard {
     }
 }
 
+/// As many whole words of `text` as fit in `width`, then an ellipsis: a
+/// line under a poster never ends in the middle of a word. One word wider
+/// than the card is left to the element's own ellipsis.
+pub fn fit(
+    text: SharedString,
+    size: Pixels,
+    weight: FontWeight,
+    width: Pixels,
+    window: &Window,
+) -> SharedString {
+    let mut style = window.text_style();
+    style.font_weight = weight;
+    let wide = |text: &str| {
+        let run = style.to_run(text.len());
+        window
+            .text_system()
+            .shape_line(SharedString::from(text.to_owned()), size, &[run], None)
+            .width
+    };
+    if text.contains('\n') || wide(&text) <= width {
+        return text;
+    }
+    let mut end = text.len();
+    while let Some(cut) = text[..end].rfind(char::is_whitespace) {
+        let kept =
+            text[..cut].trim_end_matches(|c: char| c.is_whitespace() || ",:;·-–—(".contains(c));
+        if kept.is_empty() {
+            break;
+        }
+        let short = format!("{kept}…");
+        if wide(&short) <= width {
+            return short.into();
+        }
+        end = cut;
+    }
+    text
+}
+
 fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
     let initial: String = title.chars().next().into_iter().collect();
     div()
@@ -124,6 +162,9 @@ impl RenderOnce for PosterCard {
         let group = SharedString::from(format!("card-{:?}", self.id));
         let progress = self.work.progress();
         let (title, caption) = self.work.lines();
+        let room = px(CARD_WIDTH);
+        let title = fit(title, rem * 0.875, FontWeight::MEDIUM, room, window);
+        let caption = fit(caption, rem * 0.75, FontWeight::NORMAL, room, window);
         let badge = self.work.badge.clone();
         let art = match self.poster {
             Poster::Ready(image) => img(image)
@@ -211,8 +252,9 @@ impl RenderOnce for PosterCard {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    // One line, then an ellipsis: the poster carries the
-                    // title too, and the full one is the accessible name.
+                    // One line of whole words, then an ellipsis: the poster
+                    // carries the title too, and the full one is the
+                    // accessible name.
                     .child(
                         div()
                             .text_sm()

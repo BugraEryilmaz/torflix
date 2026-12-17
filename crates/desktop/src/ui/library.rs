@@ -59,6 +59,9 @@ pub struct Work {
     pub work: Option<WorkId>,
     pub title: SharedString,
     pub detail: SharedString,
+    /// What the card says under its title when the detail is too long for
+    /// it. The accessible name keeps the whole detail.
+    pub caption: Option<SharedString>,
     /// Samples have none.
     pub source: Option<Source>,
     /// The title came from a file or release name and is not confirmed.
@@ -124,6 +127,7 @@ impl Work {
     /// much is left of it.
     pub fn lines(&self) -> (SharedString, SharedString) {
         let (title, fact) = self.heading(false);
+        let fact = self.caption.as_ref().map_or(fact, |c| c.to_string());
         let caption = match (fact.is_empty(), self.left()) {
             (_, None) => fact,
             (true, Some(left)) => left,
@@ -167,6 +171,7 @@ impl Work {
             work: None,
             title: title.to_owned().into(),
             detail: detail.into(),
+            caption: None,
             source: None,
             provisional: false,
             played: 0.,
@@ -195,6 +200,7 @@ impl Work {
             title: work.title.clone().into(),
             // The poster says Watched, and a started title how much is left.
             detail: SharedString::default(),
+            caption: None,
             source: Some(source),
             provisional: work.provisional,
             played: progress.resume_at(),
@@ -249,6 +255,7 @@ fn sample(id: u64, title: &str, detail: String) -> Work {
         work: None,
         title: title.to_owned().into(),
         detail: detail.into(),
+        caption: None,
         source: None,
         provisional: false,
         played: 0.,

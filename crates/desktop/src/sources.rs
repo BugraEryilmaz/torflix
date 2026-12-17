@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
 use torflix_core::policy::availability::{
-    DEADLINE_MS, GRACE_MS, Probe, START_SILENCE_MS, Slow, Start, Verdict, WAVE_MS, WIDTH, bitrate,
-    decide, keeps_up, least_slow, start, worth_measuring,
+    DEADLINE_MS, GRACE_MS, Probe, SETTLE_MS, START_SILENCE_MS, Slow, Start, Verdict, WAVE_MS,
+    WIDTH, bitrate, decide, keeps_up, least_slow, start, worth_measuring,
 };
 use torflix_core::policy::prefetch::TOO_SLOW;
 use torflix_core::policy::release::{
@@ -53,6 +53,38 @@ const FIRST_BYTE_PATIENT: Duration = Duration::from_secs(30);
 /// no longer than [`MEASURE_MAX`]: a swarm that keeps up is known early.
 const MEASURE_MIN: Duration = Duration::from_millis(1500);
 const MEASURE_MAX: Duration = Duration::from_secs(6);
+/// As [`MEASURE_MIN`] and [`MEASURE_MAX`] for a search nobody waits on. A
+/// thin swarm sends its first seconds in a burst and then a fraction of
+/// what the file needs: read for longer, it is passed over here, and not
+/// a minute into preparing it.
+const MEASURE_MIN_PATIENT: Duration = Duration::from_secs(5);
+const MEASURE_MAX_PATIENT: Duration = Duration::from_secs(10);
+
+/// How long a start is waited for and read to judge its swarm.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// A swarm that sent nothing at all for this long is given up.
+    silence: Duration,
+    /// The rate is taken at least this long after the first byte.
+    least: Duration,
+    /// And at most this long.
+    most: Duration,
+}
+
+impl Patience {
+    /// Somebody pressed Play and waits.
+    const PLAY: Self = Self {
+        silence: FIRST_BYTE,
+        least: MEASURE_MIN,
+        most: MEASURE_MAX,
+    };
+    /// A search in the background.
+    const BACKGROUND: Self = Self {
+        silence: FIRST_BYTE_PATIENT,
+        least: MEASURE_MIN_PATIENT,
+        most: MEASURE_MAX_PATIENT,
+    };
+}
 /// While measuring, at most this much is read past the start.
 const MEASURE_BYTES: u64 = 96 << 20;
 /// Releases one search for something to play asks at most.
@@ -66,6 +98,19 @@ const HEDGE: Duration = Duration::from_secs(3);
 /// file plays: its verdict takes [`MEASURE_MAX`], and the next release
 /// need not wait for it.
 const LAG: Duration = Duration::from_secs(2);
+
+/// How long after its first byte a start may take to deliver its container
+/// before another release is read beside it: the time the container takes
+/// at the bitrate the file plays at, no less than [`LAG`] and no more than
+/// `most`. A swarm can send plenty of a file and still not its beginning,
+/// and nothing plays until that is there.
+fn head_due(needed_bps: Option<u64>, most: Duration) -> Duration {
+    needed_bps
+        .map_or(most, |needed| {
+            Duration::from_millis(VERIFY_BYTES as u64 * 8_000 / needed.max(1))
+        })
+        .clamp(LAG, most.max(LAG))
+}
 /// Starts read at the same time at most.
 const READS: usize = 3;
 /// A start's rate is also taken over its last seconds: a swarm speeds up
@@ -625,6 +670,12 @@ impl Race {
     /// too long and ask the next ones when their time has come.
     pub fn advance(&mut self) {
         while let Ok((place, answer)) = self.receive.try_recv() {
+            // A release given up as silent stays given up when its torrent
+            // fails after all: it is said once. One that answers late is
+            // still used.
+            if answer.is_err() && matches!(self.asked[place], Asked::Over(_)) {
+                continue;
+            }
             self.asked[place] = match answer {
                 Ok((metainfo, file)) => {
                     self.answered += 1;
@@ -644,9 +695,11 @@ impl Race {
             }
         }
         let live = self.asked.iter().any(|a| !matches!(a, Asked::Over(_)));
-        if self.asked.len() < self.picks.len()
-            && (!live || self.wave.elapsed().as_millis() as u64 >= WAVE_MS)
-        {
+        let waited = self.wave.elapsed().as_millis() as u64;
+        // Nothing has answered in the time a healthy torrent takes: the
+        // top of the list is dead, and the next ones are asked at once.
+        let silent = self.answered == 0 && waited >= SETTLE_MS;
+        if self.asked.len() < self.picks.len() && (!live || silent || waited >= WAVE_MS) {
             self.ask_more();
         }
     }
@@ -806,7 +859,8 @@ pub struct Fetch<'a> {
 struct Signs {
     /// Its first byte arrived.
     first: AtomicBool,
-    /// It has been arriving for [`LAG`], slower than its file plays.
+    /// It has been arriving for [`LAG`], slower than its file plays, or
+    /// its container is later than [`head_due`].
     lagging: AtomicBool,
 }
 
@@ -837,17 +891,7 @@ pub fn choose(
     cancel: &Cancel,
     progress: &mut dyn FnMut(Step),
 ) -> Chosen {
-    let picks: Vec<(usize, i64)> = confident(ranked)
-        // Failed, silent or slow before: not asked again on its own.
-        .filter(|r| {
-            matches!(
-                candidates[r.index].verified,
-                None | Some(Verified::Readable { .. })
-            )
-        })
-        .map(|r| (r.index, r.score))
-        .take(ASK_MAX)
-        .collect();
+    let picks = picks(candidates, ranked);
     if picks.is_empty() {
         return Chosen::Nothing("No source is left to try. Search again later.".into());
     }
@@ -869,6 +913,22 @@ pub fn choose(
         _ if cancel.is_cancelled() => Chosen::Cancelled,
         chosen => chosen,
     }
+}
+
+/// The releases [`choose`] asks, in the order it asks them: candidate
+/// indexes with their ranking scores, best first.
+pub fn picks(candidates: &[Candidate], ranked: &[Ranked]) -> Vec<(usize, i64)> {
+    confident(ranked)
+        // Failed, silent or slow before: not asked again on its own.
+        .filter(|r| {
+            matches!(
+                candidates[r.index].verified,
+                None | Some(Verified::Readable { .. })
+            )
+        })
+        .map(|r| (r.index, r.score))
+        .take(ASK_MAX)
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -947,17 +1007,17 @@ fn choose_on(
                     let size = trial.metainfo.files[file].size;
                     let (signs, cancel) = (trial.signs.clone(), trial.cancel.clone());
                     let send = send.clone();
-                    let silence = if fetch.patient {
-                        FIRST_BYTE_PATIENT
+                    let patience = if fetch.patient {
+                        Patience::BACKGROUND
                     } else {
-                        FIRST_BYTE
+                        Patience::PLAY
                     };
                     std::thread::spawn(move || {
                         let measured = engine
                             .open_file(&bytes, file, peers, &cache, &cancel)
                             .map_err(torrents::describe)
                             .and_then(|stream| {
-                                measure(stream, size, needed, silence, &signs, &cancel)
+                                measure(stream, size, needed, patience, &signs, &cancel)
                             });
                         drop(engine);
                         let _ = send.send((index, measured));
@@ -1078,12 +1138,31 @@ pub fn verify(
                 stream,
                 metainfo.files[file].size,
                 needed_bps,
-                FIRST_BYTE,
+                Patience::PLAY,
                 &Arc::default(),
                 cancel,
             )
         });
     judge(measured, needed_bps, device)
+}
+
+/// Whether a start that has been arriving for `seconds`, at `rate` bits per
+/// second, was read long enough to judge its swarm. `head`: its container
+/// has arrived. One that reaches the bitrate the file plays at is known
+/// early, and one too slow to even send the start in time is given up.
+fn settled(
+    patience: Patience,
+    head: bool,
+    seconds: Duration,
+    rate: u64,
+    needed_bps: Option<u64>,
+) -> bool {
+    if head {
+        let enough = needed_bps.is_none_or(|needed| rate >= needed);
+        (seconds >= patience.least && enough) || seconds >= patience.most
+    } else {
+        seconds >= patience.most && needed_bps.is_some_and(|needed| !keeps_up(rate, needed))
+    }
 }
 
 /// Why a measurement stopped.
@@ -1099,17 +1178,18 @@ enum Stop {
 
 /// Read the start of a stream of `size` bytes: its container, then how
 /// fast it arrives, in bits per second from the first byte. Stops as soon
-/// as the rate is known to reach `needed_bps`, or after [`MEASURE_MAX`].
-/// A start that stays silent for `silence` is given up. `signs` says when
+/// as the rate is known to reach `needed_bps`, or after the longest
+/// `patience` allows. A start that stays silent for its `silence` is given up. `signs` says when
 /// the first byte arrived, and when the start has lagged for [`LAG`].
 fn measure(
     stream: torflix_torrent::Stream,
     size: u64,
     needed_bps: Option<u64>,
-    silence: Duration,
+    patience: Patience,
     signs: &Arc<Signs>,
     cancel: &Cancel,
 ) -> Result<u64, String> {
+    let silence = patience.silence;
     let name = stream.name.clone();
     let interrupt = stream.interrupt();
     let transfer = stream.transfer();
@@ -1163,6 +1243,13 @@ fn measure(
                 {
                     signs.lagging.store(true, Ordering::Release);
                 }
+                // Whatever it sends, the beginning of the file is late.
+                if let Some((seconds, _)) = rate
+                    && !head
+                    && seconds >= head_due(needed_bps, patience.most)
+                {
+                    signs.lagging.store(true, Ordering::Release);
+                }
                 let reason = if cancel.is_cancelled() {
                     Some(Stop::Cancelled)
                 } else {
@@ -1170,16 +1257,7 @@ fn measure(
                         None if head => Some(Stop::Cached),
                         None => (started.elapsed() >= silence).then_some(Stop::Silent(silence)),
                         Some((seconds, rate)) => {
-                            let enough = needed_bps.is_none_or(|needed| rate >= needed);
-                            if head
-                                && ((seconds >= MEASURE_MIN && enough) || seconds >= MEASURE_MAX)
-                            {
-                                Some(Stop::Measured(rate))
-                            } else if !head
-                                && seconds >= MEASURE_MAX
-                                && needed_bps.is_some_and(|needed| !keeps_up(rate, needed))
-                            {
-                                // Too slow to even send the start in time.
+                            if settled(patience, head, seconds, rate, needed_bps) {
                                 Some(Stop::Measured(rate))
                             } else {
                                 (!head && started.elapsed() >= VERIFY_TIMEOUT)
@@ -1903,6 +1981,56 @@ mod tests {
             if !play {
                 continue;
             }
+            // What was found and every step of the choice, for showing the
+            // run again on the screens. Names, sizes and counts only: never
+            // a locator, which may carry an indexer's key.
+            let flat = |text: &str| text.replace(['\t', '\n', '\r'], " ");
+            let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".into());
+            let said = |verified: &Verified| match verified {
+                Verified::Readable { rate_bps } => format!("readable\t{rate_bps}"),
+                Verified::Slow {
+                    rate_bps,
+                    needed_bps,
+                } => format!("slow\t{rate_bps}\t{needed_bps}"),
+                Verified::Unanswered => "unanswered".to_owned(),
+                Verified::Failed(why) => format!("failed\t{}", flat(why)),
+            };
+            let mut replay = vec![format!(
+                "t\t{}\t{catalog}\t{}\t{}",
+                flat(&name),
+                or_dash(season.map(|s| s.to_string())),
+                or_dash(number.map(|n| n.to_string()))
+            )];
+            for (i, c) in found.iter().enumerate() {
+                replay.push(format!(
+                    "c\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    match c.confidence {
+                        torflix_core::policy::release::Confidence::Low => "L",
+                        torflix_core::policy::release::Confidence::Medium => "M",
+                        torflix_core::policy::release::Confidence::High => "H",
+                    },
+                    u8::from(c.pack),
+                    u8::from(c.web_seeded),
+                    or_dash(c.size.map(|v| v.to_string())),
+                    or_dash(c.height.map(|v| v.to_string())),
+                    or_dash(c.seconds.map(|v| v.to_string())),
+                    or_dash(c.language.clone()),
+                    flat(&c.name)
+                ));
+                for p in &c.provenance {
+                    replay.push(format!(
+                        "p\t{i}\t{}\t{}\t{}\t{}\t{}",
+                        flat(&p.provider),
+                        flat(&p.host),
+                        or_dash(p.indexer.as_deref().map(flat)),
+                        or_dash(p.seeders.map(|v| v.to_string())),
+                        or_dash(p.peers.map(|v| v.to_string()))
+                    ));
+                }
+                if let Some(doubt) = &c.doubt {
+                    replay.push(format!("d\t{i}\t{}", flat(doubt)));
+                }
+            }
             let started = Instant::now();
             let fetch = Fetch {
                 http: &http,
@@ -1921,20 +2049,46 @@ mod tests {
                 &mut |step| {
                     let at = started.elapsed().as_secs_f64();
                     match step {
-                        Step::Asking(n) => println!("  {at:>5.1} s  {n} asked so far"),
+                        Step::Asking(n) => {
+                            println!("  {at:>5.1} s  {n} asked so far");
+                            replay.push(format!("s\t{at:.1}\tasking\t{n}"));
+                        }
                         Step::Measuring(i) => {
-                            println!("  {at:>5.1} s  reading the start of {}", found[i].name)
+                            println!("  {at:>5.1} s  reading the start of {}", found[i].name);
+                            replay.push(format!("s\t{at:.1}\tmeasuring\t{i}"));
                         }
                         Step::Marked(i, verified) => {
-                            println!("  {at:>5.1} s  {verified:?}: {}", found[i].name)
+                            println!("  {at:>5.1} s  {verified:?}: {}", found[i].name);
+                            replay.push(format!("s\t{at:.1}\tmarked\t{i}\t{}", said(&verified)));
                         }
                         Step::Measured(i, verified) => {
-                            println!("  {at:>5.1} s  read, {verified:?}: {}", found[i].name)
+                            println!("  {at:>5.1} s  read, {verified:?}: {}", found[i].name);
+                            replay.push(format!("s\t{at:.1}\tmeasured\t{i}\t{}", said(&verified)));
                         }
                     }
                 },
             );
             let took = started.elapsed().as_secs_f64();
+            match &chosen {
+                Chosen::Play(picked) => replay.push(format!(
+                    "e\t{took:.1}\tplay\t{}\t{}",
+                    picked.index,
+                    said(&picked.verified)
+                )),
+                Chosen::Nothing(why) => {
+                    replay.push(format!("e\t{took:.1}\tnothing\t{}", flat(why)))
+                }
+                Chosen::Cancelled => {}
+            }
+            if let Ok(folder) = std::env::var("TORFLIX_PICK_REPLAY") {
+                let file = match season.zip(number) {
+                    Some((s, n)) => format!("{catalog}-{s}-{n}.replay"),
+                    None => format!("{catalog}.replay"),
+                };
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(std::path::Path::new(&folder).join(file), replay.join("\n"))
+                    .unwrap();
+            }
             match chosen {
                 Chosen::Play(picked) => {
                     let c = &found[picked.index];
@@ -2006,6 +2160,59 @@ mod tests {
         );
         assert!(warmed.unwrap_err().contains("no data"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A thin swarm sends its first seconds in a burst. Play takes that
+    /// for its answer, as somebody waits. A search in the background reads
+    /// on, and only a rate that holds counts.
+    #[test]
+    fn a_background_search_reads_a_start_for_longer() {
+        let needed = Some(20_000_000);
+        let secs = Duration::from_secs_f64;
+        // A burst at the bitrate, two seconds in.
+        assert!(settled(Patience::PLAY, true, secs(2.), 24_000_000, needed));
+        assert!(!settled(
+            Patience::BACKGROUND,
+            true,
+            secs(2.),
+            24_000_000,
+            needed
+        ));
+        // It held for five seconds: that is an answer.
+        assert!(settled(
+            Patience::BACKGROUND,
+            true,
+            secs(5.),
+            24_000_000,
+            needed
+        ));
+        // It faded: read to the end of the window, and judged by its rate.
+        assert!(!settled(
+            Patience::BACKGROUND,
+            true,
+            secs(7.),
+            6_000_000,
+            needed
+        ));
+        assert!(settled(
+            Patience::BACKGROUND,
+            true,
+            secs(10.),
+            6_000_000,
+            needed
+        ));
+        // A start that has not even arrived is given up when it is slow,
+        // and waited for when its rate is not.
+        assert!(settled(Patience::PLAY, false, secs(6.), 2_000_000, needed));
+        assert!(!settled(
+            Patience::PLAY,
+            false,
+            secs(6.),
+            19_000_000,
+            needed
+        ));
+        // With no bitrate to hold it to, the shortest read is enough.
+        assert!(settled(Patience::BACKGROUND, true, secs(5.), 1, None));
     }
 
     #[test]
@@ -2342,6 +2549,209 @@ mod tests {
             why.starts_with("Nobody is sharing this film right now"),
             "{why}"
         );
+    }
+
+    #[test]
+    fn a_late_container_is_told_by_the_bitrate() {
+        let most = Duration::from_secs(6);
+        // A 2160p file sends its container in well under a second: the
+        // two seconds any start gets are the least.
+        assert_eq!(head_due(Some(28_000_000), most), LAG);
+        // At 4 Mbit/s it takes a little over four seconds.
+        let due = head_due(Some(4_000_000), most);
+        assert!(
+            due > Duration::from_secs(4) && due < Duration::from_secs(5),
+            "{due:?}"
+        );
+        // A light file, or one whose bitrate is unknown, is not waited for
+        // longer than a measurement takes.
+        assert_eq!(head_due(Some(1_200_000), most), most);
+        assert_eq!(head_due(None, most), most);
+    }
+
+    /// The best release answers and its swarm sends as fast as the file
+    /// plays, but the beginning of the file takes long to come, and nothing
+    /// plays until it has. The next release is read beside it and plays,
+    /// instead of waiting the first one out.
+    #[test]
+    fn play_reads_another_release_when_a_start_is_late() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../player/tests/fixtures/pattern-a.mkv");
+        let data = tempfile::tempdir().unwrap();
+        // 1 MiB for a film of one minute plays at 0.14 Mbit/s. Its seeder
+        // uploads 0.4 Mbit/s: more than it plays at, and still 20 s for
+        // the megabyte the container check reads.
+        let mut thin = vec![0x1a, 0x45, 0xdf, 0xa3];
+        thin.extend((0..1u32 << 20).map(|i| (i.wrapping_mul(31) % 251) as u8));
+        let (slow, thin) = seeded(
+            data.path(),
+            "Film.2020.1080p.WEB.mkv",
+            &thin,
+            Some(48 << 10),
+        );
+        let (fast, light) = seeded(
+            data.path(),
+            "Film.2020.720p.WEB.mkv",
+            &std::fs::read(fixture).unwrap(),
+            None,
+        );
+        let config = Config {
+            peers: vec![slow.listen_addr().unwrap(), fast.listen_addr().unwrap()],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let candidates = vec![
+            Candidate::new("Film 2020 1080p WEB-DL", thin, Default::default()),
+            Candidate::new("Film 2020 720p WEB", light, Default::default()),
+        ];
+        let http = Arc::new(Http::new(None).unwrap());
+        let fetch = Fetch {
+            http: &http,
+            config: &config,
+            device: &device,
+            limit: 2048,
+            patient: false,
+        };
+        let mut steps = Vec::new();
+        let started = Instant::now();
+        let chosen = choose(
+            &candidates,
+            &recommended(&[500, 300]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |step| steps.push(step),
+        );
+        let waited = started.elapsed();
+        let Chosen::Play(picked) = chosen else {
+            panic!("nothing played: {chosen:?}, after {steps:?}");
+        };
+        // Waited out, the first would have been found readable after 20 s
+        // and played.
+        assert_eq!(picked.index, 1, "{steps:?}");
+        assert!(matches!(picked.verified, Verified::Readable { .. }));
+        assert!(waited < Duration::from_secs(18), "it took {waited:?}");
+        let at = |wanted: &Step| steps.iter().position(|s| s == wanted);
+        let first = at(&Step::Measuring(0)).expect("the first was read");
+        let second = at(&Step::Measuring(1)).expect("the second was read beside it");
+        assert!(first < second, "{steps:?}");
+        // The late one kept up with its bitrate: it was never called slow.
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, Step::Measured(0, Verified::Slow { .. }))),
+            "{steps:?}"
+        );
+    }
+
+    /// A list whose first releases are all dead: the next ones are asked
+    /// as soon as a healthy torrent would have answered, not a wave later,
+    /// and a release given up as silent is reported once.
+    #[test]
+    fn a_dead_top_of_the_list_is_passed_in_one_settle() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../player/tests/fixtures/pattern-a.mkv");
+        let data = tempfile::tempdir().unwrap();
+        let (seeder, alive) = seeded(
+            data.path(),
+            "Film.2020.720p.WEB.mkv",
+            &std::fs::read(fixture).unwrap(),
+            None,
+        );
+        let config = Config {
+            peers: vec![seeder.listen_addr().unwrap()],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        // Accepts and never replies, as a tracker site that hangs does.
+        let silent = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut candidates: Vec<Candidate> = (0..WIDTH)
+            .map(|i| {
+                let hangs = Locator::Torrent(format!(
+                    "http://{}/film-{i}.torrent",
+                    silent.local_addr().unwrap()
+                ));
+                Candidate::new(
+                    format!("Film 2020 1080p WEB-DL {i}"),
+                    hangs,
+                    Default::default(),
+                )
+            })
+            .collect();
+        candidates.push(Candidate::new(
+            "Film 2020 720p WEB",
+            alive,
+            Default::default(),
+        ));
+        // The dead ones rank a little above the living one: none is worth
+        // more than the time a healthy torrent takes.
+        let mut scores: Vec<i64> = (0..WIDTH as i64).map(|i| 320 - i).collect();
+        scores.push(300);
+        let http = Arc::new(Http::new(None).unwrap());
+        let fetch = Fetch {
+            http: &http,
+            config: &config,
+            device: &device,
+            limit: 2048,
+            patient: false,
+        };
+        let started = Instant::now();
+        let mut asked_all = None;
+        let chosen = choose(
+            &candidates,
+            &recommended(&scores),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |step| {
+                if step == Step::Asking(WIDTH + 1) && asked_all.is_none() {
+                    asked_all = Some(started.elapsed());
+                }
+            },
+        );
+        let Chosen::Play(picked) = chosen else {
+            panic!("nothing played: {chosen:?}");
+        };
+        assert_eq!(picked.index, WIDTH);
+        let asked_all = asked_all.expect("the living one was asked");
+        assert!(
+            asked_all >= Duration::from_millis(SETTLE_MS)
+                && asked_all < Duration::from_millis(WAVE_MS - 500),
+            "asked after {asked_all:?}"
+        );
+
+        // A release given up as silent whose torrent fails after all is
+        // not reported a second time.
+        let (engine, _cache) = torrents::session(&config, &device, 2048).unwrap();
+        let engine = Arc::new(engine);
+        let mut race = Race::start(
+            &engine,
+            &[(0, 300)],
+            &candidates,
+            &film(),
+            None,
+            &http,
+            &config,
+            &Cancel::new(),
+        );
+        race.asked
+            .push(Asked::Over(Some("no answer in 20 s".into())));
+        assert_eq!(race.failures().len(), 1);
+        race.send.send((0, Err("timed out".into()))).unwrap();
+        race.advance();
+        assert!(race.failures().is_empty());
+        drop(race);
+        stop(engine);
     }
 
     /// The best release answers, but its swarm sends a fraction of what the

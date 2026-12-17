@@ -18,10 +18,27 @@ pub enum Icon {
     Fullscreen,
     Windowed,
     Subtitles,
+    /// Sound waves side by side: which audio track plays.
     Audio,
     Sources,
     Details,
+    /// A speaker that sounds: how loud it plays.
+    Volume,
+    /// A speaker crossed out: the sound is off.
+    Muted,
+    /// On to the next episode.
+    Next,
 }
+
+/// A speaker seen from the side.
+const SPEAKER: &[(f32, f32)] = &[
+    (3.5, 9.),
+    (7.5, 9.),
+    (12.5, 4.5),
+    (12.5, 19.5),
+    (7.5, 15.),
+    (3.5, 15.),
+];
 
 /// What an icon is made of, in grid units.
 enum Shape {
@@ -94,16 +111,25 @@ fn shapes(icon: Icon) -> &'static [Shape] {
             Line(&[(15.5, 14.5), (17.5, 14.5)]),
         ],
         Icon::Audio => &[
-            Fill(&[
-                (3.5, 9.),
-                (7.5, 9.),
-                (12.5, 4.5),
-                (12.5, 19.5),
-                (7.5, 15.),
-                (3.5, 15.),
-            ]),
+            Line(&[(4., 10.), (4., 14.)]),
+            Line(&[(8., 6.5), (8., 17.5)]),
+            Line(&[(12., 9.), (12., 15.)]),
+            Line(&[(16., 4.5), (16., 19.5)]),
+            Line(&[(20., 10.), (20., 14.)]),
+        ],
+        Icon::Volume => &[
+            Fill(SPEAKER),
             Curve([(15.5, 8.5), (18.5, 12.), (15.5, 15.5)]),
             Curve([(18., 5.5), (23.5, 12.), (18., 18.5)]),
+        ],
+        Icon::Muted => &[
+            Fill(SPEAKER),
+            Line(&[(16., 9.), (22., 15.)]),
+            Line(&[(22., 9.), (16., 15.)]),
+        ],
+        Icon::Next => &[
+            Fill(&[(5., 5.), (15.5, 12.), (5., 19.)]),
+            Fill(&[(17., 5.), (19.5, 5.), (19.5, 19.), (17., 19.)]),
         ],
         Icon::Sources => &[
             Line(&[(9., 6.5), (20.5, 6.5)]),

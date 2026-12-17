@@ -96,6 +96,10 @@ pub struct Session {
     /// Other sources of this title, and a switch in progress.
     pub switcher: Switcher,
     pub captions: Captions,
+    /// The episode after this one, as the bar's Next button names it:
+    /// "Coastline · S1 E3 · The Pier". None for a film, the last episode
+    /// and one that has not aired.
+    pub next: Option<String>,
 }
 
 impl Session {
@@ -117,6 +121,7 @@ impl Session {
             space: None,
             switcher: Switcher::new(mpsc::channel().0),
             captions,
+            next: None,
         }
     }
 }
@@ -365,6 +370,7 @@ impl Shell {
             space,
             switcher,
             captions: Captions::new(&self.settings),
+            next: None,
         });
         if let Some(updater) = &self.updater {
             updater.set_playing(true);
@@ -372,6 +378,7 @@ impl Shell {
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
         self.show_controls(window, cx);
+        self.find_next(window, cx);
     }
 
     /// Start a session with no libmpv behind it: history is read as a real
@@ -401,6 +408,7 @@ impl Shell {
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
         self.show_controls(window, cx);
+        self.find_next(window, cx);
     }
 
     /// Queue a checkpoint. The store applies writes in order, so the last one
@@ -630,19 +638,33 @@ impl Shell {
                     self.notice =
                         format!("Playback failed: {error}. Enter retries; {remedy}.").into();
                 }
-                // Leave fullscreen and hand focus back to the card.
-                if window.is_fullscreen() {
-                    window.toggle_fullscreen();
-                }
-                // Played on activation and never showed a frame: the title
-                // page tries the best release instead.
-                // The player reports a duration once the file is open.
-                let unplayed = session.state.duration.is_none();
                 let after = if self.quitting || self.quit_after_play {
                     AfterStop::Quit
                 } else {
                     std::mem::replace(&mut self.after_stop, AfterStop::Return)
                 };
+                // A failure is told where it happened, not skipped past.
+                let after = if after == AfterStop::Next && result.is_err() {
+                    AfterStop::Return
+                } else {
+                    after
+                };
+                // Leave fullscreen and hand focus back to the card. The next
+                // episode keeps the screen this one was watched on.
+                if window.is_fullscreen() && after != AfterStop::Next {
+                    window.toggle_fullscreen();
+                }
+                // Where the viewer left the volume is where the next title
+                // starts.
+                if let Some(volume) = session.state.volume
+                    && volume != self.settings.volume
+                {
+                    self.change_profile(move |s| s.volume = volume, window, cx);
+                }
+                // Played on activation and never showed a frame: the title
+                // page tries the best release instead.
+                // The player reports a duration once the file is open.
+                let unplayed = session.state.duration.is_none();
                 // Settings or the profile picker stay open if the viewer is there.
                 // Otherwise playback returns to the page it started from.
                 let was_playing = self.page == Page::Player;
@@ -679,6 +701,7 @@ impl Shell {
                     (Ok(End::Natural), Some(saving)) => Some(saving.work),
                     _ => None,
                 };
+                let stopped = session.saving.as_ref().map(|s| (s.profile, s.work));
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(saved) = last {
                         saved.await;
@@ -690,6 +713,16 @@ impl Shell {
                     let _ = this.update_in(cx, |shell, window, cx| match after {
                         AfterStop::Quit => shell.shutdown(cx),
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
+                        AfterStop::Next => {
+                            shell.refresh(Some(card), window, cx);
+                            match stopped {
+                                Some((profile, work)) => {
+                                    shell.play_following(profile, work, window, cx)
+                                }
+                                None if window.is_fullscreen() => window.toggle_fullscreen(),
+                                None => {}
+                            }
+                        }
                         AfterStop::Return => {
                             shell.refresh(Some(card), window, cx);
                             // A title page shows the episodes just watched.

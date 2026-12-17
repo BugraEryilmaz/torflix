@@ -25,7 +25,8 @@ pub const GRACE_MS: u64 = 5_000;
 pub const DEADLINE_MS: u64 = 20_000;
 /// While nothing plays, the next [`WIDTH`] releases are asked this long
 /// after the last, beside the ones still silent: a list whose top is all
-/// dead must not cost its whole deadline before the living are asked.
+/// dead must not cost its whole deadline before the living are asked. When
+/// none has answered at all after [`SETTLE_MS`], they are asked then.
 pub const WAVE_MS: u64 = 5_000;
 /// A silent release is waited for past [`SETTLE_MS`] only if it ranks at
 /// least this much above the best one that answered: less is not worth the

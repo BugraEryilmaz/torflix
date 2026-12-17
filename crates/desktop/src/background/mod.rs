@@ -19,6 +19,8 @@ mod live;
 mod prepare;
 pub mod readiness;
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -189,6 +191,11 @@ struct Gate {
 struct Shared {
     gate: Mutex<Gate>,
     changed: Condvar,
+    /// The running preparation is a start that does not play yet.
+    starting: AtomicBool,
+    /// How long each start's swarm has stayed silent over its turns so far,
+    /// by job key. Gone once the swarm answers or is given up.
+    silence: Mutex<HashMap<String, Duration>>,
 }
 
 impl Shared {
@@ -199,6 +206,31 @@ impl Shared {
         }
     }
 
+    /// How long the swarm of the start `key` has stayed silent so far.
+    pub(crate) fn silent_for(&self, key: &str) -> Duration {
+        self.silence
+            .lock()
+            .unwrap()
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The start `key` has had no answer for `silent` in all, or `None`: it
+    /// answered, or was given up.
+    pub(crate) fn set_silent(&self, key: &str, silent: Option<Duration>) {
+        let mut silence = self.silence.lock().unwrap();
+        match silent {
+            Some(silent) => silence.insert(key.to_owned(), silent),
+            None => silence.remove(key),
+        };
+    }
+
+    /// The starts whose swarms have not answered yet.
+    fn silent(&self) -> Vec<String> {
+        self.silence.lock().unwrap().keys().cloned().collect()
+    }
+
     fn measure(self: &Arc<Self>, cancel: &Cancel) -> Option<Measuring> {
         let mut gate = self.gate.lock().unwrap();
         if gate.foreground > 0 || gate.measuring.is_some() {
@@ -206,7 +238,28 @@ impl Shared {
         }
         // Playback stops the reading alone, not every check with it.
         let cancel = cancel.child();
+        // From here on no other preparation starts.
         gate.measuring = Some(cancel.clone());
+        // A start that does not play yet finishes its turn first: it is
+        // seconds from playing or from being given up, and the search
+        // reads right after it.
+        let patience = Instant::now() + prepare::start_wait();
+        while gate.transfer.is_some()
+            && self.starting.load(Ordering::Acquire)
+            && Instant::now() < patience
+        {
+            if gate.foreground > 0 || cancel.is_cancelled() {
+                gate.measuring = None;
+                drop(gate);
+                self.changed.notify_all();
+                return None;
+            }
+            gate = self
+                .changed
+                .wait_timeout(gate, Duration::from_millis(100))
+                .unwrap()
+                .0;
+        }
         if let Some(transfer) = &gate.transfer {
             transfer.cancel();
         }
@@ -415,7 +468,7 @@ impl Coordinator {
                 Some(Command::Recheck) => pending.recheck = true,
                 Some(Command::Device(device)) => {
                     self.env.device = device;
-                    if !self.transfers_ok() {
+                    if !self.env.transfers_wanted() {
                         self.shared.cancel_transfer();
                     }
                     // A check in flight stops before it announces or
@@ -475,8 +528,9 @@ impl Coordinator {
                 }
                 continue;
             }
-            // Unplugging the charger stops a running preparation.
-            if transferring && !self.transfers_ok() {
+            // Unplugging the charger stops a running preparation. Playback
+            // and a search that reads sources stop it themselves.
+            if transferring && !self.env.transfers_wanted() {
                 self.shared.cancel_transfer();
             }
             if !checking {
@@ -574,10 +628,16 @@ impl Coordinator {
         } else {
             cancel.clone()
         };
-        let claimed = self
-            .env
-            .store
-            .run_blocking(move |r| r.claim(transfers, now_ms(), lease));
+        // A start whose swarm has not answered yet goes behind the others
+        // on their first source.
+        let behind = if transfers {
+            self.shared.silent()
+        } else {
+            Vec::new()
+        };
+        let claimed = self.env.store.run_blocking(move |r| {
+            r.claim(transfers, now_ms(), lease, &behind, follow::SILENT_BEHIND)
+        });
         let job = match claimed {
             Ok(Some(job)) => Some(job.job),
             Ok(None) => None,

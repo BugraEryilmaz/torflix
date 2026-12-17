@@ -62,6 +62,11 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
             Tone::Quiet,
             "A source is known. It starts a few seconds after you press Play.",
         ),
+        Readiness::Waiting(why) if why == "queued" => Said::new(
+            "Getting ready",
+            Tone::Accent,
+            "Its first minute is saved when its turn comes, so it starts at once.",
+        ),
         Readiness::Waiting(why) => match held(why) {
             Some(calm) => Said::new("Available", Tone::Quiet, calm),
             None => Said::new("Finding another source", Tone::Caution, plain(why)),
@@ -75,16 +80,20 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
             Said::new(
                 format!("Getting ready · {percent}%"),
                 Tone::Accent,
-                "Its first minutes are being saved, so it starts at once.",
+                "Its first minute is being saved, so it starts at once.",
             )
         }
         Readiness::Ready { seconds } => Said::new(
             "Ready to play",
             Tone::Good,
-            format!(
-                "Its first {} are saved on this computer: it starts at once.",
-                span(*seconds)
-            ),
+            if *seconds < 120 {
+                "Its first minute is saved on this computer: it starts at once.".to_owned()
+            } else {
+                format!(
+                    "Its first {} are saved on this computer: it starts at once.",
+                    span(*seconds)
+                )
+            },
         ),
         Readiness::Partial { seconds } => Said::new(
             "Almost ready",
@@ -115,7 +124,6 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
 /// no fault of the source.
 fn held(why: &str) -> Option<String> {
     Some(match why {
-        "queued" => "A source is known. Its start is saved when its turn comes.".into(),
         "background work is paused" => {
             "A source is known. Background work is paused, so its start is not saved ahead.".into()
         }
@@ -130,7 +138,7 @@ fn held(why: &str) -> Option<String> {
 /// The episode's known source gave out, and another is being looked for.
 pub fn replacing(readiness: &Readiness) -> bool {
     match readiness {
-        Readiness::Waiting(why) => held(why).is_none(),
+        Readiness::Waiting(why) => why != "queued" && held(why).is_none(),
         Readiness::Unavailable(why) => why.starts_with(NO_DATA) || why.starts_with(TOO_SLOW),
         _ => false,
     }
@@ -242,9 +250,20 @@ mod tests {
         let caught_up = said(&Readiness::CaughtUp, now);
         assert_eq!(caught_up.short, "Caught up");
         assert!(caught_up.detail.is_empty(), "nothing more to say");
-        let queued = said(&Readiness::Waiting("queued".into()), now);
-        assert_eq!(queued.short, "Available");
-        assert!(queued.detail.contains("when its turn comes"));
+        // Waiting for its turn to be saved is getting ready too, and not a
+        // source that gave out.
+        let queued = Readiness::Waiting("queued".into());
+        assert_eq!(said(&queued, now).short, "Getting ready");
+        assert!(said(&queued, now).detail.contains("when its turn comes"));
+        assert!(!replacing(&queued));
+        let paused = said(&Readiness::Waiting("background work is paused".into()), now);
+        assert_eq!(paused.short, "Available");
+        // A start that plays at once is ready, however much more follows.
+        let minute = said(&Readiness::Ready { seconds: 60 }, now);
+        assert_eq!(minute.short, "Ready to play");
+        assert!(minute.detail.starts_with("Its first minute is saved"));
+        let five = said(&Readiness::Ready { seconds: 300 }, now);
+        assert!(five.detail.starts_with("Its first 5 min are saved"));
         // A source that gave out is not called available.
         for gone in [
             Readiness::Waiting(

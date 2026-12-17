@@ -288,6 +288,8 @@ pub(crate) enum AfterStop {
     Return,
     Switch(ProfileId),
     Quit,
+    /// Play the episode after the one that stopped.
+    Next,
 }
 
 pub struct Shell {

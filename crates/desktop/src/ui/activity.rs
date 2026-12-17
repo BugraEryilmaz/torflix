@@ -365,7 +365,7 @@ impl Shell {
         let saved = show.work.filter(|_| {
             show.readiness.playable() || matches!(show.readiness, Readiness::Partial { .. })
         });
-        let startable = group(&show.readiness) == Group::Ready;
+        let startable = matches!(group(&show.readiness), Group::Ready | Group::Preparing);
         // Out with no source that plays: Play can still look right now.
         let tryable = group(&show.readiness) == Group::Waiting && open.is_some();
         let try_open = open.clone();
@@ -551,6 +551,7 @@ impl Shell {
                 last = Some(part);
                 let (id, title) = match part {
                     Group::Ready => ("activity-ready", "Ready to watch"),
+                    Group::Preparing => ("activity-preparing", "Getting ready"),
                     Group::Waiting => ("activity-waiting", "Out, waiting for a source"),
                     _ => ("activity-coming", "Coming up"),
                 };
@@ -893,6 +894,8 @@ const THUMB_HEIGHT: f32 = 69.;
 enum Group {
     /// It has a source: it can be watched.
     Ready,
+    /// It has a source, and its start is being saved so it starts at once.
+    Preparing,
     /// It has aired and no source plays yet.
     Waiting,
     /// It has not aired.
@@ -906,10 +909,10 @@ fn group(readiness: &Readiness) -> Group {
         return Group::Waiting;
     }
     match readiness {
+        Readiness::Preparing { .. } | Readiness::Partial { .. } => Group::Preparing,
+        Readiness::Waiting(why) if why == "queued" => Group::Preparing,
         Readiness::Ready { .. }
         | Readiness::Downloaded
-        | Readiness::Partial { .. }
-        | Readiness::Preparing { .. }
         | Readiness::Found { .. }
         | Readiness::Waiting(_)
         | Readiness::Stale => Group::Ready,
@@ -931,4 +934,25 @@ pub fn when(ms: i64, date_only: bool) -> String {
         "%a %-d %b, %H:%M"
     };
     local.strftime(format).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An episode whose start is being saved, or waits its turn to be, is
+    /// getting ready: not among the ones ready to watch, and not among the
+    /// ones waiting for a source.
+    #[test]
+    fn an_episode_getting_ready_has_its_own_group() {
+        let preparing = Readiness::Preparing {
+            done: 10,
+            total: 100,
+        };
+        assert!(group(&preparing) == Group::Preparing);
+        assert!(group(&Readiness::Waiting("queued".into())) == Group::Preparing);
+        assert!(group(&Readiness::Ready { seconds: 60 }) == Group::Ready);
+        let slow = "Too slow to play: its swarm sends 2.3 of the 15.2 Mbit/s it needs";
+        assert!(group(&Readiness::Unavailable(slow.into())) == Group::Waiting);
+    }
 }

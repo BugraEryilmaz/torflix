@@ -26,6 +26,24 @@ use crate::{sources, torrents};
 /// A source whose start failed this many times for another reason than
 /// its swarm gives way to another.
 const REPLACE_AFTER: u32 = 2;
+/// How far behind the others an episode goes for each source of it that was
+/// given up, in the seconds preparations are ordered by: further than any
+/// two dates lie apart, so no series watched or aired however long ago goes
+/// behind it. Its next source waits for the starts that have not had a
+/// turn, so one title with only slow sources never holds the others up.
+const REPLACED_BEHIND: i64 = 100_000_000_000;
+/// A start whose swarm has not answered yet counts as this much less urgent:
+/// behind every start still on its first source, also one of a series last
+/// watched or aired years before, and ahead of the ones whose source was
+/// given up.
+pub(super) const SILENT_BEHIND: i64 = REPLACED_BEHIND / 2;
+
+/// The order a start is prepared in, higher first: the series watched most
+/// recently, then the newest release, each behind the ones whose first
+/// source still stands.
+pub(super) fn urgency(recent_ms: i64, sources: usize) -> i64 {
+    recent_ms / 1000 - sources.saturating_sub(1) as i64 * REPLACED_BEHIND
+}
 
 /// Whether the source `work` plays from could not be prepared and another
 /// should take its place: nobody sent its start, or its swarm is too slow
@@ -190,8 +208,9 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     else {
                         continue;
                     };
-                    let runtime = r
-                        .sources(work.id)?
+                    let sources = r.sources(work.id)?;
+                    let tried = sources.len();
+                    let runtime = sources
                         .into_iter()
                         .find(|s| s.current)
                         .and_then(|s| s.duration_ms)
@@ -210,18 +229,16 @@ pub fn reconcile(env: &Env) -> Result<()> {
                                 runtime,
                                 minutes: 0,
                                 owners: BTreeSet::new(),
-                                priority: 0,
+                                priority: i64::MIN,
                             });
                     for person in preparers {
                         entry.owners.insert(person.follow.profile);
                         entry.minutes = entry.minutes.max(person.minutes);
-                        // The series watched most recently goes first, then
-                        // the newest release.
                         let recent = person
                             .last_played
                             .or(available_from(episode))
                             .unwrap_or_default();
-                        entry.priority = entry.priority.max(recent / 1000);
+                        entry.priority = entry.priority.max(urgency(recent, tried));
                     }
                 }
             }
@@ -247,11 +264,17 @@ pub fn reconcile(env: &Env) -> Result<()> {
                         saved.updated_ms + schedule_delay(&[], now),
                         want.priority,
                     )?,
+                    // One that plays at once is still to be filled.
+                    PlanState::Ready if saved.ready_seconds < saved.plan.seconds => {
+                        r.ensure_job(&job, now, want.priority)?
+                    }
                     // A failed one retries on its own schedule.
                     PlanState::Failed | PlanState::Ready => {}
                 }
                 // A ready or failed start keeps a retry it already has.
-                let settled = matches!(saved.state, PlanState::Ready | PlanState::Failed);
+                let settled = matches!(saved.state, PlanState::Failed)
+                    || (saved.state == PlanState::Ready
+                        && saved.ready_seconds >= saved.plan.seconds);
                 if !settled || r.queued_job(&job)?.is_some() {
                     keep.insert(job.key());
                 }
@@ -549,14 +572,14 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         .then(|| env.measure(cancel))
         .flatten();
     let (index, metainfo, file) = if let Some(hold) = &measuring {
-        let mut device = env.device.clone();
-        if let Some(bps) = device.background_bps() {
-            device.download_limit_mbps = (bps / 125_000).max(1);
-        }
+        // Read without the background limit, as Play reads: under the limit
+        // a swarm that plays a file and one that only fills the limit look
+        // alike. Each read lasts seconds and is all the preparation gets to
+        // judge a 2160p file by.
         let fetch = sources::Fetch {
             http: &env.http,
             config: &env.config,
-            device: &device,
+            device: &env.device,
             limit: env.config.limit.unwrap_or(env.device.cache_limit_mib),
             patient: true,
         };
@@ -600,7 +623,10 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         }
     } else {
         // Ask the confident sources for their torrents, a few at once, so
-        // one nobody shares any more does not hold the episode back.
+        // one nobody shares any more does not hold the episode back. A
+        // torrent that is asked for is only listed: none of its data is
+        // fetched and nothing is written to the cache, so this engine and
+        // a preparation running beside it never share a cache entry.
         let engine = match torrents::engine(&env.config, &env.device) {
             Ok(engine) => Arc::new(engine),
             Err(e) => return Outcome::Retry(e, retry_delay),
@@ -641,7 +667,9 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         };
         found
     };
-    drop(measuring);
+    // The search keeps the transfers until its find is queued: the start it
+    // found is then weighed against the ones that already wait.
+    let _measuring = measuring;
     let candidate = &candidates[index];
     if find.is_none() || replacing {
         announce(env, catalog, number, candidate, &title, &people, news);

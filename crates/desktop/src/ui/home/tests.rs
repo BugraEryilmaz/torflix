@@ -544,13 +544,100 @@ fn the_seek_bar_jumps_and_drags_anywhere_in_the_file(cx: &mut TestAppContext) {
     );
 }
 
+/// Up and Down change the volume and M turns the sound off, as players
+/// do; a click along the bar's track sets it; and where it was left is
+/// where the next title starts.
+#[gpui::test]
+fn the_bar_sets_the_volume_and_keeps_it(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point};
+
+    let (shell, cx) = open(cx, 50);
+    let sent = fake_session(&shell, cx);
+    cx.simulate_accessibility_activation();
+    snapshot(&shell, cx, 1., 10., 3600.);
+    cx.run_until_parked();
+    let level = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let state = &s.session.as_ref().unwrap().state;
+            (state.volume, state.muted)
+        })
+    };
+    let tree = a11y(cx);
+    assert!(tree.contains("Volume"), "{tree}");
+    assert!(tree.contains("Turn the sound off"), "{tree}");
+
+    // The keys. The bar shows the change at once.
+    cx.simulate_keystrokes("down down");
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::Volume(-5), Action::Volume(-5)]
+    );
+    assert_eq!(level(&shell, cx), (Some(90), false));
+    cx.simulate_keystrokes("m");
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Mute]);
+    assert_eq!(level(&shell, cx), (Some(90), true));
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("Turn the sound on"), "{tree}");
+    // With Shift the arrows still move the subtitles.
+    cx.simulate_keystrokes("shift-up");
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitle(5)]);
+
+    // A click a quarter of the way along the track sets it, and the sound
+    // is back on.
+    let track = cx.debug_bounds("volume").expect("the volume track shows");
+    let at = point(
+        track.left() + track.size.width * 0.25,
+        track.top() + track.size.height / 2.,
+    );
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::VolumeTo(25)]);
+    assert_eq!(level(&shell, cx), (Some(25), false));
+    // The speaker on the bar turns the sound off.
+    let speaker = cx.debug_bounds("mute").expect("the speaker shows");
+    cx.simulate_click(speaker.center(), Modifiers::default());
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Mute]);
+
+    // The player says how loud it plays; stopping keeps that for the next
+    // title.
+    shell.update_in(cx, |s, window, cx| {
+        let state = Snapshot {
+            clock: 2.,
+            time: Some(11.),
+            duration: Some(3600.),
+            volume: Some(25),
+            ..Default::default()
+        };
+        s.handle(Event::Snapshot(Box::new(state)), window, cx);
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.settings.volume, 25));
+}
+
 #[gpui::test]
 fn the_control_bar_fits_the_narrowest_window(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 50);
     let _sent = fake_session(&shell, cx);
     cx.simulate_resize(size(px(420.), px(480.)));
     cx.run_until_parked();
-    for button in ["Pause", "Fullscreen", "Quit"] {
+    assert!(
+        cx.debug_bounds("volume").is_none(),
+        "no room for the volume track: its speaker stays"
+    );
+    for button in ["Pause", "mute", "Fullscreen", "Quit"] {
         let bounds = cx.debug_bounds(button).expect(button);
         assert!(
             bounds.right() <= px(420.),
@@ -1589,8 +1676,9 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
     assert!(tree.contains("Movie · 2021 · 10 min · Comedy, Horror · Released"));
     assert!(tree.contains("mushroom folk"));
     // The profile's region decides which dates show.
-    assert!(tree.contains("Releases: Digital 2021-11-05 (DE)"), "{tree}");
-    assert!(!tree.contains("2021-10-29"));
+    assert!(tree.contains("Releases: Digital 5 Nov 2021"), "{tree}");
+    assert!(!tree.contains("(DE)"), "{tree}");
+    assert!(!tree.contains("29 Oct 2021"));
 
     // No provider is enabled, so the search says so and asks nothing.
     shell.update_in(cx, |s, window, cx| s.find_sources(window, cx));
@@ -1692,6 +1780,17 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
         assert!(s.health["torznab:Slow"].failures > 0);
     });
     assert!(tree.contains("Recommended"), "{tree}");
+    // The release that may be another film stays folded away below the
+    // sure ones, and one click shows it.
+    assert!(!tree.contains("Uncertain match"), "{tree}");
+    assert!(
+        tree.contains("Show 1 more that may not be this title"),
+        "{tree}"
+    );
+    click(cx, "show-all-sources");
+    let tree = a11y(cx);
+    assert!(tree.contains("Uncertain match"), "{tree}");
+    assert!(!tree.contains("that may not be this title"), "{tree}");
 
     // A pasted magnet joins the list.
     shell.update_in(cx, |s, window, cx| {
@@ -1810,8 +1909,31 @@ fn film_with_sources(
     &mut VisualTestContext,
     std::sync::mpsc::Receiver<Action>,
 ) {
+    film_with_releases(
+        cx,
+        &[
+            ("Sprite.Fright.2021.1080p.WEB", 'a', 40),
+            ("Sprite.Fright.2021.720p.WEB", 'b', 30),
+        ],
+    )
+}
+
+/// A film title asked to play, with these confident releases found: their
+/// names, hashes and seeders.
+fn film_with_releases<'a>(
+    cx: &'a mut TestAppContext,
+    releases: &[(&str, char, u32)],
+) -> (
+    Entity<Shell>,
+    &'a mut VisualTestContext,
+    std::sync::mpsc::Receiver<Action>,
+) {
     use torflix_core::policy::release::Confidence;
     use torflix_providers::search::Event as SearchEvent;
+    let candidates: Vec<_> = releases
+        .iter()
+        .map(|(name, hash, seeders)| candidate(name, *hash, "torznab", *seeders, Confidence::High))
+        .collect();
     let (store, saved) = catalog_store(film(), Vec::new(), None);
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     let (actions, sent) = std::sync::mpsc::channel();
@@ -1822,22 +1944,7 @@ fn film_with_sources(
         s.apply_search(
             SearchEvent::Results {
                 provider: "torznab".into(),
-                candidates: vec![
-                    candidate(
-                        "Sprite.Fright.2021.1080p.WEB",
-                        'a',
-                        "torznab",
-                        40,
-                        Confidence::High,
-                    ),
-                    candidate(
-                        "Sprite.Fright.2021.720p.WEB",
-                        'b',
-                        "torznab",
-                        30,
-                        Confidence::High,
-                    ),
-                ],
+                candidates,
                 elapsed: Duration::from_millis(100),
             },
             window,
@@ -1887,6 +1994,11 @@ fn play_says_what_it_is_doing_and_why_nothing_plays(cx: &mut TestAppContext) {
         tree.contains("Starting 1080p · WEB-DL from torznab.example"),
         "{tree}"
     );
+    // What became of the ones passed over is said with it, in a line.
+    assert!(
+        tree.contains("Passed over so far: 1 did not answer"),
+        "{tree}"
+    );
     let tree = step(
         cx,
         Step::Measured(
@@ -1901,6 +2013,10 @@ fn play_says_what_it_is_doing_and_why_nothing_plays(cx: &mut TestAppContext) {
         tree.contains(
             "1080p · WEB-DL from torznab.example is too slow right now (1.2 of 15.0 Mbit/s). Trying another."
         ),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("Passed over so far: 1 did not answer, 1 was too slow"),
         "{tree}"
     );
     let tree = step(cx, Step::Asking(12));
@@ -2028,12 +2144,7 @@ fn the_star_follows_the_source_that_plays(cx: &mut TestAppContext) {
         s.discover.title.as_mut().unwrap().autoplay = false;
         // Play began: both were asked at once.
         let search = s.discover.title.as_mut().unwrap().search.as_mut().unwrap();
-        search.adding = Some((
-            asked[0].clone(),
-            true,
-            crate::ui::discover::Adding::Choosing,
-            torflix_torrent::Cancel::new(),
-        ));
+        search.begin_choosing(0, torflix_torrent::Cancel::new());
         s.choosing_step(&asked, Step::Asking(2), window, cx);
     });
     cx.run_until_parked();
@@ -2079,6 +2190,62 @@ fn the_star_follows_the_source_that_plays(cx: &mut TestAppContext) {
     let silent = row(cx, best);
     assert!(silent.contains("No answer"), "{silent}");
     assert!(!silent.contains("★ Best match"), "{silent}");
+}
+
+/// Only the releases Play asked say that they are being checked. Rows move
+/// as verdicts come in: one that fails sinks, and the row that takes its
+/// place was never asked and says nothing.
+#[gpui::test]
+fn only_the_sources_play_asked_say_they_are_checked(cx: &mut TestAppContext) {
+    use crate::sources::Step;
+    use torflix_core::policy::release::Verified;
+    let (best, second, third) = (
+        "Sprite.Fright.2021.1080p.WEB",
+        "Sprite.Fright.2021.720p.WEB",
+        "Sprite.Fright.2021.480p.WEB",
+    );
+    let (shell, cx, _sent) =
+        film_with_releases(cx, &[(best, 'a', 40), (second, 'b', 30), (third, 'c', 20)]);
+    cx.simulate_accessibility_activation();
+    let row = |cx: &mut VisualTestContext, name: &str| {
+        let tree = a11y(cx);
+        let at = tree
+            .find(&format!("\"label\": \"{name}."))
+            .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
+        tree[at..].lines().next().unwrap().to_owned()
+    };
+    // Play asked the two best. The third waits its turn.
+    let asked = shell.update_in(cx, |s, window, cx| {
+        let view = s.discover.title.as_mut().unwrap();
+        view.autoplay = false;
+        let search = view.search.as_mut().unwrap();
+        let at = |name: &str| search.candidates.iter().position(|c| c.name == name);
+        let places = (at(best).unwrap(), at(second).unwrap());
+        let asked = search.begin_choosing(places.0, torflix_torrent::Cancel::new());
+        s.choosing_step(&asked, Step::Asking(2), window, cx);
+        (asked, places)
+    });
+    let (asked, (first, _)) = asked;
+    cx.run_until_parked();
+    assert!(row(cx, best).contains("Checking…"), "{}", row(cx, best));
+    assert!(row(cx, second).contains("Checking…"));
+    assert!(!row(cx, third).contains("Checking…"), "{}", row(cx, third));
+
+    // The best one's torrent fails and its row sinks below the others.
+    shell.update_in(cx, |s, window, cx| {
+        let failed = Verified::Failed("no answer in 20 s".into());
+        s.choosing_step(&asked, Step::Marked(first, failed), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(row(cx, second).contains("Checking…"));
+    let unasked = row(cx, third);
+    assert!(!unasked.contains("Checking…"), "{unasked}");
+    assert!(!unasked.contains("No answer"), "{unasked}");
+    // The failed one is folded away, and the fold says what it holds.
+    assert!(a11y(cx).contains("Show 1 that cannot play now"));
+    click(cx, "show-all-sources");
+    cx.run_until_parked();
+    assert!(!row(cx, best).contains("Checking…"), "{}", row(cx, best));
 }
 
 fn film_file(hash: char) -> torflix_torrent::Metainfo {
@@ -2196,6 +2363,44 @@ fn a_source_row_keeps_its_facts_clear_of_its_marks(cx: &mut TestAppContext) {
         );
         assert!(marks.right() <= px(width), "at {width}: {marks:?}");
     }
+}
+
+/// A source row says what it is in two lines. Its release's file-like name
+/// shows on the chosen row and, for telling two alike apart, on request.
+/// Saving one without playing is called what it does.
+#[gpui::test]
+fn a_source_row_is_short_until_more_is_asked(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_with_sources(cx);
+    cx.simulate_accessibility_activation();
+    let (first, second) = shell.update_in(cx, |s, _, _| {
+        let view = s.discover.title.as_mut().unwrap();
+        view.autoplay = false;
+        let search = view.search.as_ref().unwrap();
+        let rows = (search.ranked[0].index, search.ranked[1].index);
+        s.reveal_sources();
+        rows
+    });
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    cx.run_until_parked();
+    let name = |row: usize| -> &'static str { format!("source-name-{row}").leak() };
+    assert!(cx.debug_bounds(name(first)).is_none());
+    assert!(cx.debug_bounds(name(second)).is_none());
+    let tree = a11y(cx);
+    // Its name stays the row's accessible name.
+    assert!(tree.contains("Sprite.Fright.2021.1080p.WEB"), "{tree}");
+    assert!(
+        tree.contains("Check Sprite.Fright.2021.1080p.WEB and save it to your library"),
+        "{tree}"
+    );
+    assert!(!tree.contains("Add to library"), "{tree}");
+
+    click(cx, "release-names");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(name(first)).is_some());
+    assert!(cx.debug_bounds(name(second)).is_some());
+    click(cx, "release-names");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(name(second)).is_none());
 }
 
 #[gpui::test]
@@ -2918,7 +3123,10 @@ fn a_series_needs_an_episode_and_lists_seasons(cx: &mut TestAppContext) {
     assert!(tree.contains("E1 · Pilot · Aired 1 Jan 2020"), "{tree}");
     assert!(tree.contains("Specials"));
     assert!(!tree.contains("Return"));
-    assert!(tree.contains("Choose an episode to find its sources"));
+    // Until sources are asked for, the page has one way to them, beside
+    // Play, and no empty panel for them.
+    assert!(tree.contains("Choose a source"), "{tree}");
+    assert!(!tree.contains("Refresh"), "{tree}");
     shell.update_in(cx, |s, window, cx| s.find_sources(window, cx));
     shell.read_with(cx, |s, _| {
         assert!(s.discover.title.as_ref().unwrap().search.is_none());
@@ -2933,7 +3141,70 @@ fn a_series_needs_an_episode_and_lists_seasons(cx: &mut TestAppContext) {
         let view = s.discover.title.as_ref().unwrap();
         assert_eq!(view.link().episode, Some((2, 1)));
     });
-    assert!(a11y(cx).contains("Find sources"));
+    assert!(a11y(cx).contains("Choose a source"));
+}
+
+/// The next episode of a followed series that aired these days is news:
+/// Home leads with it, says it is new and how ready it is, and what the
+/// series is about.
+#[gpui::test]
+fn an_episode_that_just_aired_is_news_on_home(cx: &mut TestAppContext) {
+    use torflix_core::catalog::*;
+    let days_ago = |days: i64| {
+        let at = torflix_store::now_ms() - days * 86_400_000;
+        jiff::Timestamp::from_millisecond(at)
+            .unwrap()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string()
+    };
+    let series = CatalogTitle {
+        kind: TitleKind::Series,
+        name: "Coastline".into(),
+        runtime: Some(50),
+        ids: vec![ExternalId {
+            provider: ids::TMDB_TV.into(),
+            value: "4242".into(),
+        }],
+        ..film()
+    };
+    let episode = |number: u32, name: &str, date: String| CatalogEpisode {
+        season: 1,
+        number: Some(number),
+        name: name.into(),
+        date: Some(date),
+        stamp_ms: None,
+        special: false,
+        providers: vec!["tmdb".into()],
+        conflict: None,
+    };
+    let episodes = vec![episode(1, "Pilot", days_ago(3))];
+    let (store, saved) = catalog_store(series, episodes, None);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    click(cx, "follow");
+    // The follow is saved, then Home's shelves are read again.
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Coastline, S1 E1 · Pilot, New · No source yet"),
+        "{tree}"
+    );
+    assert!(
+        cx.debug_bounds("lead-about").is_some(),
+        "says what it is about"
+    );
 }
 
 /// Following from a series' page: Follow, per-series preparation, watched
@@ -2995,10 +3266,14 @@ fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
     assert!(a11y(cx).contains("Profile default (off)"));
 
     // Watched up to the second episode: the next one has no date yet.
-    // The right-click menu on an episode marks it, or everything up to it.
-    shell.update_in(cx, |s, window, cx| {
-        s.episode_menu(lies, gpui::point(px(300.), px(300.)), window, cx)
-    });
+    // An episode's own button opens its menu, as a right click does: it
+    // marks the episode, or everything up to it.
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("More for E2: mark it watched or choose its source"),
+        "{tree}"
+    );
+    click(cx, &*format!("episode-more-{lies}").leak());
     let tree = a11y(cx);
     assert!(tree.contains("Mark watched up to here"), "{tree}");
     shell.update_in(cx, |s, window, cx| {
@@ -3833,6 +4108,80 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
         click_count: 1,
     });
     cx.run_until_parked();
+}
+
+/// A download keeps the torrent it began with. When that one is given up
+/// and the title plays from another, its row says so and one press
+/// downloads from the new source instead.
+#[gpui::test]
+fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppContext) {
+    use torflix_store::{NewSource, NewTorrent};
+    let root = tempfile::tempdir().unwrap();
+    let (store, ada, _, _) = two_profiles(None);
+    let path = root.path().to_owned();
+    let torrent = |hash: char| NewTorrent {
+        info_hash: hash.to_string().repeat(40),
+        name: "Harbour".into(),
+        metainfo: vec![1; 64],
+        file: 0,
+        path: "Harbour.mkv".into(),
+        size: 4 << 20,
+    };
+    let (first, second) = (torrent('c'), torrent('d'));
+    let (work, old) = store
+        .run_blocking(move |r| {
+            let work = r.add_torrent(&first, "Harbour", false)?.work().clone();
+            let (d, _) = r.start_download(ada, work.id, &path)?;
+            Ok((work.id, d.id))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1200.), px(1200.)));
+    cx.simulate_keystrokes("g");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
+    let tree = a11y(cx);
+    assert!(tree.contains("Harbour, Queued"), "{tree}");
+    assert!(
+        !tree.contains("from the source it plays from now"),
+        "{tree}"
+    );
+
+    // Its source is given up for another, as a preparation does.
+    store
+        .run_blocking(move |r| {
+            let other = NewSource {
+                torrent: second,
+                quality: "1080p".into(),
+                height: Some(1080),
+                hdr: None,
+                edition: None,
+                provenance: "[]".into(),
+                verified: None,
+            };
+            assert!(r.add_source(work, &other)?);
+            r.use_source(work, &"d".repeat(40), 0)?;
+            Ok(())
+        })
+        .unwrap();
+    shell.update_in(cx, |s, _, cx| s.reload_downloads(cx));
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Download Harbour from the source it plays from now"),
+        "{tree}"
+    );
+    assert!(tree.contains("plays from another source now"), "{tree}");
+
+    click(cx, &*format!("download-{old}-switch").leak());
+    cx.run_until_parked();
+    let left = store.run_blocking(|r| r.downloads()).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].info_hash, "d".repeat(40));
+    assert_ne!(left[0].id, old);
+    let tree = a11y(cx);
+    assert!(!tree.contains("plays from another source now"), "{tree}");
 }
 
 #[gpui::test]

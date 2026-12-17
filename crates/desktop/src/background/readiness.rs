@@ -5,6 +5,7 @@
 use torflix_core::policy::download::State as DownloadState;
 use torflix_core::policy::follow::{Number, Readiness, available_from, find, next_episode};
 use torflix_core::policy::jobs::Job;
+use torflix_core::policy::prefetch;
 use torflix_core::{DeviceSettings, ProfileId, WorkId};
 use torflix_store::{CatalogLink, Follow, PlanState, Repo, TitleRef};
 
@@ -117,13 +118,22 @@ fn aired(
                 PlanState::Partial => Readiness::Partial {
                     seconds: plan.ready_seconds,
                 },
+                // Until it plays at once, how much of what that takes is
+                // there: its first minute and the end of the file.
                 PlanState::Running => Readiness::Preparing {
                     done: plan.done,
-                    total: plan.plan.ranges.iter().map(|(a, b)| b - a).sum(),
+                    total: prefetch::to_play(&plan.plan),
                 },
                 PlanState::Stale => Readiness::Stale,
                 PlanState::Failed => {
                     Readiness::Unavailable(plan.error.unwrap_or_else(|| "it failed".into()))
+                }
+                // Part of it is there and the rest waits for its turn.
+                PlanState::Waiting if plan.error.is_none() && plan.done > 0 => {
+                    Readiness::Preparing {
+                        done: plan.done,
+                        total: prefetch::to_play(&plan.plan),
+                    }
                 }
                 PlanState::Waiting => waiting(),
             });

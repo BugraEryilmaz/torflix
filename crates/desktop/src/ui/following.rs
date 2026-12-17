@@ -61,11 +61,26 @@ impl Following {
     /// The followed next episode's readiness in a few words, when it has
     /// aired: its date is on its row already.
     fn readiness(&self, number: Number) -> Option<String> {
+        self.said(number).map(|said| said.short)
+    }
+
+    /// The colour of that state, the same wherever the episode is shown.
+    pub fn tone(&self, number: Number) -> Option<style::Tone> {
+        let watching = matches!(
+            self.progress.get(&number),
+            Some((position, Some(duration))) if *position > 0 && *duration > 0
+        );
+        self.said(number)
+            .filter(|_| !watching)
+            .map(|said| said.tone)
+    }
+
+    fn said(&self, number: Number) -> Option<crate::ui::status::Said> {
         use torflix_core::policy::follow::Readiness;
         let show = self.show.as_ref().filter(|s| s.next == Some(number))?;
         match show.readiness {
             Readiness::CaughtUp | Readiness::Unannounced | Readiness::Scheduled { .. } => None,
-            _ => Some(said(&show.readiness, now_ms()).short),
+            _ => Some(said(&show.readiness, now_ms())),
         }
     }
 }
@@ -300,27 +315,55 @@ impl Shell {
     }
 
     /// Follow, beside Play: one quiet toggle.
+    /// Follow, and once followed the way to what following does for this
+    /// series, right beside it.
     pub(crate) fn follow_toggle(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let view = self.discover.title.as_ref()?;
         if view.catalog.title.kind != TitleKind::Series {
             return None;
         }
         let on = view.following.follow.is_some();
+        let open = view.follow_options;
+        let toggle = style::toggle(
+            "follow",
+            if on { "Following" } else { "Follow" },
+            if on { "✓ Following" } else { "+ Follow" },
+            on,
+        )
+        .on_click(cx.listener(|this, _, w, cx| this.toggle_follow(w, cx)));
+        if !on {
+            return Some(toggle.into_any_element());
+        }
         Some(
-            style::toggle(
-                "follow",
-                if on { "Following" } else { "Follow" },
-                if on { "✓ Following" } else { "+ Follow" },
-                on,
-            )
-            .on_click(cx.listener(|this, _, w, cx| this.toggle_follow(w, cx)))
-            .into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .child(toggle)
+                .child(
+                    style::quiet("follow-options", if open { "▴" } else { "▾" })
+                        .debug_selector(|| "follow-options".into())
+                        .aria_label("Options for following this series")
+                        .aria_expanded(open)
+                        .px_2()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(view) = this.discover.title.as_mut() {
+                                view.follow_options = !view.follow_options;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
         )
     }
 
-    /// Under a series' actions: its next episode and how ready it is. The
-    /// choices a follow carries stay folded away until asked for.
-    pub(crate) fn follow_strip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Under a series' actions: its next episode and how ready it is, and
+    /// the choices a follow carries once they are asked for. `quiet` leaves
+    /// the state out: a start under way or one that failed says it above.
+    pub(crate) fn follow_strip(
+        &mut self,
+        quiet: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let view = self.discover.title.as_ref()?;
         if view.catalog.title.kind != TitleKind::Series {
             return None;
@@ -343,8 +386,8 @@ impl Shell {
         let (prepare, notify) = (follow.prepare, follow.notify);
         let open = view.follow_options;
         let profile_prepares = self.settings.prepare;
-        let mut row = div().flex().flex_wrap().items_center().gap_x_3().gap_y_2();
-        if let Some(show) = &following.show {
+        let mut row = None;
+        if let Some(show) = following.show.as_ref().filter(|_| !quiet) {
             let said = said(&show.readiness, now_ms());
             let episode = match show.next {
                 Some((season, number)) if show.episode.is_empty() => {
@@ -365,7 +408,7 @@ impl Shell {
                 .map(|part| part.trim_end_matches('.'))
                 .collect::<Vec<_>>()
                 .join(". ");
-            row = row.child(
+            row = Some(
                 div()
                     .id("follow-readiness")
                     .role(Role::Status)
@@ -389,24 +432,10 @@ impl Shell {
                     }),
             );
         }
-        row = row.child(
-            style::quiet(
-                "follow-options",
-                if open { "Options ▴" } else { "Options ▾" },
-            )
-            .debug_selector(|| "follow-options".into())
-            .aria_label("Options for following this series")
-            .aria_expanded(open)
-            .text_sm()
-            .py_1()
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(view) = this.discover.title.as_mut() {
-                    view.follow_options = !view.follow_options;
-                }
-                cx.notify();
-            })),
-        );
-        let mut strip = div().flex().flex_col().gap_3().child(row);
+        if row.is_none() && !open {
+            return None;
+        }
+        let mut strip = div().flex().flex_col().gap_3().children(row);
         if open {
             let default = format!(
                 "Profile default ({})",

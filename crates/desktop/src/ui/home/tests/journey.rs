@@ -364,6 +364,53 @@ fn play_work(shell: &Entity<Shell>, cx: &mut VisualTestContext, work: torflix_co
     assert_eq!(playing(shell, cx), Some(work));
 }
 
+/// The player's Next button goes on to the episode after the one playing,
+/// however little of this one was watched. The last episode has none.
+#[gpui::test]
+fn the_player_goes_on_to_the_next_episode(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next episode: Coastline · S1 E2 · Lies"),
+        "{tree}"
+    );
+    let next = cx.debug_bounds("next-episode").expect("the Next button");
+    cx.simulate_click(next.center(), gpui::Modifiers::default());
+    assert_eq!(sent.try_iter().last(), Some(Action::Quit));
+    // The player stopped: the next episode plays, and the first is not
+    // marked watched for it.
+    end(&shell, cx, End::Stopped);
+    assert_eq!(playing(&shell, cx), Some(second));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert!(s.autoplay.is_none());
+    });
+
+    // The last episode has no Next, and N does nothing but show the bar.
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    let tree = a11y(cx);
+    assert!(!tree.contains("Next episode"), "{tree}");
+    assert!(cx.debug_bounds("next-episode").is_none());
+    cx.simulate_keystrokes("n");
+    assert!(sent.try_recv().is_err());
+    assert_eq!(playing(&shell, cx), Some(second));
+    // From the keyboard, on the first again.
+    end(&shell, cx, End::Stopped);
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    cx.simulate_keystrokes("n");
+    assert_eq!(sent.try_iter().last(), Some(Action::Quit));
+    end(&shell, cx, End::Stopped);
+    assert_eq!(playing(&shell, cx), Some(second));
+}
+
 #[gpui::test]
 fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     let (store, first, second) = two_episodes();

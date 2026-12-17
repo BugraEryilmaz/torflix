@@ -617,17 +617,20 @@ impl Shell {
                     limits(self.device.upload_limit_mbps)
                 ),
             ))
+            // As wide as its words, and not a bar across the page.
             .child(
-                chip(
-                    "allow-torrents".into(),
-                    "I understand. Allow torrent transfers".into(),
-                    Role::CheckBox,
-                    allowed,
-                )
-                .flex_none()
-                .on_click(cx.listener(|this, _, w, cx| {
-                    this.change_device(|d| d.torrents_allowed = !d.torrents_allowed, w, cx)
-                })),
+                div().flex().child(
+                    chip(
+                        "allow-torrents".into(),
+                        "I understand. Allow torrent transfers".into(),
+                        Role::CheckBox,
+                        allowed,
+                    )
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.change_device(|d| d.torrents_allowed = !d.torrents_allowed, w, cx)
+                    })),
+                ),
             )
     }
 

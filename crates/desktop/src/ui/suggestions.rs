@@ -152,10 +152,16 @@ pub(crate) fn load(
                         episode: Some(number),
                     };
                     let work = r.work_for(&link)?;
-                    // How ready a followed series' episode is, over its poster.
+                    // How ready a followed series' episode is, over its
+                    // poster. One that aired these days is news: it says so.
+                    let fresh = now - at <= RECENT_MS;
                     let badge = followed.get(&id).map(|s| {
                         let said = said(&s.readiness, now);
-                        Badge::new(said.short, said.tone)
+                        if fresh {
+                            Badge::new(format!("New · {}", said.short), said.tone)
+                        } else {
+                            Badge::new(said.short, said.tone)
+                        }
                     });
                     let card = match work {
                         // Continue Watching already shows it.
@@ -305,6 +311,7 @@ pub(crate) fn load(
             },
         );
         card.suggestion = true;
+        card.caption = Some(suggestion.short.into());
         saved.recommended.push(card);
     }
     saved.fresh = !settings.started && !r.has_history(profile)?;
