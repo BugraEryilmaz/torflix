@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use torflix_core::policy::availability::{bitrate, keeps_up};
 use torflix_core::policy::follow::ready_key;
-use torflix_core::policy::jobs::retry_delay;
+use torflix_core::policy::jobs::{Job, retry_delay};
 use torflix_core::policy::prefetch::{Assessment, NO_DATA, TOO_SLOW, assess, fits};
 use torflix_store::{PlanState, PrefetchPlan, now_ms};
 use torflix_torrent::{Cancel, cached_bytes, piece_length};
@@ -35,6 +35,17 @@ fn real_waits() -> bool {
 fn stall() -> Duration {
     // Longer than a swarm's peer takes to be tried again.
     Duration::from_secs(if real_waits() { 90 } else { 20 })
+}
+/// A swarm that has sent nothing at all this long after it was asked is
+/// given up: one that shares the file answers well within it.
+fn silent() -> Duration {
+    Duration::from_secs(if real_waits() { 40 } else { 8 })
+}
+/// A preparation that has run this long gives the transfers to another
+/// that waits, and takes them back later with what it has: a large or slow
+/// start does not hold up the ones behind it.
+fn turn() -> Duration {
+    Duration::from_secs(if real_waits() { 120 } else { 4 })
 }
 /// A preparation never runs longer than this.
 const BUDGET: Duration = Duration::from_secs(30 * 60);
@@ -287,6 +298,17 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
             replan(env);
             return finished(env, &plan, Outcome::Retry(why, retry_delay));
         }
+        Err(Stop::Turn) => {
+            // Another start waits. What arrived stays in the cache, and
+            // the rest follows after the other had its turn.
+            if assessment == Assessment::Ready && header_ok {
+                settle(env, &plan, done, &assessment, PlanState::Running);
+                return finished(env, &plan, Outcome::Done(None));
+            }
+            set(PlanState::Waiting, done, None);
+            let again = now_ms() + turn().as_millis() as i64 / 2;
+            return finished(env, &plan, Outcome::Yield(again, None));
+        }
         Err(Stop::Failed(e)) => Err(e),
         Ok(()) => Ok(()),
     };
@@ -397,12 +419,15 @@ enum Stop {
         rate_bps: u64,
         needed_bps: u64,
     },
+    /// It had its turn, and another preparation waits.
+    Turn,
 }
 
 /// Read a plan's ranges through an engine limited to the background rate.
 /// Stops at the end, on cancellation, when nobody wants the plan any more,
-/// after [`stall`] without data, at [`BUDGET`], or once the swarm proves too
-/// slow to play a file that runs `runtime` seconds.
+/// after [`stall`] without data, at [`BUDGET`], after its [`turn`] when
+/// another preparation waits, or once the swarm proves too slow to play a
+/// file that runs `runtime` seconds.
 /// Also says whether the header was read and checked.
 fn fetch(
     env: &Env,
@@ -428,34 +453,43 @@ fn fetch(
     let name = stream.name.clone();
     let interrupt = stream.interrupt();
     let transfer = stream.transfer();
-    // The bitrate to keep up with, unless the background limit is below it
-    // or this source was already judged: then it is prepared as it comes.
+    // The bitrate the file plays at, and the rate its swarm must show here,
+    // unless this source was already judged: then it is prepared as it
+    // comes. Under a background limit below the file's bitrate no swarm can
+    // keep up, but one that could fills the limit: half of it is asked.
+    let limit = device.download_bps().map(|limit| u64::from(limit) * 8);
     let needed = bitrate(stream.size, runtime)
-        .filter(|needed| {
-            device
-                .download_bps()
-                .is_none_or(|limit| u64::from(limit) * 8 > *needed)
-        })
         .filter(|_| {
             !plan
                 .error
                 .as_deref()
                 .is_some_and(|e| e.starts_with(TOO_SLOW))
+        })
+        .map(|plays| match limit {
+            Some(limit) if limit <= plays => (limit / 2, plays),
+            _ => (plays, plays),
         });
     let total: u64 = plan.plan.ranges.iter().map(|(a, b)| b - a).sum();
     let read = Arc::new(AtomicU64::new(0));
     let finished = Arc::new(AtomicBool::new(false));
-    let stalled = Arc::new(AtomicBool::new(false));
+    // How long it went without data before it was stopped, in seconds.
+    let stalled = Arc::new(AtomicU64::new(0));
     let slow = Arc::new(AtomicU64::new(0));
+    let turned = Arc::new(AtomicBool::new(false));
     let watchdog = {
-        let (read, finished, stalled, slow, cancel) = (
+        let (read, finished, stalled, slow, turned, cancel) = (
             read.clone(),
             finished.clone(),
             stalled.clone(),
             slow.clone(),
+            turned.clone(),
             cancel.clone(),
         );
         let (env, claimed) = (env.clone(), plan.clone());
+        let job = Job::Prepare {
+            info_hash: plan.info_hash.clone(),
+            file: plan.file,
+        };
         std::thread::spawn(move || {
             let started = Instant::now();
             let (mut last, mut since, mut checked) = (0, Instant::now(), Instant::now());
@@ -466,37 +500,51 @@ fn fetch(
                 if now != last {
                     (last, since) = (now, Instant::now());
                 }
-                if let Some(needed) = needed {
-                    let received = transfer(false).received;
-                    match first {
-                        None if received > 0 => first = Some((Instant::now(), received)),
-                        Some((at, base)) if at.elapsed() >= judge_after() => {
-                            let rate = (received.saturating_sub(base) as f64 * 8.
-                                / at.elapsed().as_secs_f64())
-                                as u64;
-                            if !keeps_up(rate, needed) {
-                                slow.store(rate.max(1), Ordering::Release);
-                                interrupt();
-                                return;
-                            }
-                            // Judged once: a swarm that kept up is left be.
-                            first = Some((Instant::now() + BUDGET, received));
+                let received = transfer(false).received;
+                match first {
+                    None if received > 0 => first = Some((Instant::now(), received)),
+                    Some((at, base)) if needed.is_some() && at.elapsed() >= judge_after() => {
+                        let rate = (received.saturating_sub(base) as f64 * 8.
+                            / at.elapsed().as_secs_f64()) as u64;
+                        if needed.is_some_and(|(asked, _)| !keeps_up(rate, asked)) {
+                            slow.store(rate.max(1), Ordering::Release);
+                            interrupt();
+                            return;
                         }
-                        _ => {}
+                        // Asked again: a swarm that fades is seen to as well.
+                        first = Some((Instant::now(), received));
                     }
+                    _ => {}
                 }
+                // A swarm that never answered is given up sooner than one
+                // that paused.
+                let patience = if received == 0 { silent() } else { stall() };
                 // Stops within a second, even mid-read, once nobody wants
-                // it as claimed.
-                let wanted = checked.elapsed() < REPORT || {
+                // it as claimed, or once another waits and it had its turn.
+                let (mut wanted, mut waited_for) = (true, false);
+                if checked.elapsed() >= REPORT {
                     checked = Instant::now();
-                    current(&env, &claimed)
-                };
+                    wanted = current(&env, &claimed);
+                    waited_for = wanted && started.elapsed() >= turn() && {
+                        let (job, now) = (job.clone(), now_ms());
+                        env.store
+                            .run_blocking(move |r| r.preparation_waits(&job, now))
+                            .unwrap_or(false)
+                    };
+                }
+                if waited_for && !cancel.is_cancelled() {
+                    turned.store(true, Ordering::Release);
+                    interrupt();
+                    return;
+                }
                 if !wanted
                     || cancel.is_cancelled()
-                    || since.elapsed() >= stall()
+                    || since.elapsed() >= patience
                     || started.elapsed() >= BUDGET
                 {
-                    stalled.store(wanted && !cancel.is_cancelled(), Ordering::Release);
+                    if wanted && !cancel.is_cancelled() {
+                        stalled.store(since.elapsed().as_secs().max(1), Ordering::Release);
+                    }
                     interrupt();
                     return;
                 }
@@ -576,17 +624,18 @@ fn fetch(
     }
     // The trim may have taken older prepared starts.
     evicted(env);
+    let quiet = stalled.load(Ordering::Acquire);
     let result = match (result, slow.load(Ordering::Acquire), needed) {
-        (Err(Stop::Failed(_)), rate_bps, Some(needed_bps)) if rate_bps > 0 => Err(Stop::Slow {
-            rate_bps,
-            needed_bps,
-        }),
-        (Err(Stop::Failed(_)), ..) if stalled.load(Ordering::Acquire) => {
-            Err(Stop::Failed(format!(
-                "{NO_DATA} {} s: nobody seems to be sharing it now",
-                stall().as_secs()
-            )))
+        (Err(Stop::Failed(_)), ..) if turned.load(Ordering::Acquire) => Err(Stop::Turn),
+        (Err(Stop::Failed(_)), rate_bps, Some((_, needed_bps))) if rate_bps > 0 => {
+            Err(Stop::Slow {
+                rate_bps,
+                needed_bps,
+            })
         }
+        (Err(Stop::Failed(_)), ..) if quiet > 0 => Err(Stop::Failed(format!(
+            "{NO_DATA} {quiet} s: nobody seems to be sharing it now"
+        ))),
         (other, ..) => other,
     };
     (result, checked)

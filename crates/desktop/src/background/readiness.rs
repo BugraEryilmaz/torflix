@@ -6,12 +6,14 @@ use torflix_core::policy::download::State as DownloadState;
 use torflix_core::policy::follow::{Number, Readiness, available_from, find, next_episode};
 use torflix_core::policy::jobs::Job;
 use torflix_core::{DeviceSettings, ProfileId, WorkId};
-use torflix_store::{CatalogLink, Follow, PlanState, Repo};
+use torflix_store::{CatalogLink, Follow, PlanState, Repo, TitleRef};
 
 /// One followed series for a profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Show {
     pub follow: Follow,
+    /// The series, for its artwork and its page.
+    pub title: Option<TitleRef>,
     /// The episode to watch next.
     pub next: Option<Number>,
     pub episode: String,
@@ -43,6 +45,7 @@ pub fn shows(
         let next = next_episode(&catalog.episodes, &watched);
         let episode = next.and_then(|n| find(&catalog.episodes, n));
         let mut show = Show {
+            title: TitleRef::of_catalog(&catalog.title),
             next,
             episode: episode.map(|e| e.name.clone()).unwrap_or_default(),
             readiness: Readiness::CaughtUp,

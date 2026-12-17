@@ -492,6 +492,23 @@ impl Repo<'_> {
         Ok(())
     }
 
+    /// Whether a preparation other than `job` is due at `now` and not
+    /// running: it waits for the transfers `job` holds.
+    pub fn preparation_waits(&self, job: &Job, now: i64) -> Result<bool> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT 1 FROM jobs
+                 WHERE kind = 'prepare' AND key <> ?1 AND next_ms <= ?2
+                     AND (lease_until_ms IS NULL OR lease_until_ms < ?2)
+                 LIMIT 1",
+                params![job.key(), now],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     pub fn drop_job(&self, job: &Job) -> Result<()> {
         self.tx
             .execute("DELETE FROM jobs WHERE key = ?1", [job.key()])?;

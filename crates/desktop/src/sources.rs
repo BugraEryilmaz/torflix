@@ -62,6 +62,10 @@ const MEASURE_TRIES: usize = 6;
 /// A start that has sent nothing after this long gets company: the next
 /// release that answered is read beside it.
 const HEDGE: Duration = Duration::from_secs(3);
+/// So does a start that has been arriving for this long, slower than its
+/// file plays: its verdict takes [`MEASURE_MAX`], and the next release
+/// need not wait for it.
+const LAG: Duration = Duration::from_secs(2);
 /// Starts read at the same time at most.
 const READS: usize = 3;
 /// A start's rate is also taken over its last seconds: a swarm speeds up
@@ -796,6 +800,16 @@ pub struct Fetch<'a> {
     pub patient: bool,
 }
 
+/// What a start being read has shown so far, for whoever decides to read
+/// another beside it.
+#[derive(Default)]
+struct Signs {
+    /// Its first byte arrived.
+    first: AtomicBool,
+    /// It has been arriving for [`LAG`], slower than its file plays.
+    lagging: AtomicBool,
+}
+
 /// A start being read to see whether it plays.
 struct Trial {
     index: usize,
@@ -803,8 +817,7 @@ struct Trial {
     file: usize,
     needed: Option<u64>,
     started: Instant,
-    /// Set once its first byte arrived.
-    first: Arc<AtomicBool>,
+    signs: Arc<Signs>,
     cancel: Cancel,
 }
 
@@ -899,11 +912,12 @@ fn choose_on(
             progress(Step::Asking(asked));
         }
         // Another start is read when none is, or when the ones being read
-        // have sent nothing for a while: a torrent that answers may still
-        // have nobody who sends it.
-        let quiet = trials
-            .iter()
-            .all(|t| !t.first.load(Ordering::Acquire) && t.started.elapsed() >= HEDGE);
+        // have sent nothing for a while or arrive too slowly: a torrent
+        // that answers may still have nobody who sends it fast enough.
+        let quiet = trials.iter().all(|t| {
+            t.signs.lagging.load(Ordering::Acquire)
+                || (!t.signs.first.load(Ordering::Acquire) && t.started.elapsed() >= HEDGE)
+        });
         if quiet && !exhausted && measured < MEASURE_TRIES && trials.len() < READS {
             match race.poll() {
                 Next::Waiting => {}
@@ -924,14 +938,14 @@ fn choose_on(
                         file,
                         needed,
                         started: Instant::now(),
-                        first: Arc::default(),
+                        signs: Arc::default(),
                         cancel: cancel.child(),
                     };
                     let (engine, cache) = (engine.clone(), cache.clone());
                     let peers = fetch.config.peers.clone();
                     let bytes = trial.metainfo.bytes.clone();
                     let size = trial.metainfo.files[file].size;
-                    let (first, cancel) = (trial.first.clone(), trial.cancel.clone());
+                    let (signs, cancel) = (trial.signs.clone(), trial.cancel.clone());
                     let send = send.clone();
                     let silence = if fetch.patient {
                         FIRST_BYTE_PATIENT
@@ -943,7 +957,7 @@ fn choose_on(
                             .open_file(&bytes, file, peers, &cache, &cancel)
                             .map_err(torrents::describe)
                             .and_then(|stream| {
-                                measure(stream, size, needed, silence, &first, &cancel)
+                                measure(stream, size, needed, silence, &signs, &cancel)
                             });
                         drop(engine);
                         let _ = send.send((index, measured));
@@ -1086,14 +1100,14 @@ enum Stop {
 /// Read the start of a stream of `size` bytes: its container, then how
 /// fast it arrives, in bits per second from the first byte. Stops as soon
 /// as the rate is known to reach `needed_bps`, or after [`MEASURE_MAX`].
-/// A start that stays silent for `silence` is given up. `first` is set
-/// when the first byte arrives.
+/// A start that stays silent for `silence` is given up. `signs` says when
+/// the first byte arrived, and when the start has lagged for [`LAG`].
 fn measure(
     stream: torflix_torrent::Stream,
     size: u64,
     needed_bps: Option<u64>,
     silence: Duration,
-    first: &Arc<AtomicBool>,
+    signs: &Arc<Signs>,
     cancel: &Cancel,
 ) -> Result<u64, String> {
     let name = stream.name.clone();
@@ -1104,7 +1118,7 @@ fn measure(
     let stop: Arc<Mutex<Option<Stop>>> = Arc::default();
     let watchdog = {
         let (done, head_read, stop) = (done.clone(), head_read.clone(), stop.clone());
-        let (cancel, arrived) = (cancel.clone(), first.clone());
+        let (cancel, signs) = (cancel.clone(), signs.clone());
         std::thread::spawn(move || {
             let started = Instant::now();
             // When the first byte arrived, and the count then.
@@ -1116,7 +1130,7 @@ fn measure(
                 let received = transfer(false).received;
                 if first.is_none() && received > 0 {
                     first = Some((now, received));
-                    arrived.store(true, Ordering::Release);
+                    signs.first.store(true, Ordering::Release);
                 }
                 let head = head_read.load(Ordering::Acquire);
                 let rate = first.map(|(since, base)| {
@@ -1143,6 +1157,12 @@ fn measure(
                         per(received.saturating_sub(base), seconds).max(recent),
                     )
                 });
+                if let (Some((seconds, rate)), Some(needed)) = (rate, needed_bps)
+                    && seconds >= LAG
+                    && !keeps_up(rate, needed)
+                {
+                    signs.lagging.store(true, Ordering::Release);
+                }
                 let reason = if cancel.is_cancelled() {
                     Some(Stop::Cancelled)
                 } else {
@@ -1905,8 +1925,11 @@ mod tests {
                         Step::Measuring(i) => {
                             println!("  {at:>5.1} s  reading the start of {}", found[i].name)
                         }
-                        Step::Marked(i, verified) | Step::Measured(i, verified) => {
+                        Step::Marked(i, verified) => {
                             println!("  {at:>5.1} s  {verified:?}: {}", found[i].name)
+                        }
+                        Step::Measured(i, verified) => {
+                            println!("  {at:>5.1} s  read, {verified:?}: {}", found[i].name)
                         }
                     }
                 },
@@ -2381,14 +2404,20 @@ mod tests {
         };
         assert_eq!(picked.index, 1, "{steps:?}");
         assert!(matches!(picked.verified, Verified::Readable { .. }));
-        // The heavy one was read first. Unless its seeder took long to
-        // connect, it was measured and found too slow before the light
-        // one played. It was never found readable.
+        // The heavy one was read first, and it was never found readable.
         assert_eq!(steps.get(1), Some(&Step::Measuring(0)), "{steps:?}");
         for step in &steps {
             if let Step::Measured(0, verdict) = step {
                 assert!(matches!(verdict, Verified::Slow { .. }), "{steps:?}");
             }
+        }
+        // The light one did not wait for the heavy one's verdict: its start
+        // was read beside it as soon as the heavy one lagged or stayed
+        // silent.
+        let at = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted);
+        let light = at(&|s| *s == Step::Measuring(1)).expect("the light one was read");
+        if let Some(verdict) = at(&|s| matches!(s, Step::Measured(0, _))) {
+            assert!(light < verdict, "{steps:?}");
         }
 
         // Alone, a slow one still plays: slow beats nothing, and the viewer

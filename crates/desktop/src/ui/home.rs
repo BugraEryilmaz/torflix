@@ -769,6 +769,8 @@ impl Shell {
             self.focus_welcome(window, cx);
         }
         self.load_favorite(cx);
+        self.activity.unread = 0;
+        self.count_unread(cx);
         self.refresh_suggestions(window, cx);
     }
 
@@ -907,8 +909,21 @@ impl Shell {
         if moved {
             self.drop_opening();
         }
-        self.page_scroll.scroll_to_item(shelf);
+        self.page_scroll.scroll_to_item(self.shelf_place(shelf));
         cx.notify();
+    }
+
+    /// Where a shelf is among the children of Home's scroller: after the
+    /// welcome, the next episode's offer and the lead. A shelf the lead
+    /// stands in for is at the lead's place.
+    fn shelf_place(&self, shelf: usize) -> usize {
+        let before = usize::from(self.welcome.is_some()) + usize::from(self.autoplay.is_some());
+        match self.lead() {
+            Some((solo, true)) if solo == shelf => before,
+            Some((solo, true)) if solo < shelf => before + shelf,
+            Some(_) => before + 1 + shelf,
+            None => before + shelf,
+        }
     }
 
     fn step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -935,7 +950,13 @@ impl Shell {
         self.select(next, item, window, cx);
     }
 
-    fn activate(&mut self, shelf: usize, item: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn activate(
+        &mut self,
+        shelf: usize,
+        item: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select(shelf, item, window, cx);
         self.play(shelf, item, window, cx);
     }
@@ -1332,17 +1353,12 @@ impl Shell {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(shelf.title),
                     )
-                    .when(count > 0, |row| {
-                        row.child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(format!("{} of {count}", shelf.selected + 1)),
-                        )
-                    })
                     .child(div().flex_1())
-                    .child(arrow("back", "Scroll back", "‹").on_click(page(-1.)))
-                    .child(arrow("forward", "Scroll forward", "›").on_click(page(1.))),
+                    // Only a shelf with more cards than fit scrolls.
+                    .when(count as f32 * STRIDE - GAP > width + 0.5, |row| {
+                        row.child(arrow("back", "Scroll back", "‹").on_click(page(-1.)))
+                            .child(arrow("forward", "Scroll forward", "›").on_click(page(1.)))
+                    }),
             )
             .child(
                 div()
@@ -1392,7 +1408,11 @@ impl Shell {
         let welcome = self.welcome_view(window, cx);
         let countdown = self.autoplay_view(cx);
         let offer = self.update_offer_view(window, cx);
+        let lead = self.lead_view(window, cx);
+        // A shelf the lead stands in for has no row of its own.
+        let stood_in = self.lead().filter(|(_, solo)| *solo).map(|(i, _)| i);
         let shelves: Vec<_> = (0..self.shelves.len())
+            .filter(|i| Some(*i) != stood_in)
             .map(|i| self.shelf(i, window, cx))
             .collect();
         div()
@@ -1478,12 +1498,14 @@ impl Shell {
                     .overflow_y_scroll()
                     .track_scroll(&self.page_scroll)
                     .px_6()
+                    .pt_5()
                     .pb_6()
                     .flex()
                     .flex_col()
                     .gap_6()
                     .children(welcome)
                     .children(countdown)
+                    .children(lead)
                     .children(shelves),
             )
     }
@@ -1579,7 +1601,7 @@ impl Render for Shell {
         let menu = self.menu_view(cx);
         div()
             .size_full()
-            .when(backdrop, |root| root.bg(rgb(0x100f1c)))
+            .when(backdrop, |root| root.bg(rgb(crate::ui::style::BG)))
             .text_color(rgb(0xf6f5ff))
             .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| this.show_shortcuts(w, cx)))
             .on_action(cx.listener(|this, _: &OpenMenu, w, cx| this.menu_for_selection(w, cx)))

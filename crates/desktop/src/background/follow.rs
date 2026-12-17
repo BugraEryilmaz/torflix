@@ -196,7 +196,11 @@ pub fn reconcile(env: &Env) -> Result<()> {
                         .find(|s| s.current)
                         .and_then(|s| s.duration_ms)
                         .map(|ms| ms / 1000)
-                        .or(catalog.title.runtime.map(|m| u64::from(m) * 60));
+                        .or(catalog.title.runtime.map(|m| u64::from(m) * 60))
+                        // A series with no stated runtime: a usual episode,
+                        // as the source's rate is judged. Otherwise a small
+                        // file's start would be most of the file.
+                        .or(Some(sources::EPISODE_SECONDS));
                     let entry =
                         wanted
                             .entry((info_hash.clone(), *file))

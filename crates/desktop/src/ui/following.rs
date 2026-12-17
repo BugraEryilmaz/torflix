@@ -4,16 +4,18 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{Context, Role, SharedString, Window, div, prelude::*};
+use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, rgb};
 use torflix_core::catalog::TitleKind;
 use torflix_core::policy::follow::{Number, regular};
 use torflix_store::{Follow, now_ms};
 
 use crate::background::Command as BackgroundCommand;
 use crate::background::readiness::{Show, shows};
-use crate::ui::activity::describe;
+use crate::ui::card::MUTED;
 use crate::ui::home::Shell;
-use crate::ui::settings::{chip, choices, note, section, setting};
+use crate::ui::settings::{chip, choices, note, setting};
+use crate::ui::status::said;
+use crate::ui::style;
 
 /// The active profile's follow of the open series.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -45,11 +47,26 @@ impl Following {
                 let percent = (*position as f64 / *duration as f64 * 100.).clamp(1., 99.);
                 parts.push(format!("{percent:.0}% watched"));
             }
+            // The followed next episode says what the page says of it above.
+            _ if self.readiness(number).is_some() => {
+                parts.extend(self.readiness(number));
+            }
             Some(_) => parts.push("In the library".into()),
-            None if self.found.contains(&number) => parts.push("Source found".into()),
+            None if self.found.contains(&number) => parts.push("Available".into()),
             None => {}
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// The followed next episode's readiness in a few words, when it has
+    /// aired: its date is on its row already.
+    fn readiness(&self, number: Number) -> Option<String> {
+        use torflix_core::policy::follow::Readiness;
+        let show = self.show.as_ref().filter(|s| s.next == Some(number))?;
+        match show.readiness {
+            Readiness::CaughtUp | Readiness::Unannounced | Readiness::Scheduled { .. } => None,
+            _ => Some(said(&show.readiness, now_ms()).short),
+        }
     }
 }
 
@@ -105,6 +122,13 @@ impl Shell {
                         && shell.profile.as_ref().map(|p| p.id) == Some(profile)
                     {
                         view.following = read;
+                        // The page opens at the episode the viewer is on.
+                        if !view.season_picked
+                            && view.episode.is_none()
+                            && let Some((season, _)) = view.following.next
+                        {
+                            view.season = Some(season);
+                        }
                         cx.notify();
                     }
                 }
@@ -275,44 +299,121 @@ impl Shell {
         self.mark(episodes, watched, window, cx);
     }
 
-    /// The Following section of a series' title page.
-    pub(crate) fn following_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let view = self.discover.title.as_ref().expect("a title");
+    /// Follow, beside Play: one quiet toggle.
+    pub(crate) fn follow_toggle(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = self.discover.title.as_ref()?;
+        if view.catalog.title.kind != TitleKind::Series {
+            return None;
+        }
+        let on = view.following.follow.is_some();
+        Some(
+            style::toggle(
+                "follow",
+                if on { "Following" } else { "Follow" },
+                if on { "✓ Following" } else { "+ Follow" },
+                on,
+            )
+            .on_click(cx.listener(|this, _, w, cx| this.toggle_follow(w, cx)))
+            .into_any_element(),
+        )
+    }
+
+    /// Under a series' actions: its next episode and how ready it is. The
+    /// choices a follow carries stay folded away until asked for.
+    pub(crate) fn follow_strip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = self.discover.title.as_ref()?;
+        if view.catalog.title.kind != TitleKind::Series {
+            return None;
+        }
         let following = &view.following;
         let name = view.catalog.title.name.clone();
-        let profile_prepares = self.settings.prepare;
-        let mut part = section("Following").child(
-            choices().child(
-                chip(
-                    "follow".into(),
-                    if following.follow.is_some() {
-                        "Following".into()
-                    } else {
-                        "Follow".into()
-                    },
-                    Role::CheckBox,
-                    following.follow.is_some(),
-                )
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_follow(w, cx))),
-            ),
-        );
-        match &following.follow {
-            None => {
-                part = part.child(note(
+        let Some(follow) = &following.follow else {
+            return Some(
+                note(
                     "follow-note",
                     format!(
-                        "Follow “{name}” to hear when its next episode has a source, and to have \
-                         its start prepared while Torflix runs."
+                        "Follow “{name}” to hear when a new episode is out and to have it ready \
+                         to play."
                     ),
-                ));
+                )
+                .text_sm()
+                .into_any_element(),
+            );
+        };
+        let (prepare, notify) = (follow.prepare, follow.notify);
+        let open = view.follow_options;
+        let profile_prepares = self.settings.prepare;
+        let mut row = div().flex().flex_wrap().items_center().gap_x_3().gap_y_2();
+        if let Some(show) = &following.show {
+            let said = said(&show.readiness, now_ms());
+            let episode = match show.next {
+                Some((season, number)) if show.episode.is_empty() => {
+                    format!("Next: S{season} E{number}")
+                }
+                Some((season, number)) => {
+                    format!("Next: S{season} E{number} · {}", show.episode)
+                }
+                None => String::new(),
+            };
+            let mut detail = said.detail.clone();
+            if let Some(from) = &show.moved_from {
+                detail = format!("{detail} It moved from {from}.").trim().to_owned();
             }
-            Some(follow) => {
-                let (prepare, notify) = (follow.prepare, follow.notify);
-                let default = format!(
-                    "Profile default ({})",
-                    if profile_prepares { "on" } else { "off" }
-                );
-                let prepare_choices = choices()
+            let line = [episode.as_str(), said.short.as_str(), detail.as_str()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .map(|part| part.trim_end_matches('.'))
+                .collect::<Vec<_>>()
+                .join(". ");
+            row = row.child(
+                div()
+                    .id("follow-readiness")
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(line))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_3()
+                    .gap_y_1()
+                    .child(style::pill(said.short.clone(), said.tone))
+                    .when(!episode.is_empty(), |status| {
+                        status.child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(episode.clone()),
+                        )
+                    })
+                    .when(!detail.is_empty(), |status| {
+                        status.child(div().text_sm().text_color(rgb(MUTED)).child(detail.clone()))
+                    }),
+            );
+        }
+        row = row.child(
+            style::quiet(
+                "follow-options",
+                if open { "Options ▴" } else { "Options ▾" },
+            )
+            .debug_selector(|| "follow-options".into())
+            .aria_label("Options for following this series")
+            .aria_expanded(open)
+            .text_sm()
+            .py_1()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(view) = this.discover.title.as_mut() {
+                    view.follow_options = !view.follow_options;
+                }
+                cx.notify();
+            })),
+        );
+        let mut strip = div().flex().flex_col().gap_3().child(row);
+        if open {
+            let default = format!(
+                "Profile default ({})",
+                if profile_prepares { "on" } else { "off" }
+            );
+            let prepare_choices =
+                choices()
                     .child(
                         chip(
                             "prepare-default".into(),
@@ -346,42 +447,40 @@ impl Shell {
                             this.set_follow(Some(false), notify, w, cx)
                         })),
                     );
-                let notify_choice = choices().child(
-                    chip(
-                        "follow-notify".into(),
-                        "Notify me".into(),
-                        Role::CheckBox,
-                        notify,
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.set_follow(prepare, !notify, w, cx)),
+            let notify_choice = choices().child(
+                chip(
+                    "follow-notify".into(),
+                    "Notify me".into(),
+                    Role::CheckBox,
+                    notify,
+                )
+                .on_click(
+                    cx.listener(move |this, _, w, cx| this.set_follow(prepare, !notify, w, cx)),
+                ),
+            );
+            strip = strip.child(
+                div()
+                    .id("follow-choices")
+                    .role(Role::Group)
+                    .aria_label("Options for following this series")
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(gpui::rgba(0x100f1c99))
+                    .child(setting("Have the next episode ready", prepare_choices))
+                    .child(setting("When it is out", notify_choice))
+                    .child(
+                        note(
+                            "follow-choices-note",
+                            "Ready means its first minutes are saved on this computer while \
+                             Torflix runs, so it starts at once.",
+                        )
+                        .text_xs(),
                     ),
-                );
-                part = part
-                    .child(setting("Prepare the next episode", prepare_choices))
-                    .child(setting("Notifications", notify_choice));
-                if let Some(show) = &following.show {
-                    let line = match show.next {
-                        Some((season, number)) => format!(
-                            "Next: S{season:02}E{number:02} · {}",
-                            describe(&show.readiness)
-                        ),
-                        None => describe(&show.readiness),
-                    };
-                    let line = match &show.moved_from {
-                        Some(from) => format!("{line} · moved from {from}"),
-                        None => line,
-                    };
-                    part = part.child(
-                        div()
-                            .id("follow-readiness")
-                            .role(Role::Status)
-                            .aria_label(SharedString::from(line.clone()))
-                            .child(line),
-                    );
-                }
-            }
+            );
         }
-        part
+        Some(strip.into_any_element())
     }
 }

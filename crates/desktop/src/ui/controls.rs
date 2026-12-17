@@ -24,6 +24,7 @@ use torflix_player::{Action, Edge, TrackKind, clock, shortcut};
 
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{Shell, button_style};
+use crate::ui::icons::{Icon, icon};
 use crate::ui::style;
 
 /// The bar shows this long after a key.
@@ -111,15 +112,23 @@ pub(crate) fn panel_frame(
 /// How a panel with options is used from the keyboard.
 pub(crate) const PANEL_KEYS: &str = "↑ ↓ to move · Enter to choose · Esc to close";
 
-/// A button on the bar: no fill until the pointer is over it.
-fn bar_button(id: impl Into<gpui::ElementId>, text: &str, on: bool) -> gpui::Stateful<gpui::Div> {
+/// A button on the bar: an icon, and its name beside it where one is
+/// given. No fill until the pointer is over it.
+fn bar_button(
+    id: impl Into<gpui::ElementId>,
+    glyph: Icon,
+    text: Option<&str>,
+    on: bool,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(SharedString::from(text.to_owned()))
+        .flex()
         .flex_none()
-        .px_3()
-        .py(px(6.))
+        .items_center()
+        .gap_2()
+        .px(px(10.))
+        .py_2()
         .rounded_md()
         .cursor_pointer()
         .text_sm()
@@ -127,7 +136,49 @@ fn bar_button(id: impl Into<gpui::ElementId>, text: &str, on: bool) -> gpui::Sta
         .when(on, |b| b.bg(rgba(0xffffff33)))
         .hover(|s| s.bg(rgba(0xffffff26)))
         .active(|s| s.bg(rgba(0xffffff40)))
-        .child(text.to_owned())
+        .child(icon(glyph, 20., 0xffffff))
+        .when_some(text, |b, text| b.child(text.to_owned()))
+}
+
+/// Ten seconds back or on: a turn with the number inside, as players show it.
+fn skip_glyph(glyph: Icon) -> gpui::Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(gpui::rems(1.5))
+        .child(icon(glyph, 24., 0xffffff))
+        .child(
+            div()
+                .absolute()
+                .top(gpui::rems(0.5))
+                .left_0()
+                .w_full()
+                .text_center()
+                .text_size(gpui::rems(0.5))
+                .line_height(gpui::rems(0.75))
+                .font_weight(FontWeight::BOLD)
+                .child("10"),
+        )
+}
+
+/// A series' episode in a saved title, apart from the series' name:
+/// "Bosch S04E01 · Ask the Dust" is "Bosch" and "S4 E1 · Ask the Dust".
+pub(crate) fn episode_in(title: &str) -> Option<(&str, String)> {
+    let (head, name) = match title.split_once(" · ") {
+        Some((head, name)) => (head, Some(name)),
+        None => (title, None),
+    };
+    let (series, code) = head.rsplit_once(' ')?;
+    let (season, number) = code.strip_prefix('S')?.split_once('E')?;
+    let (season, number): (u32, u32) = (season.parse().ok()?, number.parse().ok()?);
+    let code = format!("S{season} E{number}");
+    Some((
+        series,
+        match name {
+            Some(name) => format!("{code} · {name}"),
+            None => code,
+        },
+    ))
 }
 
 /// Where along the seek bar a pointer at `x` points, from 0 to 1.
@@ -172,15 +223,20 @@ impl Shell {
 
     fn bar_action(
         &self,
-        name: &str,
+        glyph: Icon,
         description: &str,
         action: Action,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        bar_button(SharedString::from(format!("{action:?}")), name, false)
-            .debug_selector(move || format!("{action:?}"))
-            .aria_label(SharedString::from(description.to_owned()))
-            .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
+    ) -> gpui::Stateful<gpui::Div> {
+        bar_button(
+            SharedString::from(format!("{action:?}")),
+            glyph,
+            None,
+            false,
+        )
+        .debug_selector(move || format!("{action:?}"))
+        .aria_label(SharedString::from(description.to_owned()))
+        .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
     }
 
     /// Fullscreen belongs to the app window. Everything else goes to libmpv.
@@ -692,15 +748,35 @@ impl Shell {
                 .unwrap_or(crate::ui::home::Page::Home),
         );
         let seek = self.seek_bar(progress, cx);
+        // Names beside the icons while there is room for them.
+        let roomy = window.viewport_size().width >= window.rem_size() * 56.;
+        // The narrowest windows keep every control by standing them closer.
+        let tight = window.viewport_size().width < px(520.);
+        let inset = px(if tight { 5. } else { 10. });
         let panels = [
-            (Panel::Sources, "sources", "Other sources", "O", "Sources"),
-            (Panel::Audio, "audio", "Audio tracks", "L", "Audio"),
             (
                 Panel::Subtitles,
                 "subtitles",
                 "Subtitle tracks",
                 "V",
                 "Subtitles",
+                Icon::Subtitles,
+            ),
+            (
+                Panel::Audio,
+                "audio",
+                "Audio tracks",
+                "L",
+                "Audio",
+                Icon::Audio,
+            ),
+            (
+                Panel::Sources,
+                "sources",
+                "Other sources",
+                "O",
+                "Sources",
+                Icon::Sources,
             ),
             (
                 Panel::Details,
@@ -708,11 +784,13 @@ impl Shell {
                 "Picture and details",
                 "I",
                 "Details",
+                Icon::Details,
             ),
         ]
-        .map(|(panel, id, description, key, text)| {
+        .map(|(panel, id, description, key, text, glyph)| {
             let open = self.panel == Some(panel);
-            bar_button(id, text, open)
+            bar_button(id, glyph, roomy.then_some(text), open)
+                .px(inset)
                 .aria_label(description)
                 .aria_keyshortcuts(key)
                 .aria_expanded(open)
@@ -720,6 +798,35 @@ impl Shell {
                     cx.listener(move |this, _, window, cx| this.toggle_panel(panel, window, cx)),
                 )
         });
+        // A series' name, then which episode of it.
+        let heading = match episode_in(&title) {
+            Some((series, episode)) => div()
+                .flex()
+                .items_baseline()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(relative(0.6))
+                        .truncate()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(series.to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(0xcfcde6))
+                        .child(episode),
+                ),
+            None => div()
+                .truncate()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.clone()),
+        };
         div()
             .id("bar")
             .role(Role::Toolbar)
@@ -728,7 +835,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
-            .px_5()
+            .px(px(if tight { 10. } else { 20. }))
             .pt_10()
             .pb_3()
             .bg(linear_gradient(
@@ -744,12 +851,11 @@ impl Shell {
                     .child(
                         div()
                             .id("playing-title")
+                            .role(Role::Heading)
+                            .aria_label(title)
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .child(heading),
                     )
                     .child(
                         div()
@@ -764,40 +870,110 @@ impl Shell {
             )
             .child(seek)
             .child(
-                row()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(if tight { 0. } else { 4. }))
                     .child(
-                        bar_button("back-home", &format!("‹ {back}"), false)
-                            .aria_label(SharedString::from(format!("Back to {back}")))
-                            .aria_keyshortcuts("Backspace")
-                            .max_w(px(220.))
-                            .truncate()
-                            .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
+                        bar_button(
+                            "back-home",
+                            Icon::Back,
+                            roomy.then_some(back.as_ref()),
+                            false,
+                        )
+                        .px(inset)
+                        .aria_label(SharedString::from(format!("Back to {back}")))
+                        .aria_keyshortcuts("Backspace")
+                        .max_w(px(220.))
+                        .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
                     )
                     .child(
-                        bar_button("Pause", if paused { "▶ Play" } else { "❚❚ Pause" }, false)
+                        // The one filled control: what the hand looks for.
+                        div()
+                            .id("Pause")
                             .debug_selector(|| "Pause".into())
+                            .role(Role::Button)
                             .aria_label(if paused {
                                 "Resume playback"
                             } else {
                                 "Pause playback"
                             })
                             .aria_keyshortcuts("Space")
+                            .flex_none()
+                            .mx_1()
+                            .size(gpui::rems(2.5))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(rgb(0xffffff))
+                            .hover(|s| s.bg(rgb(0xe6e5f5)))
+                            .active(|s| s.bg(rgb(0xcfcde6)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.perform(Action::Pause, window, cx)
-                            })),
+                            }))
+                            .child(icon(
+                                if paused { Icon::Play } else { Icon::Pause },
+                                20.,
+                                0x0b0a14,
+                            )),
                     )
-                    .child(self.bar_action("−10 s", "Back ten seconds", Action::Seek(-10), cx))
-                    .child(self.bar_action("+10 s", "Forward ten seconds", Action::Seek(10), cx))
-                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("Seek(-10)")
+                            .debug_selector(|| "Seek(-10)".into())
+                            .role(Role::Button)
+                            .aria_label("Back ten seconds")
+                            .aria_keyshortcuts("Left")
+                            .flex_none()
+                            .py_2()
+                            .px(px(if tight { 4. } else { 8. }))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_color(rgb(0xffffff))
+                            .hover(|s| s.bg(rgba(0xffffff26)))
+                            .active(|s| s.bg(rgba(0xffffff40)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.perform(Action::Seek(-10), window, cx)
+                            }))
+                            .child(skip_glyph(Icon::Replay)),
+                    )
+                    .child(
+                        div()
+                            .id("Seek(10)")
+                            .debug_selector(|| "Seek(10)".into())
+                            .role(Role::Button)
+                            .aria_label("Forward ten seconds")
+                            .aria_keyshortcuts("Right")
+                            .flex_none()
+                            .py_2()
+                            .px(px(if tight { 4. } else { 8. }))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_color(rgb(0xffffff))
+                            .hover(|s| s.bg(rgba(0xffffff26)))
+                            .active(|s| s.bg(rgba(0xffffff40)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.perform(Action::Seek(10), window, cx)
+                            }))
+                            .child(skip_glyph(Icon::Forward)),
+                    )
+                    .child(div().flex_1().min_w_0())
                     .children(panels)
                     .child(if fullscreen {
-                        self.bar_action("Exit fullscreen", "Exit fullscreen", Action::Windowed, cx)
-                            .into_any_element()
+                        self.bar_action(Icon::Windowed, "Exit fullscreen", Action::Windowed, cx)
+                            .px(inset)
+                            .aria_keyshortcuts("F")
                     } else {
-                        self.bar_action("Fullscreen", "Fullscreen", Action::Fullscreen, cx)
-                            .into_any_element()
+                        self.bar_action(Icon::Fullscreen, "Fullscreen", Action::Fullscreen, cx)
+                            .px(inset)
+                            .aria_keyshortcuts("F")
                     })
-                    .child(self.bar_action("■ Stop", "Stop playback", Action::Quit, cx)),
+                    .child(
+                        self.bar_action(Icon::Stop, "Stop playback", Action::Quit, cx)
+                            .px(inset),
+                    ),
             )
     }
 
@@ -1130,5 +1306,23 @@ impl Shell {
                     .child(panel)
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_saved_title_splits_into_series_and_episode() {
+        assert_eq!(
+            super::episode_in("Bosch S04E01 · Ask the Dust"),
+            Some(("Bosch", "S4 E1 · Ask the Dust".to_owned()))
+        );
+        assert_eq!(
+            super::episode_in("The Flash S07E12"),
+            Some(("The Flash", "S7 E12".to_owned()))
+        );
+        // A film, and a film whose name only looks like an episode.
+        assert_eq!(super::episode_in("Sprite Fright"), None);
+        assert_eq!(super::episode_in("Se7en SE"), None);
     }
 }

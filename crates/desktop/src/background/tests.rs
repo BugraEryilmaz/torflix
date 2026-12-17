@@ -47,13 +47,18 @@ impl Providers for Fake {
         Ok((saved.title.clone(), saved.episodes.clone()))
     }
 
-    fn search(&self, _: &Request, _: &[String]) -> Vec<SearchEvent> {
+    fn search(&self, request: &Request, _: &[String]) -> Vec<SearchEvent> {
         self.searches.fetch_add(1, Ordering::SeqCst);
         self.listings
             .iter()
             .map(|(provider, candidates)| SearchEvent::Results {
                 provider: (*provider).into(),
-                candidates: candidates.clone(),
+                // Each release is listed for the show it names.
+                candidates: candidates
+                    .iter()
+                    .filter(|c| c.name.starts_with(&request.title))
+                    .cloned()
+                    .collect(),
                 elapsed: Duration::from_millis(1),
             })
             .chain([SearchEvent::Done])
@@ -75,9 +80,13 @@ impl Providers for Fake {
 }
 
 fn series(air_ms: i64) -> (CatalogTitle, Vec<CatalogEpisode>) {
+    series_named("Show", "1", air_ms)
+}
+
+fn series_named(name: &str, id: &str, air_ms: i64) -> (CatalogTitle, Vec<CatalogEpisode>) {
     let title = CatalogTitle {
         kind: TitleKind::Series,
-        name: "Show".into(),
+        name: name.into(),
         original_name: None,
         year: Some(2020),
         original_language: Some("en".into()),
@@ -88,7 +97,7 @@ fn series(air_ms: i64) -> (CatalogTitle, Vec<CatalogEpisode>) {
         poster: None,
         ids: vec![ExternalId {
             provider: "tmdb".into(),
-            value: "1".into(),
+            value: id.into(),
         }],
         releases: Vec::new(),
         credits: Vec::new(),
@@ -154,16 +163,29 @@ fn start(
     notifier: &Arc<Recorded>,
     profile: ProfileId,
 ) -> Background {
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        ..Default::default()
+    };
+    start_on(store, providers, config, notifier, profile, device)
+}
+
+/// Background work on a device with settings of its own.
+fn start_on(
+    store: &Store,
+    providers: &Arc<Fake>,
+    config: &Config,
+    notifier: &Arc<Recorded>,
+    profile: ProfileId,
+    device: DeviceSettings,
+) -> Background {
     Background::start(Setup {
         store: store.clone(),
         providers: providers.clone(),
         notifier: notifier.clone(),
         http: Arc::new(Http::new(None).unwrap()),
         config: config.clone(),
-        device: DeviceSettings {
-            free_space_floor_mib: 0,
-            ..Default::default()
-        },
+        device,
         profile: Some(profile),
         battery: || Some(false),
     })
@@ -605,6 +627,12 @@ struct Releases {
 }
 
 fn releases() -> Releases {
+    // 12 MiB in a minute is 1.7 Mbit/s. Its seeder uploads 0.4 Mbit/s.
+    releases_at(48 << 10)
+}
+
+/// The releases, with the slow one's seeder uploading `slow` bytes a second.
+fn releases_at(slow: u32) -> Releases {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../player/tests/fixtures/languages.mkv");
     let data = tempfile::tempdir().unwrap();
@@ -629,9 +657,8 @@ fn releases() -> Releases {
         bytes.extend((0..megabytes << 20).map(|i| (i.wrapping_mul(31) % 251) as u8));
         bytes
     };
-    // 12 MiB in a minute is 1.6 Mbit/s. Its seeder uploads 0.4 Mbit/s.
     let (slow, slow_metainfo, slow_torrent) =
-        seed("Show.S01E02.2160p.WEB.mkv", &matroska(12), Some(48 << 10));
+        seed("Show.S01E02.2160p.WEB.mkv", &matroska(12), Some(slow));
     let (left, lost_metainfo, lost_torrent) = seed("Show.S01E02.1080p.WEB.mkv", &matroska(2), None);
     drop(left);
     let (fast, plays_metainfo, plays_torrent) = seed(
@@ -752,7 +779,16 @@ fn a_search_that_prepares_keeps_the_source_that_plays() {
 /// torrent was asked for. Preparing it then shows that it cannot play, and
 /// a second search prepares the release that does in its place. The one
 /// given up stays an alternative the viewer may still choose.
-fn replaced(releases: &Releases, first: &(Candidate, String)) {
+/// Says why the first source was given up.
+fn replaced(releases: &Releases, first: &(Candidate, String)) -> String {
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        ..Default::default()
+    };
+    replaced_on(releases, first, device)
+}
+
+fn replaced_on(releases: &Releases, first: &(Candidate, String), device: DeviceSettings) -> String {
     let store = Store::spawn(Db::open(&releases.data.path().join("torflix.db")).unwrap());
     let ada = store
         .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
@@ -762,7 +798,7 @@ fn replaced(releases: &Releases, first: &(Candidate, String)) {
         searches: AtomicUsize::new(0),
     });
     let notifier = Arc::new(Recorded::default());
-    let background = start(&store, &providers, &releases.config, &notifier, ada);
+    let background = start_on(&store, &providers, &releases.config, &notifier, ada, device);
     let playing = background.foreground();
     follow_series(&store, ada);
     background.send(Command::Reconcile);
@@ -772,9 +808,20 @@ fn replaced(releases: &Releases, first: &(Candidate, String)) {
     assert_eq!(sources_of(&store, ada).1, std::slice::from_ref(&first.1));
     drop(playing);
 
+    // Why the first source's start was given up, as its plan said it.
+    let mut why: Vec<String> = Vec::new();
     until(
         "the episode to be prepared from the source that plays",
-        || readiness(&store, ada).iter().all(ready),
+        || {
+            for plan in store.run_blocking(|r| r.plans()).unwrap() {
+                if let Some(error) = plan.error
+                    && !why.contains(&error)
+                {
+                    why.push(error);
+                }
+            }
+            readiness(&store, ada).iter().all(ready)
+        },
     );
     assert_eq!(
         providers.searches.load(Ordering::SeqCst),
@@ -795,18 +842,130 @@ fn replaced(releases: &Releases, first: &(Candidate, String)) {
         .count();
     assert_eq!(news, 1, "{shown:?}");
     block_on(background.stop());
+    assert_eq!(why.len(), 1, "one source was given up: {why:?}");
+    why.remove(0)
 }
 
 #[test]
 fn a_source_too_slow_to_play_is_replaced() {
+    use torflix_core::policy::prefetch::TOO_SLOW;
     let releases = releases();
-    replaced(&releases, &releases.slow);
+    let why = replaced(&releases, &releases.slow);
+    assert!(why.starts_with(TOO_SLOW), "{why}");
+}
+
+/// Two followed series each have an episode to prepare. The first in line is
+/// a large start from a swarm that keeps up but takes a minute. It does not
+/// hold the other up: after its turn the other is prepared, and the first
+/// goes on from what it has.
+#[test]
+fn a_long_preparation_takes_turns_with_the_next() {
+    // The first's file plays at 1.7 Mbit/s and its seeder uploads 1.6: the
+    // whole of it, 12 MiB, takes a minute.
+    let releases = releases_at(200 << 10);
+    let store = Store::spawn(Db::open(&releases.data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    // "Show" aired last, so it goes first.
+    follow_series(&store, ada);
+    let other = store
+        .run_blocking(move |r| {
+            let (mut title, episodes) = series_named("Other", "2", now_ms() - 120_000);
+            title.runtime = Some(1);
+            let catalog = r.save_catalog(&title, &episodes)?;
+            r.follow(ada, catalog)?;
+            r.mark_episodes(ada, catalog, &[(1, 1)], true)?;
+            Ok(catalog)
+        })
+        .unwrap();
+    let mut quick = releases.plays.0.clone();
+    quick.name = "Other S01E02 720p WEB".into();
+    let providers = Arc::new(Fake {
+        listings: vec![("torznab", vec![releases.slow.0.clone(), quick])],
+        searches: AtomicUsize::new(0),
+    });
+    let notifier = Arc::new(Recorded::default());
+    let background = start(&store, &providers, &releases.config, &notifier, ada);
+    let asked = Instant::now();
+    let of = |shows: &[Show], catalog: i64| {
+        shows
+            .iter()
+            .find(|s| s.follow.catalog == catalog)
+            .cloned()
+            .expect("the followed series")
+    };
+    until("the second series' episode to be prepared", || {
+        ready(&of(&readiness(&store, ada), other))
+    });
+    assert!(
+        asked.elapsed() < Duration::from_secs(40),
+        "it waited {:?} behind the first",
+        asked.elapsed()
+    );
+    // The first was not given up for it: nothing failed, and it goes on.
+    let first = readiness(&store, ada)
+        .into_iter()
+        .find(|s| s.follow.catalog != other)
+        .expect("the first series");
+    assert!(
+        !matches!(first.readiness, Readiness::Unavailable(_)),
+        "{:?}",
+        first.readiness
+    );
+    let jobs = store.run_blocking(|r| r.jobs()).unwrap();
+    assert!(jobs.iter().all(|j| j.attempts == 0), "{jobs:?}");
+    // What it fetched in its turn is kept for when it goes on.
+    let plans = store.run_blocking(|r| r.plans()).unwrap();
+    let kept = plans
+        .iter()
+        .find(|p| p.info_hash == releases.slow.1)
+        .expect("the first's plan");
+    assert!(kept.done > 0 && kept.error.is_none(), "{kept:?}");
+    assert!(
+        matches!(kept.state, PlanState::Waiting | PlanState::Running),
+        "{kept:?}"
+    );
+    block_on(background.stop());
+}
+
+/// The background limit is below what the file plays at, so no swarm could
+/// keep up with the file here. One that sends a fraction of the limit itself
+/// is still seen to be slow, and replaced, instead of holding the queue.
+#[test]
+fn a_slow_source_is_replaced_under_a_low_background_limit() {
+    // The file plays at 1.7 Mbit/s, the limit is 1 Mbit/s and its seeder
+    // uploads 0.2 Mbit/s.
+    let releases = releases_at(24 << 10);
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        background_limit_mbps: 1,
+        ..Default::default()
+    };
+    let why = replaced_on(&releases, &releases.slow, device);
+    // Seen to be slow once its rate was read, not after going quiet.
+    assert!(
+        why.starts_with(torflix_core::policy::prefetch::TOO_SLOW),
+        "{why}"
+    );
+    assert!(why.contains("of the 1.7 Mbit/s it needs"), "{why}");
 }
 
 #[test]
 fn a_source_nobody_shares_any_more_is_replaced() {
     let releases = releases();
-    replaced(&releases, &releases.lost);
+    let asked = std::time::Instant::now();
+    let why = replaced(&releases, &releases.lost);
+    assert!(
+        why.starts_with(torflix_core::policy::prefetch::NO_DATA),
+        "{why}"
+    );
+    // Given up as silent, well before a swarm that paused would be.
+    assert!(
+        asked.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        asked.elapsed()
+    );
 }
 
 /// Playback takes the transfers from a search that is reading the starts

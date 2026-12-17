@@ -16,6 +16,7 @@ use crate::downloads::{self, Stopped};
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::settings::size;
+use crate::ui::style;
 
 /// Progress reaches the page at most this often.
 const REPORT: Duration = Duration::from_millis(500);
@@ -151,7 +152,7 @@ impl Shell {
                 shell.notice = match started {
                     Ok((d, true)) => format!(
                         "Downloading “{title}” ({}) to {}. Downloads (G) shows its progress",
-                        human(d.size),
+                        style::size(d.size),
                         d.root.display()
                     )
                     .into(),
@@ -598,11 +599,30 @@ impl Shell {
                 }
             }
         }
-        let status = match (d.state, live) {
-            (State::Running, Some(p)) => p.status.clone(),
-            (State::Running, None) => "Starting".into(),
-            (State::Failed | State::Missing, _) => d.error.clone().unwrap_or_default(),
-            _ => String::new(),
+        // What the transfer is doing, in a few words; trouble stands out.
+        let (status, trouble) = match (d.state, live) {
+            (State::Running, Some(p)) => {
+                let mut parts = vec![style::rate((p.rate * 8.) as u64)];
+                match p.peers {
+                    Some(1) => parts.push("1 peer".to_owned()),
+                    Some(n) => parts.push(format!("{n} peers")),
+                    None => parts.push("web seed".to_owned()),
+                }
+                let stalled = p.status.contains("Stalled");
+                if stalled {
+                    parts.push(
+                        "Nobody is sending it right now. It resumes when someone does".to_owned(),
+                    );
+                } else if p.status.contains("Looking for peers") {
+                    parts.push("Looking for peers".to_owned());
+                } else if p.status.contains("Waiting") {
+                    parts.push("Waiting for data".to_owned());
+                }
+                (parts.join(" · "), stalled)
+            }
+            (State::Running, None) => ("Starting".into(), false),
+            (State::Failed | State::Missing, _) => (d.error.clone().unwrap_or_default(), true),
+            _ => (String::new(), false),
         };
         let owners = match (d.owners.is_empty(), others) {
             (true, _) => "Kept by no profile. Delete its files when you no longer need them".into(),
@@ -624,7 +644,7 @@ impl Shell {
             .gap_2()
             .p_4()
             .rounded_lg()
-            .bg(rgb(0x16152a))
+            .bg(rgb(style::ROW))
             .child(
                 div()
                     .flex()
@@ -641,8 +661,8 @@ impl Shell {
                     .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
                         "{} · {} of {}",
                         d.state.label(),
-                        human(done),
-                        human(d.size)
+                        style::size(done),
+                        style::size(d.size)
                     ))),
             )
             .child(
@@ -660,7 +680,12 @@ impl Shell {
                     ),
             )
             .when(!status.is_empty(), |row| {
-                row.child(div().text_sm().text_color(rgb(0xff956b)).child(status))
+                row.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(if trouble { style::CAUTION } else { MUTED }))
+                        .child(status),
+                )
             })
             .child(
                 div()
@@ -706,7 +731,7 @@ impl Shell {
         }
         let usage = format!(
             "Downloads take {} on this computer, kept apart from the {} media cache.",
-            human(self.downloads.usage),
+            style::size(self.downloads.usage),
             size(self.config.limit.unwrap_or(self.device.cache_limit_mib))
         );
         div()
@@ -743,16 +768,5 @@ impl Shell {
                     .child(list),
             )
             .into_any_element()
-    }
-}
-
-fn human(bytes: u64) -> String {
-    const GIB: f64 = (1u64 << 30) as f64;
-    const MIB: f64 = (1u64 << 20) as f64;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.1} GiB", b / GIB)
-    } else {
-        format!("{:.0} MiB", b / MIB)
     }
 }

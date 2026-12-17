@@ -15,10 +15,11 @@ use torflix_core::{ProfileId, ProfileSettings};
 use torflix_store::{CatalogLink, POPULAR, Repo, TitleRef, seed_key, seed_name};
 
 use crate::background::readiness::shows;
-use crate::ui::activity::{describe, when};
 use crate::ui::home::Shell;
-use crate::ui::library::{Open, Saved, TRANSIENT, Work};
+use crate::ui::library::{Badge, Open, Saved, TRANSIENT, Work};
 use crate::ui::settings::TMDB;
+use crate::ui::status::{day, said};
+use crate::ui::style::Tone;
 
 /// Recommended holds at most this many cards.
 const RECOMMENDED: usize = 40;
@@ -151,10 +152,11 @@ pub(crate) fn load(
                         episode: Some(number),
                     };
                     let work = r.work_for(&link)?;
-                    let readiness = followed
-                        .get(&id)
-                        .map(|s| describe(&s.readiness))
-                        .filter(|_| work.is_none());
+                    // How ready a followed series' episode is, over its poster.
+                    let badge = followed.get(&id).map(|s| {
+                        let said = said(&s.readiness, now);
+                        Badge::new(said.short, said.tone)
+                    });
                     let card = match work {
                         // Continue Watching already shows it.
                         Some(work) if continuing.contains(&work.id) => None,
@@ -170,24 +172,25 @@ pub(crate) fn load(
                         None => Some(Work::opening(
                             card_id(1, title.key(), Some(number)),
                             &title.name,
-                            format!(
-                                "{name} · {}",
-                                readiness.unwrap_or_else(|| "Find sources".into())
-                            ),
+                            name,
                             open(number),
                         )),
                     };
-                    saved.up_next.extend(card);
+                    saved.up_next.extend(card.map(|mut card| {
+                        card.badge = badge;
+                        card
+                    }));
                 }
-                Some(at) => coming.push((
-                    at,
-                    Work::opening(
+                Some(at) => {
+                    let mut card = Work::opening(
                         card_id(3, title.key(), Some(number)),
                         &title.name,
-                        format!("{name} · Airs {}", when(at, episode.stamp_ms.is_none())),
+                        name,
                         open(number),
-                    ),
-                )),
+                    );
+                    card.badge = Some(Badge::new(day(at), Tone::Quiet));
+                    coming.push((at, card));
+                }
                 None => {}
             }
         }
@@ -204,19 +207,18 @@ pub(crate) fn load(
                 if now - at > RECENT_MS || watched.contains(&number) || Some(number) == next {
                     continue;
                 }
-                let mut detail = format!("{} · Source found", episode_name(number, &episode.name));
+                let mut detail = episode_name(number, &episode.name);
                 if !found.quality.is_empty() {
                     detail += &format!(" · {}", found.quality);
                 }
-                newly.push((
-                    at,
-                    Work::opening(
-                        card_id(2, title.key(), Some(number)),
-                        &title.name,
-                        detail,
-                        open(number),
-                    ),
-                ));
+                let mut card = Work::opening(
+                    card_id(2, title.key(), Some(number)),
+                    &title.name,
+                    detail,
+                    open(number),
+                );
+                card.badge = Some(Badge::new("New", Tone::Accent));
+                newly.push((at, card));
             }
         }
     }
@@ -235,7 +237,7 @@ pub(crate) fn load(
         let mut card = Work::opening(
             card_id(5, f.title.key(), None),
             &f.title.name,
-            format!("{}{year} · ★ Favorite", kind_name(f.title.kind)),
+            format!("{}{year}", kind_name(f.title.kind)),
             Open {
                 title: f.title.clone(),
                 catalog: catalog_of(&f.title)?,

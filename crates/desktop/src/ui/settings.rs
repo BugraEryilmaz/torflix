@@ -210,9 +210,9 @@ pub(crate) fn chip(id: String, text: String, role: Role, on: bool) -> gpui::Stat
 
 pub(crate) fn size(mib: u64) -> String {
     if mib >= 1024 {
-        format!("{} GiB", mib / 1024)
+        format!("{} GB", mib / 1024)
     } else {
-        format!("{mib} MiB")
+        format!("{mib} MB")
     }
 }
 

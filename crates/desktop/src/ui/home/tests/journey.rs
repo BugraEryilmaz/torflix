@@ -195,12 +195,9 @@ fn home_lists_next_new_and_coming_episodes_offline(cx: &mut TestAppContext) {
     assert!(next.contains("S1 E2 · Lies"), "{next}");
     assert!(next.contains("opens its page"), "{next}");
     let newly = label(&shell, cx, "Newly Available", "Coastline");
-    assert!(
-        newly.contains("S1 E3 · The Pier · Source found · 1080p"),
-        "{newly}"
-    );
+    assert!(newly.contains("S1 E3 · The Pier · 1080p, New"), "{newly}");
     let coming = label(&shell, cx, "Coming Soon", "Harbour");
-    assert!(coming.contains("S1 E2 · Storm · Airs"), "{coming}");
+    assert!(coming.contains("Harbour, S1 E2 · Storm, "), "{coming}");
 
     // Enter on Up Next opens the series at that episode, from the database.
     choose(&shell, cx, "Up Next", "Coastline");
@@ -212,9 +209,12 @@ fn home_lists_next_new_and_coming_episodes_offline(cx: &mut TestAppContext) {
         assert_eq!(view.link().episode, Some((1, 2)));
     });
     let tree = a11y(cx);
-    assert!(tree.contains("E1 · Pilot · 2020-01-01 · Watched"), "{tree}");
+    assert!(
+        tree.contains("E1 · Pilot · Aired 1 Jan 2020 · Watched"),
+        "{tree}"
+    );
     assert!(tree.contains("E2 · Lies · "), "{tree}");
-    assert!(tree.contains("Source found"), "{tree}");
+    assert!(tree.contains("Available"), "{tree}");
 
     // T opens a Coming Soon card's page too.
     shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
@@ -305,7 +305,7 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("f");
     cx.run_until_parked();
     assert!(card(&shell, cx, "Recommended", "Wing It").is_none());
-    assert!(label(&shell, cx, "Favorites", "Wing It").contains("★ Favorite"));
+    assert!(card(&shell, cx, "Favorites", "Wing It").is_some());
     let feedback = store.run_blocking(move |r| r.feedback(ada)).unwrap();
     assert!(
         feedback

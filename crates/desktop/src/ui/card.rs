@@ -10,10 +10,10 @@ use crate::ui::poster::Poster;
 
 pub const CARD_WIDTH: f32 = 168.;
 pub const POSTER_HEIGHT: f32 = 252.;
-/// The poster keeps its size; the two title lines and the detail under it
-/// grow with the interface text size.
+/// The poster keeps its size; the title and the line under it grow with
+/// the interface text size.
 pub fn card_height(rem: gpui::Pixels) -> gpui::Pixels {
-    px(POSTER_HEIGHT) + rem * (70. / 16.)
+    px(POSTER_HEIGHT) + rem * (54. / 16.)
 }
 pub const GAP: f32 = 16.;
 pub const STRIDE: f32 = CARD_WIDTH + GAP;
@@ -123,6 +123,8 @@ impl RenderOnce for PosterCard {
         let selected = self.selected;
         let group = SharedString::from(format!("card-{:?}", self.id));
         let progress = self.work.progress();
+        let (title, caption) = self.work.lines();
+        let badge = self.work.badge.clone();
         let art = match self.poster {
             Poster::Ready(image) => img(image)
                 .size_full()
@@ -164,6 +166,18 @@ impl RenderOnce for PosterCard {
                     // Pressed: the poster dims under the pointer.
                     .group_active(group.clone(), |s| s.opacity(0.8))
                     .child(art)
+                    .when_some(badge, |frame, badge| {
+                        frame.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_2()
+                                .max_w(px(CARD_WIDTH - 20.))
+                                .child(
+                                    crate::ui::style::pill_over(badge.text, badge.tone).truncate(),
+                                ),
+                        )
+                    })
                     .when(self.work.watched, |frame| {
                         frame.child(
                             div()
@@ -185,30 +199,35 @@ impl RenderOnce for PosterCard {
                                 .bottom_0()
                                 .left_0()
                                 .w_full()
-                                .h(px(5.))
+                                .h(px(4.))
                                 .bg(rgb(0x2c2b3d))
                                 .child(div().h_full().w(gpui::relative(progress)).bg(rgb(ACCENT))),
                         )
                     }),
             )
             .child(
-                // Two lines, then an ellipsis. The full title is the accessible name.
                 div()
-                    .h(rem * 2.25)
-                    .text_sm()
-                    .line_height(rem * 1.125)
                     .w_full()
-                    .line_clamp(2)
-                    .text_ellipsis()
-                    .text_color(rgb(if self.selected { 0xffffff } else { 0xe6e5f5 }))
-                    .child(self.work.title.clone()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .truncate()
-                    .child(self.work.detail.clone()),
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    // One line, then an ellipsis: the poster carries the
+                    // title too, and the full one is the accessible name.
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .text_color(rgb(if self.selected { 0xffffff } else { 0xe6e5f5 }))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .truncate()
+                            .child(caption),
+                    ),
             );
         if let Some(handler) = self.on_click {
             card = card.on_click(handler);

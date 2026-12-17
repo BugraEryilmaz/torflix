@@ -4,8 +4,8 @@
 //! background work and clear the media cache.
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
-    SharedString, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, Role, ScrollHandle,
+    SharedString, Window, div, img, prelude::*, px, rgb,
 };
 use torflix_core::policy::follow::Readiness;
 use torflix_core::policy::jobs::Job;
@@ -16,6 +16,10 @@ use crate::background::Command as BackgroundCommand;
 use crate::background::readiness::{Show, shows};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::library::Open;
+use crate::ui::poster::Poster;
+use crate::ui::status::{ago, said};
+use crate::ui::style;
 
 /// One queued background job, described for the page.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +63,10 @@ pub struct ActivityPage {
     /// The running preparation: info hash, done, total and rate.
     pub live: Option<(String, u64, u64, u64)>,
     pub loaded: bool,
+    /// Notifications the viewer has not seen: the dot on the Activity tab.
+    pub unread: usize,
+    /// The background queue is unfolded.
+    pub show_tasks: bool,
 }
 
 impl ActivityPage {
@@ -73,6 +81,8 @@ impl ActivityPage {
             usage: Usage::default(),
             live: None,
             loaded: false,
+            unread: 0,
+            show_tasks: false,
         }
     }
 
@@ -105,11 +115,39 @@ impl Shell {
         }
         self.navigate(Page::Activity);
         self.activity.focus.focus(window, cx);
+        self.activity.unread = 0;
         self.reload_activity(true, cx);
+    }
+
+    /// Count the notifications not seen yet, for the Activity tab.
+    pub(crate) fn count_unread(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let reply = self.store.run(move |r| {
+            Ok(r.notifications(profile, 50)?
+                .iter()
+                .filter(|n| !n.read)
+                .count())
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(unread) = reply.await else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let same = shell.profile.as_ref().map(|p| p.id) == Some(profile);
+                if same && shell.page != Page::Activity && shell.activity.unread != unread {
+                    shell.activity.unread = unread;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Background work changed something.
     pub(crate) fn background_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.count_unread(cx);
         match self.page {
             // Up Next, Newly Available and Coming Soon follow schedules and finds.
             Page::Home => self.refresh(None, window, cx),
@@ -235,8 +273,8 @@ impl Shell {
                 match cleared {
                     Ok(bytes) => {
                         shell.notice = format!(
-                            "Cleared {} from the media cache. Prepared starts are prepared again later.",
-                            human(bytes)
+                            "Cleared {} from the media cache. Saved starts are saved again later.",
+                            style::size(bytes)
                         )
                         .into();
                     }
@@ -278,27 +316,64 @@ impl Shell {
         }
     }
 
-    fn show_row(&self, index: usize, show: &Show, cx: &mut Context<Self>) -> AnyElement {
+    /// One followed series: its artwork, its next episode, how ready that
+    /// is in a pill and a sentence, and Play when it can start.
+    fn show_row(
+        &mut self,
+        index: usize,
+        show: &Show,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let said = said(&show.readiness, now_ms());
         let episode = match show.next {
-            Some((season, number)) if show.episode.is_empty() => {
-                format!("S{season:02}E{number:02}")
-            }
-            Some((season, number)) => format!("S{season:02}E{number:02} · {}", show.episode),
+            Some((season, number)) if show.episode.is_empty() => format!("S{season} E{number}"),
+            Some((season, number)) => format!("S{season} E{number} · {}", show.episode),
             None => String::new(),
         };
-        let mut status = describe(&show.readiness);
+        let mut detail = said.detail.clone();
         if let Some(from) = &show.moved_from {
-            status.push_str(&format!(" · moved from {from}"));
+            detail = format!("{detail} It moved from {from}.").trim().to_owned();
         }
         let heading = if episode.is_empty() {
-            show.follow.name.clone()
+            name.clone()
         } else {
-            format!("{} · {episode}", show.follow.name)
+            format!("{name} · {episode}")
         };
-        let label = format!("{heading}. {status}");
-        let play = show.work.filter(|_| {
+        let label = [heading.as_str(), said.short.as_str(), detail.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .map(|part| part.trim_end_matches('.'))
+            .collect::<Vec<_>>()
+            .join(". ");
+        let scale = window.scale_factor();
+        let art = self.posters.get(
+            THUMB | show.follow.catalog as u64,
+            show.title.as_ref().and_then(|t| t.poster.as_deref()),
+            (THUMB_WIDTH * scale).round() as u32,
+            (THUMB_HEIGHT * scale).round() as u32,
+            cx,
+        );
+        let open = show.title.clone().map(|title| Open {
+            title,
+            catalog: Some(show.follow.catalog),
+            episode: show.next,
+        });
+        // From the library when its start is saved, else by its page,
+        // which finds the best source and plays it.
+        let saved = show.work.filter(|_| {
             show.readiness.playable() || matches!(show.readiness, Readiness::Partial { .. })
         });
+        let startable = group(&show.readiness) == Group::Ready;
+        // Out with no source that plays: Play can still look right now.
+        let tryable = group(&show.readiness) == Group::Waiting && open.is_some();
+        let try_open = open.clone();
+        let preparing = match show.readiness {
+            Readiness::Preparing { done, total } if total > 0 => Some(done as f32 / total as f32),
+            _ => None,
+        };
+        let page = open.clone();
         div()
             .id(("activity-show", index))
             .role(Role::ListItem)
@@ -307,35 +382,99 @@ impl Shell {
             .items_center()
             .gap_4()
             .p_3()
-            .rounded_md()
-            .bg(rgb(SURFACE))
+            .rounded_lg()
+            .bg(rgb(style::ROW))
+            .when_some(page, |row, open| {
+                row.cursor_pointer()
+                    .hover(|s| s.bg(rgb(style::ROW_HOVER)))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| {
+                            this.open_card(open.clone(), false, w, cx)
+                        }),
+                    )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(THUMB_WIDTH))
+                    .h(px(THUMB_HEIGHT))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .bg(rgb(SURFACE))
+                    .when_some(
+                        match art {
+                            Poster::Ready(image) => Some(image),
+                            _ => None,
+                        },
+                        |frame, image| {
+                            frame.child(img(image).size_full().object_fit(ObjectFit::Cover))
+                        },
+                    ),
+            )
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
+                    .gap(px(2.))
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(if show.readiness.playable() {
-                                ACCENT
-                            } else {
-                                MUTED
-                            }))
-                            .child(status),
-                    ),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(name),
+                    )
+                    .when(!episode.is_empty(), |words| {
+                        words.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0xd2d1e4))
+                                .truncate()
+                                .child(episode),
+                        )
+                    })
+                    .when(!detail.is_empty(), |words| {
+                        words.child(div().text_xs().text_color(rgb(MUTED)).child(detail))
+                    })
+                    .when_some(preparing, |words, fraction| {
+                        words.child(
+                            div()
+                                .mt_1()
+                                .w(px(220.))
+                                .max_w_full()
+                                .child(style::progress(fraction, ACCENT)),
+                        )
+                    }),
             )
-            .when_some(play, |row, work| {
+            .child(style::pill(said.short, said.tone))
+            .when(startable, |row| {
                 row.child(
-                    button_style(false)
-                        .id(("activity-play", index))
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(format!("Play {}", show.follow.name)))
+                    style::button(("activity-play", index), "▶ Play", true)
+                        .aria_label(SharedString::from(format!("Play {heading}")))
                         .text_sm()
-                        .on_click(cx.listener(move |this, _, w, cx| this.play_show(work, w, cx)))
-                        .child("Play"),
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            match (saved, open.clone()) {
+                                (Some(work), _) => this.play_show(work, w, cx),
+                                (None, Some(open)) => this.open_card(open, true, w, cx),
+                                (None, None) => {}
+                            }
+                        })),
+                )
+            })
+            .when(tryable, |row| {
+                row.child(
+                    style::button(("activity-try", index), "Try now", false)
+                        .aria_label(SharedString::from(format!(
+                            "Try now: look for a source of {heading} and play it"
+                        )))
+                        .text_sm()
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            if let Some(open) = try_open.clone() {
+                                this.open_card(open, true, w, cx);
+                            }
+                        })),
                 )
             })
             .into_any_element()
@@ -346,13 +485,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let page = &self.activity;
         let section = |id: &'static str, title: &'static str| {
             div()
                 .id(id)
                 .role(Role::Heading)
                 .aria_level(2)
                 .aria_label(title)
+                .mt_2()
                 .text_lg()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title)
@@ -368,6 +507,30 @@ impl Shell {
                 .child(text)
         };
 
+        // Followed series, by what the viewer can do with each: watch it
+        // now, wait for a source, wait for it to air.
+        let shows = self.activity.shows.clone();
+        let named = |show: &Show| {
+            let twice = shows
+                .iter()
+                .filter(|other| other.follow.name == show.follow.name)
+                .count()
+                > 1;
+            match show.title.as_ref().and_then(|t| t.year).filter(|_| twice) {
+                // Two series of one name are told apart by their year.
+                Some(year) => format!("{} ({year})", show.follow.name),
+                None => show.follow.name.clone(),
+            }
+        };
+        let mut order: Vec<usize> = (0..shows.len()).collect();
+        order.sort_by_key(|i| {
+            let at = match shows[*i].readiness {
+                Readiness::Scheduled { at_ms, .. } => at_ms,
+                Readiness::Unannounced => i64::MAX,
+                _ => 0,
+            };
+            (group(&shows[*i].readiness), at)
+        });
         let mut followed = div()
             .id("activity-shows")
             .role(Role::List)
@@ -375,151 +538,208 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2();
-        for (i, show) in page.shows.iter().enumerate() {
-            followed = followed.child(self.show_row(i, show, cx));
+        let mut last = None;
+        let mut done = Vec::new();
+        for i in order {
+            let show = &shows[i];
+            let part = group(&show.readiness);
+            if part == Group::Done {
+                done.push(named(show));
+                continue;
+            }
+            if last != Some(part) {
+                last = Some(part);
+                let (id, title) = match part {
+                    Group::Ready => ("activity-ready", "Ready to watch"),
+                    Group::Waiting => ("activity-waiting", "Out, waiting for a source"),
+                    _ => ("activity-coming", "Coming up"),
+                };
+                followed = followed.child(section(id, title).mb_1());
+            }
+            followed = followed.child(self.show_row(i, show, named(show), window, cx));
         }
+        if !done.is_empty() {
+            followed = followed.child(
+                muted(
+                    "activity-caught-up".into(),
+                    format!("Caught up: {}", done.join(", ")),
+                )
+                .mt_2(),
+            );
+        }
+        let page = &self.activity;
         if page.shows.is_empty() && page.loaded {
             followed = followed.child(muted(
                 "no-follows".into(),
-                "No followed series. Open a series in Discover and choose Follow to hear of new \
-                 episodes and have their starts prepared."
+                "You follow no series yet. Open a series in Discover and choose Follow to hear \
+                 of new episodes and have them ready to play."
                     .into(),
             ));
         }
 
-        let page = &self.activity;
-        let transfer = match (
-            &page.live,
-            page.queue
-                .iter()
-                .find(|q| q.running && q.what.starts_with("Prepare")),
-        ) {
-            (Some((_, done, total, rate)), Some(row)) => format!(
-                "{} · {} of {} · {:.1} Mbit/s",
-                row.what,
-                human(*done),
-                human(*total),
-                *rate as f64 / 1e6
-            ),
-            (_, Some(row)) => format!("{} · starting", row.what),
-            _ if self.device.background_paused => "Background work is paused".into(),
-            _ if self.session.is_some() => "Preparations wait while something plays".into(),
-            _ => "No preparation is running".into(),
+        // What is being fetched right now, or why nothing is.
+        let paused = self.device.background_paused;
+        let running = page
+            .queue
+            .iter()
+            .find(|q| q.running && q.what.starts_with("Prepare"))
+            .map(|row| {
+                row.what
+                    .trim_start_matches("Prepare the start of ")
+                    .to_owned()
+            });
+        let now = match (&page.live, running) {
+            (Some((_, done, total, rate)), Some(title)) => Some((
+                format!("Getting ready: {title}"),
+                format!(
+                    "{} of {} · {}",
+                    style::size(*done),
+                    style::size(*total),
+                    style::rate(*rate)
+                ),
+                Some(if *total == 0 {
+                    0.
+                } else {
+                    *done as f32 / *total as f32
+                }),
+            )),
+            (None, Some(title)) => Some((
+                format!("Getting ready: {title}"),
+                "Starting".to_owned(),
+                Some(0.),
+            )),
+            _ if paused => Some((
+                "Background work is paused".to_owned(),
+                "Nothing is looked for or saved ahead until you resume it.".to_owned(),
+                None,
+            )),
+            _ => None,
         };
+        let now = now.map(|(title, line, fraction)| {
+            div()
+                .id("activity-live")
+                .role(Role::Status)
+                .aria_label(SharedString::from(format!("{title}. {line}")))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(style::PANEL))
+                .border_1()
+                .border_color(rgb(if paused { style::CAUTION } else { SURFACE }))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .when_some(fraction, |now, fraction| {
+                    now.child(style::progress(fraction, ACCENT))
+                })
+                .child(div().text_sm().text_color(rgb(MUTED)).child(line))
+        });
 
-        let mut plans = div()
-            .id("activity-plans")
-            .role(Role::List)
-            .aria_label("Prepared starts")
-            .flex()
-            .flex_col()
-            .gap_1();
-        for (i, plan) in page.plans.iter().enumerate() {
-            let state = match plan.state {
-                PlanState::Waiting => "waiting",
-                PlanState::Running => "preparing",
-                PlanState::Ready => "ready",
-                PlanState::Partial => "partly prepared",
-                PlanState::Stale => "cleared from the cache",
-                PlanState::Failed => "failed",
-            };
-            let mut line = format!("{} · {state} · {}", plan.title, human(plan.bytes));
-            if let Some(error) = &plan.error {
-                line.push_str(&format!(" · {error}"));
-            }
-            plans = plans.child(muted(("plan", i).into(), line));
-        }
-
-        let now = now_ms();
-        let mut queue = div()
-            .id("activity-queue")
-            .role(Role::List)
-            .aria_label("Background queue")
-            .flex()
-            .flex_col()
-            .gap_1();
-        for (i, row) in page.queue.iter().enumerate() {
-            let when = if row.running {
-                "running now".to_owned()
-            } else if row.next_ms <= now {
-                "due".to_owned()
-            } else {
-                format!("next {}", when(row.next_ms, false))
-            };
-            let mut line = format!("{} · {when}", row.what);
-            if let Some(error) = &row.error {
-                line.push_str(&format!(" · last try: {error}"));
-            }
-            queue = queue.child(muted(("queued", i).into(), line));
-        }
-        if page.queue.is_empty() && page.loaded {
-            queue = queue.child(muted("queue-empty".into(), "Nothing queued".into()));
-        }
-
+        let clock = now_ms();
         let mut notifications = div()
             .id("activity-notifications")
             .role(Role::List)
             .aria_label("Notifications")
             .flex()
             .flex_col()
-            .gap_1();
+            .gap_2();
         for (i, n) in page.notifications.iter().enumerate() {
             let text = format!("{} · {} · {}", when(n.created_ms, false), n.title, n.body);
             notifications = notifications.child(
                 div()
                     .id(("notification", i))
                     .role(Role::ListItem)
-                    .aria_label(SharedString::from(text.clone()))
-                    .text_sm()
-                    .when(!n.read, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(text),
+                    .aria_label(SharedString::from(text))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(rgb(style::ROW))
+                    // New since the page was last opened.
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(7.))
+                            .rounded_full()
+                            .when(!n.read, |dot| dot.bg(rgb(ACCENT))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .when(!n.read, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .child(n.title.clone()),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(n.body.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(style::FAINT))
+                            .child(ago(n.created_ms, clock)),
+                    ),
             );
         }
         if page.notifications.is_empty() && page.loaded {
             notifications = notifications.child(muted(
                 "no-notifications".into(),
-                "No notifications yet".into(),
+                "Nothing new yet. New episodes of the series you follow show up here.".into(),
             ));
         }
 
         let usage = page.usage;
         let target = self.config.limit.unwrap_or(self.device.cache_limit_mib) << 20;
+        let total = usage.idle + usage.active;
         let mut space = div()
             .id("activity-usage")
             .role(Role::Status)
             .aria_label("Disk usage")
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_2()
+            .child(div().w(px(320.)).max_w_full().child(style::progress(
+                if target == 0 {
+                    0.
+                } else {
+                    total as f32 / target as f32
+                },
+                0x8a88a6,
+            )))
             .child(muted(
                 "usage-cache".into(),
                 format!(
-                    "Media cache: {} of its {} target, of which prepared starts hold {}.",
-                    human(usage.idle + usage.active),
-                    human(target),
-                    human(usage.prepared.min(usage.idle + usage.active))
+                    "Media cache: {} of {}. Saved starts hold {} of it.",
+                    style::size(total),
+                    style::size(target),
+                    style::size(usage.prepared.min(total))
                 ),
             ));
-        let total = usage.idle + usage.active;
         if usage.active > 0 && total > target {
             space = space.child(muted(
                 "usage-over".into(),
                 format!(
-                "Over the target by {} while a title plays or is prepared. It shrinks back when \
-                 that stops.",
-                human(total - target)
-            ),
+                    "Over its limit by {} while a title plays or is made ready. It shrinks back \
+                     when that stops.",
+                    style::size(total - target)
+                ),
             ));
         }
         space = space.child(muted(
             "usage-downloads".into(),
             format!(
                 "Downloads: {}, kept apart from the cache and never cleared by it.",
-                human(usage.downloads)
+                style::size(usage.downloads)
             ),
         ));
 
-        let paused = self.device.background_paused;
         let button = |id: &'static str, label: &'static str, text: &'static str| {
             button_style(false)
                 .debug_selector(move || id.to_owned())
@@ -529,35 +749,83 @@ impl Shell {
                 .text_sm()
                 .child(text)
         };
-        let controls = div()
+        let pause = if paused {
+            "Resume background work"
+        } else {
+            "Pause background work"
+        };
+
+        // What the background queue holds, for when something looks stuck.
+        let unfolded = page.show_tasks;
+        let mut tasks = div().flex().flex_col().gap_1();
+        if unfolded {
+            for (i, plan) in page.plans.iter().enumerate() {
+                let state = match plan.state {
+                    PlanState::Waiting => "waiting",
+                    PlanState::Running => "being saved",
+                    PlanState::Ready => "ready",
+                    PlanState::Partial => "partly saved",
+                    PlanState::Stale => "cleared from the cache",
+                    PlanState::Failed => "failed",
+                };
+                let mut line = format!(
+                    "Start of {} · {state} · {}",
+                    plan.title,
+                    style::size(plan.bytes)
+                );
+                if let Some(error) = &plan.error {
+                    line.push_str(&format!(" · {error}"));
+                }
+                tasks = tasks.child(muted(("plan", i).into(), line));
+            }
+            for (i, row) in page.queue.iter().enumerate() {
+                let due = if row.running {
+                    "running now".to_owned()
+                } else if row.next_ms <= clock {
+                    "due".to_owned()
+                } else {
+                    format!("next {}", when(row.next_ms, false))
+                };
+                let mut line = format!("{} · {due}", row.what);
+                if let Some(error) = &row.error {
+                    line.push_str(&format!(" · last try: {error}"));
+                }
+                tasks = tasks.child(muted(("queued", i).into(), line));
+            }
+            if page.queue.is_empty() && page.loaded {
+                tasks = tasks.child(muted("queue-empty".into(), "Nothing queued".into()));
+            }
+        }
+        let tasks = div()
+            .id("activity-queue")
+            .role(Role::List)
+            .aria_label("Background queue")
             .flex()
-            .flex_wrap()
+            .flex_col()
             .gap_2()
             .child(
-                button(
-                    "activity-pause",
-                    if paused {
-                        "Resume background work"
-                    } else {
-                        "Pause background work"
-                    },
-                    if paused {
-                        "Resume background work"
-                    } else {
-                        "Pause background work"
-                    },
-                )
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_background(w, cx))),
+                div().flex().child(
+                    style::quiet(
+                        "activity-tasks",
+                        if unfolded {
+                            "Hide background tasks ▴"
+                        } else {
+                            "Show background tasks ▾"
+                        },
+                    )
+                    .debug_selector(|| "activity-tasks".into())
+                    .aria_expanded(unfolded)
+                    .text_sm()
+                    .px_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.activity.show_tasks = !this.activity.show_tasks;
+                        cx.notify();
+                    })),
+                ),
             )
-            .child(
-                button(
-                    "activity-clear",
-                    "Clear the media cache, prepared starts included",
-                    "Clear media cache",
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.clear_cache(cx))),
-            );
+            .child(tasks);
 
+        let header = self.page_header("activity", "Activity".into(), SharedString::default(), cx);
         div()
             .id("activity")
             .key_context("Activity")
@@ -569,54 +837,85 @@ impl Shell {
             .flex()
             .flex_col()
             .child(self.nav_bar(window, cx))
-            .child(self.page_header("activity", "Activity".into(), SharedString::default(), cx))
+            .child(
+                header.child(
+                    button("activity-pause", pause, pause)
+                        .on_click(cx.listener(|this, _, w, cx| this.toggle_background(w, cx))),
+                ),
+            )
             .child(
                 div()
                     .id("activity-scroll")
                     .flex_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.activity.scroll)
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .max_w(px(960.))
-                    .child(section("activity-following", "Following"))
-                    .child(followed)
-                    .child(section("activity-transfer", "Preparing"))
+                    .px_6()
+                    .pb_6()
                     .child(
+                        // One readable column, in the middle of a wide window.
                         div()
-                            .id("activity-live")
-                            .role(Role::Status)
-                            .aria_label(SharedString::from(transfer.clone()))
-                            .text_sm()
-                            .child(transfer),
-                    )
-                    .child(plans)
-                    .child(controls)
-                    .child(section("activity-space", "Disk space"))
-                    .child(space)
-                    .child(section("activity-queue-heading", "Queue"))
-                    .child(queue)
-                    .child(section("activity-notifications-heading", "Notifications"))
-                    .child(notifications),
+                            .w_full()
+                            .max_w(px(1040.))
+                            .mx_auto()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .children(now)
+                            .child(followed)
+                            .child(section("activity-notifications-heading", "New for you"))
+                            .child(notifications)
+                            .child(section("activity-space", "Storage"))
+                            .child(space)
+                            .child(
+                                div().flex().child(
+                                    button(
+                                        "activity-clear",
+                                        "Clear the media cache, saved starts included",
+                                        "Clear media cache",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.clear_cache(cx))),
+                                ),
+                            )
+                            .child(tasks),
+                    ),
             )
             .into_any_element()
     }
 }
 
-/// A readiness for the page, with dates in local time.
-pub fn describe(readiness: &Readiness) -> String {
+/// The poster cache's ID space for the Activity page's thumbnails.
+const THUMB: u64 = 1 << 61;
+const THUMB_WIDTH: f32 = 46.;
+const THUMB_HEIGHT: f32 = 69.;
+
+/// What the viewer can do with a followed series' next episode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    /// It has a source: it can be watched.
+    Ready,
+    /// It has aired and no source plays yet.
+    Waiting,
+    /// It has not aired.
+    Coming,
+    /// Nothing is left to watch.
+    Done,
+}
+
+fn group(readiness: &Readiness) -> Group {
+    if crate::ui::status::replacing(readiness) {
+        return Group::Waiting;
+    }
     match readiness {
-        Readiness::Scheduled { at_ms, date_only } => format!("Airs {}", when(*at_ms, *date_only)),
-        Readiness::Searching {
-            checked_ms: Some(at),
-        } => format!(
-            "Aired · looking for a source, last checked {}",
-            when(*at, false)
-        ),
-        Readiness::Found { release } => format!("Source found · {release}"),
-        other => other.label(),
+        Readiness::Ready { .. }
+        | Readiness::Downloaded
+        | Readiness::Partial { .. }
+        | Readiness::Preparing { .. }
+        | Readiness::Found { .. }
+        | Readiness::Waiting(_)
+        | Readiness::Stale => Group::Ready,
+        Readiness::Searching { .. } | Readiness::Unavailable(_) => Group::Waiting,
+        Readiness::Scheduled { .. } | Readiness::Unannounced => Group::Coming,
+        Readiness::CaughtUp => Group::Done,
     }
 }
 
@@ -632,13 +931,4 @@ pub fn when(ms: i64, date_only: bool) -> String {
         "%a %-d %b, %H:%M"
     };
     local.strftime(format).to_string()
-}
-
-pub fn human(bytes: u64) -> String {
-    const MB: f64 = 1_000_000.;
-    if bytes as f64 >= 1000. * MB {
-        format!("{:.1} GB", bytes as f64 / (1000. * MB))
-    } else {
-        format!("{:.0} MB", bytes as f64 / MB)
-    }
 }
