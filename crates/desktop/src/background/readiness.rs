@@ -146,6 +146,11 @@ fn aired(
     })?;
     let found = r.finds(catalog)?.remove(&number);
     Ok(match found {
+        // The viewer's own source for it is in the library: one is known,
+        // whatever the background has found.
+        None if work.is_some() => Readiness::Found {
+            release: String::new(),
+        },
         None => Readiness::Searching {
             checked_ms: lookup.and_then(|j| j.last_run_ms),
         },

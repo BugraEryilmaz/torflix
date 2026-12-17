@@ -736,6 +736,23 @@ fn watched_before(store: &Store, ada: ProfileId) -> i64 {
     other
 }
 
+/// Every file under `folder` that holds data, with its size.
+fn saved_under(folder: &Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.metadata() {
+                Ok(meta) if meta.is_dir() => folders.push(path),
+                Ok(meta) if meta.len() > 0 => found.push((path, meta.len())),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
 /// The hashes of the sources the episode has, and of the one it plays.
 fn sources_of(store: &Store, ada: ProfileId) -> (Vec<String>, Vec<String>) {
     let work = readiness(store, ada)[0]
@@ -966,14 +983,39 @@ fn a_long_preparation_takes_turns_with_the_next() {
             .cloned()
             .expect("the followed series")
     };
+    // What is shown as saved of the first never falls back, and once it
+    // has some it never reads as only waiting in line again.
+    let mut shown: Vec<Readiness> = Vec::new();
     until("the second series' episode to be prepared", || {
-        ready(&of(&readiness(&store, ada), other))
+        let shows = readiness(&store, ada);
+        let first = shows
+            .iter()
+            .find(|s| s.follow.catalog != other)
+            .expect("the first series");
+        if shown.last() != Some(&first.readiness) {
+            shown.push(first.readiness.clone());
+        }
+        ready(&of(&shows, other))
     });
     assert!(
         asked.elapsed() < Duration::from_secs(40),
         "it waited {:?} behind the first",
         asked.elapsed()
     );
+    let mut most = 0;
+    for readiness in &shown {
+        match readiness {
+            Readiness::Preparing { done, .. } => {
+                assert!(*done >= most, "progress fell back: {shown:?}");
+                most = *done;
+            }
+            Readiness::Waiting(why) => {
+                assert!(most == 0, "{why} after it had progress: {shown:?}")
+            }
+            _ => {}
+        }
+    }
+    assert!(most > 0, "the first made progress in its turn: {shown:?}");
     // The first was not given up for it: nothing failed, and it goes on.
     let first = readiness(&store, ada)
         .into_iter()
@@ -1218,6 +1260,11 @@ fn a_start_nobody_answers_lets_the_next_go_first() {
     until("both sources to be found", || {
         store.run_blocking(|r| r.plans()).unwrap().len() == 2
     });
+    // A search without the transfers only asks for the torrents: none of
+    // their data is fetched, so nothing of them is in the cache that
+    // playback is writing to.
+    let cached = saved_under(&releases.data.path().join("media"));
+    assert!(cached.is_empty(), "{cached:?}");
     drop(playing);
 
     let silent = |plans: &[torflix_store::PrefetchPlan]| {

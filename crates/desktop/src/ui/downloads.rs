@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, PathPromptOptions, Role,
-    ScrollHandle, SharedString, Window, div, prelude::*, px, relative, rgb,
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, PathPromptOptions,
+    Role, ScrollHandle, SharedString, Window, div, img, prelude::*, px, relative, rgb,
 };
 use torflix_core::WorkKind;
 use torflix_core::policy::download::{Removal, State};
@@ -15,10 +15,18 @@ use torflix_store::{Download, Released};
 use torflix_torrent::{Cancel, Downloaded};
 
 use crate::downloads::{self, Stopped};
-use crate::ui::card::{ACCENT, MUTED};
+use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::poster::Poster;
 use crate::ui::settings::size;
 use crate::ui::style;
+
+/// The poster cache's ID space for this page's thumbnails.
+const THUMB: u64 = 1 << 58;
+const THUMB_WIDTH: f32 = 46.;
+const THUMB_HEIGHT: f32 = 69.;
+/// The width of the page's one column, as on Activity.
+const COLUMN: f32 = 1040.;
 
 /// Progress reaches the page at most this often.
 const REPORT: Duration = Duration::from_millis(500);
@@ -129,7 +137,6 @@ pub struct DownloadsPage {
     pub focus: FocusHandle,
     scroll: ScrollHandle,
     pub list: Vec<Download>,
-    pub usage: u64,
     /// The running download's latest progress.
     pub live: Option<(i64, Downloaded)>,
     /// Unfinished downloads whose title plays from another source by now:
@@ -146,7 +153,6 @@ impl DownloadsPage {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             list: Vec::new(),
-            usage: 0,
             live: None,
             replaced: HashSet::new(),
             job: None,
@@ -205,15 +211,14 @@ impl Shell {
                     replaced.insert(d.id);
                 }
             }
-            Ok((list, replaced, r.download_usage()?))
+            Ok((list, replaced))
         });
         cx.spawn(async move |this, cx| {
             let read = reply.await;
             let _ = this.update(cx, |shell, cx| match read {
-                Ok((list, replaced, usage)) => {
+                Ok((list, replaced)) => {
                     shell.downloads.list = list;
                     shell.downloads.replaced = replaced;
-                    shell.downloads.usage = usage;
                     shell.downloads.loaded = true;
                     shell.pump_downloads(cx);
                     cx.notify();
@@ -620,7 +625,22 @@ impl Shell {
         }
     }
 
-    fn download_row(&self, d: &Download, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    /// How much of a download is on this computer, as its row says it: the
+    /// running one's latest count, which the database learns a little later.
+    fn download_done(&self, d: &Download) -> u64 {
+        self.downloads
+            .live
+            .as_ref()
+            .filter(|(id, _)| *id == d.id)
+            .map_or(d.usage(), |(_, p)| p.verified)
+    }
+
+    fn download_row(
+        &self,
+        d: &Download,
+        art: Poster,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let me = self.profile.as_ref().map(|p| p.id);
         let others = d.owners.iter().filter(|p| Some(**p) != me).count();
         let live = self
@@ -629,7 +649,7 @@ impl Shell {
             .as_ref()
             .filter(|(id, _)| *id == d.id)
             .map(|(_, p)| p);
-        let done = live.map_or(d.usage(), |p| p.verified);
+        let done = self.download_done(d);
         let fraction = if d.size == 0 {
             0.
         } else {
@@ -764,6 +784,21 @@ impl Shell {
             (false, n) => format!("{n} other profiles keep it too"),
         };
         let percent = (fraction * 100.).floor();
+        let art = div()
+            .flex_none()
+            .w(px(THUMB_WIDTH))
+            .h(px(THUMB_HEIGHT))
+            .rounded_md()
+            .overflow_hidden()
+            .bg(rgb(SURFACE))
+            .when_some(
+                match art {
+                    Poster::Ready(image) => Some(image),
+                    _ => None,
+                },
+                |frame, image| frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
+            );
+        let words = div().flex_1().min_w_0().flex().flex_col().gap_2();
         div()
             .id(SharedString::from(format!("download-{id}")))
             .role(Role::ListItem)
@@ -784,63 +819,72 @@ impl Shell {
                 .to_owned(),
             ))
             .flex()
-            .flex_col()
-            .gap_2()
+            .gap_4()
             .p_4()
             .rounded_lg()
             .bg(rgb(style::ROW))
+            .child(art)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                words
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("download-{id}-size"))
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "{} · {} of {}",
+                                        d.state.label(),
+                                        style::size(done),
+                                        style::size(d.size)
+                                    )),
+                            ),
                     )
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                        "{} · {} of {}",
-                        d.state.label(),
-                        style::size(done),
-                        style::size(d.size)
-                    ))),
-            )
-            .child(
-                div()
-                    .h(px(4.))
-                    .w_full()
-                    .rounded_full()
-                    .bg(rgb(0x2c2b3d))
                     .child(
                         div()
-                            .h_full()
+                            .h(px(4.))
+                            .w_full()
                             .rounded_full()
-                            .w(relative(fraction as f32))
-                            .bg(rgb(ACCENT)),
-                    ),
+                            .bg(rgb(0x2c2b3d))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(relative(fraction as f32))
+                                    .bg(rgb(ACCENT)),
+                            ),
+                    )
+                    .when(!status.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(if trouble { style::CAUTION } else { MUTED }))
+                                .child(status),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(d.dir().display().to_string()),
+                    )
+                    .when(!owners.is_empty(), |row| {
+                        row.child(div().text_xs().text_color(rgb(MUTED)).child(owners))
+                    })
+                    .child(actions),
             )
-            .when(!status.is_empty(), |row| {
-                row.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(if trouble { style::CAUTION } else { MUTED }))
-                        .child(status),
-                )
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(d.dir().display().to_string()),
-            )
-            .when(!owners.is_empty(), |row| {
-                row.child(div().text_xs().text_color(rgb(MUTED)).child(owners))
-            })
-            .child(actions)
     }
 
     pub(crate) fn downloads_view(
@@ -864,8 +908,21 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_3();
+        let scale = window.scale_factor();
         for d in &shown {
-            list = list.child(self.download_row(d, cx));
+            // Its title's poster, from the card the library has for it.
+            let artwork = d
+                .work
+                .and_then(|work| self.find(work.0 as u64))
+                .and_then(|(shelf, item)| self.shelves[shelf].works[item].artwork.clone());
+            let art = self.posters.get(
+                THUMB | d.work.map_or(d.id as u64, |work| work.0 as u64),
+                artwork.as_deref(),
+                (THUMB_WIDTH * scale).round() as u32,
+                (THUMB_HEIGHT * scale).round() as u32,
+                cx,
+            );
+            list = list.child(self.download_row(d, art, cx));
         }
         if shown.is_empty() && self.downloads.loaded {
             list = list.child(div().text_color(rgb(MUTED)).child(
@@ -873,11 +930,33 @@ impl Shell {
                  for offline viewing.",
             ));
         }
+        // The total is the rows' own numbers added up, so the two agree.
+        // What other profiles keep is on this computer too, and is said.
+        let taken: u64 = shown.iter().map(|d| self.download_done(d)).sum();
+        let all: u64 = self
+            .downloads
+            .list
+            .iter()
+            .map(|d| self.download_done(d))
+            .sum();
+        let others = match all.saturating_sub(taken) {
+            0 => String::new(),
+            more => format!(
+                " Other profiles' downloads take {} more.",
+                style::size(more)
+            ),
+        };
         let usage = format!(
-            "Downloads take {} on this computer, kept apart from the {} media cache.",
-            style::size(self.downloads.usage),
+            "Downloads take {} on this computer, kept apart from the {} media cache.{others}",
+            style::size(taken),
             size(self.config.limit.unwrap_or(self.device.cache_limit_mib))
         );
+        // The heading starts where the column under it starts.
+        let header = self
+            .page_header("downloads", "Downloads".into(), SharedString::default(), cx)
+            .w_full()
+            .max_w(px(COLUMN + 48.))
+            .mx_auto();
         div()
             .id("downloads")
             .key_context("Downloads")
@@ -889,27 +968,36 @@ impl Shell {
             .flex()
             .flex_col()
             .child(self.nav_bar(window, cx))
-            .child(self.page_header("downloads", "Downloads".into(), SharedString::default(), cx))
+            .child(header)
             .child(
                 div()
                     .id("downloads-scroll")
                     .flex_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.downloads.scroll)
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
+                    .px_6()
+                    .pb_6()
                     .child(
+                        // One readable column, in the middle of a wide window.
                         div()
-                            .id("downloads-usage")
-                            .role(Role::Status)
-                            .aria_label(SharedString::from(usage.clone()))
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child(usage),
-                    )
-                    .child(list),
+                            .w_full()
+                            .max_w(px(COLUMN))
+                            .mx_auto()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .id("downloads-usage")
+                                    .debug_selector(|| "downloads-usage".into())
+                                    .role(Role::Status)
+                                    .aria_label(SharedString::from(usage.clone()))
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(usage),
+                            )
+                            .child(list),
+                    ),
             )
             .into_any_element()
     }

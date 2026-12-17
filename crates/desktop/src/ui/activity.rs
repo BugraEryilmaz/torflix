@@ -25,6 +25,8 @@ use crate::ui::style;
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueueRow {
     pub what: String,
+    /// The library title a preparation is for.
+    pub work: Option<torflix_core::WorkId>,
     pub next_ms: i64,
     pub running: bool,
     pub error: Option<String>,
@@ -189,6 +191,7 @@ impl Shell {
                         .map(|c| c.title.name)
                         .unwrap_or_else(|| "a removed title".into()))
                 };
+                let mut work = None;
                 let what = match &queued.job {
                     Job::Schedule(catalog) => format!("Check {}'s schedule", name(*catalog)?),
                     Job::Lookup {
@@ -198,8 +201,9 @@ impl Shell {
                     } => format!("Look for {} S{season:02}E{number:02}", name(*catalog)?),
                     Job::Feed(label) => format!("Check the feed “{label}”"),
                     Job::Prepare { info_hash, file } => {
-                        let title = r
-                            .plan(info_hash, *file)?
+                        let plan = r.plan(info_hash, *file)?;
+                        work = plan.as_ref().map(|p| p.work);
+                        let title = plan
                             .and_then(|p| r.work(p.work).ok().flatten())
                             .map(|w| w.title)
                             .unwrap_or_default();
@@ -208,6 +212,7 @@ impl Shell {
                 };
                 queue.push(QueueRow {
                     what,
+                    work,
                     next_ms: queued.next_ms,
                     running: queued.running,
                     error: queued.last_error,
@@ -317,12 +322,14 @@ impl Shell {
     }
 
     /// One followed series: its artwork, its next episode, how ready that
-    /// is in a pill and a sentence, and Play when it can start.
+    /// is in a pill and a sentence, and Play when it can start. `live` is
+    /// what is arriving for it right now, when it is the one being saved.
     fn show_row(
         &mut self,
         index: usize,
         show: &Show,
         name: String,
+        live: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -341,12 +348,18 @@ impl Shell {
         } else {
             format!("{name} · {episode}")
         };
-        let label = [heading.as_str(), said.short.as_str(), detail.as_str()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .map(|part| part.trim_end_matches('.'))
-            .collect::<Vec<_>>()
-            .join(". ");
+        let arriving = live.clone().unwrap_or_default();
+        let label = [
+            heading.as_str(),
+            said.short.as_str(),
+            detail.as_str(),
+            arriving.as_str(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| part.trim_end_matches('.'))
+        .collect::<Vec<_>>()
+        .join(". ");
         let scale = window.scale_factor();
         let art = self.posters.get(
             THUMB | show.follow.catalog as u64,
@@ -365,7 +378,10 @@ impl Shell {
         let saved = show.work.filter(|_| {
             show.readiness.playable() || matches!(show.readiness, Readiness::Partial { .. })
         });
-        let startable = matches!(group(&show.readiness), Group::Ready | Group::Preparing);
+        let startable = matches!(
+            group(&show.readiness),
+            Group::Ready | Group::Preparing | Group::Available
+        );
         // Out with no source that plays: Play can still look right now.
         let tryable = group(&show.readiness) == Group::Waiting && open.is_some();
         let try_open = open.clone();
@@ -435,6 +451,15 @@ impl Shell {
                     })
                     .when(!detail.is_empty(), |words| {
                         words.child(div().text_xs().text_color(rgb(MUTED)).child(detail))
+                    })
+                    .when_some(live, |words, live| {
+                        words.child(
+                            div()
+                                .debug_selector(|| "activity-arriving".into())
+                                .text_xs()
+                                .text_color(rgb(0xd2d1e4))
+                                .child(live),
+                        )
                     })
                     .when_some(preparing, |words, fraction| {
                         words.child(
@@ -538,6 +563,23 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2();
+        // What is arriving right now is said on the row of the episode it
+        // is for, so that episode is on the page once.
+        let running = self
+            .activity
+            .queue
+            .iter()
+            .find(|q| q.running && q.what.starts_with("Prepare"))
+            .cloned();
+        let arriving = self.activity.live.as_ref().map(|(_, done, total, rate)| {
+            format!(
+                "{} of {} · {}",
+                style::size(*done),
+                style::size(*total),
+                style::rate(*rate)
+            )
+        });
+        let mut in_a_row = false;
         let mut last = None;
         let mut done = Vec::new();
         for i in order {
@@ -549,15 +591,34 @@ impl Shell {
             }
             if last != Some(part) {
                 last = Some(part);
+                // The words the pills under each heading use.
                 let (id, title) = match part {
-                    Group::Ready => ("activity-ready", "Ready to watch"),
+                    Group::Ready => ("activity-ready", "Ready to play"),
                     Group::Preparing => ("activity-preparing", "Getting ready"),
-                    Group::Waiting => ("activity-waiting", "Out, waiting for a source"),
+                    Group::Available => ("activity-available", "Available"),
+                    Group::Waiting => ("activity-waiting", "Aired, no source yet"),
                     _ => ("activity-coming", "Coming up"),
                 };
                 followed = followed.child(section(id, title).mb_1());
             }
-            followed = followed.child(self.show_row(i, show, named(show), window, cx));
+            let fetched = running
+                .as_ref()
+                .and_then(|q| q.work)
+                .is_some_and(|work| show.work == Some(work));
+            let live = match (fetched, part) {
+                (false, _) => None,
+                // Ready already: this is the rest of what was asked for.
+                (true, Group::Ready) => Some(match &arriving {
+                    Some(line) => format!("Saving more of it now · {line}"),
+                    None => "Saving more of it now".to_owned(),
+                }),
+                (true, _) => Some(match &arriving {
+                    Some(line) => format!("Being saved now · {line}"),
+                    None => "Being saved now".to_owned(),
+                }),
+            };
+            in_a_row |= fetched;
+            followed = followed.child(self.show_row(i, show, named(show), live, window, cx));
         }
         if !done.is_empty() {
             followed = followed.child(
@@ -580,15 +641,13 @@ impl Shell {
 
         // What is being fetched right now, or why nothing is.
         let paused = self.device.background_paused;
-        let running = page
-            .queue
-            .iter()
-            .find(|q| q.running && q.what.starts_with("Prepare"))
-            .map(|row| {
-                row.what
-                    .trim_start_matches("Prepare the start of ")
-                    .to_owned()
-            });
+        // A preparation that has no row above (another profile's series)
+        // is said here instead.
+        let running = running.filter(|_| !in_a_row).map(|row| {
+            row.what
+                .trim_start_matches("Prepare the start of ")
+                .to_owned()
+        });
         let now = match (&page.live, running) {
             (Some((_, done, total, rate)), Some(title)) => Some((
                 format!("Getting ready: {title}"),
@@ -619,6 +678,7 @@ impl Shell {
         let now = now.map(|(title, line, fraction)| {
             div()
                 .id("activity-live")
+                .debug_selector(|| "activity-live".into())
                 .role(Role::Status)
                 .aria_label(SharedString::from(format!("{title}. {line}")))
                 .flex()
@@ -826,7 +886,12 @@ impl Shell {
             )
             .child(tasks);
 
-        let header = self.page_header("activity", "Activity".into(), SharedString::default(), cx);
+        // The heading starts where the column under it starts.
+        let header = self
+            .page_header("activity", "Activity".into(), SharedString::default(), cx)
+            .w_full()
+            .max_w(px(COLUMN + 48.))
+            .mx_auto();
         div()
             .id("activity")
             .key_context("Activity")
@@ -856,7 +921,7 @@ impl Shell {
                         // One readable column, in the middle of a wide window.
                         div()
                             .w_full()
-                            .max_w(px(1040.))
+                            .max_w(px(COLUMN))
                             .mx_auto()
                             .flex()
                             .flex_col()
@@ -889,13 +954,18 @@ const THUMB: u64 = 1 << 61;
 const THUMB_WIDTH: f32 = 46.;
 const THUMB_HEIGHT: f32 = 69.;
 
+/// The width of the page's one column.
+const COLUMN: f32 = 1040.;
+
 /// What the viewer can do with a followed series' next episode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
-    /// It has a source: it can be watched.
+    /// Its start is saved: it plays at once.
     Ready,
     /// It has a source, and its start is being saved so it starts at once.
     Preparing,
+    /// It has a source, which starts a few seconds after Play.
+    Available,
     /// It has aired and no source plays yet.
     Waiting,
     /// It has not aired.
@@ -911,11 +981,8 @@ fn group(readiness: &Readiness) -> Group {
     match readiness {
         Readiness::Preparing { .. } | Readiness::Partial { .. } => Group::Preparing,
         Readiness::Waiting(why) if why == "queued" => Group::Preparing,
-        Readiness::Ready { .. }
-        | Readiness::Downloaded
-        | Readiness::Found { .. }
-        | Readiness::Waiting(_)
-        | Readiness::Stale => Group::Ready,
+        Readiness::Ready { .. } | Readiness::Downloaded => Group::Ready,
+        Readiness::Found { .. } | Readiness::Waiting(_) | Readiness::Stale => Group::Available,
         Readiness::Searching { .. } | Readiness::Unavailable(_) => Group::Waiting,
         Readiness::Scheduled { .. } | Readiness::Unannounced => Group::Coming,
         Readiness::CaughtUp => Group::Done,
@@ -952,6 +1019,12 @@ mod tests {
         assert!(group(&preparing) == Group::Preparing);
         assert!(group(&Readiness::Waiting("queued".into())) == Group::Preparing);
         assert!(group(&Readiness::Ready { seconds: 60 }) == Group::Ready);
+        // A source that is known and not saved ahead is not called ready.
+        let found = Readiness::Found {
+            release: String::new(),
+        };
+        assert!(group(&found) == Group::Available);
+        assert!(Group::Ready < Group::Preparing && Group::Preparing < Group::Available);
         let slow = "Too slow to play: its swarm sends 2.3 of the 15.2 Mbit/s it needs";
         assert!(group(&Readiness::Unavailable(slow.into())) == Group::Waiting);
     }

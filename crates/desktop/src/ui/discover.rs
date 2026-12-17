@@ -52,10 +52,7 @@ fn folded(ranked: &[Ranked]) -> usize {
         .map_or(ranked.len(), |last| last + 1)
         .min(SHOWN)
 }
-/// Playing on activation waits this long for slower providers once a
-/// confident source is known, then plays the best so far. Most indexers
-/// answer within a second or two; one that takes ten should not hold Play.
-const AUTOPLAY_WAIT: Duration = Duration::from_secs(4);
+
 /// Artwork larger than this is not cached.
 const ARTWORK_MAX: usize = 5 << 20;
 
@@ -206,10 +203,23 @@ pub struct TitleView {
     /// The viewer chose the season shown. Until then it follows the episode
     /// they are on.
     pub season_picked: bool,
+    /// Titles like this one, under the page: what was saved as related to
+    /// it, else the profile's suggestions of its genres.
+    pub related: Vec<crate::ui::library::Work>,
+    /// They were saved as related to this very title.
+    pub related_own: bool,
+    /// The card of that row the keys are on, once R moved them there.
+    pub related_at: Option<usize>,
+    /// How many of them the row shows at this width.
+    pub related_shown: usize,
 }
 
 /// The poster cache's ID space for title page backdrops.
 const BACKDROP: u64 = 1 << 62;
+/// The space at each side of a page's content: `px_6`.
+const PAGE_PAD: f32 = 24.;
+/// A title page lists at most this many titles like it.
+const RELATED: usize = 12;
 
 impl TitleView {
     pub fn link(&self) -> CatalogLink {
@@ -710,6 +720,10 @@ impl Shell {
             follow_options: false,
             trouble: None,
             season_picked: false,
+            related: Vec::new(),
+            related_own: false,
+            related_at: None,
+            related_shown: 0,
         });
         if self.notice.starts_with("Opening") {
             self.notice = SharedString::default();
@@ -721,6 +735,7 @@ impl Shell {
         self.discover.focus.focus(window, cx);
         self.load_work(window, cx);
         self.load_following(cx);
+        self.load_related(cx);
         // The wish to choose a source belongs to this page alone. A series
         // waits for its episode to be chosen first.
         let choosing = std::mem::take(&mut self.discover.choosing);
@@ -728,6 +743,156 @@ impl Shell {
             self.choose_source(window, cx);
         }
         cx.notify();
+    }
+
+    /// Titles like the open one, from the database: what was saved as
+    /// related to it, or else what Discover suggests of its genres.
+    fn load_related(&mut self, cx: &mut Context<Self>) {
+        use crate::ui::library::{Open, Work};
+        use crate::ui::suggestions::{card_id, kind_name};
+        let Some(view) = &self.discover.title else {
+            return;
+        };
+        let Some(title) = torflix_store::TitleRef::of_catalog(&view.catalog.title) else {
+            return;
+        };
+        let catalog = view.catalog.id;
+        let key = title.key();
+        let genres = view.catalog.title.genres.clone();
+        let alike: Vec<Work> = self
+            .suggested
+            .iter()
+            .filter(|card| {
+                card.open.as_ref().is_some_and(|open| {
+                    open.title.key() != key && open.title.genres.iter().any(|g| genres.contains(g))
+                })
+            })
+            .take(RELATED)
+            .cloned()
+            .collect();
+        let reply = self.store.run(move |r| {
+            let mut cards = Vec::new();
+            for row in r.suggestions(&[torflix_store::seed_name(key)])? {
+                if row.title.key() == key {
+                    continue;
+                }
+                let year = row
+                    .title
+                    .year
+                    .map(|y| format!(" · {y}"))
+                    .unwrap_or_default();
+                let saved =
+                    r.catalog_by_id(ids::tmdb(row.title.kind), &row.title.tmdb_id.to_string())?;
+                cards.push(Work::opening(
+                    card_id(6, row.title.key(), None),
+                    &row.title.name.clone(),
+                    format!("{}{year}", kind_name(row.title.kind)),
+                    Open {
+                        catalog: saved,
+                        title: row.title,
+                        episode: None,
+                    },
+                ));
+                if cards.len() == RELATED {
+                    break;
+                }
+            }
+            Ok(cards)
+        });
+        cx.spawn(async move |this, cx| {
+            let read = reply.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(view) = shell
+                    .discover
+                    .title
+                    .as_mut()
+                    .filter(|view| view.catalog.id == catalog)
+                else {
+                    return;
+                };
+                match read {
+                    Ok(cards) if !cards.is_empty() => {
+                        (view.related, view.related_own) = (cards, true);
+                    }
+                    Ok(_) => (view.related, view.related_own) = (alike, false),
+                    Err(e) => log::warn!("Cannot read the titles like this one: {e:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The titles like the open one, in one row that ends where the page
+    /// does. A click opens one.
+    fn related_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = self.discover.title.as_ref()?;
+        if view.related.is_empty() {
+            return None;
+        }
+        let heading = if view.related_own {
+            "More like this"
+        } else {
+            "You might also like"
+        };
+        let room = f32::from(window.viewport_size().width) - 2. * PAGE_PAD;
+        let (per_row, width) = crate::ui::card::fill(room);
+        let (poster_w, poster_h) = crate::ui::card::poster_size(width, window.scale_factor());
+        let cards: Vec<_> = view.related.iter().take(per_row).cloned().collect();
+        let count = cards.len();
+        let at = view.related_at.map(|at| at.min(count.saturating_sub(1)));
+        if let Some(view) = self.discover.title.as_mut() {
+            view.related_shown = count;
+        }
+        let mut row = div()
+            .id("related")
+            .role(Role::ListBox)
+            .aria_label(heading)
+            .flex()
+            .gap(px(crate::ui::card::GAP))
+            .w_full()
+            .overflow_hidden();
+        for (i, card) in cards.into_iter().enumerate() {
+            let poster = self
+                .posters
+                .get(card.id, card.artwork.as_deref(), poster_w, poster_h, cx);
+            let open = card.open.clone();
+            row = row.child(
+                div()
+                    .flex_none()
+                    .debug_selector(move || format!("related-{i}"))
+                    .child(
+                        crate::ui::card::PosterCard::new(("related", i), card, poster)
+                            .width(width)
+                            .selected(at == Some(i), true)
+                            .position(i, count)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if let Some(open) = open.clone() {
+                                    this.open_card(open, false, w, cx);
+                                }
+                            })),
+                    ),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .id("related-heading")
+                        .role(Role::Heading)
+                        .aria_level(2)
+                        .aria_label(heading)
+                        .pt_2()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(heading),
+                )
+                .child(row)
+                .into_any_element(),
+        )
     }
 
     /// Look up the library title for the selected movie or episode.
@@ -884,9 +1049,7 @@ impl Shell {
                 .providers
                 .iter()
                 .any(|(_, state)| *state == ProviderState::Searching);
-        let confident = automatic(&search.ranked).is_some();
-        let waited = search.started.elapsed() >= AUTOPLAY_WAIT;
-        if confident && (!searching || waited) {
+        if sources::play_starts(&search.ranked, searching, search.started.elapsed()) {
             view.autoplay = false;
             self.play_best(window, cx);
         } else if !searching {
@@ -1080,7 +1243,7 @@ impl Shell {
         if self.discover.title.as_ref().is_some_and(|t| t.autoplay) {
             // Slow providers get this long once a confident source is known.
             cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(AUTOPLAY_WAIT).await;
+                cx.background_executor().timer(sources::PLAY_WAIT).await;
                 let _ = this.update_in(cx, |shell, window, cx| {
                     if shell.discover.search_generation == generation {
                         shell.autoplay_check(window, cx);
@@ -1756,6 +1919,7 @@ impl Shell {
         self.save_candidate(
             Verified::Readable {
                 rate_bps: 8_000_000,
+                needed_bps: None,
             },
             &metainfo,
             file,
@@ -1968,6 +2132,10 @@ impl Shell {
                 cx.notify();
                 return;
             }
+            if key == "escape" && self.page == Page::Title && self.leave_related() {
+                cx.notify();
+                return;
+            }
             self.go_back(window, cx);
             return;
         }
@@ -1979,6 +2147,10 @@ impl Shell {
             return;
         }
         if self.page == Page::Title && self.source_key(key, window, cx) {
+            cx.notify();
+            return;
+        }
+        if self.page == Page::Title && self.related_key(key, window, cx) {
             cx.notify();
             return;
         }
@@ -2094,6 +2266,49 @@ impl Shell {
         self.discover
             .source_rows
             .reveal(&self.discover.title_scroll, 0, window);
+    }
+
+    /// Give the keys back to the page. False if they were not on the titles
+    /// like this one.
+    fn leave_related(&mut self) -> bool {
+        self.discover
+            .title
+            .as_mut()
+            .is_some_and(|view| view.related_at.take().is_some())
+    }
+
+    /// The keys of the row of titles like this one. R moves into it, at the
+    /// end of the page; there Left and Right move, Enter opens the title, and
+    /// Up, Tab or R give the keys back. False for a key that is not its own.
+    fn related_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.discover.title.as_mut() else {
+            return false;
+        };
+        let shown = view.related_shown.min(view.related.len());
+        let Some(at) = view.related_at else {
+            if key != "r" || shown == 0 {
+                return false;
+            }
+            view.related_at = Some(0);
+            self.discover.title_scroll.scroll_to_bottom();
+            return true;
+        };
+        let last = shown.saturating_sub(1);
+        match key {
+            "right" => view.related_at = Some((at + 1).min(last)),
+            "left" => view.related_at = Some(at.saturating_sub(1)),
+            "home" => view.related_at = Some(0),
+            "end" => view.related_at = Some(last),
+            "up" | "tab" | "r" => view.related_at = None,
+            "enter" | "space" => {
+                if let Some(open) = view.related.get(at.min(last)).and_then(|c| c.open.clone()) {
+                    self.open_card(open, false, window, cx);
+                }
+            }
+            // Every other key keeps its meaning on the page.
+            _ => return false,
+        }
+        true
     }
 
     /// Give the keys back to the episodes. False if they were not in the
@@ -2626,10 +2841,11 @@ impl Shell {
         let count = cards.len();
         let focused = self.discover.focus.is_focused(window);
         let scale = window.scale_factor();
-        let (poster_w, poster_h) = (
-            (crate::ui::card::CARD_WIDTH * scale).round() as u32,
-            (crate::ui::card::POSTER_HEIGHT * scale).round() as u32,
-        );
+        // The cards share the row out between them, so the grid ends where
+        // the page does and leaves no gutter at its right.
+        let room = f32::from(window.viewport_size().width) - 2. * PAGE_PAD;
+        let (_, card_width) = crate::ui::card::fill(room);
+        let (poster_w, poster_h) = crate::ui::card::poster_size(card_width, scale);
         let heading = if suggesting {
             "Suggested for you".to_owned()
         } else {
@@ -2668,6 +2884,7 @@ impl Shell {
                 .get(card.id, card.artwork.as_deref(), poster_w, poster_h, cx);
             grid = grid.child(
                 crate::ui::card::PosterCard::new(("result", i), card, poster)
+                    .width(card_width)
                     .selected(i == selected, focused)
                     .position(i, count)
                     .on_click(cx.listener(move |this, _, w, cx| {
@@ -3070,28 +3287,30 @@ impl Shell {
         // What became of the sources tried before this one: the list that
         // shows it row by row is a scroll away.
         if let Some(search) = &view.search {
-            let count = |which: fn(&Verified) -> bool| {
-                search
-                    .candidates
-                    .iter()
-                    .filter(|c| c.verified.as_ref().is_some_and(which))
-                    .count()
-            };
-            let silent = count(|v| matches!(v, Verified::Failed(_) | Verified::Unanswered));
-            let slow = count(|v| matches!(v, Verified::Slow { .. }));
-            let mut passed = Vec::new();
-            match silent {
-                0 => {}
-                1 => passed.push("1 did not answer".to_owned()),
-                n => passed.push(format!("{n} did not answer")),
-            }
-            match slow {
-                0 => {}
-                1 => passed.push("1 was too slow".to_owned()),
-                n => passed.push(format!("{n} were too slow")),
-            }
+            let passed = passed_over(&search.candidates);
             if !passed.is_empty() {
                 lines.push(format!("Passed over so far: {}", passed.join(", ")).into());
+            }
+            // While one start is read, the others asked with it are still
+            // being checked: a long start is not one source being waited on.
+            let reading = search.adding.as_ref().map(|(candidate, ..)| candidate);
+            let checking = search
+                .picks
+                .iter()
+                .take(search.asked)
+                .filter(|pick| !reading.is_some_and(|r| r.same_release(pick)))
+                .filter(|pick| {
+                    search
+                        .candidates
+                        .iter()
+                        .any(|c| c.same_release(pick) && c.verified.is_none())
+                })
+                .count();
+            match checking {
+                _ if !search.reading => {}
+                0 => {}
+                1 => lines.push("1 other is still being checked".into()),
+                n => lines.push(format!("{n} others are still being checked").into()),
             }
         }
         let said = lines
@@ -3114,6 +3333,19 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Whether Play is starting something on this page: the banner at its
+    /// top says what, so nothing below says it again.
+    fn play_starting(&self) -> bool {
+        self.discover.title.as_ref().is_some_and(|view| {
+            view.autoplay
+                || view
+                    .search
+                    .as_ref()
+                    .and_then(|s| s.adding.as_ref())
+                    .is_some_and(|(_, play, ..)| *play)
+        })
     }
 
     /// Play did not start on this page: say why once, at its top, where
@@ -3212,9 +3444,16 @@ impl Shell {
                             .progress
                             .get(&number)
                             .is_some_and(|(position, _)| *position > 0);
+                    // One that was watched is watched again: with a series
+                    // the viewer is caught up on, that is all Play can do.
+                    let seen = view.following.watched.contains(&number);
                     format!(
                         "▶  {} S{} E{n}",
-                        if started { "Resume" } else { "Play" },
+                        match (started, seen) {
+                            (true, _) => "Resume",
+                            (false, true) => "Rewatch",
+                            (false, false) => "Play",
+                        },
                         e.season
                     )
                 }
@@ -3268,10 +3507,11 @@ impl Shell {
                     "favorite",
                     "Favorite",
                     if liked {
-                        "★ Favorite"
+                        crate::ui::icons::Icon::Starred
                     } else {
-                        "☆ Favorite"
+                        crate::ui::icons::Icon::Star
                     },
+                    "Favorite",
                     liked,
                 )
                 .aria_keyshortcuts("L")
@@ -3434,6 +3674,8 @@ impl Shell {
             parts.push(self.episodes_view(window, cx).into_any_element());
         }
         parts.push(self.sources_view(window, cx).into_any_element());
+        // Last, so the sections above keep their places.
+        parts.extend(self.related_view(window, cx));
         parts
     }
 
@@ -3477,6 +3719,7 @@ impl Shell {
             .flex_col()
             .gap_1();
         let now = torflix_store::now_ms();
+        let play_starting = self.play_starting();
         for (i, e) in view.catalog.episodes.iter().enumerate() {
             if Some(e.season) != view.season {
                 continue;
@@ -3484,7 +3727,13 @@ impl Shell {
             let number = e.number.map(|n| (e.season, n));
             let seen = number.is_some_and(|n| view.following.watched.contains(&n));
             let next = number.is_some() && view.following.next == number;
-            let status = number.and_then(|n| view.following.status(n));
+            // The one Play is starting says that, whatever was known of it
+            // before: the banner above and its row tell one story.
+            let starting = play_starting && view.episode == Some(i);
+            let status = match starting {
+                true => Some("Starting…".to_owned()),
+                false => number.and_then(|n| view.following.status(n)),
+            };
             let name = if e.name.is_empty() {
                 "Untitled".to_owned()
             } else {
@@ -3621,13 +3870,14 @@ impl Shell {
                         // has everywhere else.
                         let said = number.and_then(|n| view.following.tone(n));
                         let tone = match said {
+                            _ if starting => style::Tone::Accent,
                             _ if seen => style::Tone::Good,
                             Some(tone) => tone,
                             None if next => style::Tone::Accent,
                             None => style::Tone::Quiet,
                         };
                         style::pill(
-                            if seen {
+                            if seen && !starting {
                                 "✓ Watched".to_owned()
                             } else {
                                 status
@@ -3692,6 +3942,7 @@ impl Shell {
                 "“{title}” is in your library: Play uses its saved source."
             ))
         });
+        let starting = trying || view.autoplay;
         // Until sources are asked for, the page has one way to them: Choose
         // a source, beside Play.
         let Some(search) = view.search.as_ref() else {
@@ -3773,9 +4024,9 @@ impl Shell {
                     style::quiet(
                         "release-names",
                         if search.show_names {
-                            "Hide release names"
+                            "Hide details"
                         } else {
-                            "Show release names"
+                            "Show details"
                         },
                     )
                     .debug_selector(|| "release-names".into())
@@ -3897,11 +4148,13 @@ impl Shell {
             )
             .children(saved_note)
             .child(providers)
-            // No empty line when there is nothing to say.
-            .when(!search.status.is_empty(), |group| {
+            // No empty line when there is nothing to say, and no second
+            // telling of a start: the banner at the top of the page has it.
+            .when(!search.status.is_empty() && !starting, |group| {
                 group.child(
                     div()
                         .id("sources-status")
+                        .debug_selector(|| "sources-status".into())
                         .role(Role::Status)
                         .aria_label(search.status.clone())
                         .text_sm()
@@ -4188,6 +4441,65 @@ fn unusable(verified: &Verified) -> bool {
     )
 }
 
+/// The mark of a release whose check failed, from why it did: nobody
+/// answered for its torrent, its start never came, it was given up as it
+/// played, its file is another episode, or it does not work.
+/// What became of the sources that were tried and passed over, counted by
+/// what happened to each: "2 did not answer", "1 sent nothing".
+fn passed_over(candidates: &[Candidate]) -> Vec<String> {
+    // In the order a start meets them.
+    const CAUSES: [(&str, &str, &str); 6] = [
+        ("No answer", "did not answer", "did not answer"),
+        ("Sent nothing", "sent nothing", "sent nothing"),
+        ("Too slow", "was too slow", "were too slow"),
+        ("Did not play", "did not play", "did not play"),
+        (
+            "Not this episode",
+            "was another episode",
+            "were another episode",
+        ),
+        ("Not working", "did not work", "did not work"),
+    ];
+    let cause = |candidate: &Candidate| match candidate.verified.as_ref()? {
+        Verified::Unanswered => Some("No answer"),
+        Verified::Slow { .. } => Some("Too slow"),
+        Verified::Failed(why) => Some(failed_mark(why)),
+        Verified::Readable { .. } => None,
+    };
+    CAUSES
+        .iter()
+        .filter_map(|(mark, one, many)| {
+            match candidates
+                .iter()
+                .filter(|c| cause(c) == Some(*mark))
+                .count()
+            {
+                0 => None,
+                1 => Some(format!("1 {one}")),
+                n => Some(format!("{n} {many}")),
+            }
+        })
+        .collect()
+}
+
+fn failed_mark(why: &str) -> &'static str {
+    let lower = why.to_lowercase();
+    if lower.starts_with("no data") {
+        "Sent nothing"
+    } else if lower.starts_with("no answer")
+        || lower.contains("timed out")
+        || lower.contains("deadline has elapsed")
+    {
+        "No answer"
+    } else if lower.starts_with("it did not play") {
+        "Did not play"
+    } else if lower.contains("is not this episode") {
+        "Not this episode"
+    } else {
+        "Not working"
+    }
+}
+
 /// What the Play in progress is doing with a source row.
 #[derive(Clone, Copy, PartialEq)]
 enum Progress {
@@ -4232,6 +4544,8 @@ fn source_row(
     let mbit = |bps: u64| format!("{:.1}", bps as f64 / 1e6);
     let (badge, tone, shown): (String, Tone, bool) =
         match (&ranked.tier, &candidate.verified, progress) {
+            // What a check found comes before the tier it led to.
+            (_, Some(Verified::Failed(why)), _) => (failed_mark(why).into(), Tone::Caution, true),
             (Tier::Rejected(_), ..) => ("Not offered".into(), Tone::Caution, true),
             (_, _, Progress::Starting) => ("Starting…".into(), Tone::Accent, true),
             (
@@ -4250,7 +4564,6 @@ fn source_row(
                 Tone::Caution,
                 true,
             ),
-            (_, Some(Verified::Failed(_)), _) => ("Not working".into(), Tone::Caution, true),
             (_, Some(Verified::Unanswered), _) => ("No answer".into(), Tone::Caution, true),
             (_, _, Progress::Silent) => ("No answer yet".into(), Tone::Quiet, true),
             (_, _, Progress::Checking) => ("Checking…".into(), Tone::Quiet, true),
@@ -4261,10 +4574,10 @@ fn source_row(
     // A start that was read says how fast it came: on the mark of the row
     // being started, or on one of its own.
     let (badge, plays) = match &candidate.verified {
-        Some(Verified::Readable { rate_bps }) if progress == Progress::Starting => {
+        Some(Verified::Readable { rate_bps, .. }) if progress == Progress::Starting => {
             (format!("Starting · {} Mbit/s", mbit(*rate_bps)), None)
         }
-        Some(Verified::Readable { rate_bps }) => {
+        Some(Verified::Readable { rate_bps, .. }) => {
             (badge, Some(format!("✓ Plays · {} Mbit/s", mbit(*rate_bps))))
         }
         _ => (badge, None),
@@ -4304,6 +4617,13 @@ fn source_row(
             shown
         }
     };
+    // Under the row: only what tells it apart from its neighbours or warns
+    // about it. Every reason is there once more is asked of the row.
+    let brief: Vec<String> = match &ranked.tier {
+        Tier::Rejected(why) => vec![why.clone()],
+        _ => ranked.notes.iter().take(3).cloned().collect(),
+    };
+    let under = if named { reasons.clone() } else { brief }.join(" · ");
     let reasons = reasons.join(" · ");
     let label = format!(
         "{}. {badge}{}. {quality}, {size}, {seeders}, from {from}. {reasons}",
@@ -4311,6 +4631,9 @@ fn source_row(
         plays.as_ref().map(|p| format!(". {p}")).unwrap_or_default()
     );
     let column = |width: f32, text: String| div().w(px(width)).flex_none().truncate().child(text);
+    // What it is may be long ("Resolution unknown · WEB-DL · H.264"): it
+    // takes a second line rather than losing its end.
+    let wrapped = |width: f32, text: String| div().w(px(width)).flex_none().child(text);
     let mut actions = div().flex().flex_none().items_center().gap_2();
     if shown {
         actions = actions.child(style::pill(badge.clone(), tone));
@@ -4327,7 +4650,7 @@ fn source_row(
                     .py_1(),
             )
             .child(
-                style::unavailable(("source-add", index), "Save for later", WHY)
+                style::unavailable(("source-add", index), "Add to library", WHY)
                     .text_sm()
                     .py_1(),
             );
@@ -4351,7 +4674,7 @@ fn source_row(
                     })),
             )
             .child(
-                style::quiet(("source-add", index), "Save for later")
+                style::quiet(("source-add", index), "Add to library")
                     .aria_label(SharedString::from(format!(
                         "Check {} and save it to your library without playing",
                         candidate.name
@@ -4389,7 +4712,7 @@ fn source_row(
             .flex()
             .items_center()
             .gap_x_4()
-            .child(column(250., quality).font_weight(FontWeight::SEMIBOLD))
+            .child(wrapped(250., quality).font_weight(FontWeight::SEMIBOLD))
             .child(column(104., size).text_sm().text_color(rgb(MUTED)))
             .child(column(110., seeders).text_sm().text_color(rgb(MUTED)))
             .child(
@@ -4452,11 +4775,15 @@ fn source_row(
                     .child(candidate.name.clone()),
             )
         })
-        .when(!reasons.is_empty(), |row| {
+        .when(!under.is_empty(), |row| {
             row.child(
-                // At most five short reasons: shown whole, so the trust
-                // reason is never cut off at a large text size.
-                div().text_xs().text_color(rgb(MUTED)).child(reasons),
+                // A few short reasons, shown whole: nothing is cut off at
+                // a large text size.
+                div()
+                    .debug_selector(move || format!("source-why-{index}"))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(under),
             )
         })
 }

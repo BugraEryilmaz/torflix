@@ -100,6 +100,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("L", "Add to Favorites, or remove"),
             (
+                "R",
+                "To the titles like this one: Left, Right, then Enter opens one",
+            ),
+            (
                 "Escape",
                 "Stop a source that is starting; else out of the source list, then back",
             ),

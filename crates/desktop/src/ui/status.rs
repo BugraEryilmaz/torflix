@@ -31,7 +31,11 @@ impl Said {
 /// The next episode's state, at `now`.
 pub fn said(readiness: &Readiness, now: i64) -> Said {
     match readiness {
-        Readiness::CaughtUp => Said::new("Caught up", Tone::Quiet, ""),
+        Readiness::CaughtUp => Said::new(
+            "Caught up",
+            Tone::Quiet,
+            "You have watched every episode listed. A new one shows here once it is announced.",
+        ),
         Readiness::Unannounced => Said::new(
             "No date yet",
             Tone::Quiet,
@@ -249,7 +253,11 @@ mod tests {
         );
         let caught_up = said(&Readiness::CaughtUp, now);
         assert_eq!(caught_up.short, "Caught up");
-        assert!(caught_up.detail.is_empty(), "nothing more to say");
+        assert!(
+            caught_up
+                .detail
+                .starts_with("You have watched every episode")
+        );
         // Waiting for its turn to be saved is getting ready too, and not a
         // source that gave out.
         let queued = Readiness::Waiting("queued".into());

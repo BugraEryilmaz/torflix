@@ -165,7 +165,7 @@ fn save(env: &Env, plan: &PrefetchPlan, state: PlanState, done: u64, seconds: u3
                     &key,
                     "ready",
                     &format!("Ready to play: {title}"),
-                    "Its start is prepared",
+                    "Its start is saved on this computer: it starts at once.",
                 )?
             {
                 fresh.push((owner, title.clone()));
@@ -179,7 +179,7 @@ fn save(env: &Env, plan: &PrefetchPlan, state: PlanState, done: u64, seconds: u3
                 env.notify(
                     owner,
                     &format!("Ready to play: {title}"),
-                    "Its start is prepared",
+                    "Its start is saved on this computer: it starts at once.",
                 );
             }
         }
@@ -296,6 +296,15 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
         };
         let saved = env.store.run_blocking(move |r| {
             if same(r, &claimed)? {
+                // What was counted as arrived stays counted while the start
+                // waits its turn or runs again: the progress shown never
+                // falls back, and one that has some never reads as only
+                // queued.
+                let kept = r.plan(&hash, file)?.map_or(0, |p| p.done);
+                let done = match state {
+                    PlanState::Waiting | PlanState::Running if error.is_none() => done.max(kept),
+                    _ => done,
+                };
                 r.set_plan_state(&hash, file, state, done, seconds, error.as_deref())?;
             }
             Ok(())
@@ -313,6 +322,11 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
     // Even a start already in the cache is read through, so its header is
     // checked before it counts as ready.
     let (done, _) = measure(env, &plan, &metainfo);
+    // Counted from what its earlier turns reported, when that is more.
+    let done = match plan.state {
+        PlanState::Waiting | PlanState::Running if plan.error.is_none() => done.max(plan.done),
+        _ => done,
+    };
     let running = if deep {
         PlanState::Ready
     } else {
@@ -837,7 +851,16 @@ fn fetch(
     }
     // The trim may have taken older prepared starts.
     evicted(env);
-    let quiet = stalled.load(Ordering::Acquire);
+    // A swarm that never answered is told by all the time it was asked,
+    // over its turns.
+    let quiet = match (
+        stalled.load(Ordering::Acquire),
+        sent.load(Ordering::Acquire),
+    ) {
+        (0, _) => 0,
+        (quiet, 0) => quiet + silent_before.as_secs(),
+        (quiet, _) => quiet,
+    };
     let result = match (result, slow.load(Ordering::Acquire), needed) {
         (Err(Stop::Failed(_)), ..) if turned.load(Ordering::Acquire) => Err(Stop::Turn),
         (Err(Stop::Failed(_)), rate_bps, Some(needed_bps)) if rate_bps > 0 => Err(Stop::Slow {

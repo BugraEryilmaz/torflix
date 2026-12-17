@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use crate::ui::home::button_style;
+use crate::ui::icons::{Icon, icon};
 
 /// The page behind everything.
 pub const BG: u32 = 0x100f1c;
@@ -39,18 +40,20 @@ pub const PANEL_GLASS: u32 = 0x14131feb;
 /// Menus over other content.
 pub const OVERLAY: u32 = 0x16152a;
 
-/// A labelled button. `primary` is the page's main action.
+/// A labelled button. `primary` is the page's main action. With no `text`
+/// the caller draws its face (an icon, or an icon and a word) and names it.
 pub fn button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<gpui::Div> {
     button_style(primary)
         .id(id)
         .role(Role::Button)
         .aria_label(SharedString::from(text.to_owned()))
         .active(move |s| s.bg(rgb(if primary { ACCENT_PRESSED } else { PRESSED })))
-        .child(text.to_owned())
+        .when(!text.is_empty(), |button| button.child(text.to_owned()))
 }
 
 /// A button with no surface until the pointer is on it: for actions that
-/// stay out of the way of the page's main one.
+/// stay out of the way of the page's main one. With no `text` the caller
+/// draws its face.
 pub fn quiet(id: impl Into<ElementId>, text: &str) -> Stateful<gpui::Div> {
     div()
         .id(id)
@@ -63,13 +66,29 @@ pub fn quiet(id: impl Into<ElementId>, text: &str) -> Stateful<gpui::Div> {
         .text_color(rgb(crate::ui::card::MUTED))
         .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(0xffffff)))
         .active(|s| s.bg(rgb(PRESSED)))
+        .when(!text.is_empty(), |button| button.child(text.to_owned()))
+}
+
+/// An icon and the word beside it, on one line.
+pub fn labelled(mark: Icon, text: &str, color: u32) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .child(icon(mark, 16., color))
         .child(text.to_owned())
 }
 
 /// A quiet on/off button: Following, Favorite. `name` is what it is called
-/// either way; `shown` is what it reads now, with its mark. It stays quiet
-/// when on: the accent is for the one thing to press, Play.
-pub fn toggle(id: &'static str, name: &str, shown: &str, on: bool) -> Stateful<gpui::Div> {
+/// either way; `shown` is what it reads now, beside its `mark`. It stays
+/// quiet when on: the accent is for the one thing to press, Play.
+pub fn toggle(
+    id: &'static str,
+    name: &str,
+    mark: Icon,
+    shown: &str,
+    on: bool,
+) -> Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || id.to_owned())
@@ -94,7 +113,7 @@ pub fn toggle(id: &'static str, name: &str, shown: &str, on: bool) -> Stateful<g
         .text_color(rgb(0xf4f3ff))
         .hover(|s| s.bg(rgb(HOVER)))
         .active(|s| s.bg(rgb(PRESSED)))
-        .child(shown.to_owned())
+        .child(labelled(mark, shown, 0xf4f3ff))
 }
 
 /// A button that cannot act right now: flat, dim, no hover, and it says

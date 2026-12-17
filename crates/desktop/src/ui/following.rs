@@ -13,6 +13,7 @@ use crate::background::Command as BackgroundCommand;
 use crate::background::readiness::{Show, shows};
 use crate::ui::card::MUTED;
 use crate::ui::home::Shell;
+use crate::ui::icons::{Icon, icon};
 use crate::ui::settings::{chip, choices, note, setting};
 use crate::ui::status::said;
 use crate::ui::style;
@@ -327,7 +328,8 @@ impl Shell {
         let toggle = style::toggle(
             "follow",
             if on { "Following" } else { "Follow" },
-            if on { "✓ Following" } else { "+ Follow" },
+            if on { Icon::Check } else { Icon::Plus },
+            if on { "Following" } else { "Follow" },
             on,
         )
         .on_click(cx.listener(|this, _, w, cx| this.toggle_follow(w, cx)));
@@ -340,7 +342,12 @@ impl Shell {
                 .items_center()
                 .child(toggle)
                 .child(
-                    style::quiet("follow-options", if open { "▴" } else { "▾" })
+                    style::quiet("follow-options", "")
+                        .child(icon(
+                            if open { Icon::Up } else { Icon::Down },
+                            14.,
+                            crate::ui::card::MUTED,
+                        ))
                         .debug_selector(|| "follow-options".into())
                         .aria_label("Options for following this series")
                         .aria_expanded(open)

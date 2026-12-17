@@ -226,6 +226,9 @@ pub struct Saved {
     pub library: Vec<(torflix_core::Work, Progress)>,
     /// The catalog titles of linked works.
     pub titles: std::collections::HashMap<WorkId, (torflix_store::CatalogLink, TitleRef)>,
+    /// How ready a followed series' episode is to go on, for the cards of
+    /// Continue Watching.
+    pub badges: std::collections::HashMap<WorkId, Badge>,
     pub up_next: Vec<Work>,
     pub newly: Vec<Work>,
     pub coming: Vec<Work>,
@@ -285,6 +288,7 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
                 episode: link.episode,
             });
         }
+        card.badge = saved.badges.get(&work.id).cloned();
         card
     };
     let mut continuing: Vec<Work> = saved.continuing.iter().map(card).collect();

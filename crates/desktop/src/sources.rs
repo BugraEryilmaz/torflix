@@ -915,6 +915,19 @@ pub fn choose(
     }
 }
 
+/// How long Play waits for slow indexers once a confident source is known,
+/// before it plays the best so far. Most indexers answer within a second or
+/// two; one that takes ten should not hold Play.
+pub const PLAY_WAIT: Duration = Duration::from_secs(4);
+
+/// Whether Play starts choosing now, `waited` after the click: a confident
+/// source is known, and every indexer has answered or Play's wait is over.
+/// The choice is made on the list as it is at that moment.
+pub fn play_starts(ranked: &[Ranked], searching: bool, waited: Duration) -> bool {
+    torflix_core::policy::release::automatic(ranked).is_some()
+        && (!searching || waited >= PLAY_WAIT)
+}
+
 /// The releases [`choose`] asks, in the order it asks them: candidate
 /// indexes with their ranking scores, best first.
 pub fn picks(candidates: &[Candidate], ranked: &[Ranked]) -> Vec<(usize, i64)> {
@@ -1098,17 +1111,22 @@ fn judge(
     needed_bps: Option<u64>,
     device: &DeviceSettings,
 ) -> Verified {
-    let needed_bps = needed_bps.filter(|needed| {
+    // What the file needs is said either way. It is judged by it unless
+    // the viewer's own download limit is below it.
+    let judged = needed_bps.filter(|needed| {
         device
             .download_bps()
             .is_none_or(|limit| u64::from(limit) * 8 > *needed)
     });
-    match (measured, needed_bps) {
+    match (measured, judged) {
         (Ok(rate_bps), Some(needed_bps)) if !keeps_up(rate_bps, needed_bps) => Verified::Slow {
             rate_bps,
             needed_bps,
         },
-        (Ok(rate_bps), _) => Verified::Readable { rate_bps },
+        (Ok(rate_bps), _) => Verified::Readable {
+            rate_bps,
+            needed_bps,
+        },
         (Err(why), _) => Verified::Failed(why),
     }
 }
@@ -1381,7 +1399,7 @@ pub fn new_source(candidate: &Candidate, metainfo: &Metainfo, file: usize) -> Op
         edition: traits.edition,
         provenance: serde_json::Value::Array(provenance).to_string(),
         verified: match &candidate.verified {
-            Some(Verified::Readable { rate_bps } | Verified::Slow { rate_bps, .. }) => {
+            Some(Verified::Readable { rate_bps, .. } | Verified::Slow { rate_bps, .. }) => {
                 Some((torflix_store::now_ms(), *rate_bps))
             }
             _ => None,
@@ -1916,21 +1934,56 @@ mod tests {
             });
             let name = work_title(&entry.title, episode);
             println!("\n## {name}");
-            let started = Instant::now();
-            let mut found = Vec::new();
-            for event in search(
+            // The click. The search runs beside the probe as it runs beside
+            // the page, and the choice starts by Play's own rule: when
+            // every indexer has answered, or after Play's wait once a
+            // confident source is known, on the list as it is then.
+            let click = Instant::now();
+            let (answers, answered) = std::sync::mpsc::channel();
+            let events = search(
                 http.clone(),
                 sources(&device, &saved),
                 request(&entry.title, episode),
                 Duration::from_secs(75),
                 |_| false,
-            ) {
+            );
+            std::thread::spawn(move || {
+                for event in events {
+                    if answers.send(event).is_err() {
+                        break;
+                    }
+                }
+            });
+            let capability = Capability {
+                hdr_output: Some(true),
+                display_height: Some(1440),
+            };
+            let mut listed = Vec::new();
+            let mut searching = true;
+            let (found, ranked) = loop {
+                let found = merge(listed.clone());
+                let ranked = rank(&found, &prefs, &capability, &want(&entry.title));
+                // Without playing, the whole search is listed.
+                let starts = play && play_starts(&ranked, searching, click.elapsed());
+                if starts || !searching {
+                    break (found, ranked);
+                }
+                let left = PLAY_WAIT.saturating_sub(click.elapsed());
+                let event = match left.is_zero() {
+                    true => answered.recv().ok(),
+                    false => match answered.recv_timeout(left) {
+                        Ok(event) => Some(event),
+                        // Play's wait is over: it looks again.
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                    },
+                };
                 match event {
-                    Event::Results {
+                    Some(Event::Results {
                         provider,
                         candidates,
                         elapsed,
-                    } => {
+                    }) => {
                         if !candidates.is_empty() {
                             println!(
                                 "  {provider}: {} in {:.1} s",
@@ -1938,24 +1991,23 @@ mod tests {
                                 elapsed.as_secs_f64()
                             );
                         }
-                        found.extend(candidates);
+                        listed.extend(candidates);
                     }
-                    Event::Failed {
+                    Some(Event::Failed {
                         provider, message, ..
-                    } => println!("  {provider}: failed, {message}"),
-                    Event::Done => break,
+                    }) => println!("  {provider}: failed, {message}"),
+                    Some(Event::Done) | None => searching = false,
                 }
-            }
-            let found = merge(found);
-            let capability = Capability {
-                hdr_output: Some(true),
-                display_height: Some(1440),
             };
-            let ranked = rank(&found, &prefs, &capability, &want(&entry.title));
+            let began = click.elapsed().as_secs_f64();
             println!(
-                "  {} releases in {:.1} s",
+                "  {} releases {began:.1} s after the click, {}",
                 found.len(),
-                started.elapsed().as_secs_f64()
+                if searching {
+                    "with indexers still answering: Play's wait was over"
+                } else {
+                    "every indexer having answered"
+                }
             );
             let describe = |r: &Ranked| {
                 let c = &found[r.index];
@@ -1987,13 +2039,45 @@ mod tests {
             let flat = |text: &str| text.replace(['\t', '\n', '\r'], " ");
             let or_dash = |value: Option<String>| value.unwrap_or_else(|| "-".into());
             let said = |verified: &Verified| match verified {
-                Verified::Readable { rate_bps } => format!("readable\t{rate_bps}"),
+                Verified::Readable {
+                    rate_bps,
+                    needed_bps,
+                } => format!("readable\t{rate_bps}\t{}", needed_bps.unwrap_or(0)),
                 Verified::Slow {
                     rate_bps,
                     needed_bps,
                 } => format!("slow\t{rate_bps}\t{needed_bps}"),
                 Verified::Unanswered => "unanswered".to_owned(),
                 Verified::Failed(why) => format!("failed\t{}", flat(why)),
+            };
+            // A read in the log: the rate its start arrived at beside the
+            // bitrate its file needs.
+            let told = |verified: &Verified| {
+                let mbit = |bps: u64| bps as f64 / 1e6;
+                match verified {
+                    Verified::Readable {
+                        rate_bps,
+                        needed_bps: Some(needed),
+                    } => format!(
+                        "arrived at {:.1} Mbit/s, needs {:.1}",
+                        mbit(*rate_bps),
+                        mbit(*needed)
+                    ),
+                    Verified::Readable { rate_bps, .. } => format!(
+                        "arrived at {:.1} Mbit/s, its length unknown",
+                        mbit(*rate_bps)
+                    ),
+                    Verified::Slow {
+                        rate_bps,
+                        needed_bps,
+                    } => format!(
+                        "too slow: arrived at {:.1} Mbit/s, needs {:.1}",
+                        mbit(*rate_bps),
+                        mbit(*needed_bps)
+                    ),
+                    Verified::Unanswered => "no answer yet".to_owned(),
+                    Verified::Failed(why) => format!("failed: {why}"),
+                }
             };
             let mut replay = vec![format!(
                 "t\t{}\t{catalog}\t{}\t{}",
@@ -2058,17 +2142,28 @@ mod tests {
                             replay.push(format!("s\t{at:.1}\tmeasuring\t{i}"));
                         }
                         Step::Marked(i, verified) => {
-                            println!("  {at:>5.1} s  {verified:?}: {}", found[i].name);
+                            println!("  {at:>5.1} s  {}: {}", told(&verified), found[i].name);
                             replay.push(format!("s\t{at:.1}\tmarked\t{i}\t{}", said(&verified)));
                         }
                         Step::Measured(i, verified) => {
-                            println!("  {at:>5.1} s  read, {verified:?}: {}", found[i].name);
+                            println!(
+                                "  {at:>5.1} s  read, {}: {}",
+                                told(&verified),
+                                found[i].name
+                            );
                             replay.push(format!("s\t{at:.1}\tmeasured\t{i}\t{}", said(&verified)));
                         }
                     }
                 },
             );
             let took = started.elapsed().as_secs_f64();
+            // Measured from the click, the search included.
+            let from_click = click.elapsed().as_secs_f64();
+            replay.push(format!(
+                "k\t{began:.1}\t{from_click:.1}\t{}\t{}",
+                found.len(),
+                u8::from(searching)
+            ));
             match &chosen {
                 Chosen::Play(picked) => replay.push(format!(
                     "e\t{took:.1}\tplay\t{}\t{}",
@@ -2094,20 +2189,24 @@ mod tests {
                     let c = &found[picked.index];
                     let place = ranked.iter().position(|r| r.index == picked.index);
                     println!(
-                        "  PLAYS after {took:.1} s: #{} {} [{}], file {} ({} MB), {:?}",
+                        "  PLAYS {from_click:.1} s after the click (the choice took {took:.1} s): \
+                         #{} {} [{}], file {} ({} MB), {}",
                         place.map_or(0, |p| p + 1),
                         c.name,
                         c.providers(),
                         picked.metainfo.files[picked.file].path,
                         picked.metainfo.files[picked.file].size / 1_000_000,
-                        picked.verified
+                        told(&picked.verified)
                     );
                     if !matches!(picked.verified, Verified::Readable { .. }) {
                         unplayable.push(format!("{name}: only a slow source"));
                     }
                 }
                 Chosen::Nothing(why) => {
-                    println!("  NOTHING after {took:.1} s: {why}");
+                    println!(
+                        "  NOTHING {from_click:.1} s after the click (the choice took {took:.1} \
+                         s): {why}"
+                    );
                     unplayable.push(format!("{name}: {why}"));
                 }
                 Chosen::Cancelled => unreachable!("nothing cancels it"),
@@ -2447,6 +2546,7 @@ mod tests {
                 score: *score,
                 tier: torflix_core::policy::release::Tier::Recommended,
                 reasons: Vec::new(),
+                notes: Vec::new(),
             })
             .collect()
     }

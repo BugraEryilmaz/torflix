@@ -336,7 +336,14 @@ impl Shell {
                 )
             })
             .child(
-                style::button("add-menu", if compact { "+" } else { "+ Add" }, false)
+                style::button("add-menu", "", false)
+                    .child(if compact {
+                        crate::ui::icons::icon(crate::ui::icons::Icon::Plus, 16., 0xf4f3ff)
+                            .into_any_element()
+                    } else {
+                        style::labelled(crate::ui::icons::Icon::Plus, "Add", 0xf4f3ff)
+                            .into_any_element()
+                    })
                     .aria_label("Add files or a torrent")
                     .aria_expanded(add_open)
                     .debug_selector(|| "add-menu".into())

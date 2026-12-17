@@ -1,6 +1,6 @@
-//! The player's icons, drawn as paths on a 24 unit grid: no image files and
-//! no font that may lack the glyph. Each takes the colour and size it is
-//! given and scales with the text size.
+//! The app's icons, drawn as paths on a 24 unit grid: no image files and no
+//! font that may lack the glyph. Each takes the colour and size it is given
+//! and scales with the text size.
 
 use gpui::{IntoElement, PathBuilder, Pixels, Point, Styled, canvas, point, px, rgb};
 
@@ -28,7 +28,48 @@ pub enum Icon {
     Muted,
     /// On to the next episode.
     Next,
+    /// A star in outline: not a favorite yet.
+    Star,
+    /// A star filled in: a favorite.
+    Starred,
+    /// Add something.
+    Plus,
+    /// It is on: followed.
+    Check,
+    /// More below: unfold.
+    Down,
+    /// Fold away again.
+    Up,
 }
+
+/// A five-pointed star.
+const STAR: &[(f32, f32)] = &[
+    (12., 3.5),
+    (14.29, 9.34),
+    (20.56, 9.72),
+    (15.71, 13.71),
+    (17.29, 19.78),
+    (12., 16.4),
+    (6.71, 19.78),
+    (8.29, 13.71),
+    (3.44, 9.72),
+    (9.71, 9.34),
+];
+/// The star's outline: around once, and past its first corner to close it.
+const STAR_LINE: &[(f32, f32)] = &[
+    (12., 3.5),
+    (14.29, 9.34),
+    (20.56, 9.72),
+    (15.71, 13.71),
+    (17.29, 19.78),
+    (12., 16.4),
+    (6.71, 19.78),
+    (8.29, 13.71),
+    (3.44, 9.72),
+    (9.71, 9.34),
+    (12., 3.5),
+    (14.29, 9.34),
+];
 
 /// A speaker seen from the side.
 const SPEAKER: &[(f32, f32)] = &[
@@ -131,6 +172,15 @@ fn shapes(icon: Icon) -> &'static [Shape] {
             Fill(&[(5., 5.), (15.5, 12.), (5., 19.)]),
             Fill(&[(17., 5.), (19.5, 5.), (19.5, 19.), (17., 19.)]),
         ],
+        Icon::Star => &[Line(STAR_LINE)],
+        Icon::Starred => &[Fill(STAR), Line(STAR_LINE)],
+        Icon::Plus => &[
+            Line(&[(12., 5.), (12., 19.)]),
+            Line(&[(5., 12.), (19., 12.)]),
+        ],
+        Icon::Check => &[Line(&[(4.5, 12.5), (9.5, 17.5), (19.5, 6.5)])],
+        Icon::Down => &[Line(&[(6., 9.5), (12., 15.5), (18., 9.5)])],
+        Icon::Up => &[Line(&[(6., 14.5), (12., 8.5), (18., 14.5)])],
         Icon::Sources => &[
             Line(&[(9., 6.5), (20.5, 6.5)]),
             Line(&[(9., 12.), (20.5, 12.)]),

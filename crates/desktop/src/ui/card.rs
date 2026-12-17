@@ -18,6 +18,24 @@ pub fn card_height(rem: gpui::Pixels) -> gpui::Pixels {
 pub const GAP: f32 = 16.;
 pub const STRIDE: f32 = CARD_WIDTH + GAP;
 
+/// A grid of cards in a row `room` wide: how many fit, and how wide each is
+/// so that they fill the row to its end. A card is never narrower than on a
+/// shelf, and a lone one in a narrow window does not grow out of proportion.
+pub fn fill(room: f32) -> (usize, f32) {
+    let per_row = (((room + GAP) / STRIDE).floor() as usize).max(1);
+    let width = ((room - GAP * (per_row as f32 - 1.)) / per_row as f32).floor();
+    (per_row, width.clamp(CARD_WIDTH, CARD_WIDTH * 1.35))
+}
+
+/// The size a poster is decoded at for a card `width` wide at `scale`. It
+/// moves in steps, so resizing the window does not decode every poster
+/// again at each pixel.
+pub fn poster_size(width: f32, scale: f32) -> (u32, u32) {
+    const STEP: f32 = 24.;
+    let wide = ((width * scale / STEP).ceil() * STEP) as u32;
+    (wide, wide * 3 / 2)
+}
+
 pub const ACCENT: u32 = 0xff602d;
 pub const MUTED: u32 = 0xb2b1c6;
 pub const SURFACE: u32 = 0x1d1c2b;
@@ -39,6 +57,9 @@ pub struct PosterCard {
     on_menu: Option<MenuHandler>,
     /// Extra children over the card, such as a bounds recorder.
     extra: Vec<gpui::AnyElement>,
+    /// Its width in a grid that fills its row. A shelf's card keeps
+    /// [`CARD_WIDTH`].
+    width: f32,
 }
 
 impl PosterCard {
@@ -54,7 +75,14 @@ impl PosterCard {
             on_click: None,
             on_menu: None,
             extra: Vec::new(),
+            width: CARD_WIDTH,
         }
+    }
+
+    /// As wide as this, with its poster in proportion.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
     }
 
     /// Right click: the card's menu.
@@ -162,7 +190,9 @@ impl RenderOnce for PosterCard {
         let group = SharedString::from(format!("card-{:?}", self.id));
         let progress = self.work.progress();
         let (title, caption) = self.work.lines();
-        let room = px(CARD_WIDTH);
+        let width = self.width;
+        let poster_height = (width * POSTER_HEIGHT / CARD_WIDTH).round();
+        let room = px(width);
         let title = fit(title, rem * 0.875, FontWeight::MEDIUM, room, window);
         let caption = fit(caption, rem * 0.75, FontWeight::NORMAL, room, window);
         let badge = self.work.badge.clone();
@@ -182,8 +212,8 @@ impl RenderOnce for PosterCard {
             .aria_position_in_set(self.position + 1)
             .aria_size_of_set(self.count)
             .when(self.selected, |card| card.aria_active_descendant())
-            .w(px(CARD_WIDTH))
-            .h(card_height(rem))
+            .w(px(width))
+            .h(card_height(rem) + px(poster_height - POSTER_HEIGHT))
             .flex()
             .flex_col()
             .gap_2()
@@ -195,7 +225,7 @@ impl RenderOnce for PosterCard {
                     .id("poster")
                     .relative()
                     .w_full()
-                    .h(px(POSTER_HEIGHT))
+                    .h(px(poster_height))
                     .rounded_lg()
                     .overflow_hidden()
                     .bg(rgb(SURFACE))
@@ -213,7 +243,7 @@ impl RenderOnce for PosterCard {
                                 .absolute()
                                 .top_2()
                                 .left_2()
-                                .max_w(px(CARD_WIDTH - 20.))
+                                .max_w(px(width - 20.))
                                 .child(
                                     crate::ui::style::pill_over(badge.text, badge.tone).truncate(),
                                 ),
