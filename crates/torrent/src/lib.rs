@@ -388,6 +388,23 @@ impl Engine {
         Ok(Metainfo::from_listing(&listing))
     }
 
+    /// Pause every torrent of the session but the one with this info hash,
+    /// which keeps its peers. For an engine that read the starts of several
+    /// and goes on with one of them.
+    pub fn keep_only(&self, info_hash: &str) {
+        self.runtime().block_on(async {
+            let others: Vec<_> = self.session.with_torrents(|all| {
+                all.filter(|(_, torrent)| torrent.info_hash().as_string() != info_hash)
+                    .map(|(_, torrent)| torrent.clone())
+                    .collect()
+            });
+            for torrent in &others {
+                // One that is paused already, or failed, has nothing to stop.
+                let _ = self.session.pause(torrent).await;
+            }
+        });
+    }
+
     /// Add a `.torrent` file or magnet link and stream its largest MKV or MP4
     /// file. Probes and tests use it. The app resolves once, saves the
     /// metainfo and opens files with [`Engine::open_file`].

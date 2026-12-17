@@ -1197,6 +1197,8 @@ impl Shell {
             cancel.cancel();
         }
         self.discover.cancel_adding();
+        // An engine left running for a player that never came.
+        crate::sources::stop_handover();
         self.downloads.stop_for_quit();
         if self.session.is_some() {
             self.after_stop = AfterStop::Quit;

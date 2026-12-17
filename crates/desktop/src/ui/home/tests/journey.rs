@@ -367,13 +367,16 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
     });
     let tree = a11y(cx);
     assert!(tree.contains("\"label\": \"Getting ready\""), "{tree}");
+    // The pill counts what playing at once needs, and the line beside it
+    // gives the rate: no second count that reads otherwise.
     assert!(
         tree.contains(
-            "Coastline · S1 E2 · Lies. Getting ready · 40%. Its first minute is being saved, \
-             so it starts at once. Being saved now · 184 MB of 310 MB · "
+            "Coastline · S1 E2 · Lies. Getting ready · 40%. 40% of what it needs to start at \
+             once is saved. Being saved now · "
         ),
         "{tree}"
     );
+    assert!(!tree.contains("184 MB of 310 MB"), "{tree}");
     assert!(cx.debug_bounds("activity-arriving").is_some());
     // No second card for the same episode.
     assert!(!tree.contains("Getting ready: Coastline"), "{tree}");
@@ -391,7 +394,13 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
         tree.contains("Getting ready: Harbour S01E01. 184 MB of 310 MB"),
         "{tree}"
     );
-    assert!(cx.debug_bounds("activity-arriving").is_none());
+    // The row that has part of its start and is not the one arriving says
+    // that it waits, and not that it is being saved.
+    assert!(
+        tree.contains("40% of what it needs to start at once is saved. Waiting its turn"),
+        "{tree}"
+    );
+    assert!(!tree.contains("Being saved now"), "{tree}");
 }
 
 /// A series the viewer is caught up on opens at its top and says so: what

@@ -763,6 +763,11 @@ impl Shell {
         // Its source was given up for another since: one press moves the
         // download there, unless this one is still bringing data.
         let flowing = live.is_some_and(|p| p.rate >= TRICKLE);
+        // A download nothing arrives for is not called downloading.
+        let word = match d.state {
+            State::Running if !flowing => "Waiting for data",
+            state => state.label(),
+        };
         if self.downloads.replaced.contains(&id) && !flowing {
             status = "This title plays from another source now: the one this download uses \
                       was given up."
@@ -806,8 +811,7 @@ impl Shell {
             // second is not.
             .aria_label(SharedString::from(
                 format!(
-                    "{title}, {}, {percent}%. {}{owners}",
-                    d.state.label(),
+                    "{title}, {word}, {percent}%. {}{owners}",
                     if trouble && !status.is_empty() {
                         format!("{} ", status.trim_end_matches('.').to_owned() + ".")
                     } else {
@@ -845,8 +849,7 @@ impl Shell {
                                     .text_sm()
                                     .text_color(rgb(MUTED))
                                     .child(format!(
-                                        "{} · {} of {}",
-                                        d.state.label(),
+                                        "{word} · {} of {}",
                                         style::size(done),
                                         style::size(d.size)
                                     )),

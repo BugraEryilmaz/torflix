@@ -1500,8 +1500,11 @@ impl Shell {
         let background = self.background.clone();
         std::thread::spawn(move || {
             // A preparation gives way while starts are read: it would
-            // share the line with them, and the cache entry with one.
-            let _foreground = background.as_ref().map(|b| b.foreground());
+            // share the line with them, and the cache entry with one. It
+            // stays away while the engine that read them waits for the
+            // player.
+            let foreground = background.as_ref().map(|b| b.foreground());
+            let hold = foreground.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>);
             let fetch = sources::Fetch {
                 http: &http,
                 config: &config,
@@ -1510,13 +1513,14 @@ impl Shell {
                 patient: false,
             };
             let steps = send.clone();
-            let chosen = sources::choose(
+            let chosen = sources::choose_to_play(
                 &asked,
                 &ranked,
                 &title,
                 episode.as_ref(),
                 &fetch,
                 &worker,
+                hold,
                 &mut |step| {
                     let _ = steps.send_blocking(Ok(step));
                 },
@@ -3290,10 +3294,16 @@ impl Shell {
                     .filter(|(_, s)| *s != ProviderState::Searching)
                     .count();
                 lines.push(
-                    format!(
-                        "Finding the best source · {} found · {answered} of {asked} indexers answered",
-                        search.candidates.len()
-                    )
+                    match answered < asked {
+                        true => format!(
+                            "Finding the best source · {} found so far",
+                            search.candidates.len()
+                        ),
+                        false => format!(
+                            "Finding the best source · {} found",
+                            search.candidates.len()
+                        ),
+                    }
                     .into(),
                 );
             }
@@ -3746,9 +3756,13 @@ impl Shell {
             // The one Play is starting says that, whatever was known of it
             // before: the banner above and its row tell one story.
             let starting = play_starting && view.episode == Some(i);
-            let status = match starting {
-                true => Some("Starting…".to_owned()),
-                false => number.and_then(|n| view.following.status(n)),
+            // And the one Play did not start says that too, while the
+            // banner above says why: not what the background makes of it.
+            let failed = !starting && view.trouble.is_some() && view.episode == Some(i);
+            let status = match (starting, failed) {
+                (true, _) => Some("Starting…".to_owned()),
+                (_, true) => Some("Did not start".to_owned()),
+                _ => number.and_then(|n| view.following.status(n)),
             };
             let name = if e.name.is_empty() {
                 "Untitled".to_owned()
@@ -3887,6 +3901,7 @@ impl Shell {
                         let said = number.and_then(|n| view.following.tone(n));
                         let tone = match said {
                             _ if starting => style::Tone::Accent,
+                            _ if failed => style::Tone::Caution,
                             _ if seen => style::Tone::Good,
                             Some(tone) => tone,
                             None if next => style::Tone::Accent,
@@ -3967,7 +3982,6 @@ impl Shell {
         let mut group = section("Sources");
         // One line for the whole search. Each indexer's own line is there
         // on request: which one is slow or failing is not the viewer's job.
-        let asked = search.providers.len();
         let waiting = search
             .providers
             .iter()
@@ -3982,18 +3996,19 @@ impl Shell {
             let mut parts = vec![match (search.candidates.len(), waiting) {
                 (0, 1..) => "Searching…".to_owned(),
                 (0, 0) => "No sources found".to_owned(),
-                (1, _) => "1 source".to_owned(),
-                (n, _) => format!("{n} sources"),
+                (1, _) => "1 source found".to_owned(),
+                (n, _) => format!("{n} sources found"),
             }];
-            parts.push(format!(
-                "{} of {asked} indexers answered",
-                asked - waiting - troubled
-            ));
+            // Which site is slow or failing is a click away, not the
+            // viewer's job: the line only says when the list may still grow
+            // or is missing a part.
             if waiting > 0 && !search.candidates.is_empty() {
-                parts.push(format!("{waiting} still searching"));
+                parts.push("still searching".to_owned());
             }
-            if troubled > 0 {
-                parts.push(format!("{troubled} unavailable"));
+            match troubled {
+                0 => {}
+                1 => parts.push("1 site did not answer".to_owned()),
+                n => parts.push(format!("{n} sites did not answer")),
             }
             parts.join(" · ")
         };
@@ -4015,11 +4030,7 @@ impl Shell {
                 .child(
                     style::quiet(
                         "providers-details",
-                        if unfolded {
-                            "Hide indexers"
-                        } else {
-                            "Show indexers"
-                        },
+                        if unfolded { "Hide sites" } else { "Show sites" },
                     )
                     .debug_selector(|| "providers-details".into())
                     .aria_expanded(unfolded)
@@ -4255,21 +4266,20 @@ impl Shell {
             true => &search.picks[..search.asked.min(search.picks.len())],
             false => &[],
         };
-        let mut passed = false;
         for (at, ranked) in search.ranked.iter().take(shown).enumerate() {
             let candidate = &search.candidates[ranked.index];
             // The star stays off while another row is being started.
             let top = best == Some(ranked.index) && starting.is_none_or(|i| i == ranked.index);
             let progress = if starting == Some(ranked.index) {
-                passed = true;
                 Progress::Starting
             } else if candidate.verified.is_none()
                 && asked.iter().any(|a| a.same_release(candidate))
             {
-                match (starting.is_some(), passed) {
-                    (false, _) => Progress::Checking,
-                    (true, false) => Progress::Silent,
-                    (true, true) => Progress::None,
+                // Asked and silent so far, wherever it stands now: a start
+                // that was read moves its row up, past ones asked before it.
+                match starting.is_some() {
+                    false => Progress::Checking,
+                    true => Progress::Silent,
                 }
             } else {
                 Progress::None
@@ -4516,6 +4526,15 @@ fn failed_mark(why: &str) -> &'static str {
     }
 }
 
+/// A phrase with its first letter in upper case.
+fn capitalized(text: &str) -> String {
+    let mut letters = text.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => String::new(),
+    }
+}
+
 /// What the Play in progress is doing with a source row.
 #[derive(Clone, Copy, PartialEq)]
 enum Progress {
@@ -4585,7 +4604,7 @@ fn source_row(
             (_, _, Progress::Checking) => ("Checking…".into(), Tone::Quiet, true),
             _ if best => ("★ Best match".into(), Tone::Accent, true),
             (Tier::Recommended, ..) => ("Recommended".into(), Tone::Good, false),
-            (Tier::Uncertain, ..) => ("Uncertain match".into(), Tone::Caution, true),
+            (Tier::Uncertain, ..) => ("May not match".into(), Tone::Caution, true),
         };
     // A start that was read says how fast it came: on the mark of the row
     // being started, or on one of its own.
@@ -4606,19 +4625,33 @@ fn source_row(
         (Some(size), false) => size,
         (None, _) => "Size unknown".into(),
     };
+    // How many share it, as the sites report it: the count for a screen
+    // reader and for details, one word of health in the row.
     let seeders = if candidate.web_seeded {
-        "Web seed".to_owned()
+        "served by a web server".to_owned()
     } else {
         match candidate.seeders() {
             Some(1) => "1 seeder".to_owned(),
             Some(n) => format!("{n} seeders"),
-            None => "Seeders unknown".to_owned(),
+            None => "seeders unknown".to_owned(),
         }
     };
+    let health = match (candidate.web_seeded, candidate.seeders()) {
+        (true, _) | (_, Some(30..)) => "Health: strong",
+        (_, Some(5..)) => "Health: fair",
+        (_, Some(1..)) => "Health: weak",
+        (_, Some(0)) => "Health: none",
+        (_, None) => "Health unknown",
+    }
+    .to_owned();
     let from = candidate.providers();
-    // The columns already show the seeders.
+    // A reason that quotes a file's own name keeps it for the details.
+    let short = |why: &String| match why.find(" (“") {
+        Some(at) if !named => why[..at].to_owned(),
+        _ => why.clone(),
+    };
     let reasons: Vec<String> = match &ranked.tier {
-        Tier::Rejected(why) => vec![why.clone()],
+        Tier::Rejected(why) => vec![short(why)],
         _ => {
             // The indexer's place in the viewer's trust order always shows.
             let trusted = |r: &String| r.starts_with("From ") && r.contains("trust");
@@ -4636,10 +4669,17 @@ fn source_row(
     // Under the row: only what tells it apart from its neighbours or warns
     // about it. Every reason is there once more is asked of the row.
     let brief: Vec<String> = match &ranked.tier {
-        Tier::Rejected(why) => vec![why.clone()],
-        _ => ranked.notes.iter().take(3).cloned().collect(),
+        Tier::Rejected(why) => vec![short(why)],
+        _ => ranked.notes.iter().take(3).map(short).collect(),
     };
-    let under = if named { reasons.clone() } else { brief }.join(" · ");
+    // With details, the count the health word stands for comes first.
+    let under = match named {
+        true => std::iter::once(capitalized(&seeders))
+            .chain(reasons.iter().cloned())
+            .collect::<Vec<_>>(),
+        false => brief,
+    }
+    .join(" · ");
     let reasons = reasons.join(" · ");
     let label = format!(
         "{}. {badge}{}. {quality}, {size}, {seeders}, from {from}. {reasons}",
@@ -4665,11 +4705,13 @@ fn source_row(
                     .text_sm()
                     .py_1(),
             )
-            .child(
-                style::unavailable(("source-add", index), "Add to library", WHY)
-                    .text_sm()
-                    .py_1(),
-            );
+            .when(named, |actions| {
+                actions.child(
+                    style::unavailable(("source-add", index), "Add to library", WHY)
+                        .text_sm()
+                        .py_1(),
+                )
+            });
     } else if !rejected {
         actions = actions
             .child(
@@ -4689,19 +4731,23 @@ fn source_row(
                         this.add_candidate(index, true, w, cx)
                     })),
             )
-            .child(
-                style::quiet(("source-add", index), "Add to library")
-                    .aria_label(SharedString::from(format!(
-                        "Check {} and save it to your library without playing",
-                        candidate.name
-                    )))
-                    .aria_keyshortcuts("A")
-                    .text_sm()
-                    .py_1()
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.add_candidate(index, false, w, cx)),
-                    ),
-            );
+            // Play is the row's one action. Saving without playing is for
+            // the viewer who asked for details (and stays on the A key).
+            .when(named, |actions| {
+                actions.child(
+                    style::quiet(("source-add", index), "Add to library")
+                        .aria_label(SharedString::from(format!(
+                            "Check {} and save it to your library without playing",
+                            candidate.name
+                        )))
+                        .aria_keyshortcuts("A")
+                        .text_sm()
+                        .py_1()
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.add_candidate(index, false, w, cx)
+                        })),
+                )
+            });
     }
     // The facts keep their columns while they fit; a narrow window gives
     // quality its own line and the rest one line below.
@@ -4717,7 +4763,7 @@ fn source_row(
                     .debug_selector(move || format!("source-from-{index}"))
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child(format!("{size} · {seeders} · {from}")),
+                    .child(format!("{size} · {health} · {from}")),
             )
     } else {
         div()
@@ -4730,7 +4776,7 @@ fn source_row(
             .gap_x_4()
             .child(wrapped(250., quality).font_weight(FontWeight::SEMIBOLD))
             .child(column(104., size).text_sm().text_color(rgb(MUTED)))
-            .child(column(110., seeders).text_sm().text_color(rgb(MUTED)))
+            .child(column(118., health).text_sm().text_color(rgb(MUTED)))
             .child(
                 div()
                     .debug_selector(move || format!("source-from-{index}"))

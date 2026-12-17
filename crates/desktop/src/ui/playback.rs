@@ -280,8 +280,12 @@ impl Shell {
                             if let Some(prepared) = prepared.as_mut() {
                                 prepared.release = release(&metainfo, file);
                             }
-                            let opened =
-                                torrents::open(&metainfo, file, &config, &device, limit, &opening)?;
+                            // The engine that chose it moments ago goes on
+                            // with it. Any other one it left stops here.
+                            let running = sources::take_over(&config.folder(), &info_hash);
+                            let opened = torrents::open_on(
+                                running, &metainfo, file, &config, &device, limit, &opening,
+                            )?;
                             subtitle_files.extend(opened.subtitles);
                             // A source nobody sends, or sends too slowly to
                             // play, ends here so another can be found.

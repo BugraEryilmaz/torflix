@@ -456,21 +456,22 @@ impl Candidate {
     /// A short quality label: "2160p · WEB-DL · HDR10 · HEVC".
     pub fn quality(&self) -> String {
         let t = self.traits();
-        let mut parts = vec![match t.height {
-            Some(h) => format!("{h}p"),
-            None => "Resolution unknown".into(),
-        }];
+        // Only what is known: a headline of unknowns is longer and says less.
+        let mut parts: Vec<String> = t.height.map(|h| format!("{h}p")).into_iter().collect();
         if let Some(origin) = t.origin {
             parts.push(origin.label().into());
         }
         if let Some(hdr) = t.hdr {
             parts.push(hdr.label().into());
         }
-        if let Some(codec) = t.codec {
+        if let Some(codec) = t.codec.filter(|c| *c != Codec::Other) {
             parts.push(codec.label().into());
         }
         if let Some(edition) = &t.edition {
             parts.push(title_case(edition));
+        }
+        if parts.is_empty() {
+            return "Quality unknown".into();
         }
         parts.join(" · ")
     }
@@ -736,6 +737,9 @@ const UNANSWERED_POINTS: i64 = 150;
 /// wins at the same quality unless the pack is far better seeded. Old
 /// series are often seeded only as packs.
 const PACK_POINTS: i64 = 60;
+/// Smaller than this, a file is a clip whatever the runtime: even a short
+/// episode at a bitrate too low to watch is larger.
+const SMALLEST: u64 = 25 << 20;
 
 fn score(
     index: usize,
@@ -1016,6 +1020,17 @@ fn score(
             reasons.push(format!("About {:.1} Mbit/\u{2060}s", bps as f64 / 1e6));
         }
     }
+    // With no runtime to go by, a few megabytes are still a clip.
+    if want.runtime_minutes.filter(|m| *m > 0).is_none()
+        && c.size
+            .filter(|_| !c.pack)
+            .is_some_and(|size| size < SMALLEST)
+    {
+        reject(
+            &mut rejected,
+            "Too small to be the whole video: a clip or promo".into(),
+        );
+    }
     if let (Some(seconds), Some(minutes)) = (c.seconds, want.runtime_minutes.filter(|m| *m > 0))
         && seconds < minutes * 60 / 2
     {
@@ -1050,8 +1065,8 @@ fn score(
                 300
             };
             let why = match &c.doubt {
-                Some(doubt) => format!("Uncertain match: {doubt}"),
-                None => "Uncertain match".into(),
+                Some(doubt) => format!("May not match: {doubt}"),
+                None => "May not match".into(),
             };
             notes.insert(0, why.clone());
             reasons.insert(0, why);
@@ -1459,6 +1474,44 @@ mod tests {
             ranked[1..]
                 .iter()
                 .all(|r| matches!(r.tier, Tier::Rejected(_)))
+        );
+    }
+
+    /// A series often has no runtime listed. A file of a few megabytes is
+    /// still a clip, and a headline names only what is known.
+    #[test]
+    fn a_clip_is_refused_without_a_runtime_and_unknowns_stay_out_of_the_headline() {
+        let mut clip = listing("t", "Show S07E01 2360p", magnet('1'));
+        clip.size = Some(17 << 20);
+        let mut episode = listing("t", "Show S07E01 WEB-DL x264", magnet('2'));
+        episode.size = Some(400 << 20);
+        let mut pack = listing("t", "Show S07 1080p", magnet('3'));
+        pack.pack = true;
+        pack.size = Some(10 << 20);
+        let candidates = vec![clip, episode, pack];
+        let ranked = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &Want::default(),
+        );
+        let tier = |index: usize| &ranked.iter().find(|r| r.index == index).unwrap().tier;
+        assert!(
+            matches!(tier(0), Tier::Rejected(why) if why.starts_with("Too small")),
+            "{:?}",
+            tier(0)
+        );
+        assert!(!matches!(tier(1), Tier::Rejected(_)), "{:?}", tier(1));
+        // A pack's size is not its episode's.
+        assert!(
+            !matches!(tier(2), Tier::Rejected(why) if why.starts_with("Too small")),
+            "{:?}",
+            tier(2)
+        );
+        assert_eq!(candidates[1].quality(), "WEB-DL · H.264");
+        assert_eq!(
+            listing("t", "Show S07E01", magnet('4')).quality(),
+            "Quality unknown"
         );
     }
 

@@ -184,10 +184,41 @@ pub fn open_stream(
     cancel: &Cancel,
 ) -> Result<Streaming, String> {
     let (engine, cache) = session(config, device, limit)?;
+    let running = Running {
+        engine,
+        cache,
+        keep: None,
+    };
+    stream_on(running, metainfo, file, config, cancel)
+}
+
+/// A session that is running already, for a stream of a torrent it has.
+/// `keep` is whatever keeps that torrent's peers at work, and is let go
+/// once the stream exists.
+pub struct Running {
+    pub engine: Engine,
+    pub cache: Cache,
+    pub keep: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// Open file `file` of `metainfo` as a stream on a session at hand.
+fn stream_on(
+    running: Running,
+    metainfo: &[u8],
+    file: usize,
+    config: &Config,
+    cancel: &Cancel,
+) -> Result<Streaming, String> {
+    let Running {
+        engine,
+        cache,
+        keep,
+    } = running;
     let files = engine.read(metainfo).map_err(describe)?.files;
     let stream = engine
         .open_file(metainfo, file, config.peers.clone(), &cache, cancel)
         .map_err(describe)?;
+    drop(keep);
     Ok(Streaming {
         stream,
         files,
@@ -220,8 +251,9 @@ pub struct Opened {
     pub interrupt: Box<dyn Fn() + Send + Sync>,
 }
 
-/// Open file `file` of the saved `metainfo` and fetch its subtitle sidecars.
-/// `limit` is the cache target in MiB.
+/// Open file `file` of the saved `metainfo` and fetch its subtitle sidecars,
+/// on a session of its own. `limit` is the cache target in MiB.
+#[cfg(test)]
 pub fn open(
     metainfo: &[u8],
     file: usize,
@@ -230,10 +262,17 @@ pub fn open(
     limit: u64,
     cancel: &Cancel,
 ) -> Result<Opened, String> {
-    open_with(metainfo, file, config, device, limit, cancel)
+    open_with(None, metainfo, file, config, device, limit, cancel)
 }
 
-fn open_with(
+/// Open file `file` of the saved `metainfo` and fetch its subtitle sidecars.
+/// `limit` is the cache target in MiB. The session that just chose this
+/// source goes on with it when it is still `running`: its peers are
+/// connected and the start it read is checked, so the player has its first
+/// frame seconds sooner than through a session that looks for the peers
+/// again. See [`crate::sources::take_over`].
+pub fn open_on(
+    running: Option<Running>,
     metainfo: &[u8],
     file: usize,
     config: &Config,
@@ -241,12 +280,34 @@ fn open_with(
     limit: u64,
     cancel: &Cancel,
 ) -> Result<Opened, String> {
+    open_with(running, metainfo, file, config, device, limit, cancel)
+}
+
+fn open_with(
+    running: Option<Running>,
+    metainfo: &[u8],
+    file: usize,
+    config: &Config,
+    device: &DeviceSettings,
+    limit: u64,
+    cancel: &Cancel,
+) -> Result<Opened, String> {
+    // A running session that cannot open it has stopped by the time a new
+    // one is tried: a start never fails for having been handed over.
+    let taken = running.and_then(|running| {
+        stream_on(running, metainfo, file, config, cancel)
+            .inspect_err(|e| log::warn!("The session that chose this source cannot open it: {e}"))
+            .ok()
+    });
     let Streaming {
         stream,
         files,
         engine,
         cache,
-    } = open_stream(metainfo, file, config, device, limit, cancel)?;
+    } = match taken {
+        Some(streaming) => streaming,
+        None => open_stream(metainfo, file, config, device, limit, cancel)?,
+    };
     let started = Instant::now();
     let mut subtitles = Vec::new();
     for sidecar in sidecars(&files, file) {

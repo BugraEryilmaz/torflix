@@ -18,7 +18,7 @@ use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::library::Open;
 use crate::ui::poster::Poster;
-use crate::ui::status::{ago, said};
+use crate::ui::status::{ago, of};
 use crate::ui::style;
 
 /// One queued background job, described for the page.
@@ -333,7 +333,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let said = said(&show.readiness, now_ms());
+        let said = of(show, now_ms());
         let episode = match show.next {
             Some((season, number)) if show.episode.is_empty() => format!("S{season} E{number}"),
             Some((season, number)) => format!("S{season} E{number} · {}", show.episode),
@@ -579,6 +579,13 @@ impl Shell {
                 style::rate(*rate)
             )
         });
+        // Until it is ready the pill counts what playing at once needs, so
+        // the line beside it gives the rate and no second count.
+        let rate = self
+            .activity
+            .live
+            .as_ref()
+            .map(|(_, _, _, rate)| style::rate(*rate));
         let mut in_a_row = false;
         let mut last = None;
         let mut done = Vec::new();
@@ -606,14 +613,20 @@ impl Shell {
                 .and_then(|q| q.work)
                 .is_some_and(|work| show.work == Some(work));
             let live = match (fetched, part) {
+                // Part of it is there, and another episode has the turn.
+                (false, Group::Preparing)
+                    if matches!(show.readiness, Readiness::Preparing { .. }) =>
+                {
+                    Some("Waiting its turn".to_owned())
+                }
                 (false, _) => None,
                 // Ready already: this is the rest of what was asked for.
                 (true, Group::Ready) => Some(match &arriving {
                     Some(line) => format!("Saving more of it now · {line}"),
                     None => "Saving more of it now".to_owned(),
                 }),
-                (true, _) => Some(match &arriving {
-                    Some(line) => format!("Being saved now · {line}"),
+                (true, _) => Some(match &rate {
+                    Some(rate) => format!("Being saved now · {rate}"),
                     None => "Being saved now".to_owned(),
                 }),
             };

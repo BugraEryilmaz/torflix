@@ -916,6 +916,41 @@ fn replaced_on(releases: &Releases, first: &(Candidate, String), device: DeviceS
     let (sources, current) = sources_of(&store, ada);
     assert_eq!(current, std::slice::from_ref(&releases.plays.1));
     assert!(sources.contains(&first.1));
+    // Every page is told that this source took another's place.
+    let show = readiness(&store, ada).remove(0);
+    assert!(show.replaced, "{show:?}");
+    // A viewer who goes on from inside the saved start is told it plays at
+    // once; one who goes on from past it is told a source is known, on
+    // every page alike.
+    let Readiness::Ready { seconds } = show.readiness else {
+        unreachable!()
+    };
+    let work = show.work.expect("its library title");
+    let stopped_at = |position_ms: u64| {
+        store
+            .run_blocking(move |r| {
+                let revision = r.start_playback(ada, work)?.revision;
+                r.checkpoint(
+                    ada,
+                    work,
+                    revision,
+                    &torflix_core::policy::watch::Checkpoint {
+                        position_ms,
+                        duration_ms: Some(3_600_000),
+                        completed: false,
+                        reason: torflix_core::policy::watch::Reason::Stopped,
+                    },
+                )
+            })
+            .unwrap();
+        readiness(&store, ada).remove(0).readiness
+    };
+    assert!(matches!(stopped_at(1_000), Readiness::Ready { .. }));
+    let past = stopped_at((u64::from(seconds) + 60) * 1000);
+    assert!(matches!(past, Readiness::Found { .. }), "{past:?}");
+    store
+        .run_blocking(move |r| r.clear_position(ada, work).map(|_| ()))
+        .unwrap();
     // The one given up failed once: it was not tried again first.
     let jobs = store.run_blocking(|r| r.jobs()).unwrap();
     assert!(jobs.iter().all(|j| j.attempts <= 1), "{jobs:?}");
@@ -1538,16 +1573,19 @@ fn live_following_report() {
         println!("  {name}: {label}");
     }
     let started = Instant::now();
-    let background = Background::start(Setup {
-        store: store.clone(),
-        providers: live,
-        notifier: notifier.clone(),
-        http,
-        config,
-        device,
-        profile: Some(profile),
-        battery: || Some(false),
-    });
+    let open = || {
+        Background::start(Setup {
+            store: store.clone(),
+            providers: live.clone(),
+            notifier: notifier.clone(),
+            http: http.clone(),
+            config: config.clone(),
+            device: device.clone(),
+            profile: Some(profile),
+            battery: || Some(false),
+        })
+    };
+    let background = open();
     let mut last = before.clone();
     println!("Changes:");
     while started.elapsed() < Duration::from_secs(minutes * 60) {
@@ -1565,19 +1603,72 @@ fn live_following_report() {
     for (name, label) in &state() {
         println!("  {name}: {label}");
     }
-    let shown = notifier.0.lock().unwrap();
-    println!("Notifications shown: {}", shown.len());
-    for (title, body) in shown.iter() {
-        println!("  {title}: {body}");
+    {
+        let shown = notifier.0.lock().unwrap();
+        println!("Notifications shown: {}", shown.len());
+        for (title, body) in shown.iter() {
+            println!("  {title}: {body}");
+        }
     }
     let jobs = store.run_blocking(|r| r.jobs()).unwrap();
     println!("Work that did not succeed:");
     for job in jobs.iter().filter(|j| j.attempts > 0) {
         println!(
-            "  {} after {} tries: {}",
+            "  {} after {} tries, next in {} min: {}",
             job.job.key(),
             job.attempts,
+            (job.next_ms - now_ms()).max(0) / 60_000,
             job.last_error.as_deref().unwrap_or("")
         );
+    }
+    // The app is closed and opened again, `TORFLIX_FOLLOW_AGAIN` minutes
+    // long: work that had failed is tried at once, not at its later turn.
+    let again = std::env::var("TORFLIX_FOLLOW_AGAIN")
+        .ok()
+        .and_then(|m| m.parse::<u64>().ok())
+        .unwrap_or(0);
+    if again == 0 {
+        return;
+    }
+    let failed: Vec<(String, u32)> = jobs
+        .iter()
+        .filter(|j| j.attempts > 0)
+        .map(|j| (j.job.key(), j.attempts))
+        .collect();
+    let (reopened, reopened_ms) = (Instant::now(), now_ms());
+    let background = open();
+    let mut tried: Vec<String> = Vec::new();
+    println!("The app is opened again. Changes:");
+    while reopened.elapsed() < Duration::from_secs(again * 60) {
+        std::thread::sleep(Duration::from_secs(2));
+        let at = reopened.elapsed().as_secs();
+        let now = state();
+        for (was, is) in last.iter().zip(&now) {
+            if was != is {
+                println!("  {at:>4} s  {}: {}", is.0, is.1);
+            }
+        }
+        last = now;
+        let jobs = store.run_blocking(|r| r.jobs()).unwrap();
+        for (key, attempts) in &failed {
+            let ran = jobs.iter().find(|j| j.job.key() == *key).is_none_or(|j| {
+                j.running
+                    || j.attempts != *attempts
+                    || j.last_run_ms.is_some_and(|ran| ran >= reopened_ms)
+            });
+            if ran && !tried.contains(key) {
+                println!("  {at:>4} s  tried again: {key}");
+                tried.push(key.clone());
+            }
+        }
+    }
+    block_on(background.stop());
+    println!(
+        "Tried again within {again} min of opening: {} of {} that had failed",
+        tried.len(),
+        failed.len()
+    );
+    for (key, _) in failed.iter().filter(|(key, _)| !tried.contains(key)) {
+        println!("  not tried again: {key}");
     }
 }

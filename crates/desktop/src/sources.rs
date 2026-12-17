@@ -24,7 +24,7 @@ use torflix_core::policy::prefetch::TOO_SLOW;
 use torflix_core::policy::release::{
     Candidate, Locator, Preferences, Ranked, Verified, Want, confident,
 };
-use torflix_core::policy::torrent::{TorrentFile, choose_video, named_video};
+use torflix_core::policy::torrent::{TorrentFile, choose_video, named_video, sidecars};
 use torflix_core::{DeviceSettings, ProfileSettings};
 use torflix_player::Source;
 use torflix_providers::Http;
@@ -481,8 +481,13 @@ pub fn watch_start(
         let (done, verdict) = (done.clone(), verdict.clone());
         std::thread::spawn(move || {
             let mut first: Option<Instant> = None;
+            // What its engine had received before this start: one that was
+            // handed over has read the beginning already, and is judged by
+            // what it sends from here on.
+            let before = transfer(false).received;
             while !done.load(Ordering::Acquire) {
-                let now = transfer(false);
+                let mut now = transfer(false);
+                now.received = now.received.saturating_sub(before);
                 if first.is_none() && now.received > 0 {
                     first = Some(Instant::now());
                 }
@@ -796,16 +801,292 @@ impl Drop for Race {
 /// Stop an engine that others were using. They let go of it within a
 /// moment of being cancelled, and it must have stopped before another
 /// engine opens the same cache entries.
-pub fn stop(mut engine: Arc<Engine>) {
+pub fn stop(engine: Arc<Engine>) {
+    drop(unshared(engine));
+}
+
+/// An engine that others were using, once they have let go of it. One still
+/// in use after five seconds stops when its last user does.
+fn unshared(mut engine: Arc<Engine>) -> Option<Engine> {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         match Arc::try_unwrap(engine) {
-            Ok(engine) => return drop(engine),
+            Ok(engine) => return Some(engine),
             Err(shared) if Instant::now() < until => {
                 engine = shared;
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => return log::warn!("A torrent engine is stopping late"),
+            Err(_) => {
+                log::warn!("A torrent engine is stopping late");
+                return None;
+            }
+        }
+    }
+}
+
+/// How long the engine that chose a source stays running for the player to
+/// take over. Saving the source and starting the player takes well under a
+/// second.
+const HANDOVER_FOR: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+/// The engine that just chose a source for a waiting viewer, kept running
+/// for the player that opens the same torrent next. Its peers are connected
+/// and the start it read is checked. A new engine would look for the peers
+/// again first, which takes ten seconds and more in some swarms.
+struct Handover {
+    /// Which one this is, of all that were left.
+    turn: u64,
+    /// The cache it writes to.
+    folder: PathBuf,
+    info_hash: String,
+    /// Keeps the torrent's peers sending until the player's stream exists.
+    /// It stops before the engine does.
+    keep: Option<Ahead>,
+    engine: Engine,
+    cache: Cache,
+    /// Held as long as the engine runs, and released after it has stopped:
+    /// a preparation giving way.
+    hold: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// The engines left running, one for a cache folder at most.
+static HANDOVER: Mutex<Vec<Handover>> = Mutex::new(Vec::new());
+static HANDOVERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The engine left running on `folder`, if `wanted` says it is the one.
+fn handed_over(folder: &std::path::Path, wanted: impl Fn(&Handover) -> bool) -> Option<Handover> {
+    let mut left = HANDOVER.lock().unwrap();
+    let place = left.iter().position(|h| h.folder == folder && wanted(h))?;
+    Some(left.swap_remove(place))
+}
+
+/// Leave a running engine for the player. One left earlier on the same
+/// cache that nobody took stops first, and this one stops after
+/// [`HANDOVER_FOR`] when nobody takes it: the viewer stopped, or the source
+/// could not be saved.
+fn leave(running: Handover) {
+    drop(handed_over(&running.folder, |_| true));
+    let (turn, folder) = (running.turn, running.folder.clone());
+    HANDOVER.lock().unwrap().push(running);
+    std::thread::spawn(move || {
+        std::thread::sleep(HANDOVER_FOR);
+        if let Some(unclaimed) = handed_over(&folder, |h| h.turn == turn) {
+            log::info!("Nobody played the source that was chosen: its engine stops");
+            drop(unclaimed);
+        }
+    });
+}
+
+/// The engine [`choose_to_play`] left running on the cache `folder`, for
+/// the player that opens the torrent `info_hash` next. One left for another
+/// torrent stops here, before the player opens an engine of its own. Call
+/// it with the preparations already giving way: what held them back for
+/// the engine is released.
+pub fn take_over(folder: &std::path::Path, info_hash: &str) -> Option<torrents::Running> {
+    let Handover {
+        info_hash: left,
+        keep,
+        engine,
+        cache,
+        hold,
+        ..
+    } = handed_over(folder, |_| true)?;
+    if left != info_hash {
+        return None;
+    }
+    drop(hold);
+    Some(torrents::Running {
+        engine,
+        cache,
+        keep: keep.map(|keep| Box::new(keep) as Box<dyn std::any::Any + Send>),
+    })
+}
+
+/// Stop every engine left running for a player. For quitting.
+pub fn stop_handover() {
+    let left = std::mem::take(&mut *HANDOVER.lock().unwrap());
+    drop(left);
+}
+
+/// How much of the end of a Matroska file is read beside its start: its
+/// cues and tags are there, and a player reads them before it shows
+/// anything.
+const MKV_TAIL_BYTES: u64 = 1 << 20;
+/// How much of an MP4's index at the end of the file is read, at most.
+const MP4_TAIL_BYTES: u64 = 32 << 20;
+
+/// Where the part at the end of a file begins that a player reads before it
+/// shows anything, if it reads one. A Matroska file has its cues and tags
+/// there. An MP4 has its index there, after the video, unless it was
+/// written for streaming with the index first. `header` reads the 16 bytes
+/// at an offset.
+fn tail_start(
+    name: &str,
+    size: u64,
+    header: &mut dyn FnMut(u64) -> Option<[u8; 16]>,
+) -> Option<u64> {
+    if !name.to_ascii_lowercase().ends_with(".mp4") {
+        return Some(size.saturating_sub(MKV_TAIL_BYTES));
+    }
+    let mut at = 0u64;
+    // A few boxes come before the video: the file's type, free space.
+    for _ in 0..16 {
+        if at.checked_add(16)? > size {
+            return None;
+        }
+        let head = header(at)?;
+        let len = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
+            // It runs to the end of the file: nothing comes after it.
+            0 => return None,
+            1 => u64::from_be_bytes([
+                head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+            ]),
+            len => u64::from(len),
+        };
+        let next = at.checked_add(len).filter(|_| len >= 8)?;
+        match &head[4..8] {
+            b"moov" => return None,
+            b"mdat" => return (next < size).then_some(next),
+            _ => at = next,
+        }
+    }
+    None
+}
+
+/// How much of the file a chosen source is read on from its start, at
+/// most, until the player's stream exists.
+const AHEAD_BYTES: u64 = 64 << 20;
+/// How long a subtitle file beside the video is waited for.
+const SUBTITLE_WAIT: Duration = Duration::from_secs(8);
+
+/// A subtitle file beside a video: its index in the torrent, its path and
+/// its language.
+type Beside = (usize, String, Option<String>);
+
+/// What a player reads before it shows anything, read into the cache on
+/// streams of its own while the start of the file is measured: the end of
+/// the file, the subtitle files beside it, then on from the start. It holds
+/// its streams until it is dropped, which keeps the torrent's peers at work
+/// between the measurement and the player. With no stream on a torrent,
+/// librqbit tells every peer that it wants nothing and leaves them alone
+/// for five seconds, and peers that were sending take their time before
+/// they send again.
+struct Ahead {
+    stopped: Arc<AtomicBool>,
+    cancel: Cancel,
+    interrupt: Box<dyn Fn() + Send + Sync>,
+    reading: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Ahead {
+    /// `stream` is the video, of `size` bytes. `subtitles` is another
+    /// stream of the torrent and the subtitle files to read through it.
+    fn read(
+        stream: torflix_torrent::Stream,
+        size: u64,
+        signs: Arc<Signs>,
+        subtitles: Option<(torflix_torrent::Stream, Vec<Beside>)>,
+    ) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let cancel = Cancel::new();
+        let interrupt = Box::new(stream.interrupt());
+        let transfer = Arc::new(Mutex::new(stream.transfer()));
+        // It begins once the start is known to be a video. With several
+        // peers it begins at the first byte: the end comes from another
+        // peer than the start. A single peer sends the start first, which
+        // is what the source is judged by.
+        let begun = {
+            let (signs, over) = (signs, stopped.clone());
+            move || loop {
+                if over.load(Ordering::Acquire) {
+                    return false;
+                }
+                let several = || {
+                    let sample = transfer.lock().unwrap()(false);
+                    sample.peers.is_some_and(|peers| peers > 1)
+                };
+                if signs.head.load(Ordering::Acquire)
+                    || (signs.first.load(Ordering::Acquire) && several())
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let held = |over: &AtomicBool| {
+            while !over.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let mut reading = Vec::new();
+        if let Some((beside, files)) = subtitles {
+            let (begun, over, cancel) = (begun.clone(), stopped.clone(), cancel.clone());
+            reading.push(std::thread::spawn(move || {
+                if !begun() {
+                    return;
+                }
+                for (index, path, language) in &files {
+                    let read =
+                        beside.sidecar(*index, path, language.as_deref(), SUBTITLE_WAIT, &cancel);
+                    if read.is_err() {
+                        break;
+                    }
+                }
+                held(&over);
+            }));
+        }
+        let over = stopped.clone();
+        reading.push(std::thread::spawn(move || {
+            if !begun() {
+                return;
+            }
+            let name = stream.name.clone();
+            let mut reader = stream.into_reader();
+            let tail = tail_start(&name, size, &mut |at| {
+                let mut header = [0; 16];
+                reader.seek(SeekFrom::Start(at)).ok()?;
+                reader.read_exact(&mut header).ok()?;
+                Some(header)
+            });
+            let mut scratch = vec![0; 256 << 10];
+            // Whether it was read to the end of the part, or of the file.
+            let mut read = |from: u64, most: u64| {
+                if reader.seek(SeekFrom::Start(from)).is_err() {
+                    return false;
+                }
+                let mut left = most;
+                while left > 0 {
+                    let want = scratch.len().min(left as usize);
+                    match reader.read(&mut scratch[..want]) {
+                        Ok(0) => break,
+                        Ok(n) => left -= n as u64,
+                        Err(_) => return false,
+                    }
+                }
+                true
+            };
+            if tail.is_none_or(|from| read(from, MP4_TAIL_BYTES)) && read(0, AHEAD_BYTES) {
+                held(&over);
+            }
+        }));
+        Self {
+            stopped,
+            cancel,
+            interrupt,
+            reading,
+        }
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.cancel.cancel();
+        (self.interrupt)();
+        // Its reads end at once, and its streams with them: nothing of it
+        // is left when its engine stops.
+        for reading in self.reading.drain(..) {
+            let _ = reading.join();
         }
     }
 }
@@ -860,6 +1141,8 @@ pub struct Fetch<'a> {
 struct Signs {
     /// Its first byte arrived.
     first: AtomicBool,
+    /// The beginning of the file is read, and is a video.
+    head: AtomicBool,
     /// It has been arriving for [`LAG`], slower than its file plays, or
     /// its container is later than [`head_due`].
     lagging: AtomicBool,
@@ -892,28 +1175,104 @@ pub fn choose(
     cancel: &Cancel,
     progress: &mut dyn FnMut(Step),
 ) -> Chosen {
+    let (chosen, session, _) = choose_running(
+        candidates, ranked, title, episode, fetch, cancel, false, progress,
+    );
+    // Whoever plays it opens an engine of its own on the same cache.
+    if let Some((engine, _)) = session {
+        stop(engine);
+    }
+    chosen
+}
+
+/// As [`choose`], for a viewer who is waiting to watch. The engine that
+/// read the chosen start stays running for the player, which takes it with
+/// [`take_over`] and so begins with peers that are connected and sending.
+/// `hold` is kept for as long as that engine runs.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_to_play(
+    candidates: &[Candidate],
+    ranked: &[Ranked],
+    title: &CatalogTitle,
+    episode: Option<&CatalogEpisode>,
+    fetch: &Fetch,
+    cancel: &Cancel,
+    hold: Option<Box<dyn std::any::Any + Send>>,
+    progress: &mut dyn FnMut(Step),
+) -> Chosen {
+    let (chosen, session, keep) = choose_running(
+        candidates, ranked, title, episode, fetch, cancel, true, progress,
+    );
+    let Some((engine, cache)) = session else {
+        return chosen;
+    };
+    let engine = unshared(engine);
+    if let (Chosen::Play(picked), Some(engine)) = (&chosen, engine) {
+        let info_hash = picked.metainfo.info_hash.clone();
+        // The others whose starts were read are not fetched any more.
+        engine.keep_only(&info_hash);
+        leave(Handover {
+            turn: HANDOVERS.fetch_add(1, Ordering::Relaxed),
+            folder: fetch.config.folder(),
+            info_hash,
+            keep,
+            engine,
+            cache,
+            hold,
+        });
+    }
+    chosen
+}
+
+/// The engine a choice was made with, and its cache.
+type Session = (Arc<Engine>, Cache);
+
+/// [`choose`], and the engine it used, still running. With `ahead`, what a
+/// player reads first of each start that is measured is read beside it,
+/// and the one of the release chosen comes back still reading.
+#[allow(clippy::too_many_arguments)]
+fn choose_running(
+    candidates: &[Candidate],
+    ranked: &[Ranked],
+    title: &CatalogTitle,
+    episode: Option<&CatalogEpisode>,
+    fetch: &Fetch,
+    cancel: &Cancel,
+    ahead: bool,
+    progress: &mut dyn FnMut(Step),
+) -> (Chosen, Option<Session>, Option<Ahead>) {
     let picks = picks(candidates, ranked);
     if picks.is_empty() {
-        return Chosen::Nothing("No source is left to try. Search again later.".into());
+        let none = "No source is left to try. Search again later.";
+        return (Chosen::Nothing(none.into()), None, None);
     }
     // One engine asks them all and reads the starts, so it looks for peers
     // once.
     let (engine, cache) = match torrents::session(fetch.config, fetch.device, fetch.limit) {
         Ok((engine, cache)) => (Arc::new(engine), cache),
-        Err(e) => return Chosen::Nothing(e),
+        Err(e) => return (Chosen::Nothing(e), None, None),
     };
     // Cancels what is still being read when a choice is made.
     let reads = cancel.child();
+    let mut keep = None;
     let chosen = choose_on(
-        &engine, &cache, &picks, candidates, title, episode, fetch, &reads, progress,
+        &engine,
+        &cache,
+        &picks,
+        candidates,
+        title,
+        episode,
+        fetch,
+        &reads,
+        ahead.then_some(&mut keep),
+        progress,
     );
     reads.cancel();
-    // The player opens its own engine on the same cache next.
-    stop(engine);
-    match chosen {
+    let chosen = match chosen {
         _ if cancel.is_cancelled() => Chosen::Cancelled,
         chosen => chosen,
-    }
+    };
+    (chosen, Some((engine, cache)), keep)
 }
 
 /// How long Play waits for slow indexers once a confident source is known,
@@ -966,6 +1325,7 @@ fn choose_on(
     episode: Option<&CatalogEpisode>,
     fetch: &Fetch,
     cancel: &Cancel,
+    mut keep: Option<&mut Option<Ahead>>,
     progress: &mut dyn FnMut(Step),
 ) -> Chosen {
     let mut race = Race::start(
@@ -978,7 +1338,7 @@ fn choose_on(
         fetch.config,
         cancel,
     );
-    let (send, receive) = std::sync::mpsc::channel::<(usize, Result<u64, String>)>();
+    let (send, receive) = std::sync::mpsc::channel::<(usize, Result<u64, String>, Option<Ahead>)>();
     let mut trials: Vec<Trial> = Vec::new();
     let mut slow: Vec<(Slow, Picked)> = Vec::new();
     let (mut announced, mut measured, mut exhausted) = (0, 0, false);
@@ -1037,15 +1397,45 @@ fn choose_on(
                     } else {
                         Patience::PLAY
                     };
+                    // Web seeds have no peers to keep at work.
+                    let ahead = keep.is_some() && !candidate.web_seeded;
+                    let beside: Vec<Beside> = if ahead {
+                        let files = &trial.metainfo.files;
+                        sidecars(files, file)
+                            .into_iter()
+                            .map(|s| (s.index, files[s.index].path.clone(), s.language))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     std::thread::spawn(move || {
+                        let mut reading = None;
                         let measured = engine
-                            .open_file(&bytes, file, peers, &cache, &cancel)
+                            .open_file(&bytes, file, peers.clone(), &cache, &cancel)
                             .map_err(torrents::describe)
                             .and_then(|stream| {
+                                if ahead {
+                                    let open = || {
+                                        engine
+                                            .open_file(&bytes, file, peers.clone(), &cache, &cancel)
+                                            .ok()
+                                    };
+                                    let subtitles = (!beside.is_empty())
+                                        .then(open)
+                                        .flatten()
+                                        .map(|stream| (stream, beside));
+                                    reading = open().map(|stream| {
+                                        Ahead::read(stream, size, signs.clone(), subtitles)
+                                    });
+                                }
                                 measure(stream, size, needed, patience, &signs, &cancel)
                             });
+                        // Only a start that arrived goes on being read.
+                        let reading = reading.filter(|_| measured.is_ok());
+                        // What nobody receives stops here, before this
+                        // thread lets go of the engine.
+                        drop(send.send((index, measured, reading)));
                         drop(engine);
-                        let _ = send.send((index, measured));
                     });
                     trials.push(trial);
                     continue;
@@ -1055,7 +1445,7 @@ fn choose_on(
         if trials.is_empty() && (exhausted || measured == MEASURE_TRIES) {
             break;
         }
-        let Ok((index, measured)) = receive.recv_timeout(Duration::from_millis(50)) else {
+        let Ok((index, measured, reading)) = receive.recv_timeout(Duration::from_millis(50)) else {
             continue;
         };
         let Some(place) = trials.iter().position(|t| t.index == index) else {
@@ -1077,6 +1467,9 @@ fn choose_on(
             Verified::Readable { .. } => {
                 for index in race.silent() {
                     progress(Step::Marked(index, Verified::Unanswered));
+                }
+                if let Some(keep) = keep.as_mut() {
+                    **keep = reading;
                 }
                 return Chosen::Play(picked);
             }
@@ -1333,6 +1726,7 @@ fn measure(
                 break Ok(());
             }
             head_read.store(true, Ordering::Release);
+            signs.head.store(true, Ordering::Release);
         }
         if total >= size.min(MEASURE_BYTES) {
             break Ok(());
@@ -2170,7 +2564,12 @@ mod tests {
                 limit: 4096,
                 patient: false,
             };
-            let chosen = choose(
+            // As Play does it: the engine that chooses stays running for
+            // the player. `TORFLIX_PICK_COLD=1` stops it instead, to show
+            // what the player's own engine costs.
+            let handover = std::env::var("TORFLIX_PICK_COLD").is_err();
+            let chosen = choose_as(
+                handover,
                 &found,
                 &ranked,
                 &entry.title,
@@ -2248,6 +2647,36 @@ mod tests {
                     if !matches!(picked.verified, Verified::Readable { .. }) {
                         unplayable.push(format!("{name}: only a slow source"));
                     }
+                    // What the viewer still waits for after the choice: the
+                    // player opens the chosen file on the same cache, as the
+                    // app does, and shows its first frame.
+                    let running = if handover {
+                        take_over(&config.folder(), &picked.metainfo.info_hash)
+                    } else {
+                        None
+                    };
+                    let engine = match running {
+                        Some(_) => "on the engine that chose it",
+                        None => "on an engine of its own",
+                    };
+                    match first_frame(
+                        running,
+                        &picked.metainfo.bytes,
+                        picked.file,
+                        &config,
+                        &device,
+                    ) {
+                        Ok((open, playing)) => println!(
+                            "  FIRST FRAME {:.1} s after the click: the player, {engine}, had \
+                             the file open {open:.1} s after the choice and was playing \
+                             {playing:.1} s after it",
+                            from_click + playing
+                        ),
+                        Err(why) => {
+                            println!("  NO FIRST FRAME: {why}");
+                            unplayable.push(format!("{name}: no first frame: {why}"));
+                        }
+                    }
                 }
                 Chosen::Nothing(why) => {
                     println!(
@@ -2285,6 +2714,211 @@ mod tests {
             }
         }
         assert!(unplayable.is_empty(), "{unplayable:#?}");
+    }
+
+    /// A player's input that notes how long each read waited, and where in
+    /// the file it was.
+    struct Traced {
+        inner: Box<dyn torflix_player::ReadSeek>,
+        at: u64,
+        started: Instant,
+        /// When the read began, its offset, and how long it took.
+        waits: Arc<Mutex<Vec<(f64, u64, f64)>>>,
+    }
+
+    impl Read for Traced {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let began = Instant::now();
+            let read = self.inner.read(buffer);
+            self.waits.lock().unwrap().push((
+                began.duration_since(self.started).as_secs_f64(),
+                self.at,
+                began.elapsed().as_secs_f64(),
+            ));
+            if let Ok(n) = &read {
+                self.at += *n as u64;
+            }
+            read
+        }
+    }
+
+    impl Seek for Traced {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.at = self.inner.seek(to)?;
+            Ok(self.at)
+        }
+    }
+
+    /// [`choose_to_play`] when the engine is handed over, [`choose`] when
+    /// not.
+    #[allow(clippy::too_many_arguments)]
+    fn choose_as(
+        handover: bool,
+        candidates: &[Candidate],
+        ranked: &[Ranked],
+        title: &CatalogTitle,
+        episode: Option<&CatalogEpisode>,
+        fetch: &Fetch,
+        cancel: &Cancel,
+        progress: &mut dyn FnMut(Step),
+    ) -> Chosen {
+        if handover {
+            choose_to_play(
+                candidates, ranked, title, episode, fetch, cancel, None, progress,
+            )
+        } else {
+            choose(candidates, ranked, title, episode, fetch, cancel, progress)
+        }
+    }
+
+    /// How long the player takes with a source that was just chosen:
+    /// seconds until it has the file open, and until it plays. The saved
+    /// torrent is opened as the app's player opens it, on the engine that
+    /// chose it when that was left running, with no window and no sound.
+    fn first_frame(
+        running: Option<torrents::Running>,
+        metainfo: &[u8],
+        file: usize,
+        config: &Config,
+        device: &DeviceSettings,
+    ) -> Result<(f64, f64), String> {
+        use std::sync::mpsc;
+        use torflix_player::{Action, Options, Snapshot, Switch};
+        let started = Instant::now();
+        let cancel = Cancel::new();
+        let limit = config.limit.unwrap_or(device.cache_limit_mib);
+        let opened =
+            crate::torrents::open_on(running, metainfo, file, config, device, limit, &cancel)?;
+        let (actions, receive_actions) = mpsc::channel();
+        let (_requests, receive_requests) = mpsc::channel::<Switch>();
+        let (send, snapshots) = mpsc::channel::<Snapshot>();
+        let mut source = opened.source;
+        let size = source.size.max(1);
+        let waits: Arc<Mutex<Vec<(f64, u64, f64)>>> = Arc::default();
+        source.reader = Box::new(Traced {
+            inner: source.reader,
+            at: 0,
+            started,
+            waits: waits.clone(),
+        });
+        let player = std::thread::spawn(move || {
+            let options = Options {
+                headless: true,
+                read_ahead: true,
+                ..Default::default()
+            };
+            // SAFETY: headless playback uses no host surface.
+            unsafe {
+                torflix_player::play(
+                    source,
+                    &options,
+                    0,
+                    receive_actions,
+                    receive_requests,
+                    |s| {
+                        let _ = send.send(s);
+                    },
+                )
+            }
+        });
+        let until = Instant::now() + Duration::from_secs(90);
+        let mut open = None;
+        let outcome = loop {
+            match snapshots.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(snapshot) => {
+                    if snapshot.loaded && open.is_none() {
+                        open = Some(started.elapsed().as_secs_f64());
+                    }
+                    if snapshot.time.is_some_and(|time| time > 0.) {
+                        let playing = started.elapsed().as_secs_f64();
+                        break Ok((open.unwrap_or(playing), playing));
+                    }
+                }
+                Err(_) => break Err("the player showed nothing in 90 s".to_owned()),
+            }
+        };
+        let _ = actions.send(Action::Quit);
+        (opened.interrupt)();
+        let ended = player.join().expect("the player thread");
+        drop(opened.engine);
+        // Where the player waited for bytes: the reads that took longest.
+        let mut waits = std::mem::take(&mut *waits.lock().unwrap());
+        waits.sort_by(|a, b| b.2.total_cmp(&a.2));
+        if let Some(first) = waits.iter().map(|w| w.1).filter(|at| *at > size / 2).min() {
+            println!(
+                "    it read the last {:.2} MiB of the file before the first frame",
+                (size - first) as f64 / (1u64 << 20) as f64
+            );
+        }
+        for (began, at, took) in waits.iter().take(3).filter(|w| w.2 >= 0.3) {
+            println!(
+                "    its read {began:.1} s after the choice, {:.1}% into the file, waited \
+                 {took:.1} s",
+                *at as f64 * 100. / size as f64
+            );
+        }
+        match (outcome, ended) {
+            (Err(_), Err(why)) => Err(why),
+            (outcome, _) => outcome,
+        }
+    }
+
+    /// What is read of the end of a file beside its start: the last
+    /// megabyte of a Matroska file, an MP4's index when it comes after the
+    /// video, and nothing of an MP4 written for streaming.
+    #[test]
+    fn the_end_of_a_file_is_read_ahead_only_when_a_player_reads_it() {
+        let boxes = |list: &[(&[u8; 4], u64, bool)]| {
+            let mut file = Vec::new();
+            for (kind, len, wide) in list {
+                let start = file.len();
+                if *wide {
+                    file.extend(1u32.to_be_bytes());
+                    file.extend(*kind);
+                    file.extend(len.to_be_bytes());
+                } else {
+                    file.extend((*len as u32).to_be_bytes());
+                    file.extend(*kind);
+                }
+                file.resize(start + *len as usize, 0);
+            }
+            file
+        };
+        let tail = |name: &str, file: &[u8]| {
+            tail_start(name, file.len() as u64, &mut |at| {
+                file.get(at as usize..at as usize + 16)?.try_into().ok()
+            })
+        };
+        assert_eq!(
+            tail_start("Film.mkv", 5 << 20, &mut |_| None),
+            Some(4 << 20)
+        );
+        assert_eq!(tail_start("Short.mkv", 1000, &mut |_| None), Some(0));
+        let streaming = boxes(&[
+            (b"ftyp", 32, false),
+            (b"moov", 500, false),
+            (b"mdat", 4000, false),
+        ]);
+        assert_eq!(tail("Film.mp4", &streaming), None);
+        let plain = boxes(&[
+            (b"ftyp", 32, false),
+            (b"free", 8, false),
+            (b"mdat", 4000, false),
+            (b"moov", 500, false),
+        ]);
+        assert_eq!(tail("Film.MP4", &plain), Some(4040));
+        let large = boxes(&[
+            (b"ftyp", 24, false),
+            (b"mdat", 4000, true),
+            (b"moov", 500, false),
+        ]);
+        assert_eq!(tail("Film.mp4", &large), Some(4024));
+        // Video up to the end of the file, a box that says nothing, and a
+        // start that cannot be read.
+        let open = boxes(&[(b"ftyp", 32, false), (b"mdat", 4000, false)]);
+        assert_eq!(tail("Film.mp4", &open), None);
+        assert_eq!(tail("Film.mp4", &[0; 64]), None);
+        assert_eq!(tail_start("Film.mp4", 1 << 20, &mut |_| None), None);
     }
 
     #[test]
@@ -3095,6 +3729,151 @@ mod tests {
         };
         assert_eq!(needed_bps / 100_000, 16, "1.6 Mbit/s");
         assert!(rate_bps < needed_bps / 2, "{rate_bps} of {needed_bps}");
+    }
+
+    /// Play hands its engine to the player. The one that read the chosen
+    /// start goes on with it, still reading ahead, and the player reads
+    /// the file through it. An engine left for another torrent stops when
+    /// the player asks for its own, and one that nobody takes stops by
+    /// itself: either way the cache is free for the next engine.
+    #[test]
+    fn the_engine_that_chose_a_source_plays_it() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../player/tests/fixtures/pattern-a.mkv");
+        let content = std::fs::read(fixture).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (seeder, torrent) = seeded(data.path(), "Film.2020.720p.WEB.mkv", &content, None);
+        let config = Config {
+            peers: vec![seeder.listen_addr().unwrap()],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let candidates = vec![Candidate::new(
+            "Film 2020 720p WEB",
+            torrent,
+            Default::default(),
+        )];
+        let http = Arc::new(Http::new(None).unwrap());
+        let fetch = Fetch {
+            http: &http,
+            config: &config,
+            device: &device,
+            limit: 2048,
+            patient: false,
+        };
+        let play = || {
+            let chosen = choose_to_play(
+                &candidates,
+                &recommended(&[500]),
+                &film(),
+                None,
+                &fetch,
+                &Cancel::new(),
+                None,
+                &mut |_| {},
+            );
+            let Chosen::Play(picked) = chosen else {
+                panic!("nothing played: {chosen:?}");
+            };
+            picked
+        };
+        let folder = config.folder();
+        let in_use = || Cache::usage_at(&folder).unwrap().1;
+
+        let picked = play();
+        let hash = picked.metainfo.info_hash.clone();
+        assert!(in_use() > 0, "the engine that chose it is running");
+        let running = take_over(&folder, &hash).expect("the engine was left for the player");
+        assert!(running.keep.is_some(), "it is still reading ahead");
+        let opened = torrents::open_on(
+            Some(running),
+            &picked.metainfo.bytes,
+            picked.file,
+            &config,
+            &device,
+            2048,
+            &Cancel::new(),
+        )
+        .unwrap();
+        let mut source = opened.source;
+        let mut read = vec![0; content.len()];
+        source.reader.read_exact(&mut read).unwrap();
+        assert!(read == content, "the player reads the file through it");
+        drop(source);
+        // It is taken once, and it is the player's to stop.
+        assert!(take_over(&folder, &hash).is_none());
+        assert!(in_use() > 0);
+        drop(opened.engine);
+        assert_eq!(in_use(), 0);
+
+        // A player that opens another torrent gets no engine, and the one
+        // that was left has stopped before it opens its own.
+        play();
+        assert!(in_use() > 0);
+        assert!(take_over(&folder, &"0".repeat(40)).is_none());
+        assert_eq!(in_use(), 0);
+        assert!(take_over(&folder, &hash).is_none());
+
+        // Nobody comes for it: it stops by itself.
+        play();
+        assert!(in_use() > 0);
+        std::thread::sleep(HANDOVER_FOR + Duration::from_secs(1));
+        assert_eq!(in_use(), 0);
+        assert!(take_over(&folder, &hash).is_none());
+    }
+
+    /// An engine is stopped while pieces of a file are arriving, and the
+    /// next one opens the same cache entry at once, as a preparation does
+    /// that gives way to playback. Nothing of the first writes after it
+    /// has stopped: the second reads the whole file, byte for byte.
+    #[test]
+    fn an_engine_stopped_while_pieces_arrive_leaves_the_cache_sound() {
+        let data = tempfile::tempdir().unwrap();
+        let mut content = vec![0x1a, 0x45, 0xdf, 0xa3];
+        content.extend((0..6u32 << 20).map(|i| (i.wrapping_mul(29) % 251) as u8));
+        // Slow enough that the first engine is stopped in the middle.
+        let (seeder, torrent) = seeded(
+            data.path(),
+            "Film.2020.1080p.WEB.mkv",
+            &content,
+            Some(2 << 20),
+        );
+        let Locator::File(torrent) = torrent else {
+            unreachable!()
+        };
+        let metainfo = std::fs::read(torrent).unwrap();
+        let config = Config {
+            peers: vec![seeder.listen_addr().unwrap()],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let open = || torrents::open(&metainfo, 0, &config, &device, 2048, &Cancel::new()).unwrap();
+        for stopped_after in [1usize << 20, 3 << 20] {
+            let first = open();
+            let mut source = first.source;
+            let mut part = vec![0; stopped_after];
+            source.reader.read_exact(&mut part).unwrap();
+            assert!(part == content[..stopped_after]);
+            // Its read-ahead is still arriving.
+            drop(source);
+            drop(first.engine);
+        }
+        let second = open();
+        let mut source = second.source;
+        let mut read = vec![0; content.len()];
+        source.reader.read_exact(&mut read).unwrap();
+        assert!(read == content, "the file read after two stopped engines");
+        drop(source);
+        drop(second.engine);
+        assert_eq!(Cache::usage_at(&config.folder()).unwrap().1, 0);
     }
 
     /// A saved source that nobody sends any more ends its own playback:

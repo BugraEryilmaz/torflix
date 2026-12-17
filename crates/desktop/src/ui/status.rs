@@ -6,6 +6,7 @@
 use torflix_core::policy::follow::Readiness;
 use torflix_core::policy::prefetch::{NO_DATA, TOO_SLOW};
 
+use crate::background::readiness::Show;
 use crate::ui::style::Tone;
 
 /// A readiness in the viewer's words.
@@ -28,7 +29,26 @@ impl Said {
     }
 }
 
-/// The next episode's state, at `now`.
+/// A followed series' next episode, at `now`: the one status every page
+/// shows for it. A source that took another's place has no number to show
+/// beside the one the viewer saw before, so it says what happened instead.
+pub fn of(show: &Show, now: i64) -> Said {
+    let getting_ready = match &show.readiness {
+        Readiness::Preparing { .. } => true,
+        Readiness::Waiting(why) => why == "queued",
+        _ => false,
+    };
+    if show.replaced && getting_ready {
+        return Said::new(
+            "Getting ready · new source",
+            Tone::Accent,
+            "Its earlier source stopped sending. Another one is saved in its place.",
+        );
+    }
+    said(&show.readiness, now)
+}
+
+/// A readiness in the viewer's words, at `now`.
 pub fn said(readiness: &Readiness, now: i64) -> Said {
     match readiness {
         Readiness::CaughtUp => Said::new(
@@ -81,10 +101,12 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
             } else {
                 (done.saturating_mul(100) / total).min(99)
             };
+            // Which episode is arriving right now is for the page to say:
+            // this one may be waiting its turn with what it has.
             Said::new(
                 format!("Getting ready · {percent}%"),
                 Tone::Accent,
-                "Its first minute is being saved, so it starts at once.",
+                format!("{percent}% of what it needs to start at once is saved."),
             )
         }
         Readiness::Ready { seconds } => Said::new(
@@ -289,6 +311,51 @@ mod tests {
             );
             assert!(replacing(&gone));
         }
+    }
+
+    /// A source that took another's place starts its own count: the status
+    /// says what happened instead of a number below the one shown before.
+    /// And "being saved" is the page's to say, of the episode arriving.
+    #[test]
+    fn a_replaced_source_shows_no_smaller_number() {
+        let mut show = Show {
+            follow: torflix_store::Follow {
+                profile: torflix_core::ProfileId(1),
+                catalog: 1,
+                name: "Coastline".into(),
+                prepare: None,
+                notify: true,
+                added_ms: 0,
+            },
+            title: None,
+            next: Some((1, 2)),
+            episode: "Lies".into(),
+            readiness: Readiness::Preparing {
+                done: 72,
+                total: 100,
+            },
+            work: None,
+            moved_from: None,
+            prepare: true,
+            replaced: false,
+        };
+        let first = of(&show, 0);
+        assert_eq!(first.short, "Getting ready · 72%");
+        assert!(!first.detail.contains("being saved"), "{}", first.detail);
+        assert!(first.detail.starts_with("72% of what it needs"));
+        show.replaced = true;
+        show.readiness = Readiness::Preparing {
+            done: 0,
+            total: 100,
+        };
+        let second = of(&show, 0);
+        assert_eq!(second.short, "Getting ready · new source");
+        assert!(second.detail.contains("Another one is saved in its place"));
+        show.readiness = Readiness::Waiting("queued".into());
+        assert_eq!(of(&show, 0).short, "Getting ready · new source");
+        // Once it plays at once it is ready like any other.
+        show.readiness = Readiness::Ready { seconds: 60 };
+        assert_eq!(of(&show, 0).short, "Ready to play");
     }
 
     #[test]

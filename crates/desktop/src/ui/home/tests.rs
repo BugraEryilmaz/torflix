@@ -1743,7 +1743,7 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
     // away.
     let tree = a11y(cx);
     assert!(
-        tree.contains("3 sources · 2 of 3 indexers answered · 1 unavailable"),
+        tree.contains("3 sources found · 1 site did not answer"),
         "{tree}"
     );
     assert!(!tree.contains("Found: Home 3"), "{tree}");
@@ -1782,14 +1782,14 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
     assert!(tree.contains("Recommended"), "{tree}");
     // The release that may be another film stays folded away below the
     // sure ones, and one click shows it.
-    assert!(!tree.contains("Uncertain match"), "{tree}");
+    assert!(!tree.contains("May not match"), "{tree}");
     assert!(
         tree.contains("Show 1 more that may not be this title"),
         "{tree}"
     );
     click(cx, "show-all-sources");
     let tree = a11y(cx);
-    assert!(tree.contains("Uncertain match"), "{tree}");
+    assert!(tree.contains("May not match"), "{tree}");
     assert!(!tree.contains("that may not be this title"), "{tree}");
 
     // A pasted magnet joins the list.
@@ -2505,14 +2505,21 @@ fn a_source_row_is_short_until_more_is_asked(cx: &mut TestAppContext) {
     let tree = a11y(cx);
     // Its name stays the row's accessible name.
     assert!(tree.contains("Sprite.Fright.2021.1080p.WEB"), "{tree}");
+    // Play is a row's one action: saving without playing comes with the
+    // details, and health is a word, not a count.
+    assert!(!tree.contains("save it to your library"), "{tree}");
+    assert!(
+        tree.contains("Check and play Sprite.Fright.2021.1080p.WEB"),
+        "{tree}"
+    );
+
+    click(cx, "release-names");
+    cx.run_until_parked();
+    let tree = a11y(cx);
     assert!(
         tree.contains("Check Sprite.Fright.2021.1080p.WEB and save it to your library"),
         "{tree}"
     );
-    assert!(!tree.contains("Add to library"), "{tree}");
-
-    click(cx, "release-names");
-    cx.run_until_parked();
     assert!(cx.debug_bounds(name(first)).is_some());
     assert!(cx.debug_bounds(name(second)).is_some());
     click(cx, "release-names");

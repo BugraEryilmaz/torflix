@@ -18,7 +18,7 @@ use crate::background::readiness::shows;
 use crate::ui::home::Shell;
 use crate::ui::library::{Badge, Open, Saved, TRANSIENT, Work};
 use crate::ui::settings::TMDB;
-use crate::ui::status::{day, said};
+use crate::ui::status::{day, of};
 use crate::ui::style::Tone;
 
 /// Recommended holds at most this many cards.
@@ -157,7 +157,7 @@ pub(crate) fn load(
                     // poster. One that aired these days is news: it says so.
                     let fresh = now - at <= RECENT_MS;
                     let badge = followed.get(&id).map(|s| {
-                        let said = said(&s.readiness, now);
+                        let said = of(s, now);
                         if fresh {
                             Badge::new(format!("New · {}", said.short), said.tone)
                         } else {
@@ -168,15 +168,11 @@ pub(crate) fn load(
                         // Continue Watching already shows it, and says there
                         // how ready it is to go on.
                         Some(work) if continuing.contains(&work.id) => {
-                            let resume = saved
-                                .continuing
-                                .iter()
-                                .find(|(w, _)| w.id == work.id)
-                                .map_or(0., |(_, progress)| progress.resume_at());
                             if let Some(show) = followed.get(&id) {
+                                let said = of(show, now);
                                 saved
                                     .badges
-                                    .insert(work.id, resumed(&show.readiness, resume, now));
+                                    .insert(work.id, Badge::new(said.short, said.tone));
                             }
                             None
                         }
@@ -350,28 +346,6 @@ fn order(readiness: &Readiness) -> u8 {
         _ if crate::ui::status::replacing(readiness) => 2,
         _ => 1,
     }
-}
-
-/// The state of an episode that was started, for its card in Continue
-/// Watching. A saved start says nothing of the place it goes on from: past
-/// what is saved, it is a source that is known, which starts in seconds.
-fn resumed(readiness: &Readiness, resume: f64, now: i64) -> Badge {
-    let past = matches!(
-        readiness,
-        Readiness::Ready { seconds } | Readiness::Partial { seconds }
-            if resume >= f64::from(*seconds)
-    ) || matches!(readiness, Readiness::Preparing { .. } | Readiness::Stale)
-        || matches!(readiness, Readiness::Waiting(why) if why == "queued");
-    let said = match past {
-        true => said(
-            &Readiness::Found {
-                release: String::new(),
-            },
-            now,
-        ),
-        false => said(readiness, now),
-    };
-    Badge::new(said.short, said.tone)
 }
 
 /// Which suggestion lists are due, for the profile's seeds.
