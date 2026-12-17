@@ -345,6 +345,9 @@ jobs:
           $version = $line.Matches[0].Groups[1].Value
           $secret = Join-Path $env:RUNNER_TEMP 'dry-run.key'
           Remove-Item $secret -ErrorAction SilentlyContinue
+          # As in Build: the runner's account can carry a rustflags variable
+          # that makes every cargo call fail, and `cargo run -q` says nothing.
+          Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:RUSTFLAGS -ErrorAction SilentlyContinue
           $keys = cargo run --release --locked -q -p torflix-release -- keygen --id dry-run --secret-out $secret
           if ($LASTEXITCODE) { throw "keygen failed" }
           $env:TORFLIX_UPDATE_SIGNING_KEY = (Get-Content $secret -Raw).Trim()
@@ -411,6 +414,9 @@ jobs:
             throw "$latest is already published"
           }
           $keyId = ($env:KEYS -split ',')[0].Split(':')[0].Trim()
+          # As in Build: the runner's account can carry a rustflags variable
+          # that makes every cargo call fail, and `cargo run -q` says nothing.
+          Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:RUSTFLAGS -ErrorAction SilentlyContinue
           cargo run --release --locked -q -p torflix-release -- manifest --version $version --commit $env:GITHUB_SHA --key-id $keyId --dir dist
           if ($LASTEXITCODE) { throw "manifest failed" }
           cargo run --release --locked -q -p torflix-release -- verify --version $version --dir dist --keys $env:KEYS
