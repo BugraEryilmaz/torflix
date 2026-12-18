@@ -4469,12 +4469,13 @@ fn unusable(verified: &Verified) -> bool {
 
 /// The mark of a release whose check failed, from why it did: nobody
 /// answered for its torrent, its start never came, it was given up as it
-/// played, its file is another episode, or it does not work.
+/// played, its file is another episode, it holds no video file, or it does
+/// not work.
 /// What became of the sources that were tried and passed over, counted by
 /// what happened to each: "2 did not answer", "1 sent nothing".
-fn passed_over(candidates: &[Candidate]) -> Vec<String> {
+pub(crate) fn passed_over(candidates: &[Candidate]) -> Vec<String> {
     // In the order a start meets them.
-    const CAUSES: [(&str, &str, &str); 6] = [
+    const CAUSES: [(&str, &str, &str); 7] = [
         ("No answer", "did not answer", "did not answer"),
         ("Sent nothing", "sent nothing", "sent nothing"),
         ("Too slow", "was too slow", "were too slow"),
@@ -4484,6 +4485,7 @@ fn passed_over(candidates: &[Candidate]) -> Vec<String> {
             "was another episode",
             "were another episode",
         ),
+        ("No video file", "had no video file", "had no video file"),
         ("Not working", "did not work", "did not work"),
     ];
     let cause = |candidate: &Candidate| match candidate.verified.as_ref()? {
@@ -4508,7 +4510,7 @@ fn passed_over(candidates: &[Candidate]) -> Vec<String> {
         .collect()
 }
 
-fn failed_mark(why: &str) -> &'static str {
+pub(crate) fn failed_mark(why: &str) -> &'static str {
     let lower = why.to_lowercase();
     if lower.starts_with("no data") {
         "Sent nothing"
@@ -4521,8 +4523,40 @@ fn failed_mark(why: &str) -> &'static str {
         "Did not play"
     } else if lower.contains("is not this episode") {
         "Not this episode"
+    } else if lower.contains("has no .mkv or .mp4 file") {
+        "No video file"
     } else {
         "Not working"
+    }
+}
+
+/// The notes a row shows under its headline before details are asked for,
+/// without the one its health word already says.
+pub(crate) fn brief_notes(ranked: &Ranked) -> Vec<&String> {
+    ranked
+        .notes
+        .iter()
+        .filter(|n| *n != "No seeders reported")
+        .take(3)
+        .collect()
+}
+
+/// What keeps a release from being offered, in a word or two. Each reason
+/// has a mark of its own: one that fits every reason tells the viewer
+/// nothing.
+fn rejected_mark(why: &str) -> &'static str {
+    if why.starts_with("Too small") {
+        "Too small"
+    } else if why.starts_with("Shorter than") {
+        "Too short"
+    } else if why.starts_with("A sample") {
+        "Sample or extra"
+    } else if why.starts_with("Recorded in a cinema") {
+        "Cinema recording"
+    } else if why.contains("Settings insists") {
+        "Other resolution"
+    } else {
+        "Set aside"
     }
 }
 
@@ -4581,7 +4615,7 @@ fn source_row(
         match (&ranked.tier, &candidate.verified, progress) {
             // What a check found comes before the tier it led to.
             (_, Some(Verified::Failed(why)), _) => (failed_mark(why).into(), Tone::Caution, true),
-            (Tier::Rejected(_), ..) => ("Not offered".into(), Tone::Caution, true),
+            (Tier::Rejected(why), ..) => (rejected_mark(why).into(), Tone::Caution, true),
             (_, _, Progress::Starting) => ("Starting…".into(), Tone::Accent, true),
             (
                 _,
@@ -4670,7 +4704,7 @@ fn source_row(
     // about it. Every reason is there once more is asked of the row.
     let brief: Vec<String> = match &ranked.tier {
         Tier::Rejected(why) => vec![short(why)],
-        _ => ranked.notes.iter().take(3).map(short).collect(),
+        _ => brief_notes(ranked).into_iter().map(short).collect(),
     };
     // With details, the count the health word stands for comes first.
     let under = match named {

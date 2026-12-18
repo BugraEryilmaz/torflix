@@ -2275,6 +2275,81 @@ fn only_the_sources_play_asked_say_they_are_checked(cx: &mut TestAppContext) {
     assert!(!failed.contains("Not offered"), "{failed}");
 }
 
+/// A release that is set aside says why in a mark of its own: a clip is
+/// "Too small" and a cinema recording is named as one, never one mark for
+/// every reason. Neither can be played. A row whose health word says that
+/// nobody shares it does not say so a second time.
+#[gpui::test]
+fn a_release_set_aside_says_why_in_its_mark(cx: &mut TestAppContext) {
+    use torflix_core::policy::release::Confidence;
+    use torflix_providers::search::Event as SearchEvent;
+    let (whole, clip, cinema, alone) = (
+        "Sprite.Fright.2021.1080p.WEB",
+        "Sprite.Fright.2021.720p.WEB.Promo",
+        "Sprite.Fright.2021.HDCAM.x264",
+        "Sprite.Fright.2021.480p.WEB",
+    );
+    let mut candidates = vec![
+        candidate(whole, 'a', "torznab", 40, Confidence::High),
+        candidate(clip, 'b', "torznab", 30, Confidence::High),
+        candidate(cinema, 'c', "torznab", 20, Confidence::High),
+        candidate(alone, 'd', "torznab", 0, Confidence::High),
+    ];
+    candidates[1].size = Some(400_000);
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx);
+        s.find_sources(window, cx);
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "torznab".into(),
+                candidates,
+                elapsed: Duration::from_millis(100),
+            },
+            window,
+            cx,
+        );
+        s.apply_search(SearchEvent::Done, window, cx);
+        let search = s.discover.title.as_mut().unwrap().search.as_mut().unwrap();
+        search.show_all = true;
+        cx.notify();
+    });
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    let row = |name: &str| {
+        let at = tree
+            .find(&format!("\"label\": \"{name}."))
+            .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
+        tree[at..].lines().next().unwrap().to_owned()
+    };
+    assert!(row(clip).contains(". Too small. "), "{}", row(clip));
+    assert!(row(clip).contains("a clip or promo"), "{}", row(clip));
+    assert!(
+        row(cinema).contains(". Cinema recording. "),
+        "{}",
+        row(cinema)
+    );
+    for mark in ["Not offered", "Set aside"] {
+        assert!(!tree.contains(mark), "{mark}: {tree}");
+    }
+    // The count is there for a screen reader, and the policy's note about
+    // it stays out of the line under the row.
+    assert!(row(alone).contains("0 seeders"), "{}", row(alone));
+    shell.update(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        let ranked = search
+            .ranked
+            .iter()
+            .find(|r| search.candidates[r.index].name == alone)
+            .unwrap();
+        assert!(ranked.notes.iter().any(|n| n == "No seeders reported"));
+        let under = crate::ui::discover::brief_notes(ranked);
+        assert!(!under.iter().any(|n| n.contains("seeders")), "{under:?}");
+    });
+}
+
 /// A start that takes a while says what became of each source it passed
 /// over, by what happened to it, and how many are still being checked. It
 /// is said once, where Play was pressed, and not again above the list.
@@ -2442,6 +2517,15 @@ fn a_torrent_without_video_moves_on_to_the_next_source(cx: &mut TestAppContext) 
             search.candidates[first].verified,
             Some(Verified::Failed(ref why)) if why.contains("no .mkv or .mp4")
         ));
+        // Its mark says what is wrong with it, and a start counts it so.
+        let Some(Verified::Failed(why)) = &search.candidates[first].verified else {
+            unreachable!()
+        };
+        assert_eq!(crate::ui::discover::failed_mark(why), "No video file");
+        assert_eq!(
+            crate::ui::discover::passed_over(&search.candidates),
+            ["1 had no video file"]
+        );
         // The failed source no longer leads, so the next try takes another.
         assert_ne!(search.ranked[0].index, first);
         assert!(s.session.is_none());
