@@ -4456,10 +4456,21 @@ impl Shell {
                 _ => Cursor::None,
             };
             // Two rows that read alike are told apart by their names.
+            // Only by their names: the rest of a row's details wait until
+            // they are asked for, so the list keeps one height of row.
             let alike = twins.iter().filter(|t| **t == headline(candidate)).count() > 1;
-            let named = search.show_names || cursor != Cursor::None || alike;
+            let named = search.show_names || cursor != Cursor::None;
             rows = rows.child(source_row(
-                ranked, candidate, top, busy, progress, cursor, narrow, named, cx,
+                ranked,
+                candidate,
+                top,
+                busy,
+                progress,
+                cursor,
+                narrow,
+                named,
+                named || alike,
+                cx,
             ));
         }
         group = group.child(rows);
@@ -4728,6 +4739,14 @@ fn rejected_mark(why: &str) -> &'static str {
     }
 }
 
+/// Whether a note only says a row's mark again: "No answer from its torrent
+/// when it was checked" under "No answer", or "Too slow right now: 10.9 of
+/// the 16.7 Mbit/s it needs" under "Too slow · 10.9 of 16.7 Mbit/s".
+fn repeats_mark(mark: &str, note: &str) -> bool {
+    let says = mark.split(" · ").next().unwrap_or_default().to_lowercase();
+    !says.is_empty() && note.to_lowercase().starts_with(&says)
+}
+
 /// What a reason says beyond its row's mark. The mark heads the row with
 /// the reason's first words, so the line under it goes on from there: "No
 /// answer in 20 s: nobody seems to be sharing it now" under "No answer" is
@@ -4786,6 +4805,7 @@ fn source_row(
     cursor: Cursor,
     narrow: bool,
     named: bool,
+    titled: bool,
     cx: &mut Context<Shell>,
 ) -> impl IntoElement + use<> {
     use style::Tone;
@@ -4884,9 +4904,16 @@ fn source_row(
     };
     // Under the row: only what tells it apart from its neighbours or warns
     // about it. Every reason is there once more is asked of the row.
+    // A note that only says the row's mark again ("No answer" over "No
+    // answer from its torrent when it was checked") is left to the details.
+    let repeats = |note: &String| shown && repeats_mark(&badge, note);
     let brief: Vec<String> = match &ranked.tier {
         Tier::Rejected(why) => vec![beyond_mark(&short(why))],
-        _ => brief_notes(ranked).into_iter().map(short).collect(),
+        _ => brief_notes(ranked)
+            .into_iter()
+            .filter(|note| !repeats(note))
+            .map(short)
+            .collect(),
     };
     // With details, the count the health word stands for comes first.
     let under = match named {
@@ -5041,7 +5068,7 @@ fn source_row(
                 .child(facts)
                 .child(actions.debug_selector(move || format!("source-marks-{index}"))),
         )
-        .when(named, |row| {
+        .when(titled, |row| {
             row.child(
                 // The release's own name: for telling two alike apart. The
                 // chosen row shows the whole name, the others on request.
@@ -5069,6 +5096,29 @@ fn source_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row's second line does not say its mark again, and keeps a note
+    /// that says more.
+    #[test]
+    fn a_note_that_repeats_the_mark_is_left_out() {
+        assert!(repeats_mark(
+            "No answer",
+            "No answer from its torrent when it was checked"
+        ));
+        assert!(repeats_mark(
+            "Too slow · 10.9 of 16.7 Mbit/s",
+            "Too slow right now: 10.9 of the 16.7 Mbit/s it needs"
+        ));
+        assert!(!repeats_mark(
+            "Starting · 16.7 Mbit/s",
+            "Checked just now: its start arrived at 16.7 Mbit/s, and it needs 1.2"
+        ));
+        assert!(!repeats_mark(
+            "No answer",
+            "A season pack: only this episode's file is fetched"
+        ));
+        assert!(!repeats_mark("", "Anything"));
+    }
 
     /// Another listing's date for an episode reads as the page's own date
     /// does, not as the stored note.

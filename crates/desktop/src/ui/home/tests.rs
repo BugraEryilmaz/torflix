@@ -2685,6 +2685,21 @@ fn a_source_row_is_short_until_more_is_asked(cx: &mut TestAppContext) {
     click(cx, "release-names");
     cx.run_until_parked();
     assert!(cx.debug_bounds(name(second)).is_none());
+
+    // Two rows that read alike show their names, and nothing else of
+    // their details: the list keeps one height of row.
+    shell.update_in(cx, |s, _, cx| {
+        let search = s.discover.title.as_mut().unwrap().search.as_mut().unwrap();
+        let mut twin = search.candidates[first].clone();
+        twin.name = "Sprite.Fright.2021.1080p.WEB.again".into();
+        search.candidates[second] = twin;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(name(first)).is_some());
+    assert!(cx.debug_bounds(name(second)).is_some());
+    let tree = a11y(cx);
+    assert!(!tree.contains("save it to your library"), "{tree}");
 }
 
 #[gpui::test]
