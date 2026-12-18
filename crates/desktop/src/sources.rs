@@ -2387,7 +2387,7 @@ mod tests {
         };
         let mut unplayable = Vec::new();
         // What played, to be played again later from its saved source.
-        let mut played: Vec<(String, Vec<u8>, usize)> = Vec::new();
+        let mut played: Vec<(String, Vec<u8>, usize, Option<u32>)> = Vec::new();
         // How long each indexer's answers take, as the app remembers it
         // from one search to the next.
         let mut health: std::collections::HashMap<String, Health> = store
@@ -2736,7 +2736,12 @@ mod tests {
                         Some(_) => "on the engine that chose it",
                         None => "on an engine of its own",
                     };
-                    played.push((name.clone(), picked.metainfo.bytes.clone(), picked.file));
+                    played.push((
+                        name.clone(),
+                        picked.metainfo.bytes.clone(),
+                        picked.file,
+                        entry.title.runtime,
+                    ));
                     match first_frame(
                         running,
                         &picked.metainfo.bytes,
@@ -2798,13 +2803,15 @@ mod tests {
         // stopped a while ago by now.
         if let Ok(minutes) = std::env::var("TORFLIX_PICK_RESUME") {
             let minutes: f64 = minutes.parse().expect("TORFLIX_PICK_RESUME is minutes");
-            println!("\n# Played again from the saved source, {minutes} min in");
-            for (name, metainfo, file) in &played {
+            println!("\n# Played again from the saved source, up to {minutes} min in");
+            for (name, metainfo, file, runtime) in &played {
                 println!("## {name}");
-                match first_frame(None, metainfo, *file, &config, &device, minutes * 60.) {
+                // Never past the middle of a short one.
+                let at = runtime.map_or(minutes.min(4.), |r| minutes.min(f64::from(r) * 0.4));
+                match first_frame(None, metainfo, *file, &config, &device, at * 60.) {
                     Ok((open, playing)) => println!(
-                        "  RESUMED: the player, on a new engine, had the file open {open:.1} s \
-                         after the press and was playing {playing:.1} s after it"
+                        "  RESUMED {at:.0} min in: the player, on a new engine, had the file \
+                         open {open:.1} s after the press and was playing {playing:.1} s after it"
                     ),
                     Err(why) => {
                         println!("  NOT RESUMED: {why}");
