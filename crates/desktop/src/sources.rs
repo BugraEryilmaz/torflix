@@ -1102,6 +1102,9 @@ pub enum Step {
     Measured(usize, Verified),
     /// A candidate's torrent failed or stayed silent when it was asked.
     Marked(usize, Verified),
+    /// A candidate's start was still being read when another one played.
+    /// Nothing was found wrong with it.
+    Passed(usize),
 }
 
 /// The release [`choose`] settled on, read and measured.
@@ -1467,6 +1470,10 @@ fn choose_on(
             Verified::Readable { .. } => {
                 for index in race.silent() {
                     progress(Step::Marked(index, Verified::Unanswered));
+                }
+                // The others being read end here too, and say so.
+                for trial in &trials {
+                    progress(Step::Passed(trial.index));
                 }
                 if let Some(keep) = keep.as_mut() {
                     **keep = reading;
@@ -2651,6 +2658,13 @@ mod tests {
                             );
                             replay.push(format!("s\t{at:.1}\tmeasured\t{i}\t{}", said(&verified)));
                         }
+                        Step::Passed(i) => {
+                            println!(
+                                "  {at:>5.1} s  still being read when another played: {}",
+                                found[i].name
+                            );
+                            replay.push(format!("s\t{at:.1}\tpassed\t{i}"));
+                        }
                     }
                 },
             );
@@ -3580,6 +3594,9 @@ mod tests {
                 .any(|s| matches!(s, Step::Measured(0, Verified::Slow { .. }))),
             "{steps:?}"
         );
+        // Its row is told what became of it: it was still being read when
+        // the other played, and nothing was found wrong with it.
+        assert_eq!(steps.last(), Some(&Step::Passed(0)), "{steps:?}");
     }
 
     /// A list whose first releases are all dead: the next ones are asked

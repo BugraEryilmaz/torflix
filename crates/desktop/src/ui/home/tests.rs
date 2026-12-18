@@ -2070,6 +2070,12 @@ fn play_says_what_it_is_doing_and_why_nothing_plays(cx: &mut TestAppContext) {
         "{tree}"
     );
     assert_eq!(tree.matches(why).count(), 1, "said once: {tree}");
+    // The way on is offered once too: by the banner, not also beside Play.
+    assert_eq!(
+        tree.matches("\"label\": \"Choose a source\"").count(),
+        1,
+        "{tree}"
+    );
     shell.read_with(cx, |s, _| {
         let view = s.discover.title.as_ref().unwrap();
         assert!(!view.autoplay, "nothing is left waiting");
@@ -2213,6 +2219,75 @@ fn the_star_follows_the_source_that_plays(cx: &mut TestAppContext) {
     let silent = row(cx, best);
     assert!(silent.contains("No answer"), "{silent}");
     assert!(!silent.contains("★ Best match"), "{silent}");
+}
+
+/// Two starts can be read at once, and each row says so. The one still
+/// being read when the other plays says how that ended, and is not left
+/// saying that it has not answered.
+#[gpui::test]
+fn a_start_still_being_read_says_another_started_first(cx: &mut TestAppContext) {
+    use crate::sources::Step;
+    use torflix_core::policy::release::Verified;
+    let (shell, cx, _sent) = film_with_sources(cx);
+    cx.simulate_accessibility_activation();
+    let asked = shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        view.search.as_ref().unwrap().candidates.clone()
+    });
+    let row = |cx: &mut VisualTestContext, name: &str| {
+        let tree = a11y(cx);
+        let at = tree
+            .find(&format!("\"label\": \"{name}."))
+            .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
+        tree[at..].lines().next().unwrap().to_owned()
+    };
+    let (best, lighter) = (
+        "Sprite.Fright.2021.1080p.WEB",
+        "Sprite.Fright.2021.720p.WEB",
+    );
+    shell.update_in(cx, |s, window, cx| {
+        s.discover.title.as_mut().unwrap().autoplay = false;
+        let search = s.discover.title.as_mut().unwrap().search.as_mut().unwrap();
+        search.begin_choosing(0, torflix_torrent::Cancel::new());
+        s.choosing_step(&asked, Step::Asking(2), window, cx);
+        // The best one's start is read; it is late, so the other's is too.
+        s.choosing_step(&asked, Step::Measuring(0), window, cx);
+        s.choosing_step(&asked, Step::Measuring(1), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(row(cx, best).contains("Starting…"), "{}", row(cx, best));
+    assert!(
+        row(cx, lighter).contains("Starting…"),
+        "{}",
+        row(cx, lighter)
+    );
+    shell.update_in(cx, |s, window, cx| {
+        s.choosing_step(
+            &asked,
+            Step::Measured(
+                1,
+                Verified::Readable {
+                    rate_bps: 12_200_000,
+                    needed_bps: Some(3_900_000),
+                },
+            ),
+            window,
+            cx,
+        );
+        s.choosing_step(&asked, Step::Passed(0), window, cx);
+        let search = s.discover.title.as_mut().unwrap().search.as_mut().unwrap();
+        search.adding = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let passed = row(cx, best);
+    assert!(passed.contains("Another started first"), "{passed}");
+    assert!(!passed.contains("No answer"), "{passed}");
+    assert!(
+        row(cx, lighter).contains("✓ Plays · 12.2 Mbit/s"),
+        "{}",
+        row(cx, lighter)
+    );
 }
 
 /// Only the releases Play asked say that they are being checked. Rows move

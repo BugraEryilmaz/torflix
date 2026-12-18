@@ -142,6 +142,11 @@ pub struct SourceSearch {
     pub picks: Vec<Candidate>,
     pub asked: usize,
     pub reading: bool,
+    /// The releases whose starts Play is reading now, and the ones it was
+    /// still reading when another played: each row that was read says how
+    /// that ended.
+    pub starting: Vec<Candidate>,
+    pub passed: Vec<Candidate>,
     /// The candidate being added and whether to play it after. Rows can
     /// move while it runs, so it is found again by `same_release`.
     pub adding: Option<(Candidate, bool, Adding, Cancel)>,
@@ -183,6 +188,8 @@ impl SourceSearch {
             .map(|(index, _)| snapshot[index].clone())
             .collect();
         (self.asked, self.reading) = (0, false);
+        self.starting.clear();
+        self.passed.clear();
         self.adding = Some((snapshot[best].clone(), true, Adding::Choosing, cancel));
         self.status = "Checking which sources answer".into();
         snapshot
@@ -447,16 +454,14 @@ pub fn poster(
 }
 
 /// A source named for the viewer: what it is and where it is listed, not
-/// its release name. "1080p · WEB-DL from 1337x".
+/// its release name. "1080p · WEB-DL · H.264 from 1337x".
 pub(crate) fn source_label(candidate: &Candidate) -> String {
-    let t = candidate.traits();
-    let mut what = match t.height {
-        Some(h) => format!("{h}p"),
+    // All of what its row is headed with: two releases that differ only in
+    // their codec or HDR are not said as one.
+    let mut what = match candidate.traits().height {
+        Some(_) => candidate.quality(),
         None => "a source".into(),
     };
-    if let Some(origin) = t.origin {
-        what = format!("{what} · {}", origin.label());
-    }
     if candidate.pack {
         what += " (season pack)";
     }
@@ -1341,6 +1346,8 @@ impl Shell {
             picks: Vec::new(),
             asked: 0,
             reading: false,
+            starting: Vec::new(),
+            passed: Vec::new(),
             adding: None,
             status: if none && !stopped {
                 "No source providers are enabled. Settings lists them.".into()
@@ -1689,14 +1696,25 @@ impl Shell {
                 };
                 search.status = format!("Starting {}", source_label(candidate)).into();
                 search.reading = true;
+                if !search.starting.iter().any(|s| s.same_release(candidate)) {
+                    search.starting.push(candidate.clone());
+                }
                 if let Some(adding) = search.adding.as_mut() {
                     adding.0 = candidate.clone();
                 }
+            }
+            sources::Step::Passed(index) => {
+                let Some(candidate) = asked.get(index) else {
+                    return;
+                };
+                search.starting.retain(|s| !s.same_release(candidate));
+                search.passed.push(candidate.clone());
             }
             sources::Step::Marked(index, verified) | sources::Step::Measured(index, verified) => {
                 let Some(candidate) = asked.get(index) else {
                     return;
                 };
+                search.starting.retain(|s| !s.same_release(candidate));
                 // Only a start that was being read changes what is said: the
                 // others failed quietly beside it.
                 match (&verified, measured) {
@@ -3382,17 +3400,28 @@ impl Shell {
                 .aria_label(SharedString::from(format!("{name} did not start. {why}")))
                 .bg(rgb(0x29231a))
                 .border_color(rgb(0x6b5630))
+                // The two ways on stay side by side: in a narrow window
+                // they go under the words together, not one of them alone.
                 .child(
-                    style::button("trouble-retry", "Try again", true)
-                        .debug_selector(|| "trouble-retry".into())
-                        .aria_label("Try again: look for sources afresh and play the best")
-                        .text_sm()
-                        .on_click(cx.listener(|this, _, w, cx| this.retry_play(w, cx))),
-                )
-                .child(
-                    style::button("trouble-sources", "Choose a source", false)
-                        .text_sm()
-                        .on_click(cx.listener(|this, _, w, cx| this.choose_title_source(w, cx))),
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            style::button("trouble-retry", "Try again", true)
+                                .debug_selector(|| "trouble-retry".into())
+                                .aria_label("Try again: look for sources afresh and play the best")
+                                .text_sm()
+                                .on_click(cx.listener(|this, _, w, cx| this.retry_play(w, cx))),
+                        )
+                        .child(
+                            style::button("trouble-sources", "Choose a source", false)
+                                .text_sm()
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.choose_title_source(w, cx)),
+                                ),
+                        ),
                 )
                 .into_any_element(),
             );
@@ -3664,12 +3693,17 @@ impl Shell {
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_title_favorite(w, cx))),
             );
         }
-        actions = actions.child(
-            style::quiet("title-sources", "Choose a source")
-                .debug_selector(|| "title-sources".into())
-                .aria_keyshortcuts("S")
-                .on_click(cx.listener(|this, _, w, cx| this.choose_title_source(w, cx))),
-        );
+        // Offered once: while the banner above says Play did not start,
+        // it is the banner's own next step. S chooses a source either way.
+        let troubled = view.trouble.is_some() && !self.play_starting();
+        if !troubled {
+            actions = actions.child(
+                style::quiet("title-sources", "Choose a source")
+                    .debug_selector(|| "title-sources".into())
+                    .aria_keyshortcuts("S")
+                    .on_click(cx.listener(|this, _, w, cx| this.choose_title_source(w, cx))),
+            );
+        }
         let mut about = div()
             .flex()
             .flex_col()
@@ -4386,12 +4420,24 @@ impl Shell {
             true => &search.picks[..search.asked.min(search.picks.len())],
             false => &[],
         };
+        let headline = |c: &Candidate| (c.quality(), c.size.map(megabytes), c.providers());
+        let twins: Vec<_> = search
+            .ranked
+            .iter()
+            .take(shown)
+            .map(|r| headline(&search.candidates[r.index]))
+            .collect();
         for (at, ranked) in search.ranked.iter().take(shown).enumerate() {
             let candidate = &search.candidates[ranked.index];
             // The star stays off while another row is being started.
             let top = best == Some(ranked.index) && starting.is_none_or(|i| i == ranked.index);
-            let progress = if starting == Some(ranked.index) {
+            let read = |rows: &[Candidate]| rows.iter().any(|r| r.same_release(candidate));
+            let progress = if starting == Some(ranked.index) || (choosing && read(&search.starting))
+            {
+                // Several starts can be read at once: each says so.
                 Progress::Starting
+            } else if candidate.verified.is_none() && read(&search.passed) {
+                Progress::Passed
             } else if candidate.verified.is_none()
                 && asked.iter().any(|a| a.same_release(candidate))
             {
@@ -4409,7 +4455,9 @@ impl Shell {
                 Some(c) if c == at => Cursor::Chosen,
                 _ => Cursor::None,
             };
-            let named = search.show_names || cursor != Cursor::None;
+            // Two rows that read alike are told apart by their names.
+            let alike = twins.iter().filter(|t| **t == headline(candidate)).count() > 1;
+            let named = search.show_names || cursor != Cursor::None || alike;
             rows = rows.child(source_row(
                 ranked, candidate, top, busy, progress, cursor, narrow, named, cx,
             ));
@@ -4680,6 +4728,17 @@ fn rejected_mark(why: &str) -> &'static str {
     }
 }
 
+/// What a reason says beyond its row's mark. The mark heads the row with
+/// the reason's first words, so the line under it goes on from there: "No
+/// answer in 20 s: nobody seems to be sharing it now" under "No answer" is
+/// "Nobody seems to be sharing it now". The whole reason is in the details.
+fn beyond_mark(why: &str) -> String {
+    match why.split_once(": ") {
+        Some((_, rest)) if !rest.is_empty() => capitalized(rest),
+        _ => why.to_owned(),
+    }
+}
+
 /// A phrase with its first letter in upper case.
 fn capitalized(text: &str) -> String {
     let mut letters = text.chars();
@@ -4699,6 +4758,8 @@ enum Progress {
     Silent,
     /// Its start is being read.
     Starting,
+    /// Its start was being read when another release played first.
+    Passed,
 }
 
 /// Whether a source row has the keys.
@@ -4754,6 +4815,7 @@ fn source_row(
                 true,
             ),
             (_, Some(Verified::Unanswered), _) => ("No answer".into(), Tone::Caution, true),
+            (_, _, Progress::Passed) => ("Another started first".into(), Tone::Quiet, true),
             (_, _, Progress::Silent) => ("No answer yet".into(), Tone::Quiet, true),
             (_, _, Progress::Checking) => ("Checking…".into(), Tone::Quiet, true),
             _ if best => ("★ Best match".into(), Tone::Accent, true),
@@ -4794,7 +4856,7 @@ fn source_row(
         (true, _) | (_, Some(30..)) => "Health: strong",
         (_, Some(5..)) => "Health: fair",
         (_, Some(1..)) => "Health: weak",
-        (_, Some(0)) => "Health: none",
+        (_, Some(0)) => "No seeders",
         (_, None) => "Health unknown",
     }
     .to_owned();
@@ -4823,7 +4885,7 @@ fn source_row(
     // Under the row: only what tells it apart from its neighbours or warns
     // about it. Every reason is there once more is asked of the row.
     let brief: Vec<String> = match &ranked.tier {
-        Tier::Rejected(why) => vec![short(why)],
+        Tier::Rejected(why) => vec![beyond_mark(&short(why))],
         _ => brief_notes(ranked).into_iter().map(short).collect(),
     };
     // With details, the count the health word stands for comes first.

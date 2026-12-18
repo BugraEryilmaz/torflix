@@ -740,6 +740,12 @@ const PACK_POINTS: i64 = 60;
 /// Smaller than this, a file is a clip whatever the runtime: even a short
 /// episode at a bitrate too low to watch is larger.
 const SMALLEST: u64 = 25 << 20;
+/// Under this many bits a second over the runtime, a file is a clip and
+/// not the work.
+const CLIP_BPS: u64 = 250_000;
+/// The same for a release that says it is 1080p or more: the smallest real
+/// ones run at several times this.
+const CLIP_HD_BPS: u64 = 500_000;
 
 fn score(
     index: usize,
@@ -1010,10 +1016,16 @@ fn score(
         want.runtime_minutes.filter(|m| *m > 0),
     ) {
         let bps = size.saturating_mul(8) / (u64::from(minutes) * 60);
-        if bps < 200_000 {
+        let hd = t.height.filter(|h| *h >= 1080);
+        if bps < CLIP_BPS {
             reject(
                 &mut rejected,
                 "Too small for the runtime: a clip or promo".into(),
+            );
+        } else if let Some(height) = hd.filter(|_| bps < CLIP_HD_BPS) {
+            reject(
+                &mut rejected,
+                format!("Too small to be {height}p over the runtime: a clip or promo"),
             );
         } else {
             // A word joiner keeps the unit on one line.
@@ -1475,6 +1487,44 @@ mod tests {
                 .iter()
                 .all(|r| matches!(r.tier, Tier::Rejected(_)))
         );
+    }
+
+    /// A file far too small for the runtime is a clip, whatever its name
+    /// says, and one that claims 1080p is held to more: 120 MB for 42
+    /// minutes is no 1080p episode. A small encode that says what it is
+    /// stays.
+    #[test]
+    fn a_file_too_small_for_what_it_claims_is_a_clip() {
+        let mut promo = listing("t", "Show S07E01 1080p WEB-DL", magnet('1'));
+        promo.size = Some(120_000_000);
+        let mut small = listing("t", "Show S07E01 480p WEB x265", magnet('2'));
+        small.size = Some(110_000_000);
+        let mut clip = listing("t", "Show S07E01 480p WEB", magnet('3'));
+        clip.size = Some(60_000_000);
+        let mut real = listing("t", "Show S07E01 1080p WEB-DL x265", magnet('4'));
+        real.size = Some(400_000_000);
+        let candidates = vec![promo, small, clip, real];
+        let want = Want {
+            runtime_minutes: Some(42),
+            ..Default::default()
+        };
+        let ranked = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &want,
+        );
+        let tier = |index: usize| &ranked.iter().find(|r| r.index == index).unwrap().tier;
+        assert_eq!(
+            *tier(0),
+            Tier::Rejected("Too small to be 1080p over the runtime: a clip or promo".into())
+        );
+        assert!(!matches!(tier(1), Tier::Rejected(_)), "{:?}", tier(1));
+        assert_eq!(
+            *tier(2),
+            Tier::Rejected("Too small for the runtime: a clip or promo".into())
+        );
+        assert!(!matches!(tier(3), Tier::Rejected(_)), "{:?}", tier(3));
     }
 
     /// A series often has no runtime listed. A file of a few megabytes is
