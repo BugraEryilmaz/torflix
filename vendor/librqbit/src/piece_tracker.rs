@@ -31,6 +31,21 @@ pub struct InflightPiece {
     pub started: Instant,
     /// Torflix: how many of its chunks had arrived when this peer took it.
     had: usize,
+    /// Torflix: peers that bring chunks of it beside its owner, see
+    /// [`PieceTracker::try_help`].
+    helpers: Vec<PeerHandle>,
+}
+
+impl InflightPiece {
+    /// Torflix: whether chunks of it are taken from `peer`.
+    pub fn takes_from(&self, peer: PeerHandle) -> bool {
+        self.peer == peer || self.helpers.contains(&peer)
+    }
+
+    /// Torflix: everyone who brings it, its owner first.
+    pub fn peers(&self) -> impl Iterator<Item = PeerHandle> + '_ {
+        std::iter::once(self.peer).chain(self.helpers.iter().copied())
+    }
 }
 
 /// Result of attempting to acquire a piece.
@@ -43,6 +58,9 @@ pub enum AcquireResult {
         piece: ValidPieceIndex,
         from_peer: PeerHandle,
     },
+    /// Torflix: the peer brings chunks of a piece another peer owns, starting
+    /// at chunk `from` and going round. See [`PieceTracker::try_help`].
+    Helping { piece: ValidPieceIndex, from: usize },
     /// No pieces are available for this peer.
     NoneAvailable,
 }
@@ -62,6 +80,11 @@ where
     pub priority_pieces: I,
     /// Torflix: the piece each stream is waiting for, or will wait for next.
     pub waited_pieces: &'a [ValidPieceIndex],
+    /// Torflix: the pieces a reader is stopped at right now.
+    pub blocked_pieces: &'a [ValidPieceIndex],
+    /// Torflix: only a piece a stream waits for is wanted, to take over or to
+    /// help with. Nothing is reserved from the queue.
+    pub urgent: bool,
     /// File download priority ordering.
     pub file_priorities: &'a FilePriorities,
     /// File metadata for iterating pieces.
@@ -83,6 +106,15 @@ const WAITED_STEAL_TIMES: f64 = 2.0;
 /// its pace, may take over a piece a stream waits for from a peer that has
 /// sent nothing of it for this long.
 const WAITED_STEAL_SILENT: Duration = Duration::from_secs(3);
+/// Torflix: a piece gets one helper for every this many chunks it has, so a
+/// piece of 4 MiB one and a piece of 12 MiB or more [`HELP_MOST`].
+const HELP_CHUNKS: usize = 256;
+/// Torflix: the most peers that help with one piece.
+const HELP_MOST: usize = 3;
+/// Torflix: a piece is helped with once its peer has had it for this long.
+const HELP_AFTER: Duration = Duration::from_millis(300);
+/// Torflix: a piece with fewer chunks missing than this is left to its peer.
+const HELP_LEFT: usize = 96;
 
 /// Coordinates piece download state.
 ///
@@ -95,6 +127,10 @@ const WAITED_STEAL_SILENT: Duration = Duration::from_secs(3);
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    /// Torflix: pieces that failed their checksum while several peers brought
+    /// them. They come from one peer from then on, so a peer that sends bad
+    /// data is told by it.
+    unshared: HashSet<ValidPieceIndex>,
 }
 
 impl PieceTracker {
@@ -105,6 +141,7 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            unshared: HashSet::new(),
         }
     }
 
@@ -147,6 +184,23 @@ impl PieceTracker {
         // 0. A piece a stream waits for, from a peer that is slow with it.
         if let Some(result) = self.try_steal_waited(&req) {
             return result;
+        }
+        // 0. (Torflix) A piece a reader is stopped at: one nobody brings yet
+        //    is reserved by whoever looks first, also a peer that is busy with
+        //    a piece of its own, and one that has a peer is helped with.
+        for &piece in req.blocked_pieces {
+            if !self.chunks.is_piece_have(piece)
+                && !self.inflight.contains_key(&piece)
+                && (req.peer_has_piece)(piece)
+            {
+                return self.reserve_piece(piece, req.peer);
+            }
+        }
+        if let Some(result) = self.try_help(&req) {
+            return result;
+        }
+        if req.urgent {
+            return AcquireResult::NoneAvailable;
         }
 
         // 1. Try steal with 10x threshold (very slow peer)
@@ -195,9 +249,56 @@ impl PieceTracker {
                 peer,
                 started: Instant::now(),
                 had: self.chunks.piece_chunks_arrived(piece).0,
+                helpers: Vec::new(),
             },
         );
         AcquireResult::Reserved(piece)
+    }
+
+    /// Torflix: help with a piece a reader is stopped at.
+    ///
+    /// A piece comes from one peer, so the end of a file that a player reads
+    /// before its first frame, or the piece a seek landed in, arrives at one
+    /// peer's pace however fast the swarm is: 4 to 16 MiB at a megabyte or
+    /// two a second. Here up to [`HELP_MOST`] more peers bring chunks of such
+    /// a piece. Each starts at a place of its own and goes round the whole
+    /// piece, asking only for chunks that have not arrived, so the piece
+    /// completes as long as one of them sends. A chunk that arrives twice is
+    /// written once (`write_to_disk` in `live/mod.rs`).
+    fn try_help<I, P, S>(&mut self, req: &AcquireRequest<I, P, S>) -> Option<AcquireResult>
+    where
+        I: Iterator<Item = ValidPieceIndex>,
+        P: Fn(ValidPieceIndex) -> bool,
+        S: Fn(ValidPieceIndex) -> bool,
+    {
+        for &piece in req.blocked_pieces {
+            if self.unshared.contains(&piece) {
+                continue;
+            }
+            let (arrived, all) = self.chunks.piece_chunks_arrived(piece);
+            let most = (all / HELP_CHUNKS).min(HELP_MOST);
+            let Some(info) = self.inflight.get_mut(&piece) else {
+                continue;
+            };
+            if info.takes_from(req.peer)
+                || info.helpers.len() >= most
+                || info.started.elapsed() < HELP_AFTER
+                || all.saturating_sub(arrived) < HELP_LEFT
+                || !(req.peer_has_piece)(piece)
+            {
+                continue;
+            }
+            info.helpers.push(req.peer);
+            let from = all * info.helpers.len() / (most + 1);
+            return Some(AcquireResult::Helping { piece, from });
+        }
+        None
+    }
+
+    /// Torflix: a piece that failed its checksum comes from one peer from now
+    /// on.
+    pub fn keep_to_one_peer(&mut self, piece: ValidPieceIndex) {
+        self.unshared.insert(piece);
     }
 
     /// Torflix: take over a piece a stream waits for.
@@ -253,6 +354,7 @@ impl PieceTracker {
             info.peer = req.peer;
             info.started = Instant::now();
             info.had = arrived;
+            info.helpers.retain(|helper| *helper != req.peer);
             return Some(AcquireResult::Stolen { piece, from_peer });
         }
         None
@@ -294,6 +396,7 @@ impl PieceTracker {
         info.peer = req.peer;
         info.started = Instant::now();
         info.had = had;
+        info.helpers.retain(|helper| *helper != req.peer);
 
         Some(AcquireResult::Stolen {
             piece,
@@ -340,6 +443,10 @@ impl PieceTracker {
         for piece in pieces_to_release {
             self.inflight.remove(&piece);
             self.chunks.mark_piece_broken_if_not_have(piece);
+        }
+        // Torflix: nor does it help with another peer's piece any more.
+        for info in self.inflight.values_mut() {
+            info.helpers.retain(|helper| *helper != peer);
         }
         count
     }
@@ -477,6 +584,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true, // Peer has all pieces
@@ -511,6 +620,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() >= 2,
@@ -540,6 +651,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -574,6 +687,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -603,6 +718,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p == piece, // Only has the failed piece
@@ -633,6 +750,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -646,6 +765,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -661,6 +782,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -701,6 +824,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -711,6 +836,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -729,6 +856,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -768,6 +897,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: priority.into_iter(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -795,6 +926,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| false, // Peer has nothing
@@ -844,6 +977,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -861,6 +996,8 @@ mod tests {
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -884,6 +1021,8 @@ mod tests {
             peer_avg_time: Some(Duration::from_millis(1)),
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
+            blocked_pieces: &[],
+            urgent: false,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() == 4, // Peer B only has piece 4

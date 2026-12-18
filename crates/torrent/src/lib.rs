@@ -282,6 +282,11 @@ impl Engine {
     /// or a torrent of every file in a folder. Returns the metainfo once
     /// the existing data has been verified.
     pub fn seed(&self, file: &Path) -> anyhow::Result<Vec<u8>> {
+        self.seed_pieces(file, None)
+    }
+
+    /// [`Self::seed`] with pieces of a given length.
+    pub fn seed_pieces(&self, file: &Path, piece_length: Option<u32>) -> anyhow::Result<Vec<u8>> {
         let whole = file.canonicalize()?;
         let folder = match whole.is_dir() {
             true => whole.as_path(),
@@ -292,7 +297,10 @@ impl Engine {
         self.runtime().block_on(async {
             let torrent = create_torrent(
                 file,
-                CreateTorrentOptions::default(),
+                CreateTorrentOptions {
+                    piece_length,
+                    ..Default::default()
+                },
                 &BlockingSpawner::new(1),
             )
             .await?;
@@ -1322,6 +1330,62 @@ mod tests {
         assert!(
             took < Duration::from_secs(10),
             "the start of the file took {took:?}: a slow peer kept a piece of it"
+        );
+    }
+
+    /// The piece a reader is stopped at comes from several peers at once,
+    /// and they turn to it at once. Upstream librqbit takes a piece from one
+    /// peer, and a peer looks for the next piece only once it has asked for
+    /// all of its own (see `vendor/README.md`): the end of a file, which a
+    /// player reads before its first frame, waited for a peer to come round
+    /// and then arrived at that one peer's pace.
+    #[test]
+    fn a_piece_a_reader_waits_for_comes_from_several_peers() {
+        // 8 MiB pieces, and three seeders that send a megabyte a second
+        // each: one of them alone needs eight seconds for a piece.
+        const PIECE: usize = 8 << 20;
+        let seeders: Vec<_> = (0..3)
+            .map(|_| {
+                let source = tempfile::tempdir().unwrap();
+                let (path, bytes) = fixture(source.path(), 6 * PIECE);
+                let seeder = Engine::new(
+                    source.path(),
+                    Some((Ipv4Addr::LOCALHOST, 0).into()),
+                    NonZeroU32::new(1 << 20),
+                )
+                .unwrap();
+                let metainfo = seeder.seed_pieces(&path, Some(PIECE as u32)).unwrap();
+                (source, seeder, metainfo, bytes)
+            })
+            .collect();
+        assert!(seeders.iter().all(|s| s.2 == seeders[0].2), "one torrent");
+        let peers = seeders
+            .iter()
+            .map(|(_, seeder, ..)| seeder.listen_addr().unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("clip.torrent");
+        std::fs::write(&torrent, &seeders[0].2).unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), peers, &cache)
+            .unwrap();
+        let mut reader = stream.into_reader();
+        // Every seeder is busy with a piece of the start by now.
+        std::thread::sleep(Duration::from_secs(1));
+
+        // The end of the file, as a player reads it before its first frame.
+        let started = Instant::now();
+        let bytes = &seeders[0].3;
+        let mut tail = vec![0; PIECE];
+        reader.seek(SeekFrom::End(-(PIECE as i64))).unwrap();
+        reader.read_exact(&mut tail).unwrap();
+        let took = started.elapsed();
+        assert!(tail == bytes[bytes.len() - PIECE..]);
+        assert!(
+            took < Duration::from_secs(7),
+            "the end of the file took {took:?}: it came from one peer, or waited for one"
         );
     }
 

@@ -8,7 +8,7 @@ The workspace's `[patch.crates-io]` points at this copy. When GPUI is upgraded, 
 
 ## librqbit 9.1.0
 
-The torrent engine, copied from crates.io without its web UI and test resources (only its own optional `webui` feature and its tests use them), with two changes for streams. Every changed place is marked `Torflix:`.
+The torrent engine, copied from crates.io without its web UI and test resources (only its own optional `webui` feature and its tests use them), with three changes for streams. Every changed place is marked `Torflix:`.
 
 **A piece a stream waits for changes hands sooner.**
 
@@ -26,4 +26,12 @@ With the change, the piece each stream is waiting for is taken over by another p
 - `src/torrent_state/live/mod.rs`: `TorrentStateLive::notify_new_pieces`, and the wait in `task_peer_chunk_requester` when nothing is wanted.
 - `src/torrent_state/streaming.rs`: `FileStream::wake_peers`, called when a stream is made, in `start_seek` and in `advance`.
 
-`crates/torrent` has a test for each against seeders on the loopback interface (`a_piece_the_stream_waits_for_leaves_a_slow_peer`, `a_seek_is_noticed_at_once`). With upstream's behaviour the first takes 15 seconds for the start of a file where it now takes 6, and the second 4.5 seconds for a seek where it now takes a few hundredths. When librqbit is upgraded, copy the new release here and reapply the changes, or drop the copy if librqbit gains deadlines for the pieces a stream waits for and wakes its peers for a stream.
+**The piece a reader is stopped at comes from several peers, at once.** Upstream takes a piece from one peer, and a peer looks for its next piece only once it has asked for all of the one it has. With pieces of 4 to 16 MiB that is seconds: the end of a file, which a player reads before its first frame, or the piece a seek landed in, waited for a peer to come round and then arrived at that one peer's pace, however fast the swarm was as a whole.
+
+With the change, a peer that has a piece to ask for looks ten times a second whether a reader is stopped at another piece, and asks for that one first: it reserves it when nobody has it, takes it over by the rule above, or helps with it. Up to three peers help with a piece beside its owner, one for every 4 MiB of it, once its owner has had it for 0.3 seconds and at least 96 chunks are missing. Each helper starts at a place of its own and goes round the whole piece, and everyone asks only for chunks that have not arrived, so the piece completes as long as one of them sends. A piece has one writer at a time and a chunk that another peer brought already is not written again, so nothing is written to a piece once its last chunk is in and it is being checked. When the piece completes, the others are told to forget what they were asked for. A piece that fails its checksum while several peers brought it comes from one peer from then on, so a peer that sends bad data is still found out. A peer is also no longer asked for the rest of a piece that another peer took over.
+
+- `src/piece_tracker.rs`: `PieceTracker::try_help`, the helpers of an `InflightPiece`, `AcquireResult::Helping`, and the `blocked_pieces` and `urgent` fields of `AcquireRequest`.
+- `src/torrent_state/streaming.rs`: `TorrentStreams::blocked_pieces` and `any_blocked`, the pieces whose readers wait to be woken.
+- `src/torrent_state/live/mod.rs`: `task_peer_chunk_requester` keeps two pieces in hand, its own and one a reader is stopped at, and asks chunk by chunk; `write_to_disk` takes the piece's lock for writing, before the state's, and drops a chunk that has arrived.
+
+`crates/torrent` has a test for each against seeders on the loopback interface (`a_piece_the_stream_waits_for_leaves_a_slow_peer`, `a_seek_is_noticed_at_once`, `a_piece_a_reader_waits_for_comes_from_several_peers`). With upstream's behaviour the first takes 15 seconds for the start of a file where it now takes 6, and the second 4.5 seconds for a seek where it now takes a few hundredths. In the third, three seeders send a megabyte a second each and are busy with the start of the file: its last 8 MiB piece took 14 seconds, takes 10 when the peers turn to it at once, and 5 with their help. When librqbit is upgraded, copy the new release here and reapply the changes, or drop the copy if librqbit gains deadlines for the pieces a stream waits for and wakes its peers for a stream.

@@ -1015,6 +1015,17 @@ impl TorrentStateLive {
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 
+/// Torflix: how often a peer that has a piece to ask for looks whether a
+/// reader is stopped at another.
+const URGENT_LOOK: Duration = Duration::from_millis(100);
+
+/// Torflix: a piece a peer is being asked for, and how far it has got.
+struct ChunkJob {
+    piece: ValidPieceIndex,
+    chunks: Vec<ChunkInfo>,
+    at: usize,
+}
+
 struct PeerFlowControl {
     i_am_choked: bool,
     request_window: usize,
@@ -1432,7 +1443,10 @@ impl PeerHandler {
     /// Acquire a piece for this peer: try steal (10x) → reserve → steal (3x).
     ///
     /// Returns the piece index to download, or None if no pieces are available.
-    fn acquire_next_piece(&self) -> crate::Result<Option<ValidPieceIndex>> {
+    ///
+    /// Torflix: with it, the chunk to start at. With `urgent`, only a piece a
+    /// stream waits for is looked for, to take over or to help with.
+    fn acquire_next_piece(&self, urgent: bool) -> crate::Result<Option<(ValidPieceIndex, usize)>> {
         if self.is_choked() {
             debug!("we are choked, can't acquire piece");
             return Ok(None);
@@ -1460,11 +1474,18 @@ impl PeerHandler {
                     .state
                     .streams
                     .waited_pieces(&self.state.lengths, |p| pieces.chunks().is_piece_have(p));
+                // Torflix: see PieceTracker::try_help.
+                let blocked = self
+                    .state
+                    .streams
+                    .blocked_pieces(&self.state.lengths, |p| pieces.chunks().is_piece_have(p));
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
                     waited_pieces: &waited,
+                    blocked_pieces: &blocked,
+                    urgent,
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
@@ -1478,13 +1499,17 @@ impl PeerHandler {
                 match result {
                     AcquireResult::Reserved(piece) => {
                         trace!("reserved piece {}", piece);
-                        Ok(Some(piece))
+                        Ok(Some((piece, 0)))
                     }
                     AcquireResult::Stolen { piece, from_peer } => {
                         debug!("stole piece {} from {}", piece, from_peer);
                         // Store steal info to process after releasing peer lock to avoid deadlock
                         steal_info = Some((from_peer, piece));
-                        Ok(Some(piece))
+                        Ok(Some((piece, 0)))
+                    }
+                    AcquireResult::Helping { piece, from } => {
+                        debug!("helping with piece {} from chunk {}", piece, from);
+                        Ok(Some((piece, from)))
                     }
                     AcquireResult::NoneAvailable => Ok(None),
                 }
@@ -1660,6 +1685,12 @@ impl PeerHandler {
             }
         };
 
+        // Torflix: the piece this peer is asked for, and before it a piece a
+        // reader is stopped at that this peer took over or helps with.
+        let mut own: Option<ChunkJob> = None;
+        let mut urgent: Option<ChunkJob> = None;
+        let mut looked = Instant::now();
+
         loop {
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
@@ -1696,101 +1727,143 @@ impl PeerHandler {
             update_interest(self, true)?;
             aframe!(self.wait_for_request_slot()).await;
 
-            // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
-            let new_piece_notify = self.state.new_pieces_notify.notified();
-            let next = match self.acquire_next_piece()? {
-                Some(next) => next,
-                None => {
-                    debug!("no pieces to request");
-                    match aframe!(tokio::time::timeout(
-                        // Half of default rw timeout not to race with it.
-                        Duration::from_secs(5),
-                        new_piece_notify
-                    ))
-                    .await
-                    {
-                        Ok(()) => debug!("woken up, new pieces might be available"),
-                        Err(_) => debug!("woken up by sleep timer"),
+            // Torflix: a piece a reader is stopped at comes before the rest of
+            // this peer's own piece. Upstream asked a peer for all of one piece
+            // before it looked for the next, so the piece a player waited for
+            // was noticed only once a peer came round, seconds later with
+            // pieces of 4 to 16 MiB. See PieceTracker::try_help.
+            if urgent.is_none()
+                && looked.elapsed() >= URGENT_LOOK
+                && self.state.streams.any_blocked()
+            {
+                looked = Instant::now();
+                urgent = self.acquire_next_piece(true)?.map(|(piece, from)| self.job(piece, from));
+            }
+
+            if urgent.is_none() && own.is_none() {
+                // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
+                let new_piece_notify = self.state.new_pieces_notify.notified();
+                own = match self.acquire_next_piece(false)? {
+                    Some((piece, from)) => Some(self.job(piece, from)),
+                    None => {
+                        debug!("no pieces to request");
+                        match aframe!(tokio::time::timeout(
+                            // Half of default rw timeout not to race with it.
+                            Duration::from_secs(5),
+                            new_piece_notify
+                        ))
+                        .await
+                        {
+                            Ok(()) => debug!("woken up, new pieces might be available"),
+                            Err(_) => debug!("woken up by sleep timer"),
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
-
-            // Torflix: a piece taken over from another peer keeps the chunks that
-            // peer brought: only the missing ones are asked for. Upstream asked
-            // for all of it again. See PieceTracker::try_steal_waited.
-            let arrived: Vec<bool> = {
-                let g = self.state.lock_read("arrived chunks");
-                let chunks = g.get_chunks()?;
-                match chunks.piece_chunks_arrived(next) {
-                    (0, _) => Vec::new(),
-                    (_, all) => (0..all)
-                        .map(|chunk| chunks.is_chunk_arrived(next, chunk))
-                        .collect(),
-                }
-            };
-
-            for chunk in self.state.lengths.iter_chunk_infos(next) {
-                if arrived.get(chunk.chunk_index as usize) == Some(&true) {
-                    continue;
-                }
-                let request = Request {
-                    index: next.get(),
-                    begin: chunk.offset,
-                    length: chunk.size,
                 };
+            }
 
-                aframe!(self.wait_for_request_slot()).await;
+            let job = if urgent.is_some() { &mut urgent } else { &mut own };
+            let Some((next, chunk)) = job.as_mut().and_then(|job| {
+                let chunk = job.chunks.get(job.at).copied()?;
+                job.at += 1;
+                Some((job.piece, chunk))
+            }) else {
+                // All of it has been asked for.
+                *job = None;
+                continue;
+            };
 
-                self.state
+            // Torflix: a chunk is asked for when it has not arrived and the
+            // piece is still this peer's to bring. Upstream asked for every
+            // chunk of a piece, also one that another peer had taken over
+            // meanwhile. A piece taken over keeps the chunks its first peer
+            // brought, see PieceTracker::try_steal_waited.
+            let wanted = {
+                let g = self.state.lock_read("chunk wanted");
+                let pieces = g.get_pieces()?;
+                match pieces.get_inflight(next) {
+                    Some(inflight) if inflight.takes_from(handle) => {
+                        Some(!pieces.chunks().is_chunk_arrived(next, chunk.chunk_index as usize))
+                    }
+                    _ => None,
+                }
+            };
+            match wanted {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    *job = None;
+                    continue;
+                }
+            }
+
+            let request = Request {
+                index: next.get(),
+                begin: chunk.offset,
+                length: chunk.size,
+            };
+
+            self.state
+                .ratelimits
+                .prepare_for_download(NonZeroU32::new(request.length).unwrap())
+                .await?;
+
+            if let Some(session) = self.state.torrent().session.upgrade() {
+                session
                     .ratelimits
                     .prepare_for_download(NonZeroU32::new(request.length).unwrap())
                     .await?;
-
-                if let Some(session) = self.state.torrent().session.upgrade() {
-                    session
-                        .ratelimits
-                        .prepare_for_download(NonZeroU32::new(request.length).unwrap())
-                        .await?;
-                }
-
-                aframe!(self.wait_for_request_slot()).await;
-
-                match self
-                    .state
-                    .peers
-                    .with_live_mut(handle, "add chunk request", |live| {
-                        live.add_inflight_request(chunk)
-                    }) {
-                    Some(true) => {}
-                    Some(false) => {
-                        // This request was already in-flight for this peer for this chunk.
-                        // This might happen in theory, but not very likely.
-                        //
-                        // Example:
-                        // someone stole a piece from us, and then died, the piece became "needed" again, and we reserved it
-                        // all before the piece request was processed by us.
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            addr = ?self.addr,
-                            "we already requested {:?} previously",
-                            chunk
-                        );
-                        continue;
-                    }
-                    // peer died
-                    None => return Ok(()),
-                };
-
-                if self
-                    .tx
-                    .send(WriterRequest::Message(Message::Request(request)))
-                    .is_err()
-                {
-                    return Ok(());
-                }
             }
+
+            aframe!(self.wait_for_request_slot()).await;
+
+            match self
+                .state
+                .peers
+                .with_live_mut(handle, "add chunk request", |live| {
+                    live.add_inflight_request(chunk)
+                }) {
+                Some(true) => {}
+                Some(false) => {
+                    // This request was already in-flight for this peer for this chunk.
+                    // This might happen in theory, but not very likely.
+                    //
+                    // Example:
+                    // someone stole a piece from us, and then died, the piece became "needed" again, and we reserved it
+                    // all before the piece request was processed by us.
+                    warn!(
+                        id = self.state.shared.id,
+                        info_hash = ?self.state.shared.info_hash,
+                        addr = ?self.addr,
+                        "we already requested {:?} previously",
+                        chunk
+                    );
+                    continue;
+                }
+                // peer died
+                None => return Ok(()),
+            };
+
+            if self
+                .tx
+                .send(WriterRequest::Message(Message::Request(request)))
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Torflix: the chunks of `piece` in the order this peer asks for them:
+    /// from chunk `from` on and round to it.
+    fn job(&self, piece: ValidPieceIndex, from: usize) -> ChunkJob {
+        let mut chunks: Vec<ChunkInfo> = self.state.lengths.iter_chunk_infos(piece).collect();
+        let from = from.min(chunks.len());
+        chunks.rotate_left(from);
+        ChunkJob {
+            piece,
+            chunks,
+            at: 0,
         }
     }
 
@@ -1881,16 +1954,35 @@ impl PeerHandler {
             // So that by the time we are done writing AND if it was the last piece,
             // we can actually checksum etc.
             // Otherwise it might get into some weird state.
+            //
+            // Torflix: several peers may bring one piece (PieceTracker::try_help),
+            // so a piece has one writer at a time, and a chunk another peer
+            // brought already is not written again: nothing is written to a
+            // piece once its last chunk is in and it is being checked. The
+            // piece's lock is taken before the state's, never while holding it:
+            // the writer that has the piece's lock goes on to take the state's.
             let ppl_guard = {
-                let g = state.lock_read("check_steal");
-
                 let ppl = state
                     .per_piece_locks
                     .get(piece.index as usize)
-                    .map(|l| l.read());
+                    .map(|l| l.write());
 
-                match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
-                    Some(inflight) if inflight.peer == addr => {}
+                let g = state.lock_read("check_steal");
+
+                let pieces = g.get_pieces()?;
+                match pieces.get_inflight(chunk_info.piece_index) {
+                    Some(inflight) if inflight.takes_from(addr) => {
+                        if pieces.chunks().is_chunk_arrived(
+                            chunk_info.piece_index,
+                            chunk_info.chunk_index as usize,
+                        ) {
+                            trace!(
+                                "chunk {} of piece {} came from another peer already",
+                                chunk_info.chunk_index, chunk_info.piece_index
+                            );
+                            return Ok(());
+                        }
+                    }
                     Some(inflight) => {
                         debug!(
                             "in-flight piece {} was stolen by {}, ignoring",
@@ -1929,6 +2021,8 @@ impl PeerHandler {
                 };
             }
 
+            // Torflix: who else was bringing the piece when its last chunk came.
+            let mut others: Vec<PeerHandle> = Vec::new();
             let full_piece_download_time = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
                 let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
@@ -1937,6 +2031,10 @@ impl PeerHandler {
                 match chunk_marking_result {
                     Some(ChunkMarkingResult::Completed) => {
                         trace!("piece={} done, will write and checksum", piece.index);
+                        if let Some(inflight) = g.get_pieces()?.get_inflight(chunk_info.piece_index)
+                        {
+                            others = inflight.peers().filter(|peer| *peer != addr).collect();
+                        }
                         // Remove from inflight to prevent others from stealing it during hash check.
                         g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
                     }
@@ -1958,6 +2056,13 @@ impl PeerHandler {
             // We don't care about per piece lock anymore, as it's removed from inflight pieces.
             // It shouldn't impact perf anyway, but dropping just in case.
             drop(ppl_guard);
+
+            // Torflix: the peers that helped are not asked for the rest of it.
+            for other in &others {
+                state.peers.with_live_mut(*other, "piece completed", |live| {
+                    live.cancel_inflight_requests_for_piece(chunk_info.piece_index);
+                });
+            }
 
             let full_piece_download_time = match full_piece_download_time {
                 Some(t) => t,
@@ -2000,8 +2105,11 @@ impl PeerHandler {
                         Ordering::Relaxed,
                     );
 
-                    // Per-peer piece counters.
-                    counters.on_piece_completed(piece_len, full_piece_download_time);
+                    // Per-peer piece counters. Torflix: a piece several peers
+                    // brought says nothing of this one's pace.
+                    if others.is_empty() {
+                        counters.on_piece_completed(piece_len, full_piece_download_time);
+                    }
                     state.peers.reset_peer_backoff(addr);
 
                     trace!(piece = index, "successfully downloaded and verified");
@@ -2017,10 +2125,15 @@ impl PeerHandler {
                         ?addr,
                         "checksum for piece={} did not validate. disconnecting peer.", index
                     );
-                    state
-                        .lock_write("mark_piece_broken")
-                        .get_pieces_mut()?
-                        .mark_piece_hash_failed(chunk_info.piece_index);
+                    {
+                        let mut g = state.lock_write("mark_piece_broken");
+                        let pieces = g.get_pieces_mut()?;
+                        pieces.mark_piece_hash_failed(chunk_info.piece_index);
+                        // Torflix: any of them may have sent the bad chunk.
+                        if !others.is_empty() {
+                            pieces.keep_to_one_peer(chunk_info.piece_index);
+                        }
+                    }
                     state.new_pieces_notify.notify_waiters();
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }

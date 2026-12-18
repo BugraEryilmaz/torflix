@@ -119,6 +119,31 @@ impl TorrentStreams {
         waited
     }
 
+    /// Torflix: the pieces a reader is stopped at right now: its read found
+    /// the piece missing and waits to be woken. See `PieceTracker::try_help`.
+    pub(crate) fn blocked_pieces(
+        &self,
+        lengths: &Lengths,
+        have: impl Fn(ValidPieceIndex) -> bool,
+    ) -> Vec<ValidPieceIndex> {
+        let mut blocked: Vec<ValidPieceIndex> = Vec::new();
+        for stream in self.streams.iter() {
+            if stream.waker.is_some()
+                && let Some(current) = stream.current_piece(lengths)
+                && !have(current.id)
+                && !blocked.contains(&current.id)
+            {
+                blocked.push(current.id);
+            }
+        }
+        blocked
+    }
+
+    /// Torflix: whether any reader is stopped at a piece.
+    pub(crate) fn any_blocked(&self) -> bool {
+        self.streams.iter().any(|stream| stream.waker.is_some())
+    }
+
     pub(crate) fn wake_streams_on_piece_completed(
         &self,
         piece_id: ValidPieceIndex,
