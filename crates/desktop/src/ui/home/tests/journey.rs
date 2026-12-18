@@ -375,8 +375,8 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
     // gives the rate: no second count that reads otherwise.
     assert!(
         tree.contains(
-            "Coastline · S1 E2 · Lies. Getting ready · 40%. 40% of what it needs to start at \
-             once is saved. Being saved now · "
+            "Coastline · S1 E2 · Lies. Getting ready · 40%. It starts at once when its first \
+             minute is saved. Being saved now · "
         ),
         "{tree}"
     );
@@ -403,7 +403,10 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
     // The row that has part of its start and is not the one arriving says
     // that it waits, and not that it is being saved.
     assert!(
-        tree.contains("40% of what it needs to start at once is saved. Waiting its turn"),
+        tree.contains(
+            "It starts at once when its first minute is saved. Waiting its turn, after \
+             Harbour S01E01"
+        ),
         "{tree}"
     );
     assert!(!tree.contains("Being saved now"), "{tree}");

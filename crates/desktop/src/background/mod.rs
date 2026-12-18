@@ -42,8 +42,10 @@ pub use live::Live;
 const TICK: Duration = Duration::from_secs(30);
 /// A wall clock gap this long between ticks means the computer slept.
 const WAKE_GAP_MS: i64 = 3 * 60_000;
-/// Overdue jobs found at startup or on waking start within this long.
-const STARTUP_SPREAD_MS: i64 = 30_000;
+/// Overdue jobs found at startup or on waking start within this long. Each
+/// lane runs one job at a time, so they never start together anyway: the
+/// spread only keeps the first of them off the app's own first seconds.
+const STARTUP_SPREAD_MS: i64 = 5_000;
 /// Playback waits at most this long for a preparation to let go.
 const YIELD_WAIT: Duration = Duration::from_secs(10);
 

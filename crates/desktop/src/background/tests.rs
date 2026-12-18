@@ -1575,16 +1575,49 @@ fn live_following_report() {
                         let said = crate::ui::status::of(show, now_ms());
                         format!("{} · {}", said.short, said.detail)
                     }
-                    // While a start is being saved, the pill the pages
-                    // show: a source that took another's place says so and
-                    // shows no smaller number than the one before it.
-                    Readiness::Preparing { .. } => crate::ui::status::of(show, now_ms()).short,
+                    // While a start waits its turn or is being saved, the
+                    // pill the pages show: a source that took another's
+                    // place says so and shows no smaller number than the
+                    // one before it.
+                    Readiness::Preparing { .. } | Readiness::Waiting(_) => {
+                        crate::ui::status::of(show, now_ms()).short
+                    }
                     other => other.label(),
                 };
                 (format!("{}{episode}", show.follow.name), label)
             })
             .collect()
     };
+    // The snapshot's cache is not copied: what it says is saved is not on
+    // this run's empty cache. The app finds that out in its first seconds
+    // and queues those starts again. Here that is done before the run, and
+    // said, so that the report starts from what is true of this cache.
+    let queued_again = store
+        .run_blocking(|r| {
+            let mut again = 0;
+            for plan in r.plans()? {
+                if matches!(
+                    plan.state,
+                    PlanState::Ready | PlanState::Partial | PlanState::Running
+                ) {
+                    r.set_plan_state(&plan.info_hash, plan.file, PlanState::Waiting, 0, 0, None)?;
+                    again += 1;
+                }
+            }
+            Ok(again)
+        })
+        .unwrap();
+    println!(
+        "This run has a cache of its own, empty: the {queued_again} starts the snapshot had \
+         saved are queued again before it begins."
+    );
+    // How often each job had been tried before this run.
+    let tried_before: HashMap<String, u32> = store
+        .run_blocking(|r| r.jobs())
+        .unwrap()
+        .iter()
+        .map(|j| (j.job.key(), j.attempts))
+        .collect();
     let before = state();
     println!("Before:");
     for (name, label) in &before {
@@ -1631,10 +1664,14 @@ fn live_following_report() {
     let jobs = store.run_blocking(|r| r.jobs()).unwrap();
     println!("Work that did not succeed:");
     for job in jobs.iter().filter(|j| j.attempts > 0) {
+        // The count is of every try since the episode aired, days of them:
+        // the wait before the next one grows with it.
+        let before = tried_before.get(&job.job.key()).copied().unwrap_or(0);
         println!(
-            "  {} after {} tries, next in {} min: {}",
+            "  {} after {} tries since it aired ({} of them in this run), next in {} min: {}",
             job.job.key(),
             job.attempts,
+            job.attempts.saturating_sub(before),
             (job.next_ms - now_ms()).max(0) / 60_000,
             job.last_error.as_deref().unwrap_or("")
         );

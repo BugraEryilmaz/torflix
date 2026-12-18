@@ -29,6 +29,9 @@ pub struct Show {
     pub replaced: bool,
     /// This viewer started the next episode, so Play goes on from there.
     pub resumes: bool,
+    /// When the search for a source of the next episode runs again, while
+    /// it has none that plays.
+    pub again_ms: Option<i64>,
 }
 
 /// Every series `profile` follows and its next episode's readiness.
@@ -59,6 +62,7 @@ pub fn shows(
             prepare,
             replaced: false,
             resumes: false,
+            again_ms: None,
             follow,
         };
         let (Some(number), Some(episode)) = (next, episode) else {
@@ -98,6 +102,22 @@ pub fn shows(
                 )?
             }
         };
+        // With no source that plays, the viewer is told when one is looked
+        // for again.
+        let looking = match &show.readiness {
+            Readiness::Searching { .. } | Readiness::Unavailable(_) => true,
+            Readiness::Waiting(why) => why.starts_with("retrying: "),
+            _ => false,
+        };
+        if looking {
+            show.again_ms = r
+                .queued_job(&Job::Lookup {
+                    catalog: catalog.id,
+                    season: number.0,
+                    number: number.1,
+                })?
+                .map(|job| job.next_ms);
+        }
         shows.push(show);
     }
     Ok(shows)

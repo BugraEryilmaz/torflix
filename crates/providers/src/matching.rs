@@ -162,7 +162,7 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
         if let Some((start, _)) = token
             && another_show(&found[..start], &show)
         {
-            return Some("its name is not this show's");
+            return Some("it is named differently, perhaps in another language");
         }
         // They put the episode title right after the number and end it at
         // the first tag: Show.S04E01.Partners.in.Crime.720p.
@@ -367,7 +367,7 @@ mod tests {
         );
         assert_eq!(
             episode_mismatch("Doctor Who Confidential S04E01", &who),
-            Some("its name is not this show's")
+            Some("it is named differently, perhaps in another language")
         );
         assert_eq!(
             episode_mismatch("S04E02 - The Fires of Pompeii.mp4", &who),
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(episode_mismatch("Dark Episode 1", &dark), None);
         assert_eq!(
             episode_mismatch("Dark hole 2021 - Dark hole 2021 S01E01", &dark),
-            Some("its name is not this show's")
+            Some("it is named differently, perhaps in another language")
         );
         assert_eq!(
             episode_mismatch("[Group] Dark (2017) S01E01 1080p", &dark),

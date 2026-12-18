@@ -1674,7 +1674,9 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let tree = a11y(cx);
     assert!(tree.contains("Sprite Fright (2021)"), "{tree}");
-    assert!(tree.contains("Movie · 2021 · 10 min · Comedy, Horror · Released"));
+    // A film that is out does not also say "Released".
+    assert!(tree.contains("Movie · 2021 · 10 min · Comedy, Horror"));
+    assert!(!tree.contains("Comedy, Horror · Released"));
     assert!(tree.contains("mushroom folk"));
     // The profile's region decides which dates show.
     assert!(tree.contains("First released 5 Nov 2021"), "{tree}");
@@ -2291,6 +2293,55 @@ fn a_start_still_being_read_says_another_started_first(cx: &mut TestAppContext) 
         "{}",
         row(cx, lighter)
     );
+}
+
+/// A start that was read and found too slow says so at once. It is not
+/// still the row being started while the next one is looked for.
+#[gpui::test]
+fn a_start_found_too_slow_is_not_the_one_being_started(cx: &mut TestAppContext) {
+    use crate::sources::Step;
+    use torflix_core::policy::release::Verified;
+    let (shell, cx, _sent) = film_with_sources(cx);
+    cx.simulate_accessibility_activation();
+    let asked = shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        view.search.as_ref().unwrap().candidates.clone()
+    });
+    let row = |cx: &mut VisualTestContext, name: &str| {
+        let tree = a11y(cx);
+        let at = tree
+            .find(&format!("\"label\": \"{name}."))
+            .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
+        tree[at..].lines().next().unwrap().to_owned()
+    };
+    let best = "Sprite.Fright.2021.1080p.WEB";
+    shell.update_in(cx, |s, window, cx| {
+        s.discover.title.as_mut().unwrap().autoplay = false;
+        let search = s.discover.title.as_mut().unwrap().search.as_mut().unwrap();
+        search.begin_choosing(0, torflix_torrent::Cancel::new());
+        s.choosing_step(&asked, Step::Asking(2), window, cx);
+        s.choosing_step(&asked, Step::Measuring(0), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(row(cx, best).contains("Starting…"), "{}", row(cx, best));
+    shell.update_in(cx, |s, window, cx| {
+        s.choosing_step(
+            &asked,
+            Step::Measured(
+                0,
+                Verified::Slow {
+                    rate_bps: 1_000_000,
+                    needed_bps: 3_900_000,
+                },
+            ),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let slow = row(cx, best);
+    assert!(slow.contains("Too slow · 1.0 of 3.9 Mbit/s"), "{slow}");
+    assert!(!slow.contains("Starting…"), "{slow}");
 }
 
 /// Only the releases Play asked say that they are being checked. Rows move

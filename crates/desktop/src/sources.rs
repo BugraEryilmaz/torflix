@@ -60,6 +60,11 @@ const MEASURE_MAX: Duration = Duration::from_secs(6);
 /// second being watched for nothing.
 const MEASURE_SURE: Duration = Duration::from_millis(500);
 const PLENTY: u64 = 3;
+/// When somebody waits, a start whose container is not here this long after
+/// its first byte gets company, however little its file needs: a light
+/// file's trickle keeps up with its bitrate and still leaves the viewer
+/// waiting for the megabytes a player opens with.
+const HEAD_DUE: Duration = Duration::from_millis(2500);
 /// As [`MEASURE_MIN`] and [`MEASURE_MAX`] for a search nobody waits on. A
 /// thin swarm sends its first seconds in a burst and then a fraction of
 /// what the file needs: read for longer, it is passed over here, and not
@@ -78,6 +83,8 @@ struct Patience {
     most: Duration,
     /// A rate of [`PLENTY`] times the bitrate is taken this soon.
     sure: Duration,
+    /// The container is late after this long at most: see [`head_due`].
+    head: Duration,
 }
 
 impl Patience {
@@ -87,6 +94,7 @@ impl Patience {
         least: MEASURE_MIN,
         most: MEASURE_MAX,
         sure: MEASURE_SURE,
+        head: HEAD_DUE,
     };
     /// A search in the background.
     const BACKGROUND: Self = Self {
@@ -95,6 +103,7 @@ impl Patience {
         most: MEASURE_MAX_PATIENT,
         // A burst proves nothing to a search that prepares minutes of it.
         sure: MEASURE_MIN_PATIENT,
+        head: MEASURE_MAX_PATIENT,
     };
 }
 /// While measuring, at most this much is read past the start.
@@ -1983,7 +1992,7 @@ fn measure(
                 // Whatever it sends, the beginning of the file is late.
                 if let Some((seconds, _)) = rate
                     && !head
-                    && seconds >= head_due(needed_bps, patience.most)
+                    && seconds >= head_due(needed_bps, patience.head)
                 {
                     signs.lagging.store(true, Ordering::Release);
                 }
@@ -2061,7 +2070,7 @@ fn measure(
     }
     if let Some(Stop::Silent(waited)) = stop {
         return Err(format!(
-            "no data in {} s: nobody seems to be sharing it now",
+            "no data in {} s: it answered, and nobody sent any of the file",
             waited.as_secs()
         ));
     }
@@ -2872,6 +2881,16 @@ mod tests {
                     .iter()
                     .filter(|r| !matches!(r.tier, Tier::Rejected(_)))
                     .map(|r| r.index.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            ));
+            // And the indexers by trust, which that ranking counted.
+            replay.push(format!(
+                "r\t{}",
+                prefs
+                    .trusted
+                    .iter()
+                    .map(|label| flat(label))
                     .collect::<Vec<_>>()
                     .join("\t")
             ));
@@ -3952,7 +3971,10 @@ mod tests {
         assert!(error.contains("no file named S04E01"), "{error}");
         // Another show's season 4, with its own first episode.
         let error = video(&files(&["Bosch.Legacy.S04E01.1080p.mkv"])).unwrap_err();
-        assert!(error.contains("its name is not this show's"), "{error}");
+        assert!(
+            error.contains("it is named differently, perhaps in another language"),
+            "{error}"
+        );
         let error = video(&files(&["S04E01 - The Smugglers.mkv"])).unwrap_err();
         assert!(error.contains("different episode title"), "{error}");
 
@@ -4149,6 +4171,11 @@ mod tests {
         // longer than a measurement takes.
         assert_eq!(head_due(Some(1_200_000), most), most);
         assert_eq!(head_due(None, most), most);
+        // While somebody waits, no start is given longer than this for it:
+        // a light file's trickle keeps up with its bitrate and plays nothing.
+        assert_eq!(head_due(Some(1_200_000), Patience::PLAY.head), HEAD_DUE);
+        assert_eq!(head_due(Some(28_000_000), Patience::PLAY.head), LAG);
+        assert!(Patience::BACKGROUND.head > Patience::PLAY.head);
     }
 
     /// The best release answers and its swarm sends as fast as the file
@@ -4843,5 +4870,142 @@ mod tests {
         drop(source);
         drop(opened.engine);
         drop(living);
+    }
+
+    /// A saved source that sends a trickle of what its file plays at gives
+    /// way while the viewer waits, about ten seconds after its first byte
+    /// and not twenty: with real engines, over a seeder slowed to a
+    /// fraction of the bitrate.
+    #[test]
+    fn a_saved_source_far_too_slow_gives_way_sooner() {
+        use torflix_core::policy::availability::{START_EARLY_MS, START_JUDGE_MS};
+        let data = tempfile::tempdir().unwrap();
+        // 6 MiB for a film of ten seconds: 5 Mbit/s, from a seeder that
+        // uploads 0.2 Mbit/s, in pieces of 1 MiB so that the player's read
+        // waits for its first one all the while.
+        let mut heavy = vec![0x1a, 0x45, 0xdf, 0xa3];
+        heavy.extend((0..6u32 << 20).map(|i| (i.wrapping_mul(31) % 251) as u8));
+        let seeds = data.path().join("seeds");
+        std::fs::create_dir_all(&seeds).unwrap();
+        let file = seeds.join("Film.2020.1080p.WEB.mkv");
+        std::fs::write(&file, &heavy).unwrap();
+        let slow = Engine::new(
+            &seeds,
+            Some((std::net::Ipv4Addr::LOCALHOST, 0).into()),
+            std::num::NonZeroU32::new(24 << 10),
+        )
+        .unwrap();
+        let metainfo = slow.seed_pieces(&file, Some(1 << 20)).unwrap();
+        let config = Config {
+            peers: vec![slow.listen_addr().unwrap()],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let opened = torrents::open(&metainfo, 0, &config, &device, 2048, &Cancel::new()).unwrap();
+        let watch = watch_start(opened.transfer, opened.interrupt, Some(10), None);
+        // What the player does first.
+        let mut source = opened.source;
+        let mut head = [0; 4096];
+        let read = source.reader.read(&mut head);
+        let waited = started.elapsed();
+        assert!(read.is_err(), "the read is interrupted: {read:?}");
+        let why = watch.finish().expect("the source is given up");
+        assert!(why.starts_with(TOO_SLOW), "{why}");
+        assert!(gave_up(&why), "{why}");
+        assert!(
+            waited + Duration::from_secs(1) >= Duration::from_millis(START_EARLY_MS)
+                && waited < Duration::from_millis(START_JUDGE_MS - 3_000),
+            "given up {waited:?} after the press"
+        );
+        drop(source);
+        drop(opened.engine);
+        drop(slow);
+    }
+
+    /// Every release answers and none sends anything: Play ends with what
+    /// happened in plain words and what to do next, and each release is
+    /// marked for the list as having sent nothing. The reads run side by
+    /// side, so three dead releases do not cost three waits in a row.
+    #[test]
+    fn play_says_so_when_every_release_stays_silent() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../player/tests/fixtures/pattern-a.mkv");
+        let content = std::fs::read(fixture).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut candidates = Vec::new();
+        let mut gone = Vec::new();
+        for name in [
+            "Film.2020.2160p.WEB.mkv",
+            "Film.2020.1080p.WEB.mkv",
+            "Film.2020.720p.WEB.mkv",
+        ] {
+            let (seeder, torrent) = seeded(data.path(), name, &content, None);
+            // Its only peer has left.
+            gone.push(seeder.listen_addr().unwrap());
+            drop(seeder);
+            candidates.push(Candidate::new(
+                name.trim_end_matches(".mkv").replace('.', " "),
+                torrent,
+                Default::default(),
+            ));
+        }
+        let config = Config {
+            peers: gone,
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let http = Arc::new(Http::new(None).unwrap());
+        let fetch = Fetch {
+            http: &http,
+            config: &config,
+            device: &device,
+            limit: 2048,
+            patient: false,
+        };
+        let mut steps = Vec::new();
+        let started = Instant::now();
+        let chosen = choose(
+            &candidates,
+            &recommended(&[500, 400, 300]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |step| steps.push(step),
+        );
+        let waited = started.elapsed();
+        let Chosen::Nothing(why) = chosen else {
+            panic!("{chosen:?}, after {steps:?}");
+        };
+        assert_eq!(
+            why,
+            "3 of the 3 best sources of this film answered, but none sent any video. Try again \
+             later, or choose another source below."
+        );
+        for index in 0..3 {
+            let sent_nothing = steps.iter().any(|step| match step {
+                Step::Measured(i, Verified::Failed(why))
+                | Step::Marked(i, Verified::Failed(why)) => {
+                    *i == index && why.starts_with("no data in")
+                }
+                _ => false,
+            });
+            assert!(sent_nothing, "release {index}: {steps:?}");
+        }
+        // One silent read takes ten seconds. Three in a row would take
+        // thirty.
+        assert!(
+            waited < Duration::from_secs(22),
+            "three silent releases cost {waited:?}"
+        );
     }
 }

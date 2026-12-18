@@ -538,28 +538,25 @@ fn release_said(
 }
 
 /// The dates other listings give for an episode, kept as "tmdb lists
-/// 2026-11-01", said as the page says its own date: "TMDB says 1 Nov 2026".
+/// 2026-11-01", said as the page says its own date and without the
+/// listing's name, which means nothing to a viewer: "Other listings say
+/// 1 Nov 2026".
 fn other_dates(conflict: &str) -> String {
-    let said: Vec<String> = conflict
-        .split("; ")
-        .map(|note| {
-            let Some((provider, date)) = note.split_once(" lists ") else {
-                return note.to_owned();
-            };
-            let provider = match provider {
-                "tmdb" => "TMDB",
-                "tvmaze" => "TVmaze",
-                "tvdb" => "TheTVDB",
-                "imdb" => "IMDb",
-                other => other,
-            };
-            match date.parse::<jiff::civil::Date>() {
-                Ok(day) => format!("{provider} says {}", day.strftime("%-d %b %Y")),
-                Err(_) => format!("{provider} says {date}"),
-            }
-        })
-        .collect();
-    said.join(", ")
+    let mut days: Vec<String> = Vec::new();
+    for note in conflict.split("; ") {
+        let Some((_, date)) = note.split_once(" lists ") else {
+            // A note of another kind is shown as it was kept.
+            return conflict.to_owned();
+        };
+        let day = match date.parse::<jiff::civil::Date>() {
+            Ok(day) => day.strftime("%-d %b %Y").to_string(),
+            Err(_) => date.to_owned(),
+        };
+        if !days.contains(&day) {
+            days.push(day);
+        }
+    }
+    format!("Other listings say {}", days.join(" and "))
 }
 
 impl Shell {
@@ -3670,7 +3667,8 @@ impl Shell {
         if let Some(network) = &t.network {
             facts.push(network.clone());
         }
-        if !t.status.is_empty() {
+        // A film that is out says so by its year and its release date.
+        if !t.status.is_empty() && t.status != "Released" {
             facts.push(t.status.clone());
         }
         let poster = div()
@@ -3729,9 +3727,21 @@ impl Shell {
             .items_center()
             .gap_2()
             .child(if busy {
+                // While Play starts an episode the button names that one,
+                // not the one it would offer next.
+                let starting = match view.selected_episode().filter(|_| series) {
+                    Some(e) => match e.number {
+                        Some(n) => format!("Starting S{} E{n}…", e.season),
+                        None => "Starting…".to_owned(),
+                    },
+                    None => "Starting…".to_owned(),
+                };
                 style::unavailable(
                     "title-play",
-                    &play_label,
+                    match self.play_starting() {
+                        true => &starting,
+                        false => &play_label,
+                    },
                     "Unavailable while a source is starting",
                 )
                 .px_5()
@@ -4346,6 +4356,7 @@ impl Shell {
         let has_best = automatic(&search.ranked).is_some();
         let focused_page = self.discover.focus.is_focused(window);
         let busy = search.adding.is_some();
+        let bannered = view.autoplay || search.adding.as_ref().is_some_and(|(_, play, ..)| *play);
         group = group
             .child(
                 div()
@@ -4375,7 +4386,9 @@ impl Shell {
                             .on_click(cx.listener(|this, _, w, cx| this.play_best(w, cx)))
                             .child("▶  Play best match")
                     })
-                    .when(busy, |row| {
+                    // While Play starts, the banner at the top of the page
+                    // has Stop: it is offered once.
+                    .when(busy && !bannered, |row| {
                         row.child(
                             button_style(false)
                                 .id("cancel-adding")
@@ -4498,19 +4511,38 @@ impl Shell {
             .take(shown)
             .map(|r| headline(&search.candidates[r.index]))
             .collect();
-        for (at, ranked) in search.ranked.iter().take(shown).enumerate() {
+        // Several starts can be read at once. The one the banner names,
+        // the last to begin, is the one being started; the others are
+        // still being checked.
+        // A start that was read and passed over is no longer the one being
+        // started, though the banner still names it until the next begins.
+        let begun = |ranked: &Ranked| {
             let candidate = &search.candidates[ranked.index];
-            // The star stays off while another row is being started.
-            let top = best == Some(ranked.index) && starting.is_none_or(|i| i == ranked.index);
-            let read = |rows: &[Candidate]| rows.iter().any(|r| r.same_release(candidate));
-            // Several starts can be read at once. The one the banner names,
-            // the last to begin, is the one being started; the others are
-            // still being checked.
             let told = search
                 .starting
                 .last()
                 .is_some_and(|last| last.same_release(candidate));
-            let progress = if starting == Some(ranked.index) || (choosing && told) {
+            let judged = candidate
+                .verified
+                .as_ref()
+                .is_some_and(|v| !matches!(v, Verified::Readable { .. }));
+            (starting == Some(ranked.index) && !(choosing && judged)) || (choosing && told)
+        };
+        // The row being started leads the list while it starts: it is the
+        // one the banner names, and it stays in view above the better-ranked
+        // ones that are still waited for.
+        let listed: Vec<(usize, &Ranked)> = search.ranked.iter().take(shown).enumerate().collect();
+        let lead = listed.iter().position(|(_, ranked)| begun(ranked));
+        let order: Vec<usize> = lead
+            .into_iter()
+            .chain((0..listed.len()).filter(|place| Some(*place) != lead))
+            .collect();
+        for (at, ranked) in order.into_iter().map(|place| listed[place]) {
+            let candidate = &search.candidates[ranked.index];
+            // The star stays off while another row is being started.
+            let top = best == Some(ranked.index) && starting.is_none_or(|i| i == ranked.index);
+            let read = |rows: &[Candidate]| rows.iter().any(|r| r.same_release(candidate));
+            let progress = if begun(ranked) {
                 Progress::Starting
             } else if choosing && read(&search.starting) {
                 Progress::Checking
@@ -4819,20 +4851,13 @@ fn rejected_mark(why: &str) -> &'static str {
     }
 }
 
-/// One word of how well a release is shared. Before it is checked that is
-/// what the sites claim, from their seeder counts. Once it was checked it is
-/// what the check found: a claim never stands beside the check that
-/// disproved it.
+/// One word of how well a release is shared, as the sites claim it from
+/// their seeder counts. Once the release was checked, its row's mark says
+/// what the check found and this says nothing: a claim never stands beside
+/// the check that disproved it, and no row says one thing twice.
 fn health_word(candidate: &Candidate) -> &'static str {
     match &candidate.verified {
-        Some(Verified::Readable { .. }) => "Checked: sends",
-        Some(Verified::Slow { .. }) => "Checked: slow",
-        Some(Verified::Unanswered) => "Checked: silent",
-        Some(Verified::Failed(why)) => match failed_mark(why) {
-            "No answer" | "Sent nothing" => "Checked: silent",
-            // Its swarm was not what failed.
-            _ => "",
-        },
+        Some(_) => "",
         None => match (candidate.web_seeded, candidate.seeders()) {
             // Served by a site, not by a swarm: nothing is claimed of it.
             (true, _) => "Web server",
@@ -5236,8 +5261,8 @@ mod tests {
     }
 
     /// A row's health word is what the sites claim until the release was
-    /// checked, and what the check found after: never a claim beside the
-    /// check that disproved it.
+    /// checked. After that the row's mark says what the check found, once:
+    /// never a claim beside the check that disproved it.
     #[test]
     fn the_health_word_follows_the_check() {
         use torflix_core::policy::release::{Locator, Provenance};
@@ -5271,22 +5296,28 @@ mod tests {
             candidate.verified = Some(found);
             health_word(&candidate)
         };
+        // Checked: the row's mark says what was found, and only the mark.
         let silent = "No answer from its torrent in 20 s";
-        assert_eq!(checked(Verified::Failed(silent.into())), "Checked: silent");
-        let nothing = "No data arrived in 10 s";
-        assert_eq!(checked(Verified::Failed(nothing.into())), "Checked: silent");
-        assert_eq!(checked(Verified::Unanswered), "Checked: silent");
+        assert_eq!(checked(Verified::Failed(silent.into())), "");
+        assert_eq!(failed_mark(silent), "No answer");
+        let nothing = "No data in 10 s: it answered, and nobody sent any of the file";
+        assert_eq!(checked(Verified::Failed(nothing.into())), "");
+        assert_eq!(failed_mark(nothing), "Sent nothing");
+        assert_eq!(
+            beyond_mark(nothing),
+            "It answered, and nobody sent any of the file"
+        );
+        assert_eq!(checked(Verified::Unanswered), "");
         let slow = Verified::Slow {
             rate_bps: 1_000_000,
             needed_bps: 8_000_000,
         };
-        assert_eq!(checked(slow), "Checked: slow");
+        assert_eq!(checked(slow), "");
         let sends = Verified::Readable {
             rate_bps: 12_000_000,
             needed_bps: Some(3_000_000),
         };
-        assert_eq!(checked(sends), "Checked: sends");
-        // What failed was not its swarm: nothing is said of its health.
+        assert_eq!(checked(sends), "");
         let other = "The torrent has no .mkv or .mp4 file";
         assert_eq!(checked(Verified::Failed(other.into())), "");
     }
@@ -5343,10 +5374,17 @@ mod tests {
     /// does, not as the stored note.
     #[test]
     fn another_listings_date_is_said_as_a_date() {
-        assert_eq!(other_dates("tmdb lists 2026-11-01"), "TMDB says 1 Nov 2026");
+        assert_eq!(
+            other_dates("tmdb lists 2026-11-01"),
+            "Other listings say 1 Nov 2026"
+        );
         assert_eq!(
             other_dates("tmdb lists 2026-11-01; tvmaze lists 2026-11-03"),
-            "TMDB says 1 Nov 2026, TVmaze says 3 Nov 2026"
+            "Other listings say 1 Nov 2026 and 3 Nov 2026"
+        );
+        assert_eq!(
+            other_dates("tmdb lists 2026-11-01; tvdb lists 2026-11-01"),
+            "Other listings say 1 Nov 2026"
         );
         assert_eq!(other_dates("an older note"), "an older note");
     }

@@ -403,8 +403,15 @@ impl Shell {
             true => ("Resume", "▶ Resume"),
             false => ("Play", "▶ Play"),
         };
+        // The heading says the state. The pill adds what the heading does
+        // not ("19%" under "Getting ready"), or is left out.
         let under = headed(group(&show.readiness)).1;
-        let pill = Some(said.short.clone()).filter(|short| short != under);
+        let pill = match said.short.strip_prefix(under) {
+            Some("") => None,
+            Some(more) if more.starts_with(" · ") => Some(more[" · ".len()..].to_owned()),
+            _ if under == "Looking for a source" && said.short == "No source yet" => None,
+            _ => Some(said.short.clone()),
+        };
         let try_open = open.clone();
         let preparing = match show.readiness {
             Readiness::Preparing { done, total } if total > 0 => Some(done as f32 / total as f32),
@@ -597,6 +604,12 @@ impl Shell {
             .iter()
             .find(|q| q.running && q.what.starts_with("Prepare"))
             .cloned();
+        // What a start that waits its turn waits behind.
+        let ahead = running.as_ref().and_then(|q| {
+            q.what
+                .strip_prefix("Prepare the start of ")
+                .map(str::to_owned)
+        });
         let arriving = self
             .activity
             .live
@@ -629,7 +642,11 @@ impl Shell {
                 .and_then(|q| q.work)
                 .is_some_and(|work| show.work == Some(work));
             let live = match (fetched, part) {
-                // Part of it is there, and another episode has the turn.
+                // Another episode has the turn: which one, when one has.
+                (false, Group::Preparing) if ahead.is_some() => ahead
+                    .as_ref()
+                    .map(|ahead| format!("Waiting its turn, after {ahead}")),
+                // Part of it is there, and nothing is arriving right now.
                 (false, Group::Preparing)
                     if matches!(show.readiness, Readiness::Preparing { .. }) =>
                 {

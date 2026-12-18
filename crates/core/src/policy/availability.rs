@@ -55,6 +55,13 @@ const LIGHTER_PERCENT: u64 = 70;
 pub const START_SILENCE_MS: u64 = 7_000;
 /// A playing source's rate is judged this long after its first byte.
 pub const START_JUDGE_MS: u64 = 20_000;
+/// A playing source that sends less than [`FAR_PERCENT`] of its bitrate is
+/// judged this long after its first byte, once the player has waited
+/// [`STALLED_MS`] for it: it is not on its way to a rate that plays, and
+/// the viewer is looking at it.
+pub const START_EARLY_MS: u64 = 10_000;
+const FAR_PERCENT: u64 = 35;
+const STALLED_MS: u64 = 2_000;
 
 /// How a release's torrent has answered so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,19 +151,28 @@ pub fn start(
     match since_first_ms {
         None if waiting_ms.is_some_and(|waited| waited >= START_SILENCE_MS) => Start::Silent,
         None => Start::Wait,
-        Some(ms) if ms < START_JUDGE_MS => Start::Wait,
+        Some(ms) if ms < START_EARLY_MS => Start::Wait,
         Some(ms) => {
             let rate_bps = received.saturating_mul(8_000) / ms.max(1);
-            match needed_bps {
+            let judged = ms >= START_JUDGE_MS;
+            let slow = match needed_bps {
                 // A player that is not waiting has what it needs whatever
                 // the rate: it is paused, or plays what was prepared.
-                Some(needed_bps) if waiting_ms.is_some() && !keeps_up(rate_bps, needed_bps) => {
-                    Start::Slow {
-                        rate_bps,
-                        needed_bps,
-                    }
+                Some(needed_bps) if waiting_ms.is_some() => {
+                    let far = rate_bps.saturating_mul(100) < needed_bps.saturating_mul(FAR_PERCENT);
+                    let stalled = waiting_ms.is_some_and(|waited| waited >= STALLED_MS);
+                    ((judged && !keeps_up(rate_bps, needed_bps)) || (far && stalled))
+                        .then_some(needed_bps)
                 }
-                _ => Start::Fine,
+                _ => None,
+            };
+            match slow {
+                Some(needed_bps) => Start::Slow {
+                    rate_bps,
+                    needed_bps,
+                },
+                None if judged => Start::Fine,
+                None => Start::Wait,
             }
         }
     }
@@ -343,6 +359,49 @@ mod tests {
                 Some(15_000_000)
             ),
             Start::Fine
+        );
+        // A trickle is known for one sooner: 1.2 Mbit/s of the 15 it needs
+        // ten seconds after its first byte, with the player stalled.
+        let trickle = 1_200_000 / 8 * 10;
+        assert_eq!(
+            start(trickle, Some(START_EARLY_MS), Some(3_000), Some(15_000_000)),
+            Start::Slow {
+                rate_bps: 1_200_000,
+                needed_bps: 15_000_000
+            }
+        );
+        // Not while the player has only just begun to wait, not before
+        // those ten seconds, and not a start at half its bitrate, which may
+        // still get there: that one has its twenty seconds.
+        assert_eq!(
+            start(trickle, Some(START_EARLY_MS), Some(500), Some(15_000_000)),
+            Start::Wait
+        );
+        assert_eq!(
+            start(
+                trickle,
+                Some(START_EARLY_MS - 1),
+                Some(3_000),
+                Some(15_000_000)
+            ),
+            Start::Wait
+        );
+        let half = 7_500_000 / 8 * 10;
+        assert_eq!(
+            start(half, Some(START_EARLY_MS), Some(3_000), Some(15_000_000)),
+            Start::Wait
+        );
+        assert_eq!(
+            start(
+                half * 2,
+                Some(START_JUDGE_MS),
+                Some(3_000),
+                Some(15_000_000)
+            ),
+            Start::Slow {
+                rate_bps: 7_500_000,
+                needed_bps: 15_000_000
+            }
         );
     }
 
