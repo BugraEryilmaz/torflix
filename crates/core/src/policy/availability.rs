@@ -53,6 +53,11 @@ const LIGHTER_PERCENT: u64 = 70;
 /// a new engine within two to five seconds; a viewer who pressed Play
 /// should not look at a dead one for longer than this.
 pub const START_SILENCE_MS: u64 = 7_000;
+/// The same read with not one peer connected shows it sooner. A swarm that
+/// lives connects its first peer to a new engine within a second (0.3 to
+/// 0.6 s in the starts of the live report), so this is several times that,
+/// and three seconds less of looking at a source nobody is there for.
+pub const START_NOBODY_MS: u64 = 4_000;
 /// A playing source's rate is judged this long after its first byte.
 pub const START_JUDGE_MS: u64 = 20_000;
 /// A playing source that sends less than [`FAR_PERCENT`] of its bitrate is
@@ -136,6 +141,15 @@ pub enum Start {
         rate_bps: u64,
         needed_bps: u64,
     },
+}
+
+/// Whether a playing source that has received `received` bytes has nobody
+/// to send it: no peer is connected, and the player's read has waited
+/// `waiting_ms` for data. A source with no peers to count (a web server)
+/// is not judged here, and one whose peers are connected and silent is
+/// given the longer [`START_SILENCE_MS`].
+pub fn nobody_there(peers: Option<usize>, received: u64, waiting_ms: Option<u64>) -> bool {
+    received == 0 && peers == Some(0) && waiting_ms.is_some_and(|waited| waited >= START_NOBODY_MS)
 }
 
 /// Judge the start of a playing source that has received `received` bytes,
@@ -336,6 +350,14 @@ mod tests {
         // one seeder it was listed with sends nothing.
         assert_eq!(start(0, None, Some(3_000), None), Start::Wait);
         assert_eq!(start(0, None, Some(START_SILENCE_MS), None), Start::Silent);
+        // With no peer at all it is known sooner; with peers that are
+        // connected and silent, or a web server, not before the longer wait.
+        assert!(nobody_there(Some(0), 0, Some(START_NOBODY_MS)));
+        assert!(!nobody_there(Some(0), 0, Some(START_NOBODY_MS - 1)));
+        assert!(!nobody_there(Some(2), 0, Some(START_SILENCE_MS - 1)));
+        assert!(!nobody_there(None, 0, Some(START_SILENCE_MS - 1)));
+        assert!(!nobody_there(Some(0), 4096, Some(START_SILENCE_MS)));
+        assert!(!nobody_there(Some(0), 0, None));
         // A start that plays from what was prepared waits for nothing.
         assert_eq!(start(0, None, None, Some(15_000_000)), Start::Wait);
         // 1.2 Mbit/s of the 15 it needs, twenty seconds in.

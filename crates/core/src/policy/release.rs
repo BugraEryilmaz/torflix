@@ -403,11 +403,34 @@ pub struct Candidate {
     pub verified: Option<Verified>,
 }
 
+/// A release's name without the pictures some sites decorate their listings
+/// with: a star before the name of an upload they vouch for, a flag, a
+/// flame. They say nothing of the release, and a star among them reads as
+/// the app's own mark for the best match.
+fn undecorated(name: String) -> String {
+    let picture = |c: char| {
+        matches!(
+            u32::from(c),
+            // Symbols and dingbats, stars, and the emoji planes; then what
+            // joins and styles them.
+            0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF | 0x200D | 0xFE0F
+        )
+    };
+    if !name.contains(picture) {
+        return name;
+    }
+    // The gap a picture leaves between two words closes.
+    name.replace(picture, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Candidate {
     pub fn new(name: impl Into<String>, locator: Locator, provenance: Provenance) -> Self {
         let locator_hash = locator.info_hash();
         Self {
-            name: name.into(),
+            name: undecorated(name.into()),
             info_hash: locator_hash,
             locators: vec![locator],
             file: None,
@@ -1091,9 +1114,11 @@ fn score(
     }
 
     // The viewer's trust in the indexer settles otherwise similar releases.
+    // It is a reason like the others, for the row's details: on every row
+    // of a list it would say the same of most of them.
     if let Some((points, why)) = trust(c, &prefs.trusted) {
         score += points;
-        note(&mut reasons, &mut notes, why);
+        reasons.push(why);
     }
 
     // Confidence decides whether it may be chosen without asking.
@@ -1136,6 +1161,23 @@ pub fn confident(ranked: &[Ranked]) -> impl Iterator<Item = &Ranked> {
 
 #[cfg(test)]
 mod tests {
+    /// A site's decorations are not part of a release's name, and a name
+    /// in another script is left as it is.
+    #[test]
+    fn a_name_loses_its_decorations() {
+        let named = |name: &str| super::undecorated(name.to_owned());
+        assert_eq!(
+            named("\u{2B50} The.Flash.S07.1080p.BluRay \u{2B50}"),
+            "The.Flash.S07.1080p.BluRay"
+        );
+        assert_eq!(
+            named("Film \u{1F525}\u{1F1EE}\u{1F1F9} 2021 \u{2764}\u{FE0F} 1080p"),
+            "Film 2021 1080p"
+        );
+        let russian = "\u{411}\u{43E}\u{441}\u{445} / Bosch / S4E1-10  [WEBRip 1080p]";
+        assert_eq!(named(russian), russian);
+    }
+
     use super::*;
 
     fn listing(provider: &str, name: &str, locator: Locator) -> Candidate {

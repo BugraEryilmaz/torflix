@@ -559,6 +559,26 @@ fn other_dates(conflict: &str) -> String {
     format!("Other listings say {}", days.join(" and "))
 }
 
+/// Whether another listing's date for an episode is far enough from the
+/// page's own (`own`, a day) to be worth a row's line: a week or more.
+/// Closer than that it is the same broadcast listed for another country or
+/// a day late, which the row's label still says and its line does not.
+fn dates_far_apart(conflict: &str, own: Option<&str>) -> bool {
+    let Some(own) = own.and_then(|day| day.parse::<jiff::civil::Date>().ok()) else {
+        return true;
+    };
+    conflict.split("; ").any(|note| {
+        let day = note
+            .split_once(" lists ")
+            .and_then(|(_, date)| date.parse::<jiff::civil::Date>().ok());
+        match day {
+            Some(day) => (day - own).get_days().abs() >= 7,
+            // A note of another kind is shown.
+            None => true,
+        }
+    })
+}
+
 impl Shell {
     pub fn show_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile.is_none() {
@@ -1867,7 +1887,7 @@ impl Shell {
                 }
                 self.save_candidate(picked.verified, &picked.metainfo, picked.file, window, cx);
             }
-            sources::Chosen::Nothing(why) => {
+            sources::Chosen::Nothing(why) | sources::Chosen::TooSlow(why) => {
                 search.adding = None;
                 // Said once, at the top of the page. Each source's row says
                 // what was found for it.
@@ -3749,13 +3769,19 @@ impl Shell {
             } else {
                 // Nothing new to watch: watching again is on offer, and is
                 // not what the page leads with.
-                style::button("title-play", &play_label, !rewatch)
-                    .aria_label(SharedString::from(play_description))
-                    .aria_keyshortcuts("Enter")
-                    .px_5()
-                    .py(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(|this, _, w, cx| this.play_title(w, cx)))
+                // After a failure the banner's Try again leads: it is the
+                // same step, and a page has one button that does.
+                style::button(
+                    "title-play",
+                    &play_label,
+                    !rewatch && view.trouble.is_none(),
+                )
+                .aria_label(SharedString::from(play_description))
+                .aria_keyshortcuts("Enter")
+                .px_5()
+                .py(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_click(cx.listener(|this, _, w, cx| this.play_title(w, cx)))
             })
             .when(view.missing_file, |actions| {
                 actions.child(
@@ -4026,9 +4052,15 @@ impl Shell {
                 },
                 (None, None) => "Date not announced".into(),
             };
+            // The row's line says another listing's date only when it is
+            // far from the page's own; its label says it either way.
             let mut detail = vec![when];
+            let mut said = detail.clone();
             if let Some(conflict) = &e.conflict {
-                detail.push(other_dates(conflict));
+                said.push(other_dates(conflict));
+                if dates_far_apart(conflict, e.date.as_deref()) {
+                    detail.push(other_dates(conflict));
+                }
             }
             let code = match e.number {
                 Some(n) => format!("E{n}"),
@@ -4037,7 +4069,7 @@ impl Shell {
             let code_said = code.clone();
             let label = format!(
                 "{code} · {name} · {}{}",
-                detail.join(" · "),
+                said.join(" · "),
                 status
                     .as_ref()
                     .map(|s| format!(" · {s}"))
@@ -4201,9 +4233,15 @@ impl Shell {
             .as_ref()
             .and_then(|s| s.adding.as_ref())
             .is_some_and(|(_, play, ..)| *play);
+        // With a saved source, Play is the page's own button and uses that
+        // source. The list's button starts the starred one instead, and
+        // says so; it does not lead a page that already has its Play. Nor
+        // does it after a failure, where Try again leads.
+        let leads = in_library.is_none() && view.trouble.is_none();
         let saved_note = in_library.filter(|_| !trying).map(|title| {
             div().text_sm().text_color(rgb(MUTED)).child(format!(
-                "“{title}” is in your library: Play uses its saved source."
+                "“{title}” is in your library, and Play uses its saved source. Play best match \
+                 starts the starred source instead."
             ))
         });
         let starting = trying || view.autoplay;
@@ -4378,7 +4416,7 @@ impl Shell {
                         )
                         .aria_keyshortcuts("B")
                     } else {
-                        button_style(true)
+                        button_style(leads)
                             .id("play-best")
                             .role(Role::Button)
                             .aria_label("Play the best source")
@@ -5083,7 +5121,9 @@ fn source_row(
     } else if !rejected {
         actions = actions
             .child(
-                style::button(("source-play", index), "▶ Play", best)
+                // The star marks the best match. The list's one leading
+                // button is Play best match, above it.
+                style::button(("source-play", index), "▶ Play", false)
                     .aria_label(SharedString::from(format!(
                         "Check and play {}",
                         candidate.name
@@ -5387,6 +5427,15 @@ mod tests {
             "Other listings say 1 Nov 2026"
         );
         assert_eq!(other_dates("an older note"), "an older note");
+        // Two days apart is one broadcast; two weeks apart is worth a line.
+        let own = Some("2026-10-30");
+        assert!(!dates_far_apart("tmdb lists 2026-11-01", own));
+        assert!(dates_far_apart(
+            "tmdb lists 2026-11-01; tvmaze lists 2026-11-13",
+            own
+        ));
+        assert!(dates_far_apart("an older note", own));
+        assert!(dates_far_apart("tmdb lists 2026-11-01", None));
     }
 
     fn saved(edition: Option<&str>, duration_ms: Option<u64>) -> torflix_store::SavedSource {

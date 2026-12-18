@@ -1428,6 +1428,55 @@ fn a_search_waits_for_a_start_that_does_not_play_yet() {
     block_on(background.stop());
 }
 
+/// A preparation that a search stops can take longer to leave than playback
+/// would wait for it: it counts what its turn left in the cache, which takes
+/// seconds for a large start. The search waits for it all the same and then
+/// reads the starts of its sources, instead of taking one unread.
+#[test]
+fn a_search_waits_for_a_preparation_that_is_slow_to_leave() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::spawn(Db::open(&data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    let providers = Arc::new(Fake {
+        listings: Vec::new(),
+        searches: AtomicUsize::new(0),
+    });
+    let config = Config {
+        peers: Vec::new(),
+        cache: Some(data.path().join("media")),
+        limit: None,
+    };
+    let notifier = Arc::new(Recorded::default());
+    let background = start(&store, &providers, &config, &notifier, ada);
+    let shared = background.shared.clone();
+    let checks = torflix_torrent::Cancel::new();
+    // A preparation that plays already has the transfers.
+    let transfer = torflix_torrent::Cancel::new();
+    shared.gate.lock().unwrap().transfer = Some(transfer.clone());
+    let asked = Instant::now();
+    let reading = std::thread::spawn({
+        let (shared, checks) = (shared.clone(), checks.clone());
+        move || shared.measure(&checks).is_some()
+    });
+    until("the search to stop the preparation", || {
+        transfer.is_cancelled()
+    });
+    // It is still there when playback would have stopped waiting.
+    std::thread::sleep(super::YIELD_WAIT + Duration::from_secs(1));
+    assert!(!reading.is_finished(), "the search gave the transfers up");
+    assert!(
+        shared.gate.lock().unwrap().measuring.is_some(),
+        "nothing else starts meanwhile"
+    );
+    shared.gate.lock().unwrap().transfer = None;
+    shared.changed.notify_all();
+    assert!(reading.join().unwrap(), "the search read its sources");
+    assert!(asked.elapsed() > super::YIELD_WAIT, "{:?}", asked.elapsed());
+    block_on(background.stop());
+}
+
 /// The background limit is below what the file plays at. The part of a
 /// start that makes it play at once is fetched as Play would fetch it, so
 /// its swarm is judged against the file: one too slow to play it is seen to

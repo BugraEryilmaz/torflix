@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
 use torflix_core::policy::availability::{
-    DEADLINE_MS, EARLY_MS, GRACE_MS, Probe, SETTLE_MS, START_SILENCE_MS, Slow, Start, Verdict,
-    WAVE_MS, WIDTH, bitrate, decide, keeps_up, least_slow, start, worth_measuring,
+    DEADLINE_MS, EARLY_MS, GRACE_MS, Probe, SETTLE_MS, START_NOBODY_MS, START_SILENCE_MS, Slow,
+    Start, Verdict, WAVE_MS, WIDTH, bitrate, decide, keeps_up, least_slow, nobody_there, start,
+    worth_measuring,
 };
 use torflix_core::policy::health::Health;
 use torflix_core::policy::prefetch::TOO_SLOW;
@@ -110,8 +111,6 @@ impl Patience {
 const MEASURE_BYTES: u64 = 96 << 20;
 /// Releases one search for something to play asks at most.
 pub const ASK_MAX: usize = WIDTH * 3;
-/// Said when every start that arrived is nowhere near its bitrate.
-pub const NONE_FAST: &str = "none sends fast enough to play";
 /// Starts measured before settling for the least slow one.
 const MEASURE_TRIES: usize = 6;
 /// A start that has sent nothing after this long gets company: the next
@@ -527,10 +526,20 @@ pub fn watch_start(
                 let needed = runtime_seconds
                     .and_then(|seconds| bitrate(now.size, seconds))
                     .filter(|needed| limit_bps.is_none_or(|limit| u64::from(limit) * 8 > *needed));
+                let waited = now.waiting.map(|waited| waited.as_millis() as u64);
+                // Not one peer is connected: nobody is there to wait for.
+                if nobody_there(now.peers, now.received, waited) {
+                    *verdict.lock().unwrap() = Some(format!(
+                        "{SILENT_START} {} s: nobody seems to be sharing it now",
+                        START_NOBODY_MS / 1000
+                    ));
+                    interrupt();
+                    return;
+                }
                 let why = match start(
                     now.received,
                     first.map(|at| at.elapsed().as_millis() as u64),
-                    now.waiting.map(|waited| waited.as_millis() as u64),
+                    waited,
                     needed,
                 ) {
                     Start::Wait => {
@@ -1210,6 +1219,10 @@ pub enum Chosen {
     Play(Picked),
     /// Nothing can play now: why, in the viewer's words.
     Nothing(String),
+    /// Starts arrived, and none anywhere near the rate its file plays at.
+    /// The viewer reads the sentence like any other; whoever decides what
+    /// to try next goes by the outcome, not by its wording.
+    TooSlow(String),
     Cancelled,
 }
 
@@ -1749,15 +1762,16 @@ fn choose_on(
     let closest = known
         .iter()
         .max_by_key(|s| s.rate_bps.saturating_mul(1000) / s.needed_bps.max(1));
-    Chosen::Nothing(if let Some(closest) = closest {
-        format!(
-            "{answered} of the {asked} best sources of {what} answered, but {NONE_FAST}: the \
-             best sends {:.1} of the {:.1} Mbit/s it needs. Try again later, or choose another \
-             source below.",
+    if let Some(closest) = closest {
+        return Chosen::TooSlow(format!(
+            "{answered} of the {asked} best sources of {what} answered, but none sends fast \
+             enough to play: the best sends {:.1} of the {:.1} Mbit/s it needs. Try again \
+             later, or choose another source below.",
             closest.rate_bps as f64 / 1e6,
             closest.needed_bps as f64 / 1e6
-        )
-    } else if answered == 0 {
+        ));
+    }
+    Chosen::Nothing(if answered == 0 {
         format!(
             "Nobody is sharing {what} right now: none of the {asked} best sources answered. \
              Try again later, or choose another source below."
@@ -2978,7 +2992,7 @@ mod tests {
                     picked.index,
                     said(&picked.verified)
                 )),
-                Chosen::Nothing(why) => {
+                Chosen::Nothing(why) | Chosen::TooSlow(why) => {
                     replay.push(format!("e\t{took:.1}\tnothing\t{}", flat(why)))
                 }
                 Chosen::Cancelled => {}
@@ -3048,7 +3062,7 @@ mod tests {
                         }
                     }
                 }
-                Chosen::Nothing(why) => {
+                Chosen::Nothing(why) | Chosen::TooSlow(why) => {
                     println!(
                         "  NOTHING {from_click:.1} s after the click (the choice took {took:.1} \
                          s): {why}"
@@ -3330,7 +3344,7 @@ mod tests {
                             }
                         }
                     }
-                    Chosen::Nothing(why) => {
+                    Chosen::Nothing(why) | Chosen::TooSlow(why) => {
                         println!("  NOTHING ELSE {chose:.1} s after the press: {why}");
                         unplayable.push(format!("{name}: no other source: {why}"));
                     }
@@ -4062,7 +4076,7 @@ mod tests {
         // Another show's season 4, with its own first episode.
         let error = video(&files(&["Bosch.Legacy.S04E01.1080p.mkv"])).unwrap_err();
         assert!(
-            error.contains("it is named differently, perhaps in another language"),
+            error.contains("it is another series, with a longer name"),
             "{error}"
         );
         let error = video(&files(&["S04E01 - The Smugglers.mkv"])).unwrap_err();
@@ -4612,7 +4626,7 @@ mod tests {
             &Cancel::new(),
             &mut |_| {},
         );
-        let Chosen::Nothing(why) = chosen else {
+        let Chosen::TooSlow(why) = chosen else {
             panic!("{chosen:?}");
         };
         assert!(
@@ -4941,9 +4955,12 @@ mod tests {
         let why = watch.finish().expect("the source is given up");
         assert!(gave_up(&why), "{why}");
         assert_eq!(plain(&why), "nobody is sharing it right now");
-        let silence = Duration::from_millis(START_SILENCE_MS);
+        // No peer has it: it is given up as soon as that is plain, not
+        // after the longer wait a silent peer is given.
+        let nobody = Duration::from_millis(START_NOBODY_MS);
         assert!(
-            waited + Duration::from_secs(1) >= silence && waited < Duration::from_secs(8),
+            waited + Duration::from_secs(1) >= nobody
+                && waited < Duration::from_millis(START_SILENCE_MS - 1_000),
             "given up {waited:?} after the press"
         );
         drop(source);

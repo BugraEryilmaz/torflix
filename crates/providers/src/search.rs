@@ -722,7 +722,7 @@ mod tests {
             confidence("Doctor Who Confidential S04E01", &who),
             (
                 Confidence::Low,
-                Some("it is named differently, perhaps in another language".into())
+                Some("it is another series, with a longer name".into())
             )
         );
         assert_eq!(

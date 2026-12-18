@@ -618,7 +618,7 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
                 _ => (picked.index, picked.metainfo, picked.file),
             },
             // Starts arrived, and none anywhere near what its file needs.
-            sources::Chosen::Nothing(why) if why.contains(sources::NONE_FAST) => {
+            sources::Chosen::TooSlow(_) => {
                 return Outcome::Retry(
                     "No source is fast enough to play right now".into(),
                     lookup_delay,
