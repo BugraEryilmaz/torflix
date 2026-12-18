@@ -2343,7 +2343,10 @@ mod tests {
     /// as `catalog` or `catalog:season:episode`, separated by commas. With
     /// `TORFLIX_PICK_PLAY=1` it also asks the best releases for their
     /// torrents and reads the start of the one it settles on, as Play does,
-    /// and fails unless every title gets a source that can play. Uses the
+    /// and fails unless every title gets a source that can play.
+    /// `TORFLIX_PICK_RESUME` plays each again some minutes in from its saved
+    /// source, and `TORFLIX_PICK_DEAD` starts that many of the titles from a
+    /// saved source nobody shares, until another source plays. Uses the
     /// network, the OS credential store and, when playing, public swarms,
     /// so it only runs when asked:
     /// `cargo test -p torflix-desktop live_selection -- --ignored --nocapture`.
@@ -2388,6 +2391,8 @@ mod tests {
         let mut unplayable = Vec::new();
         // What played, to be played again later from its saved source.
         let mut played: Vec<(String, Vec<u8>, usize, Option<u32>)> = Vec::new();
+        // Every title asked for, to be started again from a dead source.
+        let mut picks: Vec<(String, CatalogTitle, Option<CatalogEpisode>)> = Vec::new();
         // How long each indexer's answers take, as the app remembers it
         // from one search to the next.
         let mut health: std::collections::HashMap<String, Health> = store
@@ -2419,6 +2424,7 @@ mod tests {
             });
             let name = work_title(&entry.title, episode);
             println!("\n## {name}");
+            picks.push((name.clone(), entry.title.clone(), episode.cloned()));
             // The click. The search runs beside the probe as it runs beside
             // the page, and the choice starts by Play's own rule: once a
             // confident source is known, when every indexer Play waits for
@@ -2817,6 +2823,192 @@ mod tests {
                         println!("  NOT RESUMED: {why}");
                         unplayable.push(format!("{name}: not resumed: {why}"));
                     }
+                }
+            }
+        }
+        // Play on a title whose saved source nobody shares any more. The
+        // torrent is made here from bytes nobody else has, so it finds no
+        // peer. The press opens it as the player does, while the search
+        // for another source starts beside it as the page starts it.
+        // Measured from the press: when the saved source is given up, what
+        // the search had found by then, and when another source shows its
+        // first frame. The other source is chosen on a cache of its own,
+        // with nothing of the earlier passes in it.
+        if let Ok(count) = std::env::var("TORFLIX_PICK_DEAD") {
+            let count: usize = count.parse().expect("TORFLIX_PICK_DEAD is a count");
+            println!("\n# Play on a saved source nobody shares any more");
+            let cold = Config {
+                peers: Vec::new(),
+                cache: Some(data.path().join("media-dead")),
+                limit: None,
+            };
+            let capability = Capability {
+                hdr_output: Some(true),
+                display_height: Some(1440),
+            };
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+                | 1;
+            for (n, (name, title, episode)) in picks.iter().take(count).enumerate() {
+                println!("## {name}");
+                let content: Vec<u8> = (0..4 << 20)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        seed as u8
+                    })
+                    .collect();
+                let (seeder, torrent) =
+                    seeded(data.path(), &format!("Gone.{n}.mkv"), &content, None);
+                drop(seeder);
+                let Locator::File(torrent) = torrent else {
+                    unreachable!()
+                };
+                let metainfo = std::fs::read(torrent).unwrap();
+                // The press.
+                let press = Instant::now();
+                let (answers, answered) = std::sync::mpsc::channel();
+                let events = search(
+                    http.clone(),
+                    sources(&device, &saved),
+                    request(title, episode.as_ref()),
+                    Duration::from_secs(75),
+                    |_| false,
+                );
+                std::thread::spawn(move || {
+                    for event in events {
+                        if answers.send(event).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let opened = torrents::open(
+                    &metainfo,
+                    0,
+                    &cold,
+                    &device,
+                    device.cache_limit_mib,
+                    &Cancel::new(),
+                )
+                .unwrap();
+                let watch = watch_start(
+                    opened.transfer,
+                    opened.interrupt,
+                    title.runtime.map(|m| u64::from(m) * 60),
+                    device.download_bps(),
+                );
+                // What the player does first.
+                let mut source = opened.source;
+                let read = source.reader.read(&mut [0; 4096]);
+                let gave = press.elapsed().as_secs_f64();
+                let why = watch.finish();
+                drop(source);
+                drop(opened.engine);
+                match why {
+                    Some(why) if read.is_err() && gave_up(&why) => {
+                        println!("  GIVEN UP {gave:.1} s after the press: {}", plain(&why));
+                    }
+                    other => {
+                        println!("  NOT GIVEN UP after {gave:.1} s: {read:?}, {other:?}");
+                        unplayable.push(format!("{name}: its dead source was not given up"));
+                        continue;
+                    }
+                }
+                // What the search has found by now, then by Play's own rule.
+                let mut listed = Vec::new();
+                let mut heard: Vec<String> = Vec::new();
+                let mut searching = true;
+                let mut arrived: Vec<Event> = answered.try_iter().collect();
+                let mut known = None;
+                let (found, ranked) = loop {
+                    for event in arrived.drain(..) {
+                        match event {
+                            Event::Results {
+                                provider,
+                                candidates,
+                                ..
+                            } => {
+                                listed.extend(candidates);
+                                heard.push(provider);
+                            }
+                            Event::Failed { provider, .. } => heard.push(provider),
+                            Event::Done => searching = false,
+                        }
+                    }
+                    let found = merge(listed.clone());
+                    let ranked = rank(&found, &prefs, &capability, &want(title));
+                    known.get_or_insert((found.len(), heard.len()));
+                    let awaiting = searching
+                        && names
+                            .iter()
+                            .any(|name| !heard.contains(name) && awaited(health.get(name)));
+                    if play_starts(&ranked, awaiting, press.elapsed()) || !searching {
+                        break (found, ranked);
+                    }
+                    match answered.recv() {
+                        Ok(event) => arrived.push(event),
+                        Err(_) => searching = false,
+                    }
+                };
+                let (releases, indexers) = known.unwrap_or_default();
+                println!(
+                    "  the search that started at the press had {releases} releases from \
+                     {indexers} of {} indexers by then; the choice among {} began {:.1} s \
+                     after the press",
+                    names.len(),
+                    found.len(),
+                    press.elapsed().as_secs_f64()
+                );
+                let fetch = Fetch {
+                    http: &http,
+                    config: &cold,
+                    device: &device,
+                    limit: 4096,
+                    patient: false,
+                };
+                let chosen = choose_to_play(
+                    &found,
+                    &ranked,
+                    title,
+                    episode.as_ref(),
+                    &fetch,
+                    &Cancel::new(),
+                    None,
+                    &mut |_| {},
+                );
+                let chose = press.elapsed().as_secs_f64();
+                match chosen {
+                    Chosen::Play(picked) => {
+                        let running = take_over(&cold.folder(), &picked.metainfo.info_hash);
+                        match first_frame(
+                            running,
+                            &picked.metainfo.bytes,
+                            picked.file,
+                            &cold,
+                            &device,
+                            0.,
+                        ) {
+                            Ok((_, playing)) => println!(
+                                "  ANOTHER PLAYS {:.1} s after the press: {} was chosen \
+                                 {chose:.1} s after it and showed its first frame {playing:.1} \
+                                 s later",
+                                chose + playing,
+                                found[picked.index].name
+                            ),
+                            Err(why) => {
+                                println!("  NO FIRST FRAME from another source: {why}");
+                                unplayable.push(format!("{name}: no other source played: {why}"));
+                            }
+                        }
+                    }
+                    Chosen::Nothing(why) => {
+                        println!("  NOTHING ELSE {chose:.1} s after the press: {why}");
+                        unplayable.push(format!("{name}: no other source: {why}"));
+                    }
+                    Chosen::Cancelled => unreachable!("nothing cancels it"),
                 }
             }
         }
