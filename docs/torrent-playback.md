@@ -22,7 +22,7 @@ Nothing connects to the public swarm until **Allow torrent transfers** is checke
 
 Allowed transfers use the torrent's trackers and the DHT, without UPnP, local discovery or a listening port, and without saving DHT state. With no peers named, BEP 19 web seeds are used too. `--peer ADDR` connects to the named addresses without trackers or the DHT, and is allowed without the setting, for probes and tests. librqbit cannot turn off peer exchange, so a named peer can still pass on other peers' addresses.
 
-Settings sets download and upload limits (unlimited, or 5 to 100 Mbit/s; uploads default to 10) and a floor of free space on the cache drive (1 to 20 GiB, 5 by default). A title will not start below the floor. While one plays, free space is checked every 5 seconds, and playback stops with a notice when it falls below, saving the position. The download limit applies to peers in the public swarm. Named peers and web seeds are not limited yet.
+Settings sets download and upload limits (unlimited, or 5 to 100 Mbit/s; uploads default to 10) and a floor of free space on the cache drive (1 to 20 GB, 5 by default; every size the app shows is decimal, a GB being a thousand MB). A title will not start below the floor. While one plays, free space is checked every 5 seconds, and playback stops with a notice when it falls below, saving the position. The download limit applies to peers in the public swarm. Named peers and web seeds are not limited yet.
 
 ## Playing
 

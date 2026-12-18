@@ -75,8 +75,9 @@ pub fn needed(size: u64, done: u64) -> u64 {
     size.saturating_sub(done) + EXTRAS_BYTES
 }
 
-fn gib(bytes: u64) -> f64 {
-    bytes as f64 / (1u64 << 30) as f64
+/// Decimal, as every size the app shows.
+fn gb(bytes: u64) -> f64 {
+    bytes as f64 / 1e9
 }
 
 /// Refuse a download that would leave less than `floor` bytes free.
@@ -84,11 +85,11 @@ pub fn check_space(size: u64, done: u64, free: u64, floor: u64) -> Result<(), St
     let need = needed(size, done);
     if free < need.saturating_add(floor) {
         return Err(format!(
-            "Needs {:.1} GiB but only {:.1} GiB is free on that drive, and {:.1} GiB stays free. \
+            "Needs {:.1} GB but only {:.1} GB is free on that drive, and {:.1} GB stays free. \
              Choose another folder in Settings or free some space.",
-            gib(need),
-            gib(free),
-            gib(floor)
+            gb(need),
+            gb(free),
+            gb(floor)
         ));
     }
     Ok(())
@@ -169,7 +170,7 @@ mod tests {
         assert_eq!(needed(4 * GIB, GIB), 3 * GIB + EXTRAS_BYTES);
         assert!(check_space(4 * GIB, 0, 10 * GIB, 5 * GIB).is_ok());
         let refused = check_space(4 * GIB, 0, 8 * GIB, 5 * GIB).unwrap_err();
-        assert!(refused.contains("Needs 4.0 GiB"), "{refused}");
+        assert!(refused.contains("Needs 4.3 GB"), "{refused}");
         assert!(
             check_space(4 * GIB, 3 * GIB, 7 * GIB, 5 * GIB).is_ok(),
             "resumed"

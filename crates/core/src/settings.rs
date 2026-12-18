@@ -637,13 +637,13 @@ pub enum UpdateMode {
 impl Default for DeviceSettings {
     fn default() -> Self {
         Self {
-            cache_limit_mib: 2048,
+            cache_limit_mib: 1907,
             close_to_tray: true,
             hardware_decoding: true,
             torrents_allowed: false,
             download_limit_mbps: 0,
             upload_limit_mbps: 10,
-            free_space_floor_mib: 5120,
+            free_space_floor_mib: 4768,
             archive_search: true,
             peertube_hosts: vec![
                 "video.blender.org".into(),
@@ -656,6 +656,23 @@ impl Default for DeviceSettings {
             pause_on_battery: true,
             updates: UpdateMode::Automatic,
         }
+    }
+}
+
+/// The MiB that make the round decimal amount an older choice was labelled
+/// with: 5120, shown as "5 GB", becomes the 4768 MiB that are 5 GB.
+fn decimal_mib(mib: u64) -> u64 {
+    match mib {
+        512 => 477,
+        1024 => 954,
+        2048 => 1907,
+        4096 => 3815,
+        5120 => 4768,
+        8192 => 7629,
+        10240 => 9537,
+        16384 => 15259,
+        20480 => 19073,
+        other => other,
     }
 }
 
@@ -705,8 +722,12 @@ impl DeviceSettings {
         }
     }
 
-    /// Replace each invalid field with its default.
+    /// Replace each invalid field with its default. A size chosen when
+    /// Settings counted a GB as 1024 MiB becomes the amount it was labelled
+    /// with, since every size is now shown as drives count them.
     pub fn sanitized(mut self) -> (Self, Vec<Invalid>) {
+        self.cache_limit_mib = decimal_mib(self.cache_limit_mib);
+        self.free_space_floor_mib = decimal_mib(self.free_space_floor_mib);
         let Err(invalid) = self.validate() else {
             return (self, Vec::new());
         };
@@ -939,8 +960,31 @@ mod tests {
         };
         let (fixed, errors) = device.sanitized();
         assert_eq!(errors.len(), 1);
-        assert_eq!(fixed.cache_limit_mib, 2048);
+        assert_eq!(fixed.cache_limit_mib, 1907);
         assert!(!fixed.close_to_tray);
+    }
+
+    /// Sizes are decimal everywhere. A choice saved when a "GB" was 1024
+    /// MiB becomes the amount it was labelled with; other amounts stay.
+    #[test]
+    fn older_size_choices_become_what_they_were_labelled() {
+        let device = DeviceSettings {
+            cache_limit_mib: 16384,
+            free_space_floor_mib: 5120,
+            ..Default::default()
+        };
+        let (fixed, errors) = device.sanitized();
+        assert!(errors.is_empty());
+        // 16 GB and 5 GB, to the MiB.
+        assert_eq!(fixed.cache_limit_mib, 15259);
+        assert_eq!(fixed.free_space_floor_mib, 4768);
+        let (again, _) = fixed.clone().sanitized();
+        assert_eq!(again, fixed);
+        let odd = DeviceSettings {
+            cache_limit_mib: 3000,
+            ..Default::default()
+        };
+        assert_eq!(odd.sanitized().0.cache_limit_mib, 3000);
     }
 
     #[test]
@@ -954,7 +998,7 @@ mod tests {
         let (fixed, errors) = device.sanitized();
         assert_eq!(errors.len(), 2);
         assert_eq!(fixed.download_limit_mbps, 0);
-        assert_eq!(fixed.free_space_floor_mib, 5120);
+        assert_eq!(fixed.free_space_floor_mib, 4768);
         assert_eq!(fixed.download_bps(), None, "zero is unlimited");
         assert_eq!(fixed.upload_bps(), Some(1_000_000));
         assert!(!fixed.torrents_allowed, "transfers start disallowed");

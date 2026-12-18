@@ -100,6 +100,17 @@ impl ActivityPage {
     }
 }
 
+/// How far what is arriving has come, how fast, and how long is left:
+/// "184 MB of 310 MB · 2.0 MB/s · about a minute left".
+fn progress_said(done: u64, total: u64, rate_bps: u64) -> String {
+    let mut parts = vec![
+        format!("{} of {}", style::size(done), style::size(total)),
+        style::rate(rate_bps),
+    ];
+    parts.extend(style::left(total.saturating_sub(done), rate_bps));
+    parts.join(" · ")
+}
+
 /// Everything the page shows, read on the store's worker.
 struct Read {
     shows: Vec<Show>,
@@ -571,14 +582,11 @@ impl Shell {
             .iter()
             .find(|q| q.running && q.what.starts_with("Prepare"))
             .cloned();
-        let arriving = self.activity.live.as_ref().map(|(_, done, total, rate)| {
-            format!(
-                "{} of {} · {}",
-                style::size(*done),
-                style::size(*total),
-                style::rate(*rate)
-            )
-        });
+        let arriving = self
+            .activity
+            .live
+            .as_ref()
+            .map(|(_, done, total, rate)| progress_said(*done, *total, *rate));
         // Until it is ready the pill counts what playing at once needs, so
         // the line beside it gives the rate and no second count.
         let rate = self
@@ -664,12 +672,7 @@ impl Shell {
         let now = match (&page.live, running) {
             (Some((_, done, total, rate)), Some(title)) => Some((
                 format!("Getting ready: {title}"),
-                format!(
-                    "{} of {} · {}",
-                    style::size(*done),
-                    style::size(*total),
-                    style::rate(*rate)
-                ),
+                progress_said(*done, *total, *rate),
                 Some(if *total == 0 {
                     0.
                 } else {

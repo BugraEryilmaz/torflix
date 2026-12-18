@@ -1146,7 +1146,8 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
     shell.update_in(cx, |s, window, cx| {
         s.change_profile(|s| s.audio_languages = vec!["ja".into()], window, cx);
         s.change_profile(|s| s.volume = 120, window, cx);
-        s.change_device(|d| d.cache_limit_mib = 4096, window, cx);
+        // 4 GB, as Settings offers it.
+        s.change_device(|d| d.cache_limit_mib = 3815, window, cx);
     });
     cx.run_until_parked();
     let notice = shell.read_with(cx, |s, _| s.notice.clone());
@@ -1163,7 +1164,7 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
     assert_eq!(g.audio_languages, ["ja"]);
     assert_eq!(g.volume, 100, "the invalid value was refused");
     assert_eq!(a.audio_languages, ["original"], "Ada keeps her own");
-    assert_eq!(device.cache_limit_mib, 4096);
+    assert_eq!(device.cache_limit_mib, 3815);
     cx.simulate_keystrokes("escape");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
 }
@@ -4667,14 +4668,14 @@ fn the_downloads_total_is_its_rows_added_up(cx: &mut TestAppContext) {
         metainfo: vec![1; 64],
         file: 0,
         path: "Harbour.mkv".into(),
-        size: 400 << 20,
+        size: 400_000_000,
     };
     let id = store
         .run_blocking(move |r| {
             let work = r.add_torrent(&torrent, "Harbour", false)?.work().clone();
             let (d, _) = r.start_download(ada, work.id, &path)?;
             // What the database knew a few seconds ago.
-            r.download_progress(d.id, 145 << 20)?;
+            r.download_progress(d.id, 145_000_000)?;
             Ok(d.id)
         })
         .unwrap();
@@ -4696,9 +4697,9 @@ fn the_downloads_total_is_its_rows_added_up(cx: &mut TestAppContext) {
         s.downloads.live = Some((
             id,
             torflix_torrent::Downloaded {
-                verified: 184 << 20,
-                size: 400 << 20,
-                rate: 2. * (1u64 << 20) as f64,
+                verified: 184_000_000,
+                size: 400_000_000,
+                rate: 2e6,
                 peers: Some(12),
                 status: String::new(),
             },

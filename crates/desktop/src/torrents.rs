@@ -117,13 +117,13 @@ pub fn chosen(metainfo: &Metainfo, file: usize) -> Option<NewTorrent> {
 
 /// Free space on the cache's volume, refused below the floor.
 pub fn check_space(folder: &Path, floor: u64) -> Result<(), String> {
-    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let gb = |bytes: u64| bytes as f64 / 1e9;
     match free_space(folder) {
         Ok(free) if free < floor => Err(format!(
-            "Only {:.1} GiB is free on the cache drive, below the {:.1} GiB floor in Settings. \
+            "Only {:.1} GB is free on the cache drive, below the {:.1} GB floor in Settings. \
              Free some space or lower the floor.",
-            gib(free),
-            gib(floor)
+            gb(free),
+            gb(floor)
         )),
         Ok(_) => Ok(()),
         Err(e) => {

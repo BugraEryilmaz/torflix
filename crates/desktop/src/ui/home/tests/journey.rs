@@ -362,7 +362,7 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
             running: true,
             error: None,
         }];
-        page.progress("a".repeat(40), 1, 184 << 20, 310 << 20, 2 << 20);
+        page.progress("a".repeat(40), 1, 184_000_000, 310_000_000, 2_000_000);
         cx.notify();
     });
     let tree = a11y(cx);

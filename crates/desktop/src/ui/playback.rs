@@ -567,9 +567,9 @@ impl Shell {
             log::warn!("Stopped: free space fell below the floor");
             self.send(Action::Quit);
             self.notice = format!(
-                "Stopped: the cache drive has less than {:.1} GiB free. Free some space or lower \
+                "Stopped: the cache drive has less than {:.1} GB free. Free some space or lower \
                  the floor in Settings, then play it again.",
-                floor as f64 / (1u64 << 30) as f64
+                floor as f64 / 1e9
             )
             .into();
         }

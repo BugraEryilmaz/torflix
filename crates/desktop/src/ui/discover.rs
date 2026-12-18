@@ -470,6 +470,31 @@ fn megabytes(bytes: u64) -> String {
     style::size(bytes)
 }
 
+/// The dates other listings give for an episode, kept as "tmdb lists
+/// 2026-11-01", said as the page says its own date: "TMDB says 1 Nov 2026".
+fn other_dates(conflict: &str) -> String {
+    let said: Vec<String> = conflict
+        .split("; ")
+        .map(|note| {
+            let Some((provider, date)) = note.split_once(" lists ") else {
+                return note.to_owned();
+            };
+            let provider = match provider {
+                "tmdb" => "TMDB",
+                "tvmaze" => "TVmaze",
+                "tvdb" => "TheTVDB",
+                "imdb" => "IMDb",
+                other => other,
+            };
+            match date.parse::<jiff::civil::Date>() {
+                Ok(day) => format!("{provider} says {}", day.strftime("%-d %b %Y")),
+                Err(_) => format!("{provider} says {date}"),
+            }
+        })
+        .collect();
+    said.join(", ")
+}
+
 impl Shell {
     pub fn show_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile.is_none() {
@@ -3890,7 +3915,7 @@ impl Shell {
             };
             let mut detail = vec![when];
             if let Some(conflict) = &e.conflict {
-                detail.push(format!("Providers disagree: {conflict}"));
+                detail.push(other_dates(conflict));
             }
             let code = match e.number {
                 Some(n) => format!("E{n}"),
@@ -4982,6 +5007,18 @@ fn source_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another listing's date for an episode reads as the page's own date
+    /// does, not as the stored note.
+    #[test]
+    fn another_listings_date_is_said_as_a_date() {
+        assert_eq!(other_dates("tmdb lists 2026-11-01"), "TMDB says 1 Nov 2026");
+        assert_eq!(
+            other_dates("tmdb lists 2026-11-01; tvmaze lists 2026-11-03"),
+            "TMDB says 1 Nov 2026, TVmaze says 3 Nov 2026"
+        );
+        assert_eq!(other_dates("an older note"), "an older note");
+    }
 
     fn saved(edition: Option<&str>, duration_ms: Option<u64>) -> torflix_store::SavedSource {
         torflix_store::SavedSource {

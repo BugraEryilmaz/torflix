@@ -136,11 +136,16 @@ fn readiness(store: &Store, profile: ProfileId) -> Vec<Show> {
 }
 
 /// Poll until `done` holds, or fail after a minute.
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+fn until(what: &str, done: impl FnMut() -> bool) {
+    until_looking(what, Duration::from_millis(100), done)
+}
+
+/// As [`until`], looking this often: for what shows only for a moment.
+fn until_looking(what: &str, every: Duration, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(every);
     }
 }
 
@@ -888,12 +893,15 @@ fn replaced_on(releases: &Releases, first: &(Candidate, String), device: DeviceS
     assert_eq!(sources_of(&store, ada).1, std::slice::from_ref(&first.1));
     drop(playing);
 
-    // Why the first source's start was given up, as its plan said it.
+    // Why the first source's start was given up, as its plan said it. The
+    // plan says so only until the source that takes its place is found,
+    // which a local swarm answers in a few hundredths of a second.
     let mut why: Vec<String> = Vec::new();
     // The order each source's preparation was queued in.
     let mut order: HashMap<String, i64> = HashMap::new();
-    until(
+    until_looking(
         "the episode to be prepared from the source that plays",
+        Duration::from_millis(5),
         || {
             for job in store.run_blocking(|r| r.jobs()).unwrap() {
                 order.insert(job.job.key(), job.priority);
