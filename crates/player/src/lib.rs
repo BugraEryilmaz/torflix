@@ -88,6 +88,19 @@ pub struct AddSubtitle {
     pub select: bool,
 }
 
+impl AddSubtitle {
+    /// A subtitle file listed under its own name, as the files handed over
+    /// at the start are. Its language comes from a `name.lang.ext` name.
+    pub fn listed(path: PathBuf) -> Self {
+        Self {
+            title: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            language: file_language(&path.to_string_lossy()),
+            path,
+            select: false,
+        }
+    }
+}
+
 /// What the host can ask of a running session besides controls.
 pub enum Request {
     Switch(Switch),
@@ -628,12 +641,7 @@ pub unsafe fn play(
     let mut externals: Vec<AddSubtitle> = options
         .subtitle_files
         .iter()
-        .map(|path| AddSubtitle {
-            title: path.file_name().map(|n| n.to_string_lossy().into_owned()),
-            language: file_language(&path.to_string_lossy()),
-            path: path.clone(),
-            select: false,
-        })
+        .map(|path| AddSubtitle::listed(path.clone()))
         .collect();
     mpv.command(&["loadfile", stream::URI])?;
 

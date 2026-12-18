@@ -19,8 +19,12 @@ use crate::platform::redact::Sensitive;
 pub const NOT_ALLOWED: &str = "Allow torrent transfers first: peers see this computer's \
                                address and receive uploads";
 
-/// Subtitle sidecars may delay the start of playback by at most this long.
-const SIDECAR_BUDGET: Duration = Duration::from_secs(8);
+/// Subtitle sidecars may delay the start of playback by at most this long:
+/// time enough for the ones that are saved or all but here. One that takes
+/// longer is read on while the video plays.
+const SIDECAR_BUDGET: Duration = Duration::from_millis(1500);
+/// A sidecar read while the video plays is given up after this long.
+const SIDECAR_LATE: Duration = Duration::from_secs(120);
 
 pub fn limits(device: &DeviceSettings) -> Limits {
     Limits {
@@ -243,6 +247,8 @@ pub fn into_source(stream: torflix_torrent::Stream) -> Source {
 pub struct Opened {
     pub source: Source,
     pub subtitles: Vec<PathBuf>,
+    /// Subtitle sidecars that had not arrived when the video was ready.
+    pub late: Option<LateSubtitles>,
     pub engine: Engine,
     pub cache: Cache,
     /// What the stream has received, for whoever watches its start.
@@ -308,34 +314,73 @@ fn open_with(
         Some(streaming) => streaming,
         None => open_stream(metainfo, file, config, device, limit, cancel)?,
     };
+    // The video does not wait for its subtitle files. Those that are here
+    // go to the player with it, the others when they come.
     let started = Instant::now();
     let mut subtitles = Vec::new();
+    let mut late = Vec::new();
     for sidecar in sidecars(&files, file) {
-        let left = SIDECAR_BUDGET.saturating_sub(started.elapsed());
-        if left.is_zero() || cancel.is_cancelled() {
-            log::info!("Skipped the remaining subtitle sidecars");
+        if cancel.is_cancelled() {
             break;
         }
         let path = &files[sidecar.index].path;
-        match stream.sidecar(
-            sidecar.index,
-            path,
-            sidecar.language.as_deref(),
-            left,
-            cancel,
-        ) {
-            Ok(saved) => subtitles.push(saved),
-            Err(e) => log::warn!("Cannot read a subtitle sidecar: {}", describe(e)),
+        let left = SIDECAR_BUDGET.saturating_sub(started.elapsed());
+        let read = (!left.is_zero()).then(|| {
+            stream.sidecar(
+                sidecar.index,
+                path,
+                sidecar.language.as_deref(),
+                left,
+                cancel,
+            )
+        });
+        match read {
+            Some(Ok(saved)) => subtitles.push(saved),
+            // Refused for what it is, not for want of time.
+            Some(Err(e)) if started.elapsed() < SIDECAR_BUDGET => {
+                log::warn!("Cannot read a subtitle sidecar: {}", describe(e))
+            }
+            _ => late.push((sidecar.index, path.clone(), sidecar.language.clone())),
         }
     }
+    let late = (!late.is_empty() && !cancel.is_cancelled()).then(|| LateSubtitles {
+        beside: stream.beside(),
+        files: late,
+    });
     Ok(Opened {
         transfer: Box::new(stream.transfer()),
         interrupt: Box::new(stream.interrupt()),
         source: into_source(stream),
         subtitles,
+        late,
         engine,
         cache,
     })
+}
+
+/// Subtitle sidecars that had not arrived when their video was ready to
+/// start.
+pub struct LateSubtitles {
+    beside: torflix_torrent::Sidecars,
+    /// The index, the path in the torrent and the language of each.
+    files: Vec<(usize, String, Option<String>)>,
+}
+
+impl LateSubtitles {
+    /// Read them in turn and hand each to `found` once it is saved, until
+    /// all are read or `cancel` ends it. The engine must outlive this call.
+    pub fn read(self, cancel: &Cancel, mut found: impl FnMut(PathBuf)) {
+        for (index, path, language) in &self.files {
+            let read = self
+                .beside
+                .sidecar(*index, path, language.as_deref(), SIDECAR_LATE, cancel);
+            match read {
+                Ok(saved) => found(saved),
+                Err(_) if cancel.is_cancelled() => return,
+                Err(e) => log::warn!("Cannot read a subtitle sidecar: {}", describe(e)),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -522,6 +567,72 @@ mod tests {
         reader.read_exact(&mut head).unwrap();
         assert!(head == bytes[3 << 20..(3 << 20) + 4096]);
         drop(reader);
+        drop(opened.engine);
+        drop(seeder);
+    }
+
+    /// A subtitle file beside the video that has not arrived does not hold
+    /// the start. The stream opens without it, and it is handed over when
+    /// it comes.
+    #[test]
+    fn a_late_subtitle_file_does_not_hold_the_start() {
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().join("Coastline.2019.1080p");
+        std::fs::create_dir(&folder).unwrap();
+        // Whichever of the two comes first in the torrent, the subtitle
+        // file shares a piece with about 2 MiB of video.
+        let video = fixture(&folder, "Coastline.2019.1080p.mkv", (8 << 20) - (100 << 10));
+        let subtitle = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n\n".repeat(40);
+        std::fs::write(folder.join("Coastline.2019.1080p.en.srt"), &subtitle).unwrap();
+        // This seeder needs five seconds for a piece.
+        let seeder = Engine::new(
+            source.path(),
+            Some((Ipv4Addr::LOCALHOST, 0).into()),
+            NonZeroU32::new(384 << 10),
+        )
+        .unwrap();
+        let metainfo = seeder.seed(&folder).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let config = config(
+            vec![seeder.listen_addr().unwrap()],
+            &data.path().join("media"),
+        );
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let files = Engine::new(data.path(), None, None)
+            .unwrap()
+            .read(&metainfo)
+            .unwrap()
+            .files;
+        let file = default_video(&files).unwrap();
+        assert_eq!(sidecars(&files, file).len(), 1);
+
+        let started = Instant::now();
+        let opened = open(&metainfo, file, &config, &device, 2048, &Cancel::new()).unwrap();
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(4),
+            "the start waited {took:?} for a subtitle file"
+        );
+        assert_eq!(opened.source.size, video.len() as u64);
+        assert!(opened.subtitles.is_empty());
+
+        // It comes while the video plays.
+        let mut found = Vec::new();
+        opened
+            .late
+            .expect("the subtitle file is still to come")
+            .read(&Cancel::new(), |path| found.push(path));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].to_string_lossy().ends_with(".en.srt"),
+            "{:?}",
+            found[0]
+        );
+        assert!(std::fs::read(&found[0]).unwrap() == subtitle);
+        drop(opened.source);
         drop(opened.engine);
         drop(seeder);
     }

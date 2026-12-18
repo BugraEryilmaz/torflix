@@ -4779,6 +4779,64 @@ fn a_subtitle_file_the_player_refused_does_not_hold_up_the_track_choice(cx: &mut
     );
 }
 
+/// A subtitle file of the release that arrives after the start is shown
+/// when the profile's choice wants it, as if it had been there from the
+/// start. The viewer's own choice, Off included, is left alone.
+#[gpui::test]
+fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let sent = fake_session(&shell, cx);
+    shell.update_in(cx, |s, _, _| {
+        s.session.as_mut().unwrap().tracks_chosen = false
+    });
+    let show = |cx: &mut VisualTestContext, tracks: Vec<Track>| {
+        shell.update_in(cx, |s, window, cx| {
+            s.handle(tracks_snapshot(&tracks), window, cx)
+        });
+    };
+    // Japanese audio, and English subtitle files beside the video.
+    let japanese = |files: &[(i64, bool)]| {
+        let mut tracks = vec![Track {
+            id: 1,
+            kind: TrackKind::Audio,
+            language: Some("jpn".into()),
+            default: true,
+            selected: true,
+            ..Default::default()
+        }];
+        tracks.extend(files.iter().map(|(id, selected)| Track {
+            id: *id,
+            kind: TrackKind::Subtitle,
+            language: Some("eng".into()),
+            external: true,
+            selected: *selected,
+            ..Default::default()
+        }));
+        tracks
+    };
+    // None has arrived when it starts: there is nothing to show.
+    show(cx, japanese(&[]));
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitles(0)]);
+    show(cx, japanese(&[]));
+    assert_eq!(sent.try_iter().count(), 0);
+    // The first one arrives and is shown.
+    show(cx, japanese(&[(1, false)]));
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitles(1)]);
+    show(cx, japanese(&[(1, true)]));
+    // Another changes nothing: one is shown already.
+    show(cx, japanese(&[(1, true), (2, false)]));
+    assert_eq!(sent.try_iter().count(), 0);
+    // The viewer turns subtitles off. A file that comes after that is
+    // listed and no more.
+    shell.update_in(cx, |s, window, cx| {
+        s.choose_track(Action::Subtitles(0), window, cx)
+    });
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitles(0)]);
+    show(cx, japanese(&[(1, false), (2, false)]));
+    show(cx, japanese(&[(1, false), (2, false), (3, false)]));
+    assert_eq!(sent.try_iter().count(), 0);
+}
+
 mod journey;
 
 #[gpui::test]

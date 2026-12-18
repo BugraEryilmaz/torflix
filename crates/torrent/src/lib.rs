@@ -278,15 +278,17 @@ impl Engine {
         self.session.listen_addr()
     }
 
-    /// Create a single-file torrent for `file` and seed it from its folder.
-    /// Returns the metainfo once the existing data has been verified.
+    /// Create a single-file torrent for `file` and seed it from its folder,
+    /// or a torrent of every file in a folder. Returns the metainfo once
+    /// the existing data has been verified.
     pub fn seed(&self, file: &Path) -> anyhow::Result<Vec<u8>> {
-        let folder = file
-            .canonicalize()?
-            .parent()
-            .context("file has no parent folder")?
-            .to_string_lossy()
-            .into_owned();
+        let whole = file.canonicalize()?;
+        let folder = match whole.is_dir() {
+            true => whole.as_path(),
+            false => whole.parent().context("file has no parent folder")?,
+        }
+        .to_string_lossy()
+        .into_owned();
         self.runtime().block_on(async {
             let torrent = create_torrent(
                 file,
@@ -889,6 +891,61 @@ impl Stream {
         timeout: Duration,
         cancel: &Cancel,
     ) -> anyhow::Result<PathBuf> {
+        self.beside()
+            .sidecar(index, path, language, timeout, cancel)
+    }
+
+    /// What reads this torrent's subtitle files, for after the stream has
+    /// gone to a player.
+    pub fn beside(&self) -> Sidecars {
+        Sidecars {
+            folder: self.folder.clone(),
+            source: match &self.source {
+                Source::Swarm { handle, .. } => SidecarSource::Swarm(handle.clone()),
+                Source::Web { layout, seeds, .. } => SidecarSource::Web {
+                    layout: layout.clone(),
+                    seeds: seeds.clone(),
+                },
+            },
+            runtime: self.runtime.clone(),
+            gate: self.gate.clone(),
+        }
+    }
+
+    pub fn into_reader(self) -> Reader {
+        self.reader
+    }
+}
+
+/// Reads the subtitle files of a stream's torrent without the stream, which
+/// a player may own by then. See [`Stream::beside`].
+pub struct Sidecars {
+    /// The torrent's cache folder.
+    folder: PathBuf,
+    source: SidecarSource,
+    runtime: Handle,
+    /// Its engine's, for what it writes below the cache folder.
+    gate: Arc<webseed::Gate>,
+}
+
+enum SidecarSource {
+    Swarm(Arc<ManagedTorrent>),
+    Web {
+        layout: webseed::Layout,
+        seeds: Vec<String>,
+    },
+}
+
+impl Sidecars {
+    /// As [`Stream::sidecar`].
+    pub fn sidecar(
+        &self,
+        index: usize,
+        path: &str,
+        language: Option<&str>,
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> anyhow::Result<PathBuf> {
         let path = Path::new(path);
         let extension = path
             .extension()
@@ -915,8 +972,8 @@ impl Stream {
         let language = language.filter(|l| l.chars().all(|c| c.is_ascii_alphabetic()));
         let bytes = self.runtime.block_on(async {
             let mut file: Box<dyn File> = match &self.source {
-                Source::Swarm { handle, .. } => Box::new(handle.clone().stream(index).await?),
-                Source::Web { layout, seeds, .. } => {
+                SidecarSource::Swarm(handle) => Box::new(handle.clone().stream(index).await?),
+                SidecarSource::Web { layout, seeds } => {
                     Box::new(webseed::WebSeedFile::new(webseed::WebSeed::new(
                         layout.clone(),
                         seeds.clone(),
@@ -954,10 +1011,6 @@ impl Stream {
         let target = folder.join(name);
         std::fs::write(&target, bytes)?;
         Ok(target)
-    }
-
-    pub fn into_reader(self) -> Reader {
-        self.reader
     }
 }
 

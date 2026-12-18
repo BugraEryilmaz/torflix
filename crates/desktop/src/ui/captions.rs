@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use gpui::{
     Context, FontWeight, PathPromptOptions, Role, SharedString, Window, div, prelude::*, rgb,
 };
-use torflix_core::policy::tracks::{SubtitleControl, Track, TrackKind, follow_audio, missing};
+use torflix_core::policy::tracks::{
+    SubtitleControl, Track, TrackKind, choose_subtitle, follow_audio, missing,
+};
 use torflix_core::settings::{SubtitleMode, language_name};
 use torflix_core::{ProfileSettings, TrackRule, WorkId};
 use torflix_player::{Action, AddSubtitle, Snapshot};
@@ -37,6 +39,9 @@ pub struct Prepared {
     pub release: Option<String>,
     /// Subtitle files handed to the player at start.
     pub externals: usize,
+    /// Subtitle files of the release that are still being read while it
+    /// plays: true until each has been handed to the player or given up.
+    pub late: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Playing a completed download, without the network.
     pub offline: bool,
     /// Something the viewer should know before it plays.
@@ -78,6 +83,8 @@ pub struct Captions {
     pub online: Online,
     /// The automatic lookup ran.
     looked: bool,
+    /// Subtitle files the player has listed so far.
+    pub externals: usize,
 }
 
 impl Captions {
@@ -95,6 +102,7 @@ impl Captions {
             delay_ms: 0,
             online: Online::Idle,
             looked: false,
+            externals: 0,
         }
     }
 
@@ -116,6 +124,22 @@ impl Captions {
         let wanted = self.prepared.as_ref().map_or(0, |p| p.externals);
         state.loaded || state.tracks.iter().filter(|t| t.external).count() >= wanted
     }
+
+    /// Subtitle files of the release are still on their way.
+    fn late_pending(&self) -> bool {
+        self.prepared
+            .as_ref()
+            .and_then(|p| p.late.as_ref())
+            .is_some_and(|late| late.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// How many subtitle files the player lists beside the video's own tracks.
+pub(crate) fn external_subtitles(tracks: &[Track]) -> usize {
+    tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle && t.external)
+        .count()
 }
 
 fn shown_subtitle(tracks: &[Track]) -> Option<&Track> {
@@ -175,6 +199,18 @@ impl Shell {
             }
             captions.audio = Some(audio);
         }
+        // A subtitle file that arrived after the start: the profile's choice
+        // is made again with it, unless the viewer chose or one is shown.
+        let externals = external_subtitles(tracks);
+        if externals > captions.externals
+            && captions.control == SubtitleControl::Automatic
+            && captions.awaiting.is_none()
+            && shown_subtitle(tracks).is_none()
+            && let Some(wanted) = choose_subtitle(tracks, captions.audio, &captions.prefs)
+        {
+            let _ = session.actions.send(Action::Subtitles(wanted as i32));
+        }
+        captions.externals = externals;
         // Each subtitle keeps its own delay on this file.
         let shown = shown_subtitle(tracks).map(subtitles::subtitle_key);
         let media = captions
@@ -235,6 +271,8 @@ impl Shell {
             // Wait for the audio the profile chose, which decides Auto.
             || captions.awaiting.is_some()
             || captions.audio.is_none()
+            // And for the release's own subtitle files, still on their way.
+            || captions.late_pending()
         {
             return;
         }
