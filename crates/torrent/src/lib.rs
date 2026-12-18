@@ -1558,7 +1558,16 @@ mod tests {
         std::fs::remove_file(&record).unwrap();
         let (checked, _) = head(Vec::new(), Duration::from_secs(30)).expect("after a full check");
         assert!(checked == bytes[..4 << 20]);
-        assert_eq!(std::fs::read(&record).unwrap(), kept, "and on record again");
+        // And on record again. A piece that was written and not yet on
+        // record when the first engine stopped is found by the check too:
+        // a record never says more than is there, and a check finds all of
+        // it.
+        let found = std::fs::read(&record).unwrap();
+        assert_eq!(found.len(), kept.len());
+        assert!(
+            kept.iter().zip(&found).all(|(was, is)| was & is == *was),
+            "{kept:?} then {found:?}"
+        );
     }
 
     /// A piece a reader is stopped at that a slow peer was handed is shared
