@@ -2854,35 +2854,6 @@ mod tests {
                 Verified::Unanswered => "unanswered".to_owned(),
                 Verified::Failed(why) => format!("failed\t{}", flat(why)),
             };
-            // A read in the log: the rate its start arrived at beside the
-            // bitrate its file needs.
-            let told = |verified: &Verified| {
-                let mbit = |bps: u64| bps as f64 / 1e6;
-                match verified {
-                    Verified::Readable {
-                        rate_bps,
-                        needed_bps: Some(needed),
-                    } => format!(
-                        "arrived at {:.1} Mbit/s, needs {:.1}",
-                        mbit(*rate_bps),
-                        mbit(*needed)
-                    ),
-                    Verified::Readable { rate_bps, .. } => format!(
-                        "arrived at {:.1} Mbit/s, its length unknown",
-                        mbit(*rate_bps)
-                    ),
-                    Verified::Slow {
-                        rate_bps,
-                        needed_bps,
-                    } => format!(
-                        "too slow: arrived at {:.1} Mbit/s, needs {:.1}",
-                        mbit(*rate_bps),
-                        mbit(*needed_bps)
-                    ),
-                    Verified::Unanswered => "no answer yet".to_owned(),
-                    Verified::Failed(why) => format!("failed: {why}"),
-                }
-            };
             let mut replay = vec![format!(
                 "t\t{}\t{catalog}\t{}\t{}",
                 flat(&name),
@@ -3306,7 +3277,32 @@ mod tests {
                     &fetch,
                     &Cancel::new(),
                     None,
-                    &mut |_| {},
+                    // The steps, timed from the press, so that a slow
+                    // replacement can be told from its log.
+                    &mut |step| {
+                        let at = press.elapsed().as_secs_f64();
+                        match step {
+                            Step::Asking(n) => println!("  {at:>5.1} s  {n} asked so far"),
+                            Step::Measuring(i) => {
+                                println!("  {at:>5.1} s  reading the start of {}", found[i].name);
+                            }
+                            // The ones still silent when another plays are
+                            // the rest of the list.
+                            Step::Marked(_, Verified::Unanswered) => {}
+                            Step::Marked(i, verified) => {
+                                println!("  {at:>5.1} s  {}: {}", told(&verified), found[i].name);
+                            }
+                            Step::Measured(i, verified) => println!(
+                                "  {at:>5.1} s  read, {}: {}",
+                                told(&verified),
+                                found[i].name
+                            ),
+                            Step::Passed(i) => println!(
+                                "  {at:>5.1} s  still being read when another played: {}",
+                                found[i].name
+                            ),
+                        }
+                    },
                 );
                 let chose = press.elapsed().as_secs_f64();
                 match chosen {
@@ -3343,6 +3339,36 @@ mod tests {
             }
         }
         assert!(unplayable.is_empty(), "{unplayable:#?}");
+    }
+
+    /// A read in the live report's log: the rate its start arrived at beside
+    /// the bitrate its file needs.
+    fn told(verified: &Verified) -> String {
+        let mbit = |bps: u64| bps as f64 / 1e6;
+        match verified {
+            Verified::Readable {
+                rate_bps,
+                needed_bps: Some(needed),
+            } => format!(
+                "arrived at {:.1} Mbit/s, needs {:.1}",
+                mbit(*rate_bps),
+                mbit(*needed)
+            ),
+            Verified::Readable { rate_bps, .. } => format!(
+                "arrived at {:.1} Mbit/s, its length unknown",
+                mbit(*rate_bps)
+            ),
+            Verified::Slow {
+                rate_bps,
+                needed_bps,
+            } => format!(
+                "too slow: arrived at {:.1} Mbit/s, needs {:.1}",
+                mbit(*rate_bps),
+                mbit(*needed_bps)
+            ),
+            Verified::Unanswered => "no answer yet".to_owned(),
+            Verified::Failed(why) => format!("failed: {why}"),
+        }
     }
 
     /// A player's input that notes how long each read waited, and where in
@@ -3434,6 +3460,24 @@ mod tests {
         let mut source = opened.source;
         let size = source.size.max(1);
         let waits: Arc<Mutex<Vec<(f64, u64, f64)>>> = Arc::default();
+        // The engine's own notes beside the reads: how many peers were
+        // connected and how much they had sent, ten times a second.
+        let notes: Arc<Mutex<Vec<(f64, usize, u64)>>> = Arc::default();
+        let noted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let noting = {
+            let (notes, noted, transfer) = (notes.clone(), noted.clone(), opened.transfer);
+            std::thread::spawn(move || {
+                while !noted.load(Ordering::Acquire) {
+                    let now = transfer(true);
+                    notes.lock().unwrap().push((
+                        started.elapsed().as_secs_f64(),
+                        now.peers.unwrap_or(0),
+                        now.received,
+                    ));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
         source.reader = Box::new(Traced {
             inner: source.reader,
             at: 0,
@@ -3489,7 +3533,36 @@ mod tests {
         let _ = actions.send(Action::Quit);
         (opened.interrupt)();
         let ended = player.join().expect("the player thread");
+        noted.store(true, Ordering::Release);
+        noting.join().expect("the noting thread");
         drop(opened.engine);
+        let notes = std::mem::take(&mut *notes.lock().unwrap());
+        let since = if start > 0. {
+            "the press"
+        } else {
+            "the choice"
+        };
+        // What the engine had at a moment: peers connected, bytes received.
+        let had = |at: f64| {
+            notes
+                .iter()
+                .rev()
+                .find(|note| note.0 <= at)
+                .or(notes.first())
+                .map_or((0, 0), |note| (note.1, note.2))
+        };
+        // On an engine of its own the player has to find the peers again.
+        if let (Some(peer), Some(byte)) = (
+            notes.iter().find(|note| note.1 > 0),
+            notes.iter().find(|note| note.2 > 0),
+        ) && peer.0 >= 0.3
+        {
+            println!(
+                "    its engine had its first peer {:.1} s after {since} and the first bytes \
+                 from peers {:.1} s after it",
+                peer.0, byte.0
+            );
+        }
         // Where the player waited for bytes: the reads that took longest.
         let mut waits = std::mem::take(&mut *waits.lock().unwrap());
         waits.sort_by(|a, b| b.2.total_cmp(&a.2));
@@ -3500,14 +3573,15 @@ mod tests {
             );
         }
         for (began, at, took) in waits.iter().take(3).filter(|w| w.2 >= 0.3) {
+            let ((peers, before), (later, after)) = (had(*began), had(began + took));
+            let arrived = after.saturating_sub(before);
             println!(
-                "    its read {began:.1} s after {}, {:.1}% into the file, waited {took:.1} s",
-                if start > 0. {
-                    "the press"
-                } else {
-                    "the choice"
-                },
-                *at as f64 * 100. / size as f64
+                "    its read {began:.1} s after {since}, {:.1}% into the file, waited {took:.1} \
+                 s: {peers} peers were connected when it began and {later} when it ended, and \
+                 {:.1} MiB arrived meanwhile ({:.1} Mbit/s)",
+                *at as f64 * 100. / size as f64,
+                arrived as f64 / (1u64 << 20) as f64,
+                arrived as f64 * 8. / 1e6 / took.max(0.001)
             );
         }
         match (outcome, ended) {
