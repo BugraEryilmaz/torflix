@@ -50,7 +50,7 @@ pub struct Sources {
 }
 
 /// The movie or episode to find releases of.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Request {
     pub kind: Option<TitleKind>,
     /// The film's or the show's title.

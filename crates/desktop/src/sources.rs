@@ -1569,6 +1569,56 @@ pub fn verify(
     judge(measured, needed_bps, device)
 }
 
+/// As [`verify`], for a release the viewer chose to play: the engine that
+/// read its start stays running for the player, as after
+/// [`choose_to_play`], still reading what a player reads first. A release
+/// that did not answer leaves nothing. `hold` is kept while that engine
+/// runs.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_to_play(
+    metainfo: &Metainfo,
+    file: usize,
+    needed_bps: Option<u64>,
+    config: &Config,
+    device: &DeviceSettings,
+    limit: u64,
+    cancel: &Cancel,
+    hold: Option<Box<dyn std::any::Any + Send>>,
+) -> Verified {
+    let torrents::Streaming {
+        stream,
+        engine,
+        cache,
+        ..
+    } = match torrents::open_stream(&metainfo.bytes, file, config, device, limit, cancel) {
+        Ok(streaming) => streaming,
+        Err(e) => return judge(Err(e), needed_bps, device),
+    };
+    let size = metainfo.files[file].size;
+    let signs: Arc<Signs> = Arc::default();
+    let ahead = engine
+        .open_file(&metainfo.bytes, file, config.peers.clone(), &cache, cancel)
+        .ok()
+        .map(|beside| Ahead::read(beside, size, signs.clone(), None));
+    let measured = measure(stream, size, needed_bps, Patience::PLAY, &signs, cancel);
+    let verified = judge(measured, needed_bps, device);
+    if matches!(verified, Verified::Failed(_)) || cancel.is_cancelled() {
+        // Its reads end before its engine does.
+        drop(ahead);
+        return verified;
+    }
+    leave(Handover {
+        turn: HANDOVERS.fetch_add(1, Ordering::Relaxed),
+        folder: config.folder(),
+        info_hash: metainfo.info_hash.clone(),
+        keep: ahead,
+        engine,
+        cache,
+        hold,
+    });
+    verified
+}
+
 /// Whether a start that has been arriving for `seconds`, at `rate` bits per
 /// second, was read long enough to judge its swarm. `head`: its container
 /// has arrived. One that reaches the bitrate the file plays at is known
@@ -2318,6 +2368,8 @@ mod tests {
             limit: None,
         };
         let mut unplayable = Vec::new();
+        // What played, to be played again later from its saved source.
+        let mut played: Vec<(String, Vec<u8>, usize)> = Vec::new();
         // How long each indexer's answers take, as the app remembers it
         // from one search to the next.
         let mut health: std::collections::HashMap<String, Health> = store
@@ -2659,12 +2711,14 @@ mod tests {
                         Some(_) => "on the engine that chose it",
                         None => "on an engine of its own",
                     };
+                    played.push((name.clone(), picked.metainfo.bytes.clone(), picked.file));
                     match first_frame(
                         running,
                         &picked.metainfo.bytes,
                         picked.file,
                         &config,
                         &device,
+                        0.,
                     ) {
                         Ok((open, playing)) => println!(
                             "  FIRST FRAME {:.1} s after the click: the player, {engine}, had \
@@ -2710,6 +2764,27 @@ mod tests {
                         provider, message, ..
                     }) => println!("  after Play had started, {provider}: failed, {message}"),
                     Some(Event::Done) | None => searching = false,
+                }
+            }
+        }
+        // Play on a title with a saved source, and Resume: the player opens
+        // the saved torrent on an engine of its own, as the app does, some
+        // way into the file where nothing is saved yet. Every title's engine
+        // stopped a while ago by now.
+        if let Ok(minutes) = std::env::var("TORFLIX_PICK_RESUME") {
+            let minutes: f64 = minutes.parse().expect("TORFLIX_PICK_RESUME is minutes");
+            println!("\n# Played again from the saved source, {minutes} min in");
+            for (name, metainfo, file) in &played {
+                println!("## {name}");
+                match first_frame(None, metainfo, *file, &config, &device, minutes * 60.) {
+                    Ok((open, playing)) => println!(
+                        "  RESUMED: the player, on a new engine, had the file open {open:.1} s \
+                         after the press and was playing {playing:.1} s after it"
+                    ),
+                    Err(why) => {
+                        println!("  NOT RESUMED: {why}");
+                        unplayable.push(format!("{name}: not resumed: {why}"));
+                    }
                 }
             }
         }
@@ -2781,6 +2856,7 @@ mod tests {
         file: usize,
         config: &Config,
         device: &DeviceSettings,
+        start: f64,
     ) -> Result<(f64, f64), String> {
         use std::sync::mpsc;
         use torflix_player::{Action, Options, Snapshot, Switch};
@@ -2803,6 +2879,7 @@ mod tests {
         });
         let player = std::thread::spawn(move || {
             let options = Options {
+                start,
                 headless: true,
                 read_ahead: true,
                 ..Default::default()
@@ -2829,7 +2906,7 @@ mod tests {
                     if snapshot.loaded && open.is_none() {
                         open = Some(started.elapsed().as_secs_f64());
                     }
-                    if snapshot.time.is_some_and(|time| time > 0.) {
+                    if snapshot.time.is_some_and(|time| time > start) {
                         let playing = started.elapsed().as_secs_f64();
                         break Ok((open.unwrap_or(playing), playing));
                     }
@@ -2852,8 +2929,12 @@ mod tests {
         }
         for (began, at, took) in waits.iter().take(3).filter(|w| w.2 >= 0.3) {
             println!(
-                "    its read {began:.1} s after the choice, {:.1}% into the file, waited \
-                 {took:.1} s",
+                "    its read {began:.1} s after {}, {:.1}% into the file, waited {took:.1} s",
+                if start > 0. {
+                    "the press"
+                } else {
+                    "the choice"
+                },
                 *at as f64 * 100. / size as f64
             );
         }
@@ -3876,20 +3957,20 @@ mod tests {
         assert_eq!(Cache::usage_at(&config.folder()).unwrap().1, 0);
     }
 
-    /// A saved source that nobody sends any more ends its own playback:
-    /// the player's read is interrupted, and the reason is one the title
-    /// page answers by finding another source.
+    /// A saved source that nobody sends any more gives way within seconds
+    /// of Play, and another release plays: the player's read is interrupted
+    /// with a reason the title page answers by choosing again, and the
+    /// engine that reads the other release is the one that plays it. From
+    /// the press to the other release being read takes well under the
+    /// fifteen seconds the dead one alone used to be waited for.
     #[test]
-    fn a_playing_start_nobody_sends_is_interrupted() {
+    fn a_saved_source_nobody_sends_gives_way_and_another_plays() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../player/tests/fixtures/pattern-a.mkv");
+        let content = std::fs::read(fixture).unwrap();
         let data = tempfile::tempdir().unwrap();
-        let (seeder, torrent) = seeded(
-            data.path(),
-            "Film.2020.720p.WEB.mkv",
-            &std::fs::read(fixture).unwrap(),
-            None,
-        );
+        let (seeder, torrent) = seeded(data.path(), "Film.2020.720p.WEB.mkv", &content, None);
+        let (living, other) = seeded(data.path(), "Film.2020.1080p.WEB.mkv", &content, None);
         let Locator::File(torrent) = torrent else {
             unreachable!()
         };
@@ -3898,7 +3979,7 @@ mod tests {
         let gone = seeder.listen_addr().unwrap();
         drop(seeder);
         let config = Config {
-            peers: vec![gone],
+            peers: vec![gone, living.listen_addr().unwrap()],
             cache: Some(data.path().join("media")),
             limit: None,
         };
@@ -3906,8 +3987,8 @@ mod tests {
             free_space_floor_mib: 0,
             ..Default::default()
         };
-        let opened = torrents::open(&metainfo, 0, &config, &device, 2048, &Cancel::new()).unwrap();
         let started = Instant::now();
+        let opened = torrents::open(&metainfo, 0, &config, &device, 2048, &Cancel::new()).unwrap();
         let watch = watch_start(opened.transfer, opened.interrupt, Some(60), None);
         // What the player does first.
         let mut source = opened.source;
@@ -3918,11 +3999,65 @@ mod tests {
         let why = watch.finish().expect("the source is given up");
         assert!(gave_up(&why), "{why}");
         assert_eq!(plain(&why), "nobody is sharing it right now");
+        let silence = Duration::from_millis(START_SILENCE_MS);
         assert!(
-            waited >= Duration::from_secs(14) && waited < Duration::from_secs(25),
-            "{waited:?}"
+            waited + Duration::from_secs(1) >= silence && waited < Duration::from_secs(8),
+            "given up {waited:?} after the press"
         );
         drop(source);
         drop(opened.engine);
+
+        // What the title page does next: it chooses among the other
+        // releases, and the engine that read the chosen start plays it.
+        let http = Arc::new(Http::new(None).unwrap());
+        let fetch = Fetch {
+            http: &http,
+            config: &config,
+            device: &device,
+            limit: 2048,
+            patient: false,
+        };
+        let candidates = [Candidate::new(
+            "Film 2020 1080p WEB",
+            other,
+            Default::default(),
+        )];
+        let chosen = choose_to_play(
+            &candidates,
+            &recommended(&[500]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            None,
+            &mut |_| {},
+        );
+        let Chosen::Play(picked) = chosen else {
+            panic!("nothing played: {chosen:?}");
+        };
+        let running = take_over(&config.folder(), &picked.metainfo.info_hash)
+            .expect("the engine was left for the player");
+        let opened = torrents::open_on(
+            Some(running),
+            &picked.metainfo.bytes,
+            picked.file,
+            &config,
+            &device,
+            2048,
+            &Cancel::new(),
+        )
+        .unwrap();
+        let mut source = opened.source;
+        let mut read = vec![0; content.len()];
+        source.reader.read_exact(&mut read).unwrap();
+        let playing = started.elapsed();
+        assert!(read == content, "the other release is read whole");
+        assert!(
+            playing < Duration::from_secs(13),
+            "the other release played {playing:?} after the press"
+        );
+        drop(source);
+        drop(opened.engine);
+        drop(living);
     }
 }

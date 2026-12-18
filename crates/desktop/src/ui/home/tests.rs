@@ -2873,6 +2873,55 @@ fn a_saved_source_nobody_sends_gives_way_to_another(cx: &mut TestAppContext) {
     });
 }
 
+/// Play on a saved torrent looks for the other releases while it starts,
+/// so one that has gone silent is replaced without waiting for a search
+/// that only began when it was given up.
+#[gpui::test]
+fn play_on_a_saved_torrent_looks_for_the_others_while_it_starts(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_in_library(cx);
+    // The page as it is opened from the library: nothing searched yet.
+    shell.update_in(cx, |s, _, _| {
+        s.discover.title.as_mut().unwrap().search = None;
+    });
+    shell.update_in(cx, |s, window, cx| s.play_title(window, cx));
+    cx.run_until_parked();
+    let begun = shell.read_with(cx, |s, _| {
+        assert!(s.session.is_some(), "the saved source opens at once");
+        // Nothing on the page changes while it plays.
+        assert!(s.discover.title.as_ref().unwrap().search.is_none());
+        s.discover
+            .early
+            .as_ref()
+            .expect("the others are being looked for")
+            .started
+    });
+    // It is given up: the page goes on with that search, not a new one.
+    shell.update_in(cx, |s, window, cx| {
+        let error = "no data in 7 s: nobody seems to be sharing it now";
+        assert!(crate::sources::gave_up(error));
+        s.handle(Event::Ended(Err(error.into())), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.discover.early.is_none());
+        let view = s.discover.title.as_ref().unwrap();
+        assert_eq!(view.search.as_ref().unwrap().started, begun);
+    });
+}
+
+/// A page that already lists the other releases asks nobody again.
+#[gpui::test]
+fn play_beside_a_finished_search_asks_nobody_again(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_in_library(cx);
+    shell.update_in(cx, |s, window, cx| s.play_title(window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.is_some());
+        assert!(s.discover.title.as_ref().unwrap().search.is_some());
+        assert!(s.discover.early.is_none());
+    });
+}
+
 /// The same from Home: a source too slow to play is given up as it starts,
 /// and the title page opens to find another. It is not started again.
 #[gpui::test]

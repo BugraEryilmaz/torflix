@@ -38,6 +38,19 @@ use crate::ui::style;
 /// Long enough for a Torznab endpoint to use its whole
 /// `INDEXER_TIMEOUT`, with time left for a text search after a fast refusal.
 const SEARCH_DEADLINE: Duration = Duration::from_secs(75);
+/// A search begun as a saved source started is the title page's own for
+/// this long. Later, what the indexers list may have changed.
+const EARLY_FOR: Duration = Duration::from_secs(90);
+
+/// The search for the other releases of a movie or episode, begun when its
+/// saved torrent was asked to play. A torrent can have gone silent since it
+/// was saved; if this one is given up, the title page goes on with a search
+/// that is seconds old rather than starting one. Nothing shows it meanwhile.
+pub struct Early {
+    request: search::Request,
+    pub(crate) started: Instant,
+    events: async_channel::Receiver<SearchEvent>,
+}
 /// Rows of ranked sources shown before "Show all".
 const SHOWN: usize = 12;
 
@@ -137,7 +150,7 @@ pub struct SourceSearch {
     /// stays chosen as rows move. `FIRST_ROW` stands for whichever row
     /// ranks first. None while the keys move between episodes instead.
     pub cursor: Option<usize>,
-    started: Instant,
+    pub(crate) started: Instant,
     /// Torznab and feed labels, most trusted first: as when the search
     /// began, or as since reordered in Settings.
     trusted: Vec<String>,
@@ -284,6 +297,8 @@ pub struct DiscoverPage {
     /// A library title whose source was given up as it started somewhere
     /// else, with why: its title page finds another instead of playing it.
     pub replace: Option<(u64, String)>,
+    /// What is being looked for while a saved torrent starts.
+    pub early: Option<Early>,
     /// The query of the search on its way, and of the results shown: the
     /// heading names what was searched, not what is typed since.
     asking: String,
@@ -368,6 +383,7 @@ impl DiscoverPage {
             searched: String::new(),
             direct: None,
             replace: None,
+            early: None,
             generation: 0,
             search_generation: 0,
         }
@@ -1161,6 +1177,86 @@ impl Shell {
         self.rerank(capability);
     }
 
+    /// Ask these providers, apart from those that are cooling off. What
+    /// they answer is kept until it is read.
+    fn ask_providers(
+        &self,
+        enabled: search::Sources,
+        request: search::Request,
+    ) -> async_channel::Receiver<SearchEvent> {
+        let now = torflix_store::now_ms();
+        let skipped: Vec<String> = self
+            .health
+            .iter()
+            .filter(|(_, h)| h.cooling(now))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let events = search::search(
+            self.http.clone(),
+            enabled,
+            request,
+            SEARCH_DEADLINE,
+            move |provider| skipped.iter().any(|s| s == provider),
+        );
+        let (send, receive) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            for event in events {
+                let done = matches!(event, SearchEvent::Done);
+                if send.send_blocking(event).is_err() || done {
+                    break;
+                }
+            }
+        });
+        receive
+    }
+
+    /// Look for the other releases of what a saved torrent is starting to
+    /// play: see [`Early`]. A page that already lists them needs no more.
+    pub(crate) fn search_early(
+        &mut self,
+        open: &crate::ui::library::Open,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = open.catalog else {
+            return;
+        };
+        let wanted = open.episode;
+        let reply = self.store.run(move |r| r.catalog(id));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Some(catalog)) = reply.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, _, _| {
+                let episode = wanted.and_then(|(season, number)| {
+                    catalog
+                        .episodes
+                        .iter()
+                        .find(|e| e.season == season && e.number == Some(number))
+                });
+                if wanted.is_some() && episode.is_none() {
+                    return;
+                }
+                let request = sources::request(&catalog.title, episode);
+                let listed = shell.discover.title.as_ref().is_some_and(|view| {
+                    view.search.is_some()
+                        && sources::request(&view.catalog.title, view.selected_episode()) == request
+                });
+                if listed {
+                    return;
+                }
+                let saved = sources::Saved::load(&shell.credentials);
+                let enabled = sources::sources(&shell.device, &saved);
+                shell.discover.early = Some(Early {
+                    request: request.clone(),
+                    started: Instant::now(),
+                    events: shell.ask_providers(enabled, request),
+                });
+            });
+        })
+        .detach();
+    }
+
     /// Ask every enabled provider for sources of the selected movie or
     /// episode. Results appear as each provider answers.
     pub fn find_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1177,6 +1273,12 @@ impl Shell {
         let enabled = sources::sources(&self.device, &saved);
         let names = sources::provider_names(&enabled);
         let request = sources::request(&view.catalog.title, view.selected_episode());
+        // The search begun as its saved source started is this one.
+        let early = self
+            .discover
+            .early
+            .take()
+            .filter(|e| e.request == request && e.started.elapsed() < EARLY_FOR);
         let now = torflix_store::now_ms();
         let providers: Vec<(String, ProviderState)> = names
             .iter()
@@ -1221,7 +1323,7 @@ impl Shell {
                 SharedString::default()
             },
             cursor: None,
-            started: Instant::now(),
+            started: early.as_ref().map_or_else(Instant::now, |e| e.started),
             trusted: sources::trusted(&saved),
             capability,
         });
@@ -1232,19 +1334,10 @@ impl Shell {
             return;
         }
         let generation = self.discover.search_generation;
-        let skipped: Vec<String> = self
-            .health
-            .iter()
-            .filter(|(_, h)| h.cooling(now))
-            .map(|(name, _)| name.clone())
-            .collect();
-        let events = search::search(
-            self.http.clone(),
-            enabled,
-            request,
-            SEARCH_DEADLINE,
-            move |provider| skipped.iter().any(|s| s == provider),
-        );
+        let receive = match early {
+            Some(early) => early.events,
+            None => self.ask_providers(enabled, request),
+        };
         if self.discover.title.as_ref().is_some_and(|t| t.autoplay) {
             // Slow providers get this long once a confident source is known.
             cx.spawn_in(window, async move |this, cx| {
@@ -1259,15 +1352,6 @@ impl Shell {
         } else {
             self.reveal_sources();
         }
-        let (send, receive) = async_channel::unbounded();
-        std::thread::spawn(move || {
-            for event in events {
-                let done = matches!(event, SearchEvent::Done);
-                if send.send_blocking(event).is_err() || done {
-                    break;
-                }
-            }
-        });
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = receive.recv().await {
                 let applied = this.update_in(cx, |shell, window, cx| {
@@ -1866,9 +1950,10 @@ impl Shell {
         let Some(search) = view.search.as_mut() else {
             return;
         };
-        let Some((candidate, _, adding, cancel)) = search.adding.as_mut() else {
+        let Some((candidate, play, adding, cancel)) = search.adding.as_mut() else {
             return;
         };
+        let play = *play;
         *adding = Adding::Checking;
         let cancel = cancel.clone();
         search.status = "Checking that it plays".into();
@@ -1884,10 +1969,20 @@ impl Shell {
         let (send, receive) = async_channel::bounded(1);
         let worker = cancel.clone();
         let checked = metainfo.clone();
+        let background = self.background.clone();
         std::thread::spawn(move || {
-            let _ = send.send_blocking(sources::verify(
-                &checked, file, needed, &config, &device, limit, &worker,
-            ));
+            let verified = if play {
+                // The engine that reads its start plays it, as for a source
+                // Play chose itself, and preparations give way meanwhile.
+                let foreground = background.as_ref().map(|b| b.foreground());
+                let hold = foreground.map(|held| Box::new(held) as Box<dyn std::any::Any + Send>);
+                sources::verify_to_play(
+                    &checked, file, needed, &config, &device, limit, &worker, hold,
+                )
+            } else {
+                sources::verify(&checked, file, needed, &config, &device, limit, &worker)
+            };
+            let _ = send.send_blocking(verified);
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(verified) = receive.recv().await else {

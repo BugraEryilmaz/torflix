@@ -40,8 +40,10 @@ pub const KEEPS_UP_PERCENT: u64 = 70;
 const LIGHTER_PERCENT: u64 = 70;
 
 /// A read of a playing source that has waited this long with nothing
-/// received shows a torrent nobody is sending.
-pub const START_SILENCE_MS: u64 = 15_000;
+/// received shows a torrent nobody is sending. A swarm that sends answers
+/// a new engine within two to five seconds; a viewer who pressed Play
+/// should not look at a dead one for longer than this.
+pub const START_SILENCE_MS: u64 = 7_000;
 /// A playing source's rate is judged this long after its first byte.
 pub const START_JUDGE_MS: u64 = 20_000;
 

@@ -236,6 +236,11 @@ impl Shell {
             cx.notify();
             return;
         };
+        // A torrent can have gone silent since it was saved: what would
+        // take its place is looked for while it starts.
+        if let (Source::Torrent { .. }, Some(open)) = (&source, &work.open) {
+            self.search_early(open, window, cx);
+        }
         #[cfg(test)]
         if let Some(actions) = self.fake_player.clone() {
             self.play_fake(work, actions, window, cx);
