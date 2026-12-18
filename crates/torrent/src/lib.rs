@@ -348,6 +348,12 @@ impl Engine {
         self.session.listen_addr()
     }
 
+    /// Change how fast this engine uploads, in bytes per second. None: as
+    /// fast as its peers take it.
+    pub fn set_upload_limit(&self, bytes_per_second: Option<NonZeroU32>) {
+        self.session.ratelimits.set_upload_bps(bytes_per_second);
+    }
+
     /// Create a single-file torrent for `file` and seed it from its folder,
     /// or a torrent of every file in a folder. Returns the metainfo once
     /// the existing data has been verified.

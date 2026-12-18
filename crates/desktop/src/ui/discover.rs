@@ -1787,7 +1787,16 @@ impl Shell {
                 let Some(candidate) = asked.get(index) else {
                     return;
                 };
-                search.status = format!("Starting {}", source_label(candidate)).into();
+                // One whose start was too slow is read once more when nothing
+                // else is left.
+                let again = search.candidates.iter().any(|c| {
+                    c.same_release(candidate) && matches!(c.verified, Some(Verified::Slow { .. }))
+                });
+                search.status = match again {
+                    true => format!("Trying {} once more", source_label(candidate)),
+                    false => format!("Starting {}", source_label(candidate)),
+                }
+                .into();
                 search.reading = true;
                 if !search.starting.iter().any(|s| s.same_release(candidate)) {
                     search.starting.push(candidate.clone());

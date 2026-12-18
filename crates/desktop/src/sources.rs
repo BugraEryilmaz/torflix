@@ -106,6 +106,12 @@ impl Patience {
         sure: MEASURE_MIN_PATIENT,
         head: MEASURE_MAX_PATIENT,
     };
+    /// A start that was far too slow, read once more for somebody who
+    /// waits: it is given longer to get going.
+    const AGAIN: Self = Self {
+        most: MEASURE_MAX_PATIENT,
+        ..Self::PLAY
+    };
 }
 /// While measuring, at most this much is read past the start.
 const MEASURE_BYTES: u64 = 96 << 20;
@@ -113,6 +119,11 @@ const MEASURE_BYTES: u64 = 96 << 20;
 pub const ASK_MAX: usize = WIDTH * 3;
 /// Starts measured before settling for the least slow one.
 const MEASURE_TRIES: usize = 6;
+/// Starts that came nowhere near their bitrate and are read once more
+/// before the viewer is told that nothing is fast enough. A lone seeder
+/// often trickles for its first seconds and sends well after them, and a
+/// thin swarm has nobody else to turn to.
+const SECOND_LOOKS: usize = 2;
 /// A start that has sent nothing after this long gets company: the next
 /// release that answered is read beside it.
 const HEDGE: Duration = Duration::from_secs(3);
@@ -1262,6 +1273,8 @@ struct Trial {
     started: Instant,
     signs: Arc<Signs>,
     cancel: Cancel,
+    /// Its start was far too slow, and this reads it once more.
+    again: bool,
 }
 
 /// Find the release to play without asking: the best-ranked confident one
@@ -1270,8 +1283,9 @@ struct Trial {
 /// start of the best that answered is read through the same engine. A dead
 /// one is passed over in seconds, and one too slow for its bitrate gives
 /// way to a healthier or lighter one. When nothing keeps up, the least slow
-/// plays, marked as slow, unless it is nowhere near its bitrate: then
-/// nothing plays, and the page says so.
+/// plays, marked as slow, unless it is nowhere near its bitrate: then the
+/// closest ones are read once more, and when they are no faster nothing
+/// plays, and the page says so.
 pub fn choose(
     candidates: &[Candidate],
     ranked: &[Ranked],
@@ -1490,6 +1504,8 @@ fn choose_on(
     let mut judged: Vec<(usize, Verified)> = Vec::new();
     // Every release whose start has been read, or is being read.
     let mut started: Vec<usize> = Vec::new();
+    // The releases whose slow start has been read once more, or is being.
+    let mut looked: Vec<usize> = Vec::new();
     let mut serials = 0;
     loop {
         if cancel.is_cancelled() {
@@ -1524,16 +1540,17 @@ fn choose_on(
                 || (!t.signs.first.load(Ordering::Acquire) && t.started.elapsed() >= hedge)
         };
         // A start read ahead of its turn does not hold back a release whose
-        // turn has come.
+        // turn has come, and neither does one being read a second time.
         let quiet = trials
             .iter()
-            .filter(|t| !early.contains(&t.index))
+            .filter(|t| !t.again && !early.contains(&t.index))
             .all(silent);
-        let idle = trials.iter().all(silent);
+        let idle = trials.iter().filter(|t| !t.again).all(silent);
         // A read that has had nothing for a while gives its place to the
         // next one.
         let reading = trials
             .iter()
+            .filter(|t| !t.again)
             .filter(|t| t.signs.first.load(Ordering::Acquire) || t.started.elapsed() < STALE)
             .count();
         // A start that was read ahead of its turn and arrived plays the
@@ -1561,8 +1578,9 @@ fn choose_on(
             }
             continue;
         }
+        let mut next = None;
         if quiet && !exhausted && measured < MEASURE_TRIES && reading < READS {
-            let next = match race.poll() {
+            next = match race.poll() {
                 Next::Exhausted => {
                     exhausted = true;
                     None
@@ -1589,96 +1607,132 @@ fn choose_on(
                     }
                     None
                 }
-                Next::Ready(index, metainfo, file) => Some((index, metainfo, file, false)),
+                Next::Ready(index, metainfo, file) => Some((index, metainfo, file, false, false)),
                 // Nobody's turn yet: better-ranked releases are given their
                 // time to answer. The best one that has answered is read
                 // meanwhile, so that it can play the moment they are given
                 // up, instead of being read only then.
                 Next::Waiting if idle => race
                     .early(&started)
-                    .map(|(index, metainfo, file)| (index, metainfo, file, true)),
+                    .map(|(index, metainfo, file)| (index, metainfo, file, true, false)),
                 Next::Waiting => None,
             };
-            if let Some((index, metainfo, file, ahead_of_turn)) = next {
+        }
+        // Nothing else is left to read for now, and every start that arrived
+        // came nowhere near its bitrate: the closest is read once more, by
+        // itself. Its seeder may only have been slow to get going, and the
+        // viewer would otherwise be told there is nothing while a source
+        // that plays sits in the list.
+        if next.is_none()
+            && quiet
+            && held.is_empty()
+            && looked.len() < SECOND_LOOKS
+            && !trials.iter().any(|t| t.again)
+        {
+            let known: Vec<Slow> = slow.iter().map(|(s, _)| *s).collect();
+            let closest = slow
+                .iter()
+                .filter(|(_, picked)| !looked.contains(&picked.index))
+                .max_by_key(|(s, picked)| {
+                    (
+                        s.rate_bps.saturating_mul(1000) / s.needed_bps.max(1),
+                        std::cmp::Reverse(picked.index),
+                    )
+                });
+            if least_slow(&known).is_none()
+                && let Some((_, picked)) = closest
+            {
+                looked.push(picked.index);
+                next = Some((
+                    picked.index,
+                    Box::new(picked.metainfo.clone()),
+                    picked.file,
+                    false,
+                    true,
+                ));
+            }
+        }
+        if let Some((index, metainfo, file, ahead_of_turn, again)) = next {
+            let candidate = &candidates[index];
+            let needed = bitrate(metainfo.files[file].size, runtime_seconds(candidate, title));
+            if !again {
                 started.push(index);
-                let candidate = &candidates[index];
-                let needed = bitrate(metainfo.files[file].size, runtime_seconds(candidate, title));
                 let known: Vec<Slow> = slow.iter().map(|(s, _)| *s).collect();
                 if !worth_measuring(candidate.seeders(), candidate.web_seeded, needed, &known) {
                     continue;
                 }
                 measured += 1;
-                if ahead_of_turn {
-                    early.push(index);
-                } else {
-                    progress(Step::Measuring(index));
-                }
-                serials += 1;
-                let serial = serials;
-                let trial = Trial {
-                    serial,
-                    index,
-                    metainfo,
-                    file,
-                    needed,
-                    started: Instant::now(),
-                    signs: Arc::default(),
-                    cancel: cancel.child(),
-                };
-                let (engine, cache) = (engine.clone(), cache.clone());
-                let peers = fetch.config.peers.clone();
-                let bytes = trial.metainfo.bytes.clone();
-                let size = trial.metainfo.files[file].size;
-                let (signs, cancel) = (trial.signs.clone(), trial.cancel.clone());
-                let send = send.clone();
-                let patience = if fetch.patient {
-                    Patience::BACKGROUND
-                } else {
-                    Patience::PLAY
-                };
-                // Web seeds have no peers to keep at work.
-                let ahead = keep.is_some() && !candidate.web_seeded;
-                let beside: Vec<Beside> = if ahead {
-                    let files = &trial.metainfo.files;
-                    sidecars(files, file)
-                        .into_iter()
-                        .map(|s| (s.index, files[s.index].path.clone(), s.language))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                std::thread::spawn(move || {
-                    let mut reading = None;
-                    let measured = engine
-                        .open_file(&bytes, file, peers.clone(), &cache, &cancel)
-                        .map_err(torrents::describe)
-                        .and_then(|stream| {
-                            if ahead {
-                                let open = || {
-                                    engine
-                                        .open_file(&bytes, file, peers.clone(), &cache, &cancel)
-                                        .ok()
-                                };
-                                let subtitles = (!beside.is_empty())
-                                    .then(open)
-                                    .flatten()
-                                    .map(|stream| (stream, beside));
-                                reading = open().map(|stream| {
-                                    Ahead::read(stream, size, signs.clone(), subtitles)
-                                });
-                            }
-                            measure(stream, size, needed, patience, &signs, &cancel)
-                        });
-                    // Only a start that arrived goes on being read.
-                    let reading = reading.filter(|_| measured.is_ok());
-                    // What nobody receives stops here, before this
-                    // thread lets go of the engine.
-                    drop(send.send((serial, measured, reading)));
-                    drop(engine);
-                });
-                trials.push(trial);
-                continue;
             }
+            if ahead_of_turn {
+                early.push(index);
+            } else {
+                progress(Step::Measuring(index));
+            }
+            serials += 1;
+            let serial = serials;
+            let trial = Trial {
+                serial,
+                index,
+                metainfo,
+                file,
+                needed,
+                started: Instant::now(),
+                signs: Arc::default(),
+                cancel: cancel.child(),
+                again,
+            };
+            let (engine, cache) = (engine.clone(), cache.clone());
+            let peers = fetch.config.peers.clone();
+            let bytes = trial.metainfo.bytes.clone();
+            let size = trial.metainfo.files[file].size;
+            let (signs, cancel) = (trial.signs.clone(), trial.cancel.clone());
+            let send = send.clone();
+            let patience = match (fetch.patient, again) {
+                (true, _) => Patience::BACKGROUND,
+                (false, true) => Patience::AGAIN,
+                (false, false) => Patience::PLAY,
+            };
+            // Web seeds have no peers to keep at work.
+            let ahead = keep.is_some() && !candidate.web_seeded;
+            let beside: Vec<Beside> = if ahead {
+                let files = &trial.metainfo.files;
+                sidecars(files, file)
+                    .into_iter()
+                    .map(|s| (s.index, files[s.index].path.clone(), s.language))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            std::thread::spawn(move || {
+                let mut reading = None;
+                let measured = engine
+                    .open_file(&bytes, file, peers.clone(), &cache, &cancel)
+                    .map_err(torrents::describe)
+                    .and_then(|stream| {
+                        if ahead {
+                            let open = || {
+                                engine
+                                    .open_file(&bytes, file, peers.clone(), &cache, &cancel)
+                                    .ok()
+                            };
+                            let subtitles = (!beside.is_empty())
+                                .then(open)
+                                .flatten()
+                                .map(|stream| (stream, beside));
+                            reading = open()
+                                .map(|stream| Ahead::read(stream, size, signs.clone(), subtitles));
+                        }
+                        measure(stream, size, needed, patience, &signs, &cancel)
+                    });
+                // Only a start that arrived goes on being read.
+                let reading = reading.filter(|_| measured.is_ok());
+                // What nobody receives stops here, before this
+                // thread lets go of the engine.
+                drop(send.send((serial, measured, reading)));
+                drop(engine);
+            });
+            trials.push(trial);
+            continue;
         }
         if trials.is_empty() && (exhausted || measured == MEASURE_TRIES) {
             break;
@@ -1696,6 +1750,39 @@ fn choose_on(
             return Chosen::Cancelled;
         }
         let verified = judge(measured, trial.needed, fetch.device);
+        if trial.again {
+            progress(Step::Measured(index, verified.clone()));
+            match verified {
+                Verified::Readable { .. } => {
+                    let picked = Picked {
+                        index,
+                        metainfo: *trial.metainfo,
+                        file: trial.file,
+                        verified,
+                    };
+                    return play(
+                        &race,
+                        &trials,
+                        keep.as_deref_mut(),
+                        picked,
+                        reading,
+                        progress,
+                    );
+                }
+                // The better of its two readings stands.
+                Verified::Slow { rate_bps, .. } => {
+                    if let Some((known, picked)) =
+                        slow.iter_mut().find(|(_, picked)| picked.index == index)
+                        && rate_bps > known.rate_bps
+                    {
+                        known.rate_bps = rate_bps;
+                        picked.verified = verified;
+                    }
+                }
+                Verified::Failed(_) | Verified::Unanswered => {}
+            }
+            continue;
+        }
         let ahead_of_turn = early.contains(&index);
         if !ahead_of_turn {
             progress(Step::Measured(index, verified.clone()));
@@ -4634,6 +4721,82 @@ mod tests {
                 && why.contains("of the 1.7 Mbit/s it needs"),
             "{why}"
         );
+    }
+
+    /// A lone seeder trickles for its first seconds and sends well after
+    /// them. Nothing else answers, so the start that was far too slow is
+    /// read once more, and it plays: the page does not say that nothing is
+    /// fast enough while a source that plays sits in its list.
+    #[test]
+    fn a_start_that_trickled_is_read_once_more() {
+        let data = tempfile::tempdir().unwrap();
+        // 12 MiB for a film of one minute: 1.6 Mbit/s, from a seeder that
+        // uploads a tenth of it until the first verdict is in.
+        let mut content = vec![0x1a, 0x45, 0xdf, 0xa3];
+        content.extend((0..12u32 << 20).map(|i| (i.wrapping_mul(43) % 251) as u8));
+        let (seeder, locator) = seeded(
+            data.path(),
+            "Film.2020.1080p.WEB.mkv",
+            &content,
+            Some(20 << 10),
+        );
+        let config = Config {
+            peers: vec![seeder.listen_addr().unwrap()],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let candidates = [Candidate::new(
+            "Film 2020 1080p WEB",
+            locator,
+            Default::default(),
+        )];
+        let http = Arc::new(Http::new(None).unwrap());
+        let fetch = Fetch {
+            http: &http,
+            config: &config,
+            device: &device,
+            limit: 2048,
+            patient: false,
+        };
+        let mut steps = Vec::new();
+        let chosen = choose(
+            &candidates,
+            &recommended(&[500]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |step| {
+                if matches!(step, Step::Measured(0, Verified::Slow { .. })) {
+                    seeder.set_upload_limit(None);
+                }
+                steps.push(step);
+            },
+        );
+        let Chosen::Play(picked) = chosen else {
+            panic!("nothing played: {chosen:?}, after {steps:?}");
+        };
+        assert!(
+            matches!(picked.verified, Verified::Readable { .. }),
+            "{steps:?}"
+        );
+        // Read, found far too slow, read once more, and found readable.
+        let told: Vec<&Step> = steps
+            .iter()
+            .filter(|s| !matches!(s, Step::Asking(_)))
+            .collect();
+        assert_eq!(told.len(), 4, "{steps:?}");
+        assert_eq!(*told[0], Step::Measuring(0));
+        assert!(matches!(told[1], Step::Measured(0, Verified::Slow { .. })));
+        assert_eq!(*told[2], Step::Measuring(0));
+        assert!(matches!(
+            told[3],
+            Step::Measured(0, Verified::Readable { .. })
+        ));
     }
 
     /// Play hands its engine to the player. The one that read the chosen

@@ -2568,6 +2568,9 @@ fn a_start_counts_what_it_passed_over_by_cause(cx: &mut TestAppContext) {
         tree.contains("2 did not answer, 1 sent nothing, 1 was too slow, 1 did not play"),
         "{tree}"
     );
+    // Nothing else is left, so it is read once more, and the page says so.
+    let tree = step(cx, Step::Measuring(place(0)));
+    assert!(tree.contains("once more"), "{tree}");
 }
 
 fn film_file(hash: char) -> torflix_torrent::Metainfo {
