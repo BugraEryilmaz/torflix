@@ -110,6 +110,8 @@ impl Patience {
 const MEASURE_BYTES: u64 = 96 << 20;
 /// Releases one search for something to play asks at most.
 pub const ASK_MAX: usize = WIDTH * 3;
+/// Said when every start that arrived is nowhere near its bitrate.
+pub const NONE_FAST: &str = "none sends fast enough to play";
 /// Starts measured before settling for the least slow one.
 const MEASURE_TRIES: usize = 6;
 /// A start that has sent nothing after this long gets company: the next
@@ -1255,7 +1257,8 @@ struct Trial {
 /// start of the best that answered is read through the same engine. A dead
 /// one is passed over in seconds, and one too slow for its bitrate gives
 /// way to a healthier or lighter one. When nothing keeps up, the least slow
-/// plays, marked as slow.
+/// plays, marked as slow, unless it is nowhere near its bitrate: then
+/// nothing plays, and the page says so.
 pub fn choose(
     candidates: &[Candidate],
     ranked: &[Ranked],
@@ -1741,7 +1744,20 @@ fn choose_on(
         Some(_) => "this episode",
         None => "this film",
     };
-    Chosen::Nothing(if answered == 0 {
+    // Starts that all came nowhere near their bitrate: the closest is said,
+    // and none is played.
+    let closest = known
+        .iter()
+        .max_by_key(|s| s.rate_bps.saturating_mul(1000) / s.needed_bps.max(1));
+    Chosen::Nothing(if let Some(closest) = closest {
+        format!(
+            "{answered} of the {asked} best sources of {what} answered, but {NONE_FAST}: the \
+             best sends {:.1} of the {:.1} Mbit/s it needs. Try again later, or choose another \
+             source below.",
+            closest.rate_bps as f64 / 1e6,
+            closest.needed_bps as f64 / 1e6
+        )
+    } else if answered == 0 {
         format!(
             "Nobody is sharing {what} right now: none of the {asked} best sources answered. \
              Try again later, or choose another source below."
@@ -4452,7 +4468,7 @@ mod tests {
             data.path(),
             "Film.2020.2160p.BluRay.mkv",
             &other,
-            Some(48 << 10),
+            Some(110 << 10),
         );
         let config = Config {
             peers: vec![alone.listen_addr().unwrap()],
@@ -4488,7 +4504,48 @@ mod tests {
             panic!("{:?}", picked.verified);
         };
         assert_eq!(needed_bps / 100_000, 16, "1.6 Mbit/s");
-        assert!(rate_bps < needed_bps / 2, "{rate_bps} of {needed_bps}");
+        assert!(rate_bps < needed_bps * 3 / 4, "{rate_bps} of {needed_bps}");
+
+        // One that sends a tenth of what the file needs is no start at all:
+        // nothing plays, and the page says how far off the best was.
+        let mut crawl = vec![0x1a, 0x45, 0xdf, 0xa3];
+        crawl.extend((0..12u32 << 20).map(|i| (i.wrapping_mul(41) % 251) as u8));
+        let (crawling, crawl) = seeded(
+            data.path(),
+            "Film.2020.2160p.WEB.mkv",
+            &crawl,
+            Some(20 << 10),
+        );
+        let config = Config {
+            peers: vec![crawling.listen_addr().unwrap()],
+            ..config.clone()
+        };
+        let fetch = Fetch {
+            config: &config,
+            ..fetch
+        };
+        let candidates = [Candidate::new(
+            "Film 2020 2160p WEB",
+            crawl,
+            Default::default(),
+        )];
+        let chosen = choose(
+            &candidates,
+            &recommended(&[500]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |_| {},
+        );
+        let Chosen::Nothing(why) = chosen else {
+            panic!("{chosen:?}");
+        };
+        assert!(
+            why.starts_with("1 of the 1 best sources of this film answered, but none sends fast")
+                && why.contains("of the 1.7 Mbit/s it needs"),
+            "{why}"
+        );
     }
 
     /// Play hands its engine to the player. The one that read the chosen

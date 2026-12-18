@@ -48,6 +48,13 @@ const WAKE_GAP_MS: i64 = 3 * 60_000;
 const STARTUP_SPREAD_MS: i64 = 5_000;
 /// Playback waits at most this long for a preparation to let go.
 const YIELD_WAIT: Duration = Duration::from_secs(10);
+/// How long a search waits for the preparation it stopped to leave the
+/// transfers before it reads the starts of sources. Longer than playback
+/// waits: nobody is watching, a preparation that stops still counts what
+/// its turn left in the cache, which takes seconds for a large start, and a
+/// source taken without reading its start is often one nobody sends, which
+/// costs the episode a minute.
+const SEARCH_YIELD_WAIT: Duration = Duration::from_secs(40);
 
 /// Where catalog details and sources come from. The app uses TMDB, TVmaze
 /// and the enabled source providers. Tests substitute their own.
@@ -265,7 +272,7 @@ impl Shared {
         if let Some(transfer) = &gate.transfer {
             transfer.cancel();
         }
-        let until = Instant::now() + YIELD_WAIT;
+        let until = Instant::now() + SEARCH_YIELD_WAIT;
         while gate.transfer.is_some() {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() || gate.foreground > 0 {

@@ -159,7 +159,7 @@ pub fn start(
                 // A player that is not waiting has what it needs whatever
                 // the rate: it is paused, or plays what was prepared.
                 Some(needed_bps) if waiting_ms.is_some() => {
-                    let far = rate_bps.saturating_mul(100) < needed_bps.saturating_mul(FAR_PERCENT);
+                    let far = far_too_slow(rate_bps, needed_bps);
                     let stalled = waiting_ms.is_some_and(|waited| waited >= STALLED_MS);
                     ((judged && !keeps_up(rate_bps, needed_bps)) || (far && stalled))
                         .then_some(needed_bps)
@@ -213,10 +213,19 @@ pub fn worth_measuring(
     larger || lighter
 }
 
-/// The slow release that came closest to its bitrate, by its place.
+/// Whether a rate is nowhere near what a file needs. Such a source is not
+/// on its way to a rate that plays.
+pub fn far_too_slow(rate_bps: u64, needed_bps: u64) -> bool {
+    rate_bps.saturating_mul(100) < needed_bps.saturating_mul(FAR_PERCENT)
+}
+
+/// The slow release that came closest to its bitrate, by its place. None
+/// when even that one is nowhere near it: it would show no picture, and be
+/// given up seconds after it began.
 pub fn least_slow(slow: &[Slow]) -> Option<usize> {
     slow.iter()
         .enumerate()
+        .filter(|(_, s)| !far_too_slow(s.rate_bps, s.needed_bps))
         .max_by_key(|(i, s)| {
             (
                 s.rate_bps.saturating_mul(1000) / s.needed_bps.max(1),
@@ -454,5 +463,9 @@ mod tests {
         ];
         assert_eq!(least_slow(&slow), Some(1));
         assert_eq!(least_slow(&[]), None);
+        // One that sends a twentieth of what it needs is no fallback.
+        assert_eq!(least_slow(&slow[..1]), None);
+        assert!(far_too_slow(1_000_000, 20_000_000));
+        assert!(!far_too_slow(2_000_000, 4_000_000));
     }
 }
