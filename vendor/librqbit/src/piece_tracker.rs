@@ -76,6 +76,11 @@ where
     pub peer: PeerHandle,
     /// The peer's average piece download time (for steal calculations).
     pub peer_avg_time: Option<Duration>,
+    /// Torflix: the chunks a second this peer has sent lately, when it has
+    /// been asked for any. A piece several peers brought is credited to
+    /// none of them, so a peer that only ever shared pieces has no average
+    /// piece time, and its pace is known from this alone.
+    pub peer_rate: Option<f64>,
     /// Priority pieces to check first (e.g., for streaming).
     pub priority_pieces: I,
     /// Torflix: the piece each stream is waiting for, or will wait for next.
@@ -115,6 +120,14 @@ const HELP_MOST: usize = 3;
 const HELP_AFTER: Duration = Duration::from_millis(300);
 /// Torflix: a piece with fewer chunks missing than this is left to its peer.
 const HELP_LEFT: usize = 96;
+/// Torflix: a piece that needs longer than this for what is missing, at the
+/// pace its chunks have come since its peer took it, is slow.
+const HELP_SLOW: Duration = Duration::from_millis(1500);
+/// Torflix: and so is one that nothing has come of for this long.
+const HELP_SILENT: Duration = Duration::from_secs(1);
+/// Torflix: a slow piece is helped with by this many peers whatever its
+/// size.
+const HELP_SLOW_MOST: usize = 2;
 
 /// Coordinates piece download state.
 ///
@@ -261,7 +274,13 @@ impl PieceTracker {
     /// before its first frame, or the piece a seek landed in, arrives at one
     /// peer's pace however fast the swarm is: 4 to 16 MiB at a megabyte or
     /// two a second. Here up to [`HELP_MOST`] more peers bring chunks of such
-    /// a piece. Each starts at a place of its own and goes round the whole
+    /// a piece, one for every [`HELP_CHUNKS`] of it. A piece that comes
+    /// slowly ([`HELP_SLOW`], [`HELP_SILENT`]) gets [`HELP_SLOW_MOST`] of
+    /// them whatever its size: the end of a file is often a piece of a
+    /// megabyte or two, or the last, shorter piece of the torrent, and a
+    /// slow peer that was handed it kept the first frame waiting for ten
+    /// seconds beside a peer that sent eight megabytes a second and had
+    /// nothing to do. Each starts at a place of its own and goes round the whole
     /// piece, asking only for chunks that have not arrived, so the piece
     /// completes as long as one of them sends. A chunk that arrives twice is
     /// written once (`write_to_disk` in `live/mod.rs`).
@@ -276,16 +295,41 @@ impl PieceTracker {
                 continue;
             }
             let (arrived, all) = self.chunks.piece_chunks_arrived(piece);
-            let most = (all / HELP_CHUNKS).min(HELP_MOST);
             let Some(info) = self.inflight.get_mut(&piece) else {
                 continue;
             };
+            let elapsed = info.started.elapsed();
+            let missing = all.saturating_sub(arrived);
             if info.takes_from(req.peer)
-                || info.helpers.len() >= most
-                || info.started.elapsed() < HELP_AFTER
-                || all.saturating_sub(arrived) < HELP_LEFT
+                || elapsed < HELP_AFTER
+                || missing == 0
                 || !(req.peer_has_piece)(piece)
             {
+                continue;
+            }
+            // Chunks a second since its peer took it, from everyone who
+            // brings it.
+            let sent = arrived.saturating_sub(info.had);
+            let pace = sent as f64 / elapsed.as_secs_f64();
+            let slow = if sent == 0 {
+                elapsed >= HELP_SILENT
+            } else {
+                missing as f64 / pace > HELP_SLOW.as_secs_f64()
+            };
+            // A peer known to send more slowly than the piece comes does not
+            // take a place; one nothing is known of yet may.
+            let able = req.peer_rate.is_none_or(|rate| rate > 0.0 && rate >= pace);
+            let large = if missing < HELP_LEFT {
+                0
+            } else {
+                (all / HELP_CHUNKS).min(HELP_MOST)
+            };
+            let most = if slow && able {
+                large.max(HELP_SLOW_MOST)
+            } else {
+                large
+            };
+            if info.helpers.len() >= most {
                 continue;
             }
             info.helpers.push(req.peer);
@@ -336,15 +380,23 @@ impl PieceTracker {
             }
             let (arrived, all) = self.chunks.piece_chunks_arrived(piece);
             let (sent, missing) = (arrived.saturating_sub(info.had), all.saturating_sub(arrived));
-            let sooner = match req.peer_avg_time {
+            // How long the asking peer would take for what is missing: from
+            // the chunks a second it has sent lately when that is known, or
+            // else from its average piece time.
+            let rate = req.peer_rate.filter(|rate| *rate > 0.0);
+            let sooner = if sent == 0 {
                 // Nothing is known of this peer's pace yet.
-                None => sent == 0 && elapsed >= WAITED_STEAL_SILENT,
-                Some(_) if sent == 0 => true,
-                Some(my_avg) => {
-                    let left = elapsed.as_secs_f64() * missing as f64 / sent as f64;
-                    let mine = my_avg.as_secs_f64() * missing as f64 / all.max(1) as f64;
-                    left > WAITED_STEAL_TIMES * mine
-                }
+                rate.is_some() || req.peer_avg_time.is_some() || elapsed >= WAITED_STEAL_SILENT
+            } else {
+                let left = elapsed.as_secs_f64() * missing as f64 / sent as f64;
+                let mine = match (rate, req.peer_avg_time) {
+                    (Some(rate), _) => Some(missing as f64 / rate),
+                    (None, Some(my_avg)) => {
+                        Some(my_avg.as_secs_f64() * missing as f64 / all.max(1) as f64)
+                    }
+                    (None, None) => None,
+                };
+                mine.is_some_and(|mine| left > WAITED_STEAL_TIMES * mine)
             };
             if !sooner || !(req.peer_has_piece)(piece) || !(req.can_steal)(piece) {
                 continue;
@@ -582,6 +634,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -618,6 +671,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -649,6 +703,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -685,6 +740,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -716,6 +772,7 @@ mod tests {
         let result2 = tracker.acquire_piece(AcquireRequest {
             peer: peer(2),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -748,6 +805,7 @@ mod tests {
         let piece_a1 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -763,6 +821,7 @@ mod tests {
         let piece_a2 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -780,6 +839,7 @@ mod tests {
         let piece_b = match tracker.acquire_piece(AcquireRequest {
             peer: peer_b,
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -822,6 +882,7 @@ mod tests {
         tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -834,6 +895,7 @@ mod tests {
         tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -854,6 +916,7 @@ mod tests {
         let result = new_tracker.acquire_piece(AcquireRequest {
             peer: peer(2),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -895,6 +958,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: priority.into_iter(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -924,6 +988,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -975,6 +1040,7 @@ mod tests {
         let piece_0 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -994,6 +1060,7 @@ mod tests {
         let piece_4 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],
@@ -1019,6 +1086,7 @@ mod tests {
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer_b,
             peer_avg_time: Some(Duration::from_millis(1)),
+            peer_rate: None,
             priority_pieces: std::iter::empty(),
             waited_pieces: &[],
             blocked_pieces: &[],

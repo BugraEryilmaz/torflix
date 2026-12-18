@@ -1555,6 +1555,83 @@ mod tests {
         assert_eq!(std::fs::read(&record).unwrap(), kept, "and on record again");
     }
 
+    /// A piece a reader is stopped at that a slow peer was handed is shared
+    /// with a peer that has nothing to do, and soon. In upstream librqbit a
+    /// piece has one peer, and a peer that finds nothing to ask for sleeps
+    /// five seconds: the end of a film, a piece of 3 MiB, came from a peer
+    /// that sent a quarter of a megabyte a second for ten seconds while one
+    /// that had just sent eight megabytes a second slept beside it (see
+    /// `vendor/README.md`).
+    #[test]
+    fn a_slow_peers_piece_is_shared_with_a_peer_that_has_nothing_to_do() {
+        const PIECE: usize = 2 << 20;
+        // One seeder sends an eighth of a megabyte a second, sixteen
+        // seconds for a piece; the other thirty times that.
+        let seed = |rate: u32| {
+            let source = tempfile::tempdir().unwrap();
+            let (path, bytes) = fixture(source.path(), 6 * PIECE);
+            let seeder = Engine::new(
+                source.path(),
+                Some((Ipv4Addr::LOCALHOST, 0).into()),
+                NonZeroU32::new(rate),
+            )
+            .unwrap();
+            let metainfo = seeder.seed_pieces(&path, Some(PIECE as u32)).unwrap();
+            (source, seeder, metainfo, bytes)
+        };
+        let slow = seed(128 << 10);
+        let fast = seed(4 << 20);
+        assert!(slow.2 == fast.2, "one torrent");
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("clip.torrent");
+        std::fs::write(&torrent, &slow.2).unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), Vec::new(), &cache)
+            .unwrap();
+        let Source::Swarm { handle, .. } = &stream.source else {
+            panic!("a torrent has a swarm");
+        };
+        let handle = handle.clone();
+        let mut reader = stream.into_reader();
+
+        // The end of the file, as a player reads it before its first frame,
+        // and nothing else: there is no other piece to ask a peer for.
+        let (send, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut tail = vec![0; PIECE];
+            reader.seek(SeekFrom::End(-(PIECE as i64))).unwrap();
+            if reader.read_exact(&mut tail).is_ok() {
+                let _ = send.send(tail);
+            }
+        });
+        let add = |peer: SocketAddr| {
+            let started = Instant::now();
+            while !handle.add_peer(peer) {
+                assert!(started.elapsed() < Duration::from_secs(5), "not running");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // The slow peer is the only one there is and takes the piece. The
+        // fast one turns up a moment later and finds it taken.
+        std::thread::sleep(Duration::from_millis(300));
+        add(slow.1.listen_addr().unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        add(fast.1.listen_addr().unwrap());
+        let started = Instant::now();
+        let tail = read
+            .recv_timeout(Duration::from_secs(40))
+            .expect("the end of the file");
+        let took = started.elapsed();
+        let bytes = &slow.3;
+        assert!(tail == bytes[bytes.len() - PIECE..]);
+        assert!(
+            took < Duration::from_secs(4),
+            "the end of the file took {took:?}: the fast peer slept, or was not let near the piece"
+        );
+    }
+
     /// A piece that several peers bring survives one of them leaving half
     /// way: what that peer was asked for is asked of the others, and the
     /// piece arrives whole and correct.

@@ -1018,6 +1018,43 @@ const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 /// Torflix: how often a peer that has a piece to ask for looks whether a
 /// reader is stopped at another.
 const URGENT_LOOK: Duration = Duration::from_millis(100);
+/// Torflix: how long a peer that found nothing to ask for waits before it
+/// looks again while a reader is stopped at a piece. Upstream's five seconds
+/// are kept for when nobody waits.
+const URGENT_NAP: Duration = Duration::from_millis(250);
+
+/// Torflix: the chunks a second a peer has sent in its current stretch of
+/// being asked, or in the one before.
+#[derive(Default)]
+struct Pace {
+    since: Option<(Instant, u32)>,
+    last: Option<f64>,
+}
+
+impl Pace {
+    /// The peer is being asked for a chunk and has sent `fetched` so far.
+    fn asked(&mut self, fetched: u32) {
+        self.since.get_or_insert((Instant::now(), fetched));
+    }
+
+    /// There is nothing to ask the peer for.
+    fn idle(&mut self, fetched: u32) {
+        if let Some(rate) = self.now(fetched) {
+            self.last = Some(rate);
+        }
+        self.since = None;
+    }
+
+    fn rate(&self, fetched: u32) -> Option<f64> {
+        self.now(fetched).or(self.last)
+    }
+
+    fn now(&self, fetched: u32) -> Option<f64> {
+        let (since, had) = self.since?;
+        let spent = since.elapsed().as_secs_f64();
+        (spent >= 0.5).then(|| f64::from(fetched.saturating_sub(had)) / spent)
+    }
+}
 
 /// Torflix: a piece a peer is being asked for, and how far it has got.
 struct ChunkJob {
@@ -1446,7 +1483,11 @@ impl PeerHandler {
     ///
     /// Torflix: with it, the chunk to start at. With `urgent`, only a piece a
     /// stream waits for is looked for, to take over or to help with.
-    fn acquire_next_piece(&self, urgent: bool) -> crate::Result<Option<(ValidPieceIndex, usize)>> {
+    fn acquire_next_piece(
+        &self,
+        urgent: bool,
+        rate: Option<f64>,
+    ) -> crate::Result<Option<(ValidPieceIndex, usize)>> {
         if self.is_choked() {
             debug!("we are choked, can't acquire piece");
             return Ok(None);
@@ -1482,6 +1523,7 @@ impl PeerHandler {
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
+                    peer_rate: rate,
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
                     waited_pieces: &waited,
                     blocked_pieces: &blocked,
@@ -1690,6 +1732,8 @@ impl PeerHandler {
         let mut own: Option<ChunkJob> = None;
         let mut urgent: Option<ChunkJob> = None;
         let mut looked = Instant::now();
+        let mut pace = Pace::default();
+        let fetched = || self.counters.fetched_chunks.load(Ordering::Relaxed);
 
         loop {
             // If we have full torrent, we don't need to request more pieces.
@@ -1737,21 +1781,31 @@ impl PeerHandler {
                 && self.state.streams.any_blocked()
             {
                 looked = Instant::now();
-                urgent = self.acquire_next_piece(true)?.map(|(piece, from)| self.job(piece, from));
+                urgent = self
+                    .acquire_next_piece(true, pace.rate(fetched()))?
+                    .map(|(piece, from)| self.job(piece, from));
             }
 
             if urgent.is_none() && own.is_none() {
                 // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
                 let new_piece_notify = self.state.new_pieces_notify.notified();
-                own = match self.acquire_next_piece(false)? {
+                own = match self.acquire_next_piece(false, pace.rate(fetched()))? {
                     Some((piece, from)) => Some(self.job(piece, from)),
                     None => {
                         debug!("no pieces to request");
-                        match aframe!(tokio::time::timeout(
+                        pace.idle(fetched());
+                        // Torflix: while a reader is stopped at a piece that
+                        // another peer brings, this one looks again soon:
+                        // it may take the piece over or help with it once
+                        // that peer has turned out slow. Upstream slept five
+                        // seconds here whatever was waited for.
+                        let nap = if self.state.streams.any_blocked() {
+                            URGENT_NAP
+                        } else {
                             // Half of default rw timeout not to race with it.
-                            Duration::from_secs(5),
-                            new_piece_notify
-                        ))
+                            Duration::from_secs(5)
+                        };
+                        match aframe!(tokio::time::timeout(nap, new_piece_notify))
                         .await
                         {
                             Ok(()) => debug!("woken up, new pieces might be available"),
@@ -1802,6 +1856,7 @@ impl PeerHandler {
                 begin: chunk.offset,
                 length: chunk.size,
             };
+            pace.asked(fetched());
 
             self.state
                 .ratelimits

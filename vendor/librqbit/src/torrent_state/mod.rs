@@ -269,6 +269,13 @@ impl ManagedTorrent {
         })
     }
 
+    /// Torflix: tell a running torrent of a peer, as a tracker would. False
+    /// when the torrent is not running or knew the peer.
+    pub fn add_peer(&self, addr: SocketAddr) -> bool {
+        self.live()
+            .is_some_and(|live| live.add_peer_if_not_seen(addr).unwrap_or(false))
+    }
+
     /// Torflix: whether the torrent is still checking its files, and so
     /// has written nothing to them.
     pub fn is_initializing(&self) -> bool {
