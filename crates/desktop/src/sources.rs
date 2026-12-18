@@ -5020,6 +5020,88 @@ mod tests {
         drop(living);
     }
 
+    /// A saved source whose peer is connected and says nothing is not taken
+    /// for one nobody is there for. It is given the seven seconds of a
+    /// silent swarm, not the four of an empty one: a peer that has just
+    /// been connected may still send. The peer here is a socket that
+    /// answers the handshake and then keeps quiet.
+    #[test]
+    fn a_saved_source_whose_peer_says_nothing_is_given_longer() {
+        use std::io::Write;
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../player/tests/fixtures/pattern-a.mkv");
+        let content = std::fs::read(fixture).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (seeder, torrent) = seeded(data.path(), "Film.2020.720p.WEB.mkv", &content, None);
+        let Locator::File(torrent) = torrent else {
+            unreachable!()
+        };
+        let metainfo = std::fs::read(torrent).unwrap();
+        drop(seeder);
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mute = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let over = Arc::new(AtomicBool::new(false));
+        let shook = Arc::new(AtomicBool::new(false));
+        let peer = {
+            let (over, shook) = (over.clone(), shook.clone());
+            std::thread::spawn(move || {
+                // Every connection is kept open, and silent, to the end.
+                let mut held = Vec::new();
+                while !over.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    // The handshake: the protocol's name, eight reserved
+                    // bytes, the torrent's hash and the peer's own name.
+                    let mut hello = [0u8; 68];
+                    if stream.read_exact(&mut hello).is_err() {
+                        continue;
+                    }
+                    hello[20..28].fill(0);
+                    hello[48..].copy_from_slice(b"-TF0001-mutemutemute");
+                    if stream.write_all(&hello).is_ok() {
+                        shook.store(true, Ordering::Release);
+                        held.push(stream);
+                    }
+                }
+            })
+        };
+        let config = Config {
+            peers: vec![mute],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let opened = torrents::open(&metainfo, 0, &config, &device, 2048, &Cancel::new()).unwrap();
+        let watch = watch_start(opened.transfer, opened.interrupt, Some(60), None);
+        let mut source = opened.source;
+        let read = source.reader.read(&mut [0; 4096]);
+        let waited = started.elapsed();
+        assert!(read.is_err(), "the read is interrupted: {read:?}");
+        let why = watch.finish().expect("the source is given up");
+        assert!(gave_up(&why), "{why}");
+        assert!(shook.load(Ordering::Acquire), "the peer was connected");
+        assert!(
+            waited + Duration::from_secs(1) >= Duration::from_millis(START_SILENCE_MS)
+                && waited < Duration::from_secs(9),
+            "given up {waited:?} after the press"
+        );
+        over.store(true, Ordering::Release);
+        peer.join().unwrap();
+        drop(source);
+        drop(opened.engine);
+    }
+
     /// A saved source that sends a trickle of what its file plays at gives
     /// way while the viewer waits, about ten seconds after its first byte
     /// and not twenty: with real engines, over a seeder slowed to a
