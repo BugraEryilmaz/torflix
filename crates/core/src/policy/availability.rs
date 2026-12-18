@@ -20,8 +20,10 @@ pub const WIDTH: usize = 8;
 /// before a worse one is used: a healthy torrent answers within it.
 pub const SETTLE_MS: u64 = 2_500;
 /// A release that ranks clearly above the best one that answered, by
-/// [`MARGIN`], gets this long.
-pub const GRACE_MS: u64 = 5_000;
+/// [`MARGIN`], gets this long. Torrents that answer at all answer in a
+/// second or two; an old title's best listings are often dead, and every
+/// start of it pays this wait in full.
+pub const GRACE_MS: u64 = 3_500;
 /// While better-ranked releases are given their time, the start of the best
 /// one that has answered is read, once every better one has been silent for
 /// this long: a healthy torrent has answered by then, and a list whose top
@@ -32,7 +34,8 @@ pub const DEADLINE_MS: u64 = 20_000;
 /// While nothing plays, the next [`WIDTH`] releases are asked this long
 /// after the last, beside the ones still silent: a list whose top is all
 /// dead must not cost its whole deadline before the living are asked. When
-/// none has answered at all after [`SETTLE_MS`], they are asked then.
+/// none has sent a byte after [`SETTLE_MS`], they are asked then: a torrent
+/// that answers and has nobody sending is no more alive than a silent one.
 pub const WAVE_MS: u64 = 5_000;
 /// A silent release is waited for past [`SETTLE_MS`] only if it ranks at
 /// least this much above the best one that answered: less is not worth the

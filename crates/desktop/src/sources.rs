@@ -54,6 +54,12 @@ const FIRST_BYTE_PATIENT: Duration = Duration::from_secs(30);
 /// no longer than [`MEASURE_MAX`]: a swarm that keeps up is known early.
 const MEASURE_MIN: Duration = Duration::from_millis(1500);
 const MEASURE_MAX: Duration = Duration::from_secs(6);
+/// A start that arrives at least [`PLENTY`] times as fast as its file plays
+/// has shown enough this long after its first byte, once its container is
+/// here: most starts are of such swarms, and each would otherwise spend a
+/// second being watched for nothing.
+const MEASURE_SURE: Duration = Duration::from_millis(500);
+const PLENTY: u64 = 3;
 /// As [`MEASURE_MIN`] and [`MEASURE_MAX`] for a search nobody waits on. A
 /// thin swarm sends its first seconds in a burst and then a fraction of
 /// what the file needs: read for longer, it is passed over here, and not
@@ -70,6 +76,8 @@ struct Patience {
     least: Duration,
     /// And at most this long.
     most: Duration,
+    /// A rate of [`PLENTY`] times the bitrate is taken this soon.
+    sure: Duration,
 }
 
 impl Patience {
@@ -78,12 +86,15 @@ impl Patience {
         silence: FIRST_BYTE,
         least: MEASURE_MIN,
         most: MEASURE_MAX,
+        sure: MEASURE_SURE,
     };
     /// A search in the background.
     const BACKGROUND: Self = Self {
         silence: FIRST_BYTE_PATIENT,
         least: MEASURE_MIN_PATIENT,
         most: MEASURE_MAX_PATIENT,
+        // A burst proves nothing to a search that prepares minutes of it.
+        sure: MEASURE_MIN_PATIENT,
     };
 }
 /// While measuring, at most this much is read past the start.
@@ -612,6 +623,9 @@ pub struct Race {
     /// The first of `picks`, which have been asked.
     asked: Vec<Asked>,
     answered: usize,
+    /// Whether a start that was read has sent a byte. Whoever reads the
+    /// starts says so.
+    sending: bool,
     /// When the last ones were asked.
     wave: Instant,
     send: std::sync::mpsc::Sender<Answer>,
@@ -646,6 +660,7 @@ impl Race {
                 .collect(),
             asked: Vec::new(),
             answered: 0,
+            sending: false,
             wave: Instant::now(),
             send,
             receive,
@@ -713,9 +728,10 @@ impl Race {
         }
         let live = self.asked.iter().any(|a| !matches!(a, Asked::Over(_)));
         let waited = self.wave.elapsed().as_millis() as u64;
-        // Nothing has answered in the time a healthy torrent takes: the
-        // top of the list is dead, and the next ones are asked at once.
-        let silent = self.answered == 0 && waited >= SETTLE_MS;
+        // Nothing has sent a byte in the time a healthy torrent takes to
+        // answer and start sending: the top of the list is dead, and the
+        // next ones are asked at once.
+        let silent = !self.sending && waited >= SETTLE_MS;
         if self.asked.len() < self.picks.len() && (!live || silent || waited >= WAVE_MS) {
             self.ask_more();
         }
@@ -1454,6 +1470,13 @@ fn choose_on(
         if cancel.is_cancelled() {
             return Chosen::Cancelled;
         }
+        let sent = |verified: &Verified| {
+            matches!(verified, Verified::Readable { .. } | Verified::Slow { .. })
+        };
+        race.sending = !held.is_empty()
+            || !slow.is_empty()
+            || judged.iter().any(|(_, verified)| sent(verified))
+            || trials.iter().any(|t| t.signs.first.load(Ordering::Acquire));
         race.advance();
         for (index, why) in race.failures() {
             progress(Step::Marked(index, Verified::Failed(why)));
@@ -1870,7 +1893,10 @@ fn settled(
 ) -> bool {
     if head {
         let enough = needed_bps.is_none_or(|needed| rate >= needed);
-        (seconds >= patience.least && enough) || seconds >= patience.most
+        let plenty = needed_bps.is_some_and(|needed| rate >= needed.saturating_mul(PLENTY));
+        (seconds >= patience.least && enough)
+            || (seconds >= patience.sure && plenty)
+            || seconds >= patience.most
     } else {
         seconds >= patience.most && needed_bps.is_some_and(|needed| !keeps_up(rate, needed))
     }
@@ -2667,8 +2693,10 @@ mod tests {
                     }
                 }
             });
+            // What the title page ranks with on the owner's display, so
+            // that the release it marks as the best match is this one.
             let capability = Capability {
-                hdr_output: Some(true),
+                hdr_output: None,
                 display_height: Some(1440),
             };
             let mut listed = Vec::new();
@@ -2836,6 +2864,17 @@ mod tests {
                 or_dash(season.map(|s| s.to_string())),
                 or_dash(number.map(|n| n.to_string()))
             )];
+            // The order they were ranked in, for whoever replays the run
+            // to check its own ranking against.
+            replay.push(format!(
+                "o\t{}",
+                ranked
+                    .iter()
+                    .filter(|r| !matches!(r.tier, Tier::Rejected(_)))
+                    .map(|r| r.index.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            ));
             for (i, c) in found.iter().enumerate() {
                 replay.push(format!(
                     "c\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -3091,8 +3130,10 @@ mod tests {
                 cache: Some(data.path().join("media-dead")),
                 limit: None,
             };
+            // What the title page ranks with on the owner's display, so
+            // that the release it marks as the best match is this one.
             let capability = Capability {
-                hdr_output: Some(true),
+                hdr_output: None,
                 display_height: Some(1440),
             };
             let mut seed = std::time::SystemTime::now()
@@ -3708,6 +3749,51 @@ mod tests {
         ));
         // With no bitrate to hold it to, the shortest read is enough.
         assert!(settled(Patience::BACKGROUND, true, secs(5.), 1, None));
+    }
+
+    /// Most starts are of swarms that send far more than the file needs.
+    /// Play does not watch such a one for the whole of its shortest read.
+    #[test]
+    fn a_start_that_arrives_fast_is_taken_at_once() {
+        let needed = Some(8_000_000);
+        let secs = Duration::from_secs_f64;
+        // Three times the bitrate, half a second after its first byte.
+        assert!(settled(Patience::PLAY, true, secs(0.5), 24_000_000, needed));
+        // Sooner than that is a burst, and so is less than three times.
+        assert!(!settled(
+            Patience::PLAY,
+            true,
+            secs(0.3),
+            80_000_000,
+            needed
+        ));
+        assert!(!settled(
+            Patience::PLAY,
+            true,
+            secs(0.5),
+            23_000_000,
+            needed
+        ));
+        assert!(!settled(Patience::PLAY, true, secs(1.4), 9_000_000, needed));
+        assert!(settled(Patience::PLAY, true, secs(1.5), 9_000_000, needed));
+        // Not before its container is here, whatever it sends.
+        assert!(!settled(
+            Patience::PLAY,
+            false,
+            secs(0.5),
+            80_000_000,
+            needed
+        ));
+        // With no bitrate there is nothing to be three times of.
+        assert!(!settled(Patience::PLAY, true, secs(0.5), 80_000_000, None));
+        // A search nobody waits on reads on: it prepares minutes of it.
+        assert!(!settled(
+            Patience::BACKGROUND,
+            true,
+            secs(0.5),
+            80_000_000,
+            needed
+        ));
     }
 
     #[test]
