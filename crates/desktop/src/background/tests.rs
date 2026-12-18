@@ -136,11 +136,16 @@ fn readiness(store: &Store, profile: ProfileId) -> Vec<Show> {
 }
 
 /// Poll until `done` holds, or fail after a minute.
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+fn until(what: &str, done: impl FnMut() -> bool) {
+    until_looking(what, Duration::from_millis(100), done)
+}
+
+/// As [`until`], looking this often: for what shows only for a moment.
+fn until_looking(what: &str, every: Duration, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(every);
     }
 }
 
@@ -888,12 +893,15 @@ fn replaced_on(releases: &Releases, first: &(Candidate, String), device: DeviceS
     assert_eq!(sources_of(&store, ada).1, std::slice::from_ref(&first.1));
     drop(playing);
 
-    // Why the first source's start was given up, as its plan said it.
+    // Why the first source's start was given up, as its plan said it. The
+    // plan says so only until the source that takes its place is found,
+    // which a local swarm answers in a few hundredths of a second.
     let mut why: Vec<String> = Vec::new();
     // The order each source's preparation was queued in.
     let mut order: HashMap<String, i64> = HashMap::new();
-    until(
+    until_looking(
         "the episode to be prepared from the source that plays",
+        Duration::from_millis(5),
         || {
             for job in store.run_blocking(|r| r.jobs()).unwrap() {
                 order.insert(job.job.key(), job.priority);
@@ -916,6 +924,41 @@ fn replaced_on(releases: &Releases, first: &(Candidate, String), device: DeviceS
     let (sources, current) = sources_of(&store, ada);
     assert_eq!(current, std::slice::from_ref(&releases.plays.1));
     assert!(sources.contains(&first.1));
+    // Every page is told that this source took another's place.
+    let show = readiness(&store, ada).remove(0);
+    assert!(show.replaced, "{show:?}");
+    // A viewer who goes on from inside the saved start is told it plays at
+    // once; one who goes on from past it is told a source is known, on
+    // every page alike.
+    let Readiness::Ready { seconds } = show.readiness else {
+        unreachable!()
+    };
+    let work = show.work.expect("its library title");
+    let stopped_at = |position_ms: u64| {
+        store
+            .run_blocking(move |r| {
+                let revision = r.start_playback(ada, work)?.revision;
+                r.checkpoint(
+                    ada,
+                    work,
+                    revision,
+                    &torflix_core::policy::watch::Checkpoint {
+                        position_ms,
+                        duration_ms: Some(3_600_000),
+                        completed: false,
+                        reason: torflix_core::policy::watch::Reason::Stopped,
+                    },
+                )
+            })
+            .unwrap();
+        readiness(&store, ada).remove(0).readiness
+    };
+    assert!(matches!(stopped_at(1_000), Readiness::Ready { .. }));
+    let past = stopped_at((u64::from(seconds) + 60) * 1000);
+    assert!(matches!(past, Readiness::Found { .. }), "{past:?}");
+    store
+        .run_blocking(move |r| r.clear_position(ada, work).map(|_| ()))
+        .unwrap();
     // The one given up failed once: it was not tried again first.
     let jobs = store.run_blocking(|r| r.jobs()).unwrap();
     assert!(jobs.iter().all(|j| j.attempts <= 1), "{jobs:?}");
@@ -1385,6 +1428,55 @@ fn a_search_waits_for_a_start_that_does_not_play_yet() {
     block_on(background.stop());
 }
 
+/// A preparation that a search stops can take longer to leave than playback
+/// would wait for it: it counts what its turn left in the cache, which takes
+/// seconds for a large start. The search waits for it all the same and then
+/// reads the starts of its sources, instead of taking one unread.
+#[test]
+fn a_search_waits_for_a_preparation_that_is_slow_to_leave() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::spawn(Db::open(&data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    let providers = Arc::new(Fake {
+        listings: Vec::new(),
+        searches: AtomicUsize::new(0),
+    });
+    let config = Config {
+        peers: Vec::new(),
+        cache: Some(data.path().join("media")),
+        limit: None,
+    };
+    let notifier = Arc::new(Recorded::default());
+    let background = start(&store, &providers, &config, &notifier, ada);
+    let shared = background.shared.clone();
+    let checks = torflix_torrent::Cancel::new();
+    // A preparation that plays already has the transfers.
+    let transfer = torflix_torrent::Cancel::new();
+    shared.gate.lock().unwrap().transfer = Some(transfer.clone());
+    let asked = Instant::now();
+    let reading = std::thread::spawn({
+        let (shared, checks) = (shared.clone(), checks.clone());
+        move || shared.measure(&checks).is_some()
+    });
+    until("the search to stop the preparation", || {
+        transfer.is_cancelled()
+    });
+    // It is still there when playback would have stopped waiting.
+    std::thread::sleep(super::YIELD_WAIT + Duration::from_secs(1));
+    assert!(!reading.is_finished(), "the search gave the transfers up");
+    assert!(
+        shared.gate.lock().unwrap().measuring.is_some(),
+        "nothing else starts meanwhile"
+    );
+    shared.gate.lock().unwrap().transfer = None;
+    shared.changed.notify_all();
+    assert!(reading.join().unwrap(), "the search read its sources");
+    assert!(asked.elapsed() > super::YIELD_WAIT, "{:?}", asked.elapsed());
+    block_on(background.stop());
+}
+
 /// The background limit is below what the file plays at. The part of a
 /// start that makes it play at once is fetched as Play would fetch it, so
 /// its swarm is judged against the file: one too slow to play it is seen to
@@ -1525,29 +1617,75 @@ fn live_following_report() {
                     .next
                     .map(|n| format!(" S{:02}E{:02}", n.0, n.1))
                     .unwrap_or_default();
-                (
-                    format!("{}{episode}", show.follow.name),
-                    show.readiness.label(),
-                )
+                // A state with a stored reason is reported as the pages
+                // say it, never as the engine worded it.
+                let label = match &show.readiness {
+                    Readiness::Waiting(why) | Readiness::Unavailable(why) if why != "queued" => {
+                        let said = crate::ui::status::of(show, now_ms());
+                        format!("{} · {}", said.short, said.detail)
+                    }
+                    // While a start waits its turn or is being saved, the
+                    // pill the pages show: a source that took another's
+                    // place says so and shows no smaller number than the
+                    // one before it.
+                    Readiness::Preparing { .. } | Readiness::Waiting(_) => {
+                        crate::ui::status::of(show, now_ms()).short
+                    }
+                    other => other.label(),
+                };
+                (format!("{}{episode}", show.follow.name), label)
             })
             .collect()
     };
+    // The snapshot's cache is not copied: what it says is saved is not on
+    // this run's empty cache. The app finds that out in its first seconds
+    // and queues those starts again. Here that is done before the run, and
+    // said, so that the report starts from what is true of this cache.
+    let queued_again = store
+        .run_blocking(|r| {
+            let mut again = 0;
+            for plan in r.plans()? {
+                if matches!(
+                    plan.state,
+                    PlanState::Ready | PlanState::Partial | PlanState::Running
+                ) {
+                    r.set_plan_state(&plan.info_hash, plan.file, PlanState::Waiting, 0, 0, None)?;
+                    again += 1;
+                }
+            }
+            Ok(again)
+        })
+        .unwrap();
+    println!(
+        "This run has a cache of its own, empty: the {queued_again} starts the snapshot had \
+         saved are queued again before it begins."
+    );
+    // How often each job had been tried before this run.
+    let tried_before: HashMap<String, u32> = store
+        .run_blocking(|r| r.jobs())
+        .unwrap()
+        .iter()
+        .map(|j| (j.job.key(), j.attempts))
+        .collect();
     let before = state();
     println!("Before:");
     for (name, label) in &before {
         println!("  {name}: {label}");
     }
     let started = Instant::now();
-    let background = Background::start(Setup {
-        store: store.clone(),
-        providers: live,
-        notifier: notifier.clone(),
-        http,
-        config,
-        device,
-        profile: Some(profile),
-        battery: || Some(false),
-    });
+    let open = || {
+        Background::start(Setup {
+            store: store.clone(),
+            providers: live.clone(),
+            notifier: notifier.clone(),
+            http: http.clone(),
+            config: config.clone(),
+            device: device.clone(),
+            profile: Some(profile),
+            battery: || Some(false),
+        })
+    };
+    let background = open();
     let mut last = before.clone();
     println!("Changes:");
     while started.elapsed() < Duration::from_secs(minutes * 60) {
@@ -1565,19 +1703,99 @@ fn live_following_report() {
     for (name, label) in &state() {
         println!("  {name}: {label}");
     }
-    let shown = notifier.0.lock().unwrap();
-    println!("Notifications shown: {}", shown.len());
-    for (title, body) in shown.iter() {
-        println!("  {title}: {body}");
+    {
+        let shown = notifier.0.lock().unwrap();
+        println!("Notifications shown: {}", shown.len());
+        for (title, body) in shown.iter() {
+            println!("  {title}: {body}");
+        }
     }
     let jobs = store.run_blocking(|r| r.jobs()).unwrap();
     println!("Work that did not succeed:");
     for job in jobs.iter().filter(|j| j.attempts > 0) {
+        // The count is of every try since the episode aired, days of them:
+        // the wait before the next one grows with it.
+        let before = tried_before.get(&job.job.key()).copied().unwrap_or(0);
         println!(
-            "  {} after {} tries: {}",
+            "  {} after {} tries since it aired ({} of them in this run), next in {} min: {}",
             job.job.key(),
             job.attempts,
+            job.attempts.saturating_sub(before),
+            (job.next_ms - now_ms()).max(0) / 60_000,
             job.last_error.as_deref().unwrap_or("")
         );
+    }
+    // The app stays closed for `TORFLIX_FOLLOW_AWAY` minutes and is opened
+    // again for `TORFLIX_FOLLOW_AGAIN`: work that had failed is tried at
+    // once, not at its later turn. A search is brought forward when it
+    // last ran half an hour ago or more, so the app has to stay closed
+    // that long for it to show.
+    let minutes_of = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|m| m.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let (away, again) = (
+        minutes_of("TORFLIX_FOLLOW_AWAY"),
+        minutes_of("TORFLIX_FOLLOW_AGAIN"),
+    );
+    if again == 0 {
+        return;
+    }
+    println!("The app is closed for {away} min.");
+    std::thread::sleep(Duration::from_secs(away * 60));
+    let (reopened, reopened_ms) = (Instant::now(), now_ms());
+    println!("The app is opened again. Work that had failed:");
+    let mut failed: Vec<(String, u32)> = Vec::new();
+    for job in jobs.iter().filter(|j| j.attempts > 0) {
+        let ago = job
+            .last_run_ms
+            .map(|ran| format!("{} min ago", (reopened_ms - ran) / 60_000))
+            .unwrap_or_else(|| "never".into());
+        let due = match (job.next_ms - reopened_ms) / 60_000 {
+            minutes if minutes > 0 => format!("in {minutes} min"),
+            _ => "by now".into(),
+        };
+        println!(
+            "  {}: last tried {ago}, its next turn was due {due}",
+            job.job.key()
+        );
+        failed.push((job.job.key(), job.attempts));
+    }
+    let background = open();
+    let mut tried: Vec<String> = Vec::new();
+    println!("Changes:");
+    while reopened.elapsed() < Duration::from_secs(again * 60) {
+        std::thread::sleep(Duration::from_secs(2));
+        let at = reopened.elapsed().as_secs();
+        let now = state();
+        for (was, is) in last.iter().zip(&now) {
+            if was != is {
+                println!("  {at:>4} s  {}: {}", is.0, is.1);
+            }
+        }
+        last = now;
+        let jobs = store.run_blocking(|r| r.jobs()).unwrap();
+        for (key, attempts) in &failed {
+            let ran = jobs.iter().find(|j| j.job.key() == *key).is_none_or(|j| {
+                j.running
+                    || j.attempts != *attempts
+                    || j.last_run_ms.is_some_and(|ran| ran >= reopened_ms)
+            });
+            if ran && !tried.contains(key) {
+                println!("  {at:>4} s  tried again: {key}");
+                tried.push(key.clone());
+            }
+        }
+    }
+    block_on(background.stop());
+    println!(
+        "Tried again within {again} min of opening: {} of {} that had failed",
+        tried.len(),
+        failed.len()
+    );
+    for (key, _) in failed.iter().filter(|(key, _)| !tried.contains(key)) {
+        println!("  not tried again: {key}");
     }
 }

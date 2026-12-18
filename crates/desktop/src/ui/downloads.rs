@@ -25,8 +25,6 @@ use crate::ui::style;
 const THUMB: u64 = 1 << 58;
 const THUMB_WIDTH: f32 = 46.;
 const THUMB_HEIGHT: f32 = 69.;
-/// The width of the page's one column, as on Activity.
-const COLUMN: f32 = 1040.;
 
 /// Progress reaches the page at most this often.
 const REPORT: Duration = Duration::from_millis(500);
@@ -81,16 +79,7 @@ fn doing(rate: f64, left: u64, peers: Option<usize>, status: &str) -> (String, b
     };
     if rate >= TRICKLE {
         let mut parts = vec![style::rate((rate * 8.) as u64)];
-        // An estimate is only worth showing once it is under a day.
-        let seconds = left as f64 / rate;
-        if seconds < 86_400. {
-            let time = style::duration(seconds);
-            parts.push(if time.starts_with("under") {
-                format!("{time} left")
-            } else {
-                format!("about {time} left")
-            });
-        }
+        parts.extend(style::left(left, (rate * 8.) as u64));
         parts.push(from);
         return (parts.join(" · "), false);
     }
@@ -100,13 +89,20 @@ fn doing(rate: f64, left: u64, peers: Option<usize>, status: &str) -> (String, b
             true,
         );
     }
+    // Nothing here is the viewer's to fix, so each says that it goes on
+    // by itself, before a silence is long enough to be called trouble.
     let words = match peers {
-        Some(0) => "Looking for peers".to_owned(),
-        Some(1) => "Connected to 1 peer, waiting for data".to_owned(),
-        Some(n) => format!("Connected to {n} peers, waiting for data"),
-        None => "Waiting for the web seed".to_owned(),
+        Some(0) => "Looking for someone who has it. It starts by itself when one is found.",
+        Some(1) => "1 computer has it and has not sent any yet. It starts by itself.",
+        Some(n) => {
+            return (
+                format!("{n} computers have it and have not sent any yet. It starts by itself."),
+                false,
+            );
+        }
+        None => "Waiting for the server that has it. It starts by itself.",
     };
-    (words, false)
+    (words.to_owned(), false)
 }
 
 /// What happens to the running download once it stops.
@@ -763,6 +759,11 @@ impl Shell {
         // Its source was given up for another since: one press moves the
         // download there, unless this one is still bringing data.
         let flowing = live.is_some_and(|p| p.rate >= TRICKLE);
+        // A download nothing arrives for is not called downloading.
+        let word = match d.state {
+            State::Running if !flowing => "Waiting for data",
+            state => state.label(),
+        };
         if self.downloads.replaced.contains(&id) && !flowing {
             status = "This title plays from another source now: the one this download uses \
                       was given up."
@@ -806,8 +807,7 @@ impl Shell {
             // second is not.
             .aria_label(SharedString::from(
                 format!(
-                    "{title}, {}, {percent}%. {}{owners}",
-                    d.state.label(),
+                    "{title}, {word}, {percent}%. {}{owners}",
                     if trouble && !status.is_empty() {
                         format!("{} ", status.trim_end_matches('.').to_owned() + ".")
                     } else {
@@ -845,8 +845,7 @@ impl Shell {
                                     .text_sm()
                                     .text_color(rgb(MUTED))
                                     .child(format!(
-                                        "{} · {} of {}",
-                                        d.state.label(),
+                                        "{word} · {} of {}",
                                         style::size(done),
                                         style::size(d.size)
                                     )),
@@ -951,12 +950,7 @@ impl Shell {
             style::size(taken),
             size(self.config.limit.unwrap_or(self.device.cache_limit_mib))
         );
-        // The heading starts where the column under it starts.
-        let header = self
-            .page_header("downloads", "Downloads".into(), SharedString::default(), cx)
-            .w_full()
-            .max_w(px(COLUMN + 48.))
-            .mx_auto();
+        let header = self.page_header("downloads", "Downloads".into(), SharedString::default(), cx);
         div()
             .id("downloads")
             .key_context("Downloads")
@@ -978,11 +972,10 @@ impl Shell {
                     .px_6()
                     .pb_6()
                     .child(
-                        // One readable column, in the middle of a wide window.
+                        // As wide as Home and Discover, and starting where
+                        // they start.
                         div()
                             .w_full()
-                            .max_w(px(COLUMN))
-                            .mx_auto()
                             .flex()
                             .flex_col()
                             .gap_4()
@@ -1007,24 +1000,32 @@ impl Shell {
 mod tests {
     use super::*;
 
-    /// The row says what a download is doing in words, and never "0 KB/s ·
+    /// The row says what a download is doing in words, and never "0 kB/s ·
     /// 0 peers".
     #[test]
     fn a_running_download_says_what_it_is_doing() {
-        let mib = (1u64 << 20) as f64;
-        let (words, trouble) = doing(2. * mib, 1200 << 20, Some(12), "");
+        let mb = 1e6;
+        let (words, trouble) = doing(2. * mb, 1_200_000_000, Some(12), "");
         assert_eq!(words, "2.0 MB/s · about 10 min left · from 12 peers");
         assert!(!trouble);
         assert_eq!(
-            doing(4. * mib, 40 << 20, None, "").0,
+            doing(4. * mb, 40_000_000, None, "").0,
             "4.0 MB/s · under a minute left · from a web seed"
         );
         // Days away is no estimate.
-        assert_eq!(doing(2048., 5 << 30, Some(1), "").0, "2 KB/s · from 1 peer");
-        assert_eq!(doing(0., 1, Some(0), "").0, "Looking for peers");
+        assert_eq!(
+            doing(2000., 5_000_000_000, Some(1), "").0,
+            "2 kB/s · from 1 peer"
+        );
+        // Before anything comes, it says what it waits for and that the
+        // viewer has nothing to do.
+        assert_eq!(
+            doing(0., 1, Some(0), "").0,
+            "Looking for someone who has it. It starts by itself when one is found."
+        );
         assert_eq!(
             doing(0., 1, Some(3), "Waiting 4 s for data").0,
-            "Connected to 3 peers, waiting for data"
+            "3 computers have it and have not sent any yet. It starts by itself."
         );
         let (words, trouble) = doing(0., 1, Some(1), "Stalled 60 s: peers are not sending");
         assert!(
@@ -1033,7 +1034,7 @@ mod tests {
         );
         assert!(trouble);
         // Data that still comes is not trouble, whatever was said before.
-        assert!(!doing(mib, 1, Some(1), "Stalled 60 s").1);
+        assert!(!doing(mb, 1, Some(1), "Stalled 60 s").1);
     }
 
     /// A download holds the background's transfers while it brings data.

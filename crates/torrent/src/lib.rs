@@ -17,7 +17,7 @@ pub use download::{
 pub use space::free_space;
 pub use torflix_core::policy::torrent::TorrentFile;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -30,7 +30,7 @@ use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, ConnectionOptions,
     CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerOptions, ManagedTorrent,
-    ManagedTorrentState, PeerConnectionOptions, Session, SessionOptions,
+    ManagedTorrentState, OfferedBitVFactory, PeerConnectionOptions, Session, SessionOptions,
     ValidatedTorrentMetaV1Info, create_torrent, spawn_utils::BlockingSpawner,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
@@ -158,6 +158,35 @@ pub struct Engine {
     entries: Mutex<Vec<Entry>>,
     /// Closed as the engine stops, so that nothing of it writes after.
     gate: Arc<webseed::Gate>,
+    /// The pieces on record for the cache entries this engine opens: see
+    /// [`Engine::resume`].
+    have: Arc<OfferedBitVFactory>,
+    /// The cache entry of each torrent this engine opened, by info hash.
+    kept: Mutex<HashMap<String, Kept>>,
+}
+
+/// A cache entry an engine has open: its folder, and the pieces that were
+/// on record for it when it was opened.
+struct Kept {
+    folder: PathBuf,
+    was: Option<Vec<u8>>,
+}
+
+/// The file in a cache entry that says which pieces it holds, written when
+/// an engine closes the entry and taken away while one has it open.
+const HAVE: &str = ".torflix-have";
+/// What that file begins with, before the bitfield.
+const HAVE_MAGIC: &[u8; 8] = b"TFXHAVE1";
+
+/// Put on record which pieces the cache entry in `folder` holds.
+fn keep_have(folder: &Path, have: &[u8]) {
+    let (part, file) = (folder.join(format!("{HAVE}.part")), folder.join(HAVE));
+    let mut bytes = HAVE_MAGIC.to_vec();
+    bytes.extend_from_slice(have);
+    let kept = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, &file));
+    if kept.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
 }
 
 /// How long a stopping engine waits for its runtime to end once nothing of
@@ -230,6 +259,7 @@ impl Engine {
             .enable_all()
             .thread_name("torflix-torrent")
             .build()?;
+        let have = Arc::new(OfferedBitVFactory::default());
         let session = runtime.block_on(Session::new_with_opts(
             folder.to_owned(),
             SessionOptions {
@@ -241,6 +271,7 @@ impl Engine {
                 disable_local_service_discovery: true,
                 persistence: None,
                 fastresume: false,
+                have: Some(have.clone()),
                 listen: listen.map(|listen_addr| ListenerOptions {
                     listen_addr,
                     ..Default::default()
@@ -265,7 +296,46 @@ impl Engine {
             runtime: Some(runtime),
             discovery,
             gate: Arc::default(),
+            have,
+            kept: Mutex::default(),
         })
+    }
+
+    /// Let the torrent that is about to be added to the cache entry in
+    /// `folder` start from what is on record there. librqbit hashes every
+    /// byte of a torrent's files when it is added, the holes of a sparse
+    /// cache file included: twenty seconds for a file of ten gigabytes,
+    /// before the first byte is read, each time a saved title is played. An
+    /// engine that stops puts on record which pieces each entry holds
+    /// ([`HAVE`]), and the next one takes the record instead of hashing:
+    /// librqbit still checks a few of the pieces it claims.
+    ///
+    /// The record is taken away while the entry is open. An engine that
+    /// does not stop cleanly leaves none, and everything is hashed again,
+    /// so a piece that was being written is never taken for whole.
+    fn resume<I>(&self, info_hash: I, key: String, folder: &Path)
+    where
+        I: Into<librqbit::dht::Id20>,
+    {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.contains_key(&key) {
+            return;
+        }
+        let file = folder.join(HAVE);
+        let have = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| bytes.strip_prefix(HAVE_MAGIC).map(<[u8]>::to_vec));
+        let _ = std::fs::remove_file(&file);
+        if let Some(have) = &have {
+            self.have.offer(info_hash.into(), have.clone());
+        }
+        kept.insert(
+            key,
+            Kept {
+                folder: folder.to_owned(),
+                was: have,
+            },
+        );
     }
 
     fn runtime(&self) -> &Runtime {
@@ -278,19 +348,35 @@ impl Engine {
         self.session.listen_addr()
     }
 
-    /// Create a single-file torrent for `file` and seed it from its folder.
-    /// Returns the metainfo once the existing data has been verified.
+    /// Change how fast this engine uploads, in bytes per second. None: as
+    /// fast as its peers take it.
+    pub fn set_upload_limit(&self, bytes_per_second: Option<NonZeroU32>) {
+        self.session.ratelimits.set_upload_bps(bytes_per_second);
+    }
+
+    /// Create a single-file torrent for `file` and seed it from its folder,
+    /// or a torrent of every file in a folder. Returns the metainfo once
+    /// the existing data has been verified.
     pub fn seed(&self, file: &Path) -> anyhow::Result<Vec<u8>> {
-        let folder = file
-            .canonicalize()?
-            .parent()
-            .context("file has no parent folder")?
-            .to_string_lossy()
-            .into_owned();
+        self.seed_pieces(file, None)
+    }
+
+    /// [`Self::seed`] with pieces of a given length.
+    pub fn seed_pieces(&self, file: &Path, piece_length: Option<u32>) -> anyhow::Result<Vec<u8>> {
+        let whole = file.canonicalize()?;
+        let folder = match whole.is_dir() {
+            true => whole.as_path(),
+            false => whole.parent().context("file has no parent folder")?,
+        }
+        .to_string_lossy()
+        .into_owned();
         self.runtime().block_on(async {
             let torrent = create_torrent(
                 file,
-                CreateTorrentOptions::default(),
+                CreateTorrentOptions {
+                    piece_length,
+                    ..Default::default()
+                },
                 &BlockingSpawner::new(1),
             )
             .await?;
@@ -386,6 +472,23 @@ impl Engine {
             &Cancel::new(),
         ))?;
         Ok(Metainfo::from_listing(&listing))
+    }
+
+    /// Pause every torrent of the session but the one with this info hash,
+    /// which keeps its peers. For an engine that read the starts of several
+    /// and goes on with one of them.
+    pub fn keep_only(&self, info_hash: &str) {
+        self.runtime().block_on(async {
+            let others: Vec<_> = self.session.with_torrents(|all| {
+                all.filter(|(_, torrent)| torrent.info_hash().as_string() != info_hash)
+                    .map(|(_, torrent)| torrent.clone())
+                    .collect()
+            });
+            for torrent in &others {
+                // One that is paused already, or failed, has nothing to stop.
+                let _ = self.session.pause(torrent).await;
+            }
+        });
     }
 
     /// Add a `.torrent` file or magnet link and stream its largest MKV or MP4
@@ -490,6 +593,11 @@ impl Engine {
                 state,
             });
         }
+        // A cache entry starts from what is on record for it. A download
+        // is in a folder of the viewer's, where nothing else is written.
+        if !download {
+            self.resume(listing.info_hash, listing.info_hash.as_string(), folder);
+        }
         let add = async {
             let handle = self
                 .session
@@ -565,6 +673,21 @@ impl Drop for Engine {
                         ManagedTorrentState::Paused(_) | ManagedTorrentState::Error(_)
                     )
                 });
+            }
+            // What each cache entry holds goes on record for the engine
+            // that opens it next. A torrent that never got past checking
+            // its files wrote nothing: what was on record still holds.
+            let kept = std::mem::take(&mut *self.kept.lock().unwrap());
+            for torrent in &torrents {
+                let Some(Kept { folder, was }) = kept.get(&torrent.info_hash().as_string()) else {
+                    continue;
+                };
+                let have = torrent
+                    .paused_have()
+                    .or_else(|| was.clone().filter(|_| torrent.is_initializing()));
+                if let Some(have) = have {
+                    keep_have(folder, &have);
+                }
             }
             session.cancellation_token().cancel();
             // A turn for the tasks to see it and let go of their sockets.
@@ -872,6 +995,61 @@ impl Stream {
         timeout: Duration,
         cancel: &Cancel,
     ) -> anyhow::Result<PathBuf> {
+        self.beside()
+            .sidecar(index, path, language, timeout, cancel)
+    }
+
+    /// What reads this torrent's subtitle files, for after the stream has
+    /// gone to a player.
+    pub fn beside(&self) -> Sidecars {
+        Sidecars {
+            folder: self.folder.clone(),
+            source: match &self.source {
+                Source::Swarm { handle, .. } => SidecarSource::Swarm(handle.clone()),
+                Source::Web { layout, seeds, .. } => SidecarSource::Web {
+                    layout: layout.clone(),
+                    seeds: seeds.clone(),
+                },
+            },
+            runtime: self.runtime.clone(),
+            gate: self.gate.clone(),
+        }
+    }
+
+    pub fn into_reader(self) -> Reader {
+        self.reader
+    }
+}
+
+/// Reads the subtitle files of a stream's torrent without the stream, which
+/// a player may own by then. See [`Stream::beside`].
+pub struct Sidecars {
+    /// The torrent's cache folder.
+    folder: PathBuf,
+    source: SidecarSource,
+    runtime: Handle,
+    /// Its engine's, for what it writes below the cache folder.
+    gate: Arc<webseed::Gate>,
+}
+
+enum SidecarSource {
+    Swarm(Arc<ManagedTorrent>),
+    Web {
+        layout: webseed::Layout,
+        seeds: Vec<String>,
+    },
+}
+
+impl Sidecars {
+    /// As [`Stream::sidecar`].
+    pub fn sidecar(
+        &self,
+        index: usize,
+        path: &str,
+        language: Option<&str>,
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> anyhow::Result<PathBuf> {
         let path = Path::new(path);
         let extension = path
             .extension()
@@ -898,8 +1076,8 @@ impl Stream {
         let language = language.filter(|l| l.chars().all(|c| c.is_ascii_alphabetic()));
         let bytes = self.runtime.block_on(async {
             let mut file: Box<dyn File> = match &self.source {
-                Source::Swarm { handle, .. } => Box::new(handle.clone().stream(index).await?),
-                Source::Web { layout, seeds, .. } => {
+                SidecarSource::Swarm(handle) => Box::new(handle.clone().stream(index).await?),
+                SidecarSource::Web { layout, seeds } => {
                     Box::new(webseed::WebSeedFile::new(webseed::WebSeed::new(
                         layout.clone(),
                         seeds.clone(),
@@ -937,10 +1115,6 @@ impl Stream {
         let target = folder.join(name);
         std::fs::write(&target, bytes)?;
         Ok(target)
-    }
-
-    pub fn into_reader(self) -> Reader {
-        self.reader
     }
 }
 
@@ -1197,6 +1371,385 @@ mod tests {
         reader.seek(SeekFrom::Start(0)).unwrap();
         reader.read_to_end(&mut all).unwrap();
         assert!(all == bytes);
+    }
+
+    /// A slow peer that was handed a piece the player reads next does not
+    /// hold the picture up: a peer that sends many times faster takes the
+    /// piece over within seconds, and goes on from the chunks that arrived.
+    /// Upstream librqbit leaves it with the slow peer for ten times the
+    /// fast peer's own piece time (see `vendor/README.md`), which here is
+    /// the 10 to 20 seconds a viewer used to wait for a first frame now and
+    /// then.
+    #[test]
+    fn a_piece_the_stream_waits_for_leaves_a_slow_peer() {
+        // 2 MiB pieces. One seeder sends a piece a second, the other needs
+        // a minute for one, and takes one of the first when it connects.
+        const PIECE: usize = 2 << 20;
+        let seeders: Vec<_> = [32 << 10, PIECE as u32]
+            .into_iter()
+            .map(|upload_bps| {
+                let source = tempfile::tempdir().unwrap();
+                let (path, bytes) = fixture(source.path(), 32 * PIECE);
+                let seeder = Engine::new(
+                    source.path(),
+                    Some((Ipv4Addr::LOCALHOST, 0).into()),
+                    NonZeroU32::new(upload_bps),
+                )
+                .unwrap();
+                let metainfo = seeder.seed(&path).unwrap();
+                (source, seeder, metainfo, bytes)
+            })
+            .collect();
+        assert!(seeders[0].2 == seeders[1].2, "one torrent, two seeders");
+        let peers = seeders
+            .iter()
+            .map(|(_, seeder, ..)| seeder.listen_addr().unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("clip.torrent");
+        std::fs::write(&torrent, &seeders[0].2).unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), peers, &cache)
+            .unwrap();
+
+        // The first four pieces, in order, as a player reads them. The fast
+        // seeder alone brings them in about four seconds; with upstream's rule
+        // they take fifteen.
+        let started = Instant::now();
+        let mut reader = stream.into_reader();
+        let mut head = vec![0; 4 * PIECE];
+        reader.read_exact(&mut head).unwrap();
+        let took = started.elapsed();
+        assert!(head == seeders[0].3[..4 * PIECE]);
+        assert!(
+            took < Duration::from_secs(10),
+            "the start of the file took {took:?}: a slow peer kept a piece of it"
+        );
+    }
+
+    /// The piece a reader is stopped at comes from several peers at once,
+    /// and they turn to it at once. Upstream librqbit takes a piece from one
+    /// peer, and a peer looks for the next piece only once it has asked for
+    /// all of its own (see `vendor/README.md`): the end of a file, which a
+    /// player reads before its first frame, waited for a peer to come round
+    /// and then arrived at that one peer's pace.
+    #[test]
+    fn a_piece_a_reader_waits_for_comes_from_several_peers() {
+        // 8 MiB pieces, and three seeders that send a megabyte a second
+        // each: one of them alone needs eight seconds for a piece.
+        let took = the_end_from_three_seeders(8 << 20, 1 << 20);
+        assert!(
+            took < Duration::from_secs(7),
+            "the end of the file took {took:?}: it came from one peer, or waited for one"
+        );
+    }
+
+    /// How long a reader waits for the last piece of a file of pieces of
+    /// `PIECE` bytes that three seeders share, each sending `rate` bytes a
+    /// second, when it asks while all three are busy with the start.
+    #[allow(non_snake_case)]
+    fn the_end_from_three_seeders(PIECE: usize, rate: u32) -> Duration {
+        let seeders: Vec<_> = (0..3)
+            .map(|_| {
+                let source = tempfile::tempdir().unwrap();
+                let (path, bytes) = fixture(source.path(), 6 * PIECE);
+                let seeder = Engine::new(
+                    source.path(),
+                    Some((Ipv4Addr::LOCALHOST, 0).into()),
+                    NonZeroU32::new(rate),
+                )
+                .unwrap();
+                let metainfo = seeder.seed_pieces(&path, Some(PIECE as u32)).unwrap();
+                (source, seeder, metainfo, bytes)
+            })
+            .collect();
+        assert!(seeders.iter().all(|s| s.2 == seeders[0].2), "one torrent");
+        let peers = seeders
+            .iter()
+            .map(|(_, seeder, ..)| seeder.listen_addr().unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("clip.torrent");
+        std::fs::write(&torrent, &seeders[0].2).unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), peers, &cache)
+            .unwrap();
+        let mut reader = stream.into_reader();
+        // Every seeder is busy with a piece of the start by now.
+        std::thread::sleep(Duration::from_secs(1));
+
+        // The end of the file, as a player reads it before its first frame.
+        let started = Instant::now();
+        let bytes = &seeders[0].3;
+        let mut tail = vec![0; PIECE];
+        reader.seek(SeekFrom::End(-(PIECE as i64))).unwrap();
+        reader.read_exact(&mut tail).unwrap();
+        let took = started.elapsed();
+        assert!(tail == bytes[bytes.len() - PIECE..]);
+        took
+    }
+
+    /// A cache entry that an engine closed is not hashed from end to end by
+    /// the next one: what it holds is on record, and the record is taken
+    /// instead. The record is away while the entry is open, so an engine
+    /// that never closes it leaves none, and then everything is checked.
+    #[test]
+    fn a_cache_entry_closed_cleanly_is_opened_from_its_record() {
+        const LEN: usize = 16 << 20;
+        let source = tempfile::tempdir().unwrap();
+        let (path, bytes) = fixture(source.path(), LEN);
+        let seeder =
+            Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        let torrent = source.path().join("clip.torrent");
+        std::fs::write(&torrent, seeder.seed(&path).unwrap()).unwrap();
+        let peer = seeder.listen_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let torrent = torrent.to_str().unwrap();
+        // Read the first megabytes through an engine of its own. `peers`
+        // is empty once the seeder is gone: only the cache can answer.
+        let head = |peers: Vec<SocketAddr>, wait: Duration| -> Option<(Vec<u8>, PathBuf)> {
+            let engine = Engine::new(dir.path(), None, None).unwrap();
+            let stream = engine.open(torrent, peers, &cache).unwrap();
+            let record = stream.folder.join(HAVE);
+            assert!(!record.exists(), "the record is away while it is open");
+            let mut reader = stream.into_reader();
+            let (send, read) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut head = vec![0; 4 << 20];
+                if reader.read_exact(&mut head).is_ok() {
+                    let _ = send.send(head);
+                }
+            });
+            let head = read.recv_timeout(wait).ok();
+            // Stopping the engine ends a read that waits.
+            drop(engine);
+            head.map(|head| (head, record))
+        };
+
+        let (first, record) = head(vec![peer], Duration::from_secs(30)).expect("from the seeder");
+        assert!(first == bytes[..4 << 20]);
+        assert!(
+            record.exists(),
+            "what it holds is on record once it is closed"
+        );
+        drop(seeder);
+
+        // Nobody shares it any more: the record says what is there.
+        let (again, _) = head(Vec::new(), Duration::from_secs(30)).expect("from the cache");
+        assert!(again == bytes[..4 << 20]);
+        assert!(record.exists());
+
+        // The record is what the next engine goes by, not the file: one
+        // that says nothing is there is believed, where hashing the file
+        // would have found the pieces.
+        let kept = std::fs::read(&record).unwrap();
+        let mut nothing = kept.clone();
+        nothing[HAVE_MAGIC.len()..].fill(0);
+        std::fs::write(&record, &nothing).unwrap();
+        assert!(head(Vec::new(), Duration::from_secs(3)).is_none());
+
+        // With no record, as after an engine that did not stop cleanly,
+        // the file is checked from end to end, and its pieces are found.
+        std::fs::remove_file(&record).unwrap();
+        let (checked, _) = head(Vec::new(), Duration::from_secs(30)).expect("after a full check");
+        assert!(checked == bytes[..4 << 20]);
+        // And on record again. A piece that was written and not yet on
+        // record when the first engine stopped is found by the check too:
+        // a record never says more than is there, and a check finds all of
+        // it.
+        let found = std::fs::read(&record).unwrap();
+        assert_eq!(found.len(), kept.len());
+        assert!(
+            kept.iter().zip(&found).all(|(was, is)| was & is == *was),
+            "{kept:?} then {found:?}"
+        );
+    }
+
+    /// A piece a reader is stopped at that a slow peer was handed is shared
+    /// with a peer that has nothing to do, and soon. In upstream librqbit a
+    /// piece has one peer, and a peer that finds nothing to ask for sleeps
+    /// five seconds: the end of a film, a piece of 3 MiB, came from a peer
+    /// that sent a quarter of a megabyte a second for ten seconds while one
+    /// that had just sent eight megabytes a second slept beside it (see
+    /// `vendor/README.md`).
+    #[test]
+    fn a_slow_peers_piece_is_shared_with_a_peer_that_has_nothing_to_do() {
+        const PIECE: usize = 2 << 20;
+        // One seeder sends an eighth of a megabyte a second, sixteen
+        // seconds for a piece; the other thirty times that.
+        let seed = |rate: u32| {
+            let source = tempfile::tempdir().unwrap();
+            let (path, bytes) = fixture(source.path(), 6 * PIECE);
+            let seeder = Engine::new(
+                source.path(),
+                Some((Ipv4Addr::LOCALHOST, 0).into()),
+                NonZeroU32::new(rate),
+            )
+            .unwrap();
+            let metainfo = seeder.seed_pieces(&path, Some(PIECE as u32)).unwrap();
+            (source, seeder, metainfo, bytes)
+        };
+        let slow = seed(128 << 10);
+        let fast = seed(4 << 20);
+        assert!(slow.2 == fast.2, "one torrent");
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("clip.torrent");
+        std::fs::write(&torrent, &slow.2).unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), Vec::new(), &cache)
+            .unwrap();
+        let Source::Swarm { handle, .. } = &stream.source else {
+            panic!("a torrent has a swarm");
+        };
+        let handle = handle.clone();
+        let mut reader = stream.into_reader();
+
+        // The end of the file, as a player reads it before its first frame,
+        // and nothing else: there is no other piece to ask a peer for.
+        let (send, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut tail = vec![0; PIECE];
+            reader.seek(SeekFrom::End(-(PIECE as i64))).unwrap();
+            if reader.read_exact(&mut tail).is_ok() {
+                let _ = send.send(tail);
+            }
+        });
+        let add = |peer: SocketAddr| {
+            let started = Instant::now();
+            while !handle.add_peer(peer) {
+                assert!(started.elapsed() < Duration::from_secs(5), "not running");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // The slow peer is the only one there is and takes the piece. The
+        // fast one turns up a moment later and finds it taken.
+        std::thread::sleep(Duration::from_millis(300));
+        add(slow.1.listen_addr().unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        add(fast.1.listen_addr().unwrap());
+        let started = Instant::now();
+        let tail = read
+            .recv_timeout(Duration::from_secs(40))
+            .expect("the end of the file");
+        let took = started.elapsed();
+        let bytes = &slow.3;
+        assert!(tail == bytes[bytes.len() - PIECE..]);
+        assert!(
+            took < Duration::from_secs(4),
+            "the end of the file took {took:?}: the fast peer slept, or was not let near the piece"
+        );
+    }
+
+    /// A piece that several peers bring survives one of them leaving half
+    /// way: what that peer was asked for is asked of the others, and the
+    /// piece arrives whole and correct.
+    #[test]
+    fn a_piece_from_several_peers_survives_one_of_them_leaving() {
+        const PIECE: usize = 8 << 20;
+        let mut seeders: Vec<_> = (0..3)
+            .map(|_| {
+                let source = tempfile::tempdir().unwrap();
+                let (path, bytes) = fixture(source.path(), 6 * PIECE);
+                let seeder = Engine::new(
+                    source.path(),
+                    Some((Ipv4Addr::LOCALHOST, 0).into()),
+                    NonZeroU32::new(1 << 20),
+                )
+                .unwrap();
+                let metainfo = seeder.seed_pieces(&path, Some(PIECE as u32)).unwrap();
+                (source, seeder, metainfo, bytes)
+            })
+            .collect();
+        let peers = seeders
+            .iter()
+            .map(|(_, seeder, ..)| seeder.listen_addr().unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("clip.torrent");
+        std::fs::write(&torrent, &seeders[0].2).unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), peers, &cache)
+            .unwrap();
+        let mut reader = stream.into_reader();
+        std::thread::sleep(Duration::from_secs(1));
+
+        // One of the three leaves while the end of the file is on its way
+        // from all of them.
+        let (_source, leaving, _, bytes) = seeders.pop().unwrap();
+        let left = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(leaving);
+        });
+        let started = Instant::now();
+        let mut tail = vec![0; PIECE];
+        reader.seek(SeekFrom::End(-(PIECE as i64))).unwrap();
+        reader.read_exact(&mut tail).unwrap();
+        let took = started.elapsed();
+        left.join().unwrap();
+        assert!(tail == bytes[bytes.len() - PIECE..]);
+        assert!(
+            took < Duration::from_secs(14),
+            "the end of the file took {took:?} after a peer left"
+        );
+    }
+
+    /// A seek is fetched at once. Upstream librqbit lets a peer that has
+    /// nothing to ask for wait five seconds before it looks again, and a
+    /// seek does not wake it (see `vendor/README.md`): the end of the file,
+    /// which a player reads before its first frame, and every seek while
+    /// the swarm had caught up waited for that.
+    #[test]
+    fn a_seek_is_noticed_at_once() {
+        const PIECE: usize = 2 << 20;
+        let source = tempfile::tempdir().unwrap();
+        let (path, bytes) = fixture(source.path(), 40 * PIECE);
+        let seeder =
+            Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        let torrent = source.path().join("clip.torrent");
+        std::fs::write(&torrent, seeder.seed(&path).unwrap()).unwrap();
+        let peer = seeder.listen_addr().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), vec![peer], &cache)
+            .unwrap();
+        let transfer = stream.transfer();
+        let mut reader = stream.into_reader();
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        // The peer has sent all the stream wants around its start, and has
+        // nothing left to ask for.
+        let mut received = (0, Instant::now());
+        while received.1.elapsed() < Duration::from_millis(500) {
+            let now = transfer(false).received;
+            if now != received.0 {
+                received = (now, Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(received.0 < 30 * PIECE as u64, "only around the start");
+
+        let far = 36 * PIECE;
+        let started = Instant::now();
+        reader.seek(SeekFrom::Start(far as u64)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        let took = started.elapsed();
+        assert_eq!(byte[0], bytes[far]);
+        assert!(
+            took < Duration::from_millis(1500),
+            "the seek waited {took:?} for a peer's next turn"
+        );
     }
 
     /// What Play does when a tracker's name is slow to look up: the engine

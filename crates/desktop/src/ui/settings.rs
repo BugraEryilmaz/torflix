@@ -23,7 +23,8 @@ use crate::ui::source_settings::SourceFields;
 /// The credential name of the TMDB API read access token.
 pub const TMDB: &str = "tmdb";
 
-const CACHE_SIZES: &[u64] = &[512, 1024, 2048, 4096, 8192, 16384];
+/// MiB, as the setting is kept: 500 MB, then 1, 2, 4, 8 and 16 GB.
+const CACHE_SIZES: &[u64] = &[477, 954, 1907, 3815, 7629, 15259];
 /// Mbit/s. Zero is unlimited.
 const RATES: &[u32] = &[0, 5, 10, 25, 50, 100];
 /// Minutes of each next episode to prepare.
@@ -31,8 +32,8 @@ const PREPARE_MINUTES: &[u8] = &[1, 3, 5, 10, 20];
 /// Background transfer limits in Mbit/s, 0 for none beyond the download
 /// limit.
 const BACKGROUND_RATES: &[u32] = &[0, 5, 10, 20, 50];
-/// MiB of free space kept on the cache's volume.
-const FLOORS: &[u64] = &[1024, 2048, 5120, 10240, 20480];
+/// MiB of free space kept on the cache's volume: 1, 2, 5, 10 and 20 GB.
+const FLOORS: &[u64] = &[954, 1907, 4768, 9537, 19073];
 
 pub struct SettingsPage {
     pub focus: FocusHandle,
@@ -208,12 +209,11 @@ pub(crate) fn chip(id: String, text: String, role: Role, on: bool) -> gpui::Stat
         })
 }
 
+/// A size setting, kept in MiB, as the rest of the app writes sizes: a
+/// round amount without its ".0".
 pub(crate) fn size(mib: u64) -> String {
-    if mib >= 1024 {
-        format!("{} GB", mib / 1024)
-    } else {
-        format!("{mib} MB")
-    }
+    let text = crate::ui::style::size(mib << 20);
+    text.replace(".0 GB", " GB")
 }
 
 impl Shell {

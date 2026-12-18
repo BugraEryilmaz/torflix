@@ -208,26 +208,46 @@ pub fn progress(fraction: f32, color: u32) -> gpui::Div {
         )
 }
 
-/// A size as file managers write it: "1.4 GB", "350 MB".
+/// A size: "1.4 GB", "350 MB". Every size and rate the app shows is
+/// decimal, a GB being a thousand MB, as drives and release pages count
+/// them, so the same amount reads the same wherever it is shown.
 pub fn size(bytes: u64) -> String {
-    const GB: f64 = (1u64 << 30) as f64;
-    const MB: f64 = (1u64 << 20) as f64;
     let b = bytes as f64;
-    if b >= GB {
-        format!("{:.1} GB", b / GB)
+    // What would round to "1000 MB" is a GB.
+    if b >= 999.5e6 {
+        format!("{:.1} GB", b / 1e9)
     } else {
-        format!("{:.0} MB", b / MB)
+        format!("{:.0} MB", b / 1e6)
     }
 }
 
-/// A transfer rate, from bits per second: "2.4 MB/s", "350 KB/s".
+/// A transfer rate, from bits per second: "2.4 MB/s", "350 kB/s".
 pub fn rate(bits_per_second: u64) -> String {
     let bytes = bits_per_second as f64 / 8.;
-    if bytes >= (1u64 << 20) as f64 {
-        format!("{:.1} MB/s", bytes / (1u64 << 20) as f64)
+    if bytes >= 999_500. {
+        format!("{:.1} MB/s", bytes / 1e6)
     } else {
-        format!("{:.0} KB/s", bytes / 1024.)
+        format!("{:.0} kB/s", bytes / 1e3)
     }
+}
+
+/// How long what is left takes at this rate, in bits a second, when that
+/// is worth saying: "about 8 min left", "under a minute left". Nothing for
+/// a trickle, or for an estimate of a day or more.
+pub fn left(bytes: u64, bits_per_second: u64) -> Option<String> {
+    if bits_per_second < 8_000 {
+        return None;
+    }
+    let seconds = bytes as f64 * 8. / bits_per_second as f64;
+    if seconds >= 86_400. {
+        return None;
+    }
+    let time = duration(seconds);
+    Some(if time.starts_with("under") {
+        format!("{time} left")
+    } else {
+        format!("about {time} left")
+    })
 }
 
 /// A playing time: "1 h 12 min", "8 min", "under a minute".
@@ -265,11 +285,22 @@ mod tests {
 
     #[test]
     fn sizes_and_times_read_like_a_file_manager() {
-        assert_eq!(size(350 << 20), "350 MB");
-        assert_eq!(size(3 << 29), "1.5 GB");
+        assert_eq!(size(350_000_000), "350 MB");
+        assert_eq!(size(1_500_000_000), "1.5 GB");
         assert_eq!(size(0), "0 MB");
-        assert_eq!(rate(20 << 20), "2.5 MB/s");
-        assert_eq!(rate(2_400_000), "293 KB/s");
+        // Decimal, as the indexers that list a release count it.
+        assert_eq!(size(8_446_000_000), "8.4 GB");
+        assert_eq!(size(999_700_000), "1.0 GB");
+        assert_eq!(rate(20_000_000), "2.5 MB/s");
+        assert_eq!(rate(2_400_000), "300 kB/s");
+        assert_eq!(left(126_000_000, 2_000_000).unwrap(), "about 8 min left");
+        assert_eq!(left(1_000_000, 80_000_000).unwrap(), "under a minute left");
+        assert_eq!(
+            left(5_000_000_000, 16_000),
+            None,
+            "days away is no estimate"
+        );
+        assert_eq!(left(1, 0), None);
         assert_eq!(duration(20.), "under a minute");
         assert_eq!(duration(8. * 60.), "8 min");
         assert_eq!(duration(3600.), "1 h");

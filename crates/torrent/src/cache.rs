@@ -66,7 +66,9 @@ impl Drop for Entry {
 impl Cache {
     /// Opens the cache and trims data left by earlier sessions, including
     /// ones that crashed. librqbit re-verifies retained pieces when a
-    /// torrent opens, so partially written pieces are never served.
+    /// torrent opens, unless the engine that had it open stopped cleanly
+    /// and left a record of them (`Engine::resume`), so partially written
+    /// pieces are never served.
     pub fn open(root: &Path, target: u64) -> io::Result<Self> {
         fs::create_dir_all(root)?;
         let cache = Self {

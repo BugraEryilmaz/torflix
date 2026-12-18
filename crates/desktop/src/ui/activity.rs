@@ -18,7 +18,7 @@ use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::library::Open;
 use crate::ui::poster::Poster;
-use crate::ui::status::{ago, said};
+use crate::ui::status::{ago, of};
 use crate::ui::style;
 
 /// One queued background job, described for the page.
@@ -98,6 +98,17 @@ impl ActivityPage {
     ) {
         self.live = Some((info_hash, done, total, rate_bps));
     }
+}
+
+/// How far what is arriving has come, how fast, and how long is left:
+/// "184 MB of 310 MB · 2.0 MB/s · about a minute left".
+fn progress_said(done: u64, total: u64, rate_bps: u64) -> String {
+    let mut parts = vec![
+        format!("{} of {}", style::size(done), style::size(total)),
+        style::rate(rate_bps),
+    ];
+    parts.extend(style::left(total.saturating_sub(done), rate_bps));
+    parts.join(" · ")
 }
 
 /// Everything the page shows, read on the store's worker.
@@ -324,6 +335,8 @@ impl Shell {
     /// One followed series: its artwork, its next episode, how ready that
     /// is in a pill and a sentence, and Play when it can start. `live` is
     /// what is arriving for it right now, when it is the one being saved.
+    /// A pill that would only say the heading the row sits under again is
+    /// left out.
     fn show_row(
         &mut self,
         index: usize,
@@ -333,7 +346,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let said = said(&show.readiness, now_ms());
+        let said = of(show, now_ms());
         let episode = match show.next {
             Some((season, number)) if show.episode.is_empty() => format!("S{season} E{number}"),
             Some((season, number)) => format!("S{season} E{number} · {}", show.episode),
@@ -383,7 +396,22 @@ impl Shell {
             Group::Ready | Group::Preparing | Group::Available
         );
         // Out with no source that plays: Play can still look right now.
-        let tryable = group(&show.readiness) == Group::Waiting && open.is_some();
+        let tryable =
+            matches!(group(&show.readiness), Group::Replacing | Group::Waiting) && open.is_some();
+        // The verb every other page uses for an episode that was started.
+        let (verb, play) = match show.resumes {
+            true => ("Resume", "▶ Resume"),
+            false => ("Play", "▶ Play"),
+        };
+        // The heading says the state. The pill adds what the heading does
+        // not ("19%" under "Getting ready"), or is left out.
+        let under = headed(group(&show.readiness)).1;
+        let pill = match said.short.strip_prefix(under) {
+            Some("") => None,
+            Some(more) if more.starts_with(" · ") => Some(more[" · ".len()..].to_owned()),
+            _ if under == "Looking for a source" && said.short == "No source yet" => None,
+            _ => Some(said.short.clone()),
+        };
         let try_open = open.clone();
         let preparing = match show.readiness {
             Readiness::Preparing { done, total } if total > 0 => Some(done as f32 / total as f32),
@@ -471,11 +499,16 @@ impl Shell {
                         )
                     }),
             )
-            .child(style::pill(said.short, said.tone))
+            .when_some(pill, |row, short| {
+                row.child(
+                    style::pill(short, said.tone)
+                        .debug_selector(move || format!("activity-pill-{index}")),
+                )
+            })
             .when(startable, |row| {
                 row.child(
-                    style::button(("activity-play", index), "▶ Play", true)
-                        .aria_label(SharedString::from(format!("Play {heading}")))
+                    style::button(("activity-play", index), play, true)
+                        .aria_label(SharedString::from(format!("{verb} {heading}")))
                         .text_sm()
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
@@ -571,14 +604,24 @@ impl Shell {
             .iter()
             .find(|q| q.running && q.what.starts_with("Prepare"))
             .cloned();
-        let arriving = self.activity.live.as_ref().map(|(_, done, total, rate)| {
-            format!(
-                "{} of {} · {}",
-                style::size(*done),
-                style::size(*total),
-                style::rate(*rate)
-            )
+        // What a start that waits its turn waits behind.
+        let ahead = running.as_ref().and_then(|q| {
+            q.what
+                .strip_prefix("Prepare the start of ")
+                .map(str::to_owned)
         });
+        let arriving = self
+            .activity
+            .live
+            .as_ref()
+            .map(|(_, done, total, rate)| progress_said(*done, *total, *rate));
+        // Until it is ready the pill counts what playing at once needs, so
+        // the line beside it gives the rate and no second count.
+        let rate = self
+            .activity
+            .live
+            .as_ref()
+            .map(|(_, _, _, rate)| style::rate(*rate));
         let mut in_a_row = false;
         let mut last = None;
         let mut done = Vec::new();
@@ -591,14 +634,7 @@ impl Shell {
             }
             if last != Some(part) {
                 last = Some(part);
-                // The words the pills under each heading use.
-                let (id, title) = match part {
-                    Group::Ready => ("activity-ready", "Ready to play"),
-                    Group::Preparing => ("activity-preparing", "Getting ready"),
-                    Group::Available => ("activity-available", "Available"),
-                    Group::Waiting => ("activity-waiting", "Aired, no source yet"),
-                    _ => ("activity-coming", "Coming up"),
-                };
+                let (id, title) = headed(part);
                 followed = followed.child(section(id, title).mb_1());
             }
             let fetched = running
@@ -606,14 +642,24 @@ impl Shell {
                 .and_then(|q| q.work)
                 .is_some_and(|work| show.work == Some(work));
             let live = match (fetched, part) {
+                // Another episode has the turn: which one, when one has.
+                (false, Group::Preparing) if ahead.is_some() => ahead
+                    .as_ref()
+                    .map(|ahead| format!("Waiting its turn, after {ahead}")),
+                // Part of it is there, and nothing is arriving right now.
+                (false, Group::Preparing)
+                    if matches!(show.readiness, Readiness::Preparing { .. }) =>
+                {
+                    Some("Waiting its turn".to_owned())
+                }
                 (false, _) => None,
                 // Ready already: this is the rest of what was asked for.
                 (true, Group::Ready) => Some(match &arriving {
                     Some(line) => format!("Saving more of it now · {line}"),
                     None => "Saving more of it now".to_owned(),
                 }),
-                (true, _) => Some(match &arriving {
-                    Some(line) => format!("Being saved now · {line}"),
+                (true, _) => Some(match &rate {
+                    Some(rate) => format!("Being saved now · {rate}"),
                     None => "Being saved now".to_owned(),
                 }),
             };
@@ -651,12 +697,7 @@ impl Shell {
         let now = match (&page.live, running) {
             (Some((_, done, total, rate)), Some(title)) => Some((
                 format!("Getting ready: {title}"),
-                format!(
-                    "{} of {} · {}",
-                    style::size(*done),
-                    style::size(*total),
-                    style::rate(*rate)
-                ),
+                progress_said(*done, *total, *rate),
                 Some(if *total == 0 {
                     0.
                 } else {
@@ -886,12 +927,7 @@ impl Shell {
             )
             .child(tasks);
 
-        // The heading starts where the column under it starts.
-        let header = self
-            .page_header("activity", "Activity".into(), SharedString::default(), cx)
-            .w_full()
-            .max_w(px(COLUMN + 48.))
-            .mx_auto();
+        let header = self.page_header("activity", "Activity".into(), SharedString::default(), cx);
         div()
             .id("activity")
             .key_context("Activity")
@@ -918,11 +954,10 @@ impl Shell {
                     .px_6()
                     .pb_6()
                     .child(
-                        // One readable column, in the middle of a wide window.
+                        // As wide as Home and Discover, and starting where
+                        // they start.
                         div()
                             .w_full()
-                            .max_w(px(COLUMN))
-                            .mx_auto()
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -954,9 +989,6 @@ const THUMB: u64 = 1 << 61;
 const THUMB_WIDTH: f32 = 46.;
 const THUMB_HEIGHT: f32 = 69.;
 
-/// The width of the page's one column.
-const COLUMN: f32 = 1040.;
-
 /// What the viewer can do with a followed series' next episode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
@@ -966,6 +998,8 @@ enum Group {
     Preparing,
     /// It has a source, which starts a few seconds after Play.
     Available,
+    /// Its source gave out, and another is being looked for.
+    Replacing,
     /// It has aired and no source plays yet.
     Waiting,
     /// It has not aired.
@@ -974,9 +1008,22 @@ enum Group {
     Done,
 }
 
+/// A group's heading, in the words the pills under it use: its element's
+/// name and what it says.
+fn headed(part: Group) -> (&'static str, &'static str) {
+    match part {
+        Group::Ready => ("activity-ready", "Ready to play"),
+        Group::Preparing => ("activity-preparing", "Getting ready"),
+        Group::Available => ("activity-available", "Available"),
+        Group::Replacing => ("activity-replacing", "Finding another source"),
+        Group::Waiting => ("activity-waiting", "Looking for a source"),
+        Group::Coming | Group::Done => ("activity-coming", "Coming up"),
+    }
+}
+
 fn group(readiness: &Readiness) -> Group {
     if crate::ui::status::replacing(readiness) {
-        return Group::Waiting;
+        return Group::Replacing;
     }
     match readiness {
         Readiness::Preparing { .. } | Readiness::Partial { .. } => Group::Preparing,
@@ -1026,6 +1073,10 @@ mod tests {
         assert!(group(&found) == Group::Available);
         assert!(Group::Ready < Group::Preparing && Group::Preparing < Group::Available);
         let slow = "Too slow to play: its swarm sends 2.3 of the 15.2 Mbit/s it needs";
-        assert!(group(&Readiness::Unavailable(slow.into())) == Group::Waiting);
+        // A source that gave out is said apart from an episode nobody has
+        // found a source for yet, in the words its pill uses.
+        assert!(group(&Readiness::Unavailable(slow.into())) == Group::Replacing);
+        let none = "No source was found for this episode yet";
+        assert!(group(&Readiness::Unavailable(none.into())) == Group::Waiting);
     }
 }

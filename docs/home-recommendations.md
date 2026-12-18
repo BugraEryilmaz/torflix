@@ -9,7 +9,7 @@ Home reads only the database, so it works offline. It reloads when background wo
 Shelves appear in this order, and only when they have cards. Library is always shown.
 
 - **Continue Watching**: titles started and not finished, as before.
-- **Up Next**: the next episode of each series the profile has started or follows, once it has aired. An episode in the library plays from its card. Otherwise Enter opens its page at that episode, and the card shows its readiness from stage 5 or **Find sources**. An episode already in Continue Watching is not repeated.
+- **Up Next**: the next episode of each series the profile has started or follows, once it has aired. An episode in the library plays from its card. Otherwise Enter opens its page at that episode, and the card shows its readiness from stage 5 or **Find sources**. A card of a series that is not followed says **Not followed**: nothing prepares its episodes, and Play looks for a source when it is pressed. Episodes that play at once come first, then the ones being made ready, then the ones of series that are not followed, then the ones whose source gave out or was never found. An episode already in Continue Watching is not repeated.
 - **Newly Available**: episodes of followed series that aired in the last 14 days and have a source found, apart from the next one and those already watched. The card names the quality found.
 - **Coming Soon**: next episodes that have not aired yet, soonest first, with their air time.
 - **Recommended**: suggestions, each with its reason.

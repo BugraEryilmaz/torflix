@@ -25,6 +25,13 @@ pub struct Show {
     pub moved_from: Option<String>,
     /// Preparation is on for this series.
     pub prepare: bool,
+    /// The source being saved took the place of one that gave out.
+    pub replaced: bool,
+    /// This viewer started the next episode, so Play goes on from there.
+    pub resumes: bool,
+    /// When the search for a source of the next episode runs again, while
+    /// it has none that plays.
+    pub again_ms: Option<i64>,
 }
 
 /// Every series `profile` follows and its next episode's readiness.
@@ -53,6 +60,9 @@ pub fn shows(
             work: None,
             moved_from: next.and_then(|n| r.revisions(catalog.id).ok()?.remove(&n)),
             prepare,
+            replaced: false,
+            resumes: false,
+            again_ms: None,
             follow,
         };
         let (Some(number), Some(episode)) = (next, episode) else {
@@ -72,16 +82,42 @@ pub fn shows(
                 };
                 let work = r.work_for(&link)?;
                 show.work = work.as_ref().map(|w| w.id);
+                if let Some(work) = &work {
+                    show.replaced = r.sources(work.id)?.len() > 1;
+                }
+                // Where this viewer goes on from, when it was started.
+                let resume = match &work {
+                    Some(work) => r.progress(profile, work.id)?.resume_at(),
+                    None => 0.,
+                };
+                show.resumes = resume > 0.;
                 aired(
                     r,
                     &show,
                     work.map(|w| w.id),
                     number,
+                    resume,
                     device,
                     transfers_allowed,
                 )?
             }
         };
+        // With no source that plays, the viewer is told when one is looked
+        // for again.
+        let looking = match &show.readiness {
+            Readiness::Searching { .. } | Readiness::Unavailable(_) => true,
+            Readiness::Waiting(why) => why.starts_with("retrying: "),
+            _ => false,
+        };
+        if looking {
+            show.again_ms = r
+                .queued_job(&Job::Lookup {
+                    catalog: catalog.id,
+                    season: number.0,
+                    number: number.1,
+                })?
+                .map(|job| job.next_ms);
+        }
         shows.push(show);
     }
     Ok(shows)
@@ -92,6 +128,7 @@ fn aired(
     show: &Show,
     work: Option<WorkId>,
     number: Number,
+    resume: f64,
     device: &DeviceSettings,
     transfers_allowed: bool,
 ) -> anyhow::Result<Readiness> {
@@ -111,7 +148,16 @@ fn aired(
                         .unwrap_or_else(|| hold(device, transfers_allowed).into()),
                 )
             };
+            // A saved start says nothing of the place the viewer goes on
+            // from: past what is saved it is a known source like any other,
+            // on every page alike.
+            let past = |seconds: u32| resume > 0. && resume >= f64::from(seconds);
             return Ok(match plan.state {
+                PlanState::Ready | PlanState::Partial if past(plan.ready_seconds) => {
+                    Readiness::Found {
+                        release: String::new(),
+                    }
+                }
                 PlanState::Ready => Readiness::Ready {
                     seconds: plan.ready_seconds,
                 },

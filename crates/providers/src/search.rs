@@ -50,7 +50,7 @@ pub struct Sources {
 }
 
 /// The movie or episode to find releases of.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Request {
     pub kind: Option<TitleKind>,
     /// The film's or the show's title.
@@ -720,7 +720,10 @@ mod tests {
         assert!(why.unwrap().contains("season pack"));
         assert_eq!(
             confidence("Doctor Who Confidential S04E01", &who),
-            (Confidence::Low, Some("different show".into()))
+            (
+                Confidence::Low,
+                Some("it is another series, with a longer name".into())
+            )
         );
         assert_eq!(
             confidence("Doctor.Who.S04E02.720p", &who).0,

@@ -6,6 +6,7 @@
 use torflix_core::policy::follow::Readiness;
 use torflix_core::policy::prefetch::{NO_DATA, TOO_SLOW};
 
+use crate::background::readiness::Show;
 use crate::ui::style::Tone;
 
 /// A readiness in the viewer's words.
@@ -28,7 +29,48 @@ impl Said {
     }
 }
 
-/// The next episode's state, at `now`.
+/// A followed series' next episode, at `now`: the one status every page
+/// shows for it. A source that took another's place has no number to show
+/// beside the one the viewer saw before, so it says what happened instead.
+pub fn of(show: &Show, now: i64) -> Said {
+    let getting_ready = match &show.readiness {
+        Readiness::Preparing { .. } => true,
+        Readiness::Waiting(why) => why == "queued",
+        _ => false,
+    };
+    if show.replaced && getting_ready {
+        return Said::new(
+            "Getting ready · new source",
+            Tone::Accent,
+            "Its earlier source stopped sending. Another one is saved in its place.",
+        );
+    }
+    let mut said = said(&show.readiness, now);
+    // While no source plays: when one is looked for again.
+    if let Some(at) = show.again_ms {
+        let again = match until(at, now) {
+            Some(when) => format!("It looks again {when}."),
+            None => "It is looking again now.".to_owned(),
+        };
+        said.detail = format!("{} {again}", said.detail).trim().to_owned();
+    }
+    said
+}
+
+/// How long after `now` something is due: "in 6 min", "in 2 hours". Nothing
+/// when it is due.
+fn until(ms: i64, now: i64) -> Option<String> {
+    let minutes = (ms - now + 59_999) / 60_000;
+    Some(match minutes {
+        ..=0 => return None,
+        1 => "in a minute".into(),
+        2..60 => format!("in {minutes} min"),
+        60..120 => "in an hour".into(),
+        _ => format!("in {} hours", minutes / 60),
+    })
+}
+
+/// A readiness in the viewer's words, at `now`.
 pub fn said(readiness: &Readiness, now: i64) -> Said {
     match readiness {
         Readiness::CaughtUp => Said::new(
@@ -55,10 +97,10 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
             Tone::Quiet,
             match checked_ms {
                 Some(at) => format!(
-                    "It has aired. Torflix keeps looking for a source and last looked {}.",
+                    "It has aired, and no source is listed for it yet. Torflix last looked {}.",
                     ago(*at, now)
                 ),
-                None => "It has aired. Torflix is looking for a source.".to_owned(),
+                None => "It has aired, and no source is listed for it yet.".to_owned(),
             },
         ),
         Readiness::Found { .. } => Said::new(
@@ -81,10 +123,13 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
             } else {
                 (done.saturating_mul(100) / total).min(99)
             };
+            // Which episode is arriving right now is for the page to say:
+            // this one may be waiting its turn with what it has. The number
+            // is the pill's: the sentence says what it is a number of.
             Said::new(
                 format!("Getting ready · {percent}%"),
                 Tone::Accent,
-                "Its first minute is being saved, so it starts at once.",
+                "It starts at once when its first minute is saved.",
             )
         }
         Readiness::Ready { seconds } => Said::new(
@@ -240,6 +285,8 @@ mod tests {
         );
         assert_eq!(searching.short, "No source yet");
         assert!(searching.detail.ends_with("last looked 5 min ago."));
+        // The sentence does not say the pill again.
+        assert!(!searching.detail.contains("looking for a source"));
         assert_eq!(
             said(
                 &Readiness::Preparing {
@@ -289,6 +336,80 @@ mod tests {
             );
             assert!(replacing(&gone));
         }
+    }
+
+    /// A source that took another's place starts its own count: the status
+    /// says what happened instead of a number below the one shown before.
+    /// And "being saved" is the page's to say, of the episode arriving.
+    #[test]
+    fn a_replaced_source_shows_no_smaller_number() {
+        let mut show = Show {
+            follow: torflix_store::Follow {
+                profile: torflix_core::ProfileId(1),
+                catalog: 1,
+                name: "Coastline".into(),
+                prepare: None,
+                notify: true,
+                added_ms: 0,
+            },
+            title: None,
+            next: Some((1, 2)),
+            episode: "Lies".into(),
+            readiness: Readiness::Preparing {
+                done: 72,
+                total: 100,
+            },
+            work: None,
+            moved_from: None,
+            prepare: true,
+            replaced: false,
+            resumes: false,
+            again_ms: None,
+        };
+        let first = of(&show, 0);
+        assert_eq!(first.short, "Getting ready · 72%");
+        // The number is said once, by the pill.
+        assert!(!first.detail.contains("72"), "{}", first.detail);
+        assert!(!first.detail.contains("being saved"), "{}", first.detail);
+        assert!(first.detail.starts_with("It starts at once when"));
+        show.replaced = true;
+        show.readiness = Readiness::Preparing {
+            done: 0,
+            total: 100,
+        };
+        let second = of(&show, 0);
+        assert_eq!(second.short, "Getting ready · new source");
+        assert!(second.detail.contains("Another one is saved in its place"));
+        show.readiness = Readiness::Waiting("queued".into());
+        assert_eq!(of(&show, 0).short, "Getting ready · new source");
+        // Once it plays at once it is ready like any other.
+        show.readiness = Readiness::Ready { seconds: 60 };
+        assert_eq!(of(&show, 0).short, "Ready to play");
+        // With no source yet, the viewer is told when one is looked for
+        // again: in minutes, and never as a time that has passed.
+        show.replaced = false;
+        show.readiness = Readiness::Searching {
+            checked_ms: Some(0),
+        };
+        let now = 8 * 60_000;
+        show.again_ms = Some(now + 22 * 60_000);
+        let waiting = of(&show, now);
+        assert_eq!(waiting.short, "No source yet");
+        assert!(
+            waiting
+                .detail
+                .ends_with("Torflix last looked 8 min ago. It looks again in 22 min."),
+            "{}",
+            waiting.detail
+        );
+        show.again_ms = Some(now + 5 * 3_600_000);
+        assert!(
+            of(&show, now)
+                .detail
+                .ends_with("It looks again in 5 hours.")
+        );
+        show.again_ms = Some(now - 1_000);
+        assert!(of(&show, now).detail.ends_with("It is looking again now."));
     }
 
     #[test]

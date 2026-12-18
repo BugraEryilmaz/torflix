@@ -18,7 +18,7 @@ use crate::background::readiness::shows;
 use crate::ui::home::Shell;
 use crate::ui::library::{Badge, Open, Saved, TRANSIENT, Work};
 use crate::ui::settings::TMDB;
-use crate::ui::status::{day, said};
+use crate::ui::status::{day, of};
 use crate::ui::style::Tone;
 
 /// Recommended holds at most this many cards.
@@ -156,27 +156,31 @@ pub(crate) fn load(
                     // How ready a followed series' episode is, over its
                     // poster. One that aired these days is news: it says so.
                     let fresh = now - at <= RECENT_MS;
-                    let badge = followed.get(&id).map(|s| {
-                        let said = said(&s.readiness, now);
-                        if fresh {
-                            Badge::new(format!("New · {}", said.short), said.tone)
-                        } else {
-                            Badge::new(said.short, said.tone)
+                    let badge = match followed.get(&id) {
+                        Some(s) => {
+                            let said = of(s, now);
+                            if fresh {
+                                Badge::new(format!("New · {}", said.short), said.tone)
+                            } else {
+                                Badge::new(said.short, said.tone)
+                            }
                         }
-                    });
+                        // Nothing prepares an episode of a series that is
+                        // not followed, and its card says why it has no
+                        // word of how ready it is: Play looks for a source
+                        // when it is pressed.
+                        None if fresh => Badge::new("New · Not followed", Tone::Quiet),
+                        None => Badge::new("Not followed", Tone::Quiet),
+                    };
                     let card = match work {
                         // Continue Watching already shows it, and says there
                         // how ready it is to go on.
                         Some(work) if continuing.contains(&work.id) => {
-                            let resume = saved
-                                .continuing
-                                .iter()
-                                .find(|(w, _)| w.id == work.id)
-                                .map_or(0., |(_, progress)| progress.resume_at());
                             if let Some(show) = followed.get(&id) {
+                                let said = of(show, now);
                                 saved
                                     .badges
-                                    .insert(work.id, resumed(&show.readiness, resume, now));
+                                    .insert(work.id, Badge::new(said.short, said.tone));
                             }
                             None
                         }
@@ -196,9 +200,11 @@ pub(crate) fn load(
                             open(number),
                         )),
                     };
-                    let order = followed.get(&id).map_or(1, |s| order(&s.readiness));
+                    let order = followed
+                        .get(&id)
+                        .map_or(UNFOLLOWED, |s| order(&s.readiness));
                     up_next.extend(card.map(|mut card| {
-                        card.badge = badge;
+                        card.badge = Some(badge);
                         (order, card)
                     }));
                 }
@@ -340,39 +346,23 @@ pub(crate) fn load(
 }
 
 /// Where an aired next episode stands in Up Next: the ones that play at
-/// once, then the ones with a source, then the ones whose source gave out,
-/// then the ones nothing was found for.
+/// once, then the ones with a source that is being made ready, then the
+/// ones of series that are not followed (Play looks for a source when it is
+/// pressed), then the ones whose source gave out, then the ones nothing was
+/// found for.
 fn order(readiness: &Readiness) -> u8 {
     match readiness {
         Readiness::Ready { .. } | Readiness::Downloaded => 0,
-        Readiness::Searching { .. } => 3,
-        Readiness::Unavailable(_) => 2,
-        _ if crate::ui::status::replacing(readiness) => 2,
+        Readiness::Searching { .. } => 4,
+        Readiness::Unavailable(_) => 3,
+        _ if crate::ui::status::replacing(readiness) => 3,
         _ => 1,
     }
 }
 
-/// The state of an episode that was started, for its card in Continue
-/// Watching. A saved start says nothing of the place it goes on from: past
-/// what is saved, it is a source that is known, which starts in seconds.
-fn resumed(readiness: &Readiness, resume: f64, now: i64) -> Badge {
-    let past = matches!(
-        readiness,
-        Readiness::Ready { seconds } | Readiness::Partial { seconds }
-            if resume >= f64::from(*seconds)
-    ) || matches!(readiness, Readiness::Preparing { .. } | Readiness::Stale)
-        || matches!(readiness, Readiness::Waiting(why) if why == "queued");
-    let said = match past {
-        true => said(
-            &Readiness::Found {
-                release: String::new(),
-            },
-            now,
-        ),
-        false => said(readiness, now),
-    };
-    Badge::new(said.short, said.tone)
-}
+/// The place in Up Next of a next episode whose series is not followed:
+/// see [`order`].
+const UNFOLLOWED: u8 = 2;
 
 /// Which suggestion lists are due, for the profile's seeds.
 fn due(r: &Repo, profile: ProfileId, now: i64) -> anyhow::Result<Vec<(String, Option<Key>)>> {

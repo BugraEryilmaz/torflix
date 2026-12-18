@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -139,6 +139,52 @@ pub enum Event {
     Ended(Result<End, String>),
 }
 
+/// Subtitle files being read while their video plays.
+struct LateReading {
+    /// True until each file has been handed to the player or given up.
+    pending: Arc<AtomicBool>,
+    cancel: Cancel,
+    thread: thread::JoinHandle<()>,
+}
+
+impl LateReading {
+    /// End the reading and wait for it: the engine it reads from stops next.
+    fn stop(self) {
+        self.cancel.cancel();
+        let _ = self.thread.join();
+    }
+}
+
+/// Read subtitle files that were late for the start in a thread of their
+/// own, and list each in the player as it arrives.
+fn read_late(
+    late: torrents::LateSubtitles,
+    requests: mpsc::Sender<torflix_player::Request>,
+) -> LateReading {
+    let pending = Arc::new(AtomicBool::new(true));
+    let cancel = Cancel::new();
+    let (reading, over) = (cancel.clone(), pending.clone());
+    let thread = thread::spawn(move || {
+        late.read(&reading, |path| {
+            let _ = requests.send(torflix_player::AddSubtitle::listed(path).into());
+        });
+        // The player lists a file a moment after it is sent. Until then
+        // nothing is looked for in its place.
+        for _ in 0..20 {
+            if reading.is_cancelled() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        over.store(false, Ordering::Release);
+    });
+    LateReading {
+        pending,
+        cancel,
+        thread,
+    }
+}
+
 impl Shell {
     /// Settings that apply when the next session starts.
     fn options(&self) -> Options {
@@ -190,6 +236,11 @@ impl Shell {
             cx.notify();
             return;
         };
+        // A torrent can have gone silent since it was saved: what would
+        // take its place is looked for while it starts.
+        if let (Source::Torrent { .. }, Some(open)) = (&source, &work.open) {
+            self.search_early(open, window, cx);
+        }
         #[cfg(test)]
         if let Some(actions) = self.fake_player.clone() {
             self.play_fake(work, actions, window, cx);
@@ -212,6 +263,7 @@ impl Shell {
         log::info!("Playing {}", Sensitive(&title));
         let (actions, receive) = mpsc::channel();
         let (switches, switch_requests) = mpsc::channel();
+        let late_requests = switches.clone();
         let switcher = Switcher::new(switches);
         let keep = switcher.keep.clone();
         let (send, events) = async_channel::bounded(4);
@@ -264,6 +316,7 @@ impl Shell {
             let runtime = prepared.runtime.filter(|_| !prepared.measured);
             let mut prepared = Some(prepared);
             let mut watch = None;
+            let mut late = None;
             let opened = match source {
                 Source::File(path) => {
                     let origin = Origin::File(path);
@@ -280,9 +333,14 @@ impl Shell {
                             if let Some(prepared) = prepared.as_mut() {
                                 prepared.release = release(&metainfo, file);
                             }
-                            let opened =
-                                torrents::open(&metainfo, file, &config, &device, limit, &opening)?;
+                            // The engine that chose it moments ago goes on
+                            // with it. Any other one it left stops here.
+                            let running = sources::take_over(&config.folder(), &info_hash);
+                            let opened = torrents::open_on(
+                                running, &metainfo, file, &config, &device, limit, &opening,
+                            )?;
                             subtitle_files.extend(opened.subtitles);
+                            late = opened.late;
                             // A source nobody sends, or sends too slowly to
                             // play, ends here so another can be found.
                             watch = Some(sources::watch_start(
@@ -304,15 +362,19 @@ impl Shell {
                 }
             };
             let result = opened.and_then(|(source, origin)| {
+                // Subtitle files of the release that had not arrived are
+                // read on while it plays, and listed as each comes.
+                let reading = late.take().map(|late| read_late(late, late_requests));
                 if let Some(mut prepared) = prepared.take() {
                     prepared.externals = subtitle_files.len();
+                    prepared.late = reading.as_ref().map(|r| r.pending.clone());
                     let _ = send.send_blocking(Event::Prepared(Box::new(prepared)));
                 }
                 options.subtitle_files = subtitle_files;
                 let _ = send.send_blocking(Event::Opened(origin));
                 // SAFETY: The host surface belongs to `Shell`, which lives as long
                 // as the window. Quitting waits for this session to end first.
-                unsafe {
+                let ended = unsafe {
                     torflix_player::play(
                         source,
                         &options,
@@ -323,7 +385,12 @@ impl Shell {
                             let _ = send.try_send(Event::Snapshot(Box::new(state)));
                         },
                     )
+                };
+                // Before the engine it reads from stops.
+                if let Some(reading) = reading {
+                    reading.stop();
                 }
+                ended
             });
             let gave_up = watch.and_then(sources::StartWatch::finish);
             // Stop every transfer, release the cache entries, then return
@@ -455,6 +522,7 @@ impl Shell {
         }
         session.tracks_chosen = true;
         let tracks = &state.tracks;
+        session.captions.externals = crate::ui::captions::external_subtitles(tracks);
         let prefs = &session.captions.prefs;
         let audio = choose_audio(tracks, prefs, session.captions.original());
         let current = tracks
@@ -499,9 +567,9 @@ impl Shell {
             log::warn!("Stopped: free space fell below the floor");
             self.send(Action::Quit);
             self.notice = format!(
-                "Stopped: the cache drive has less than {:.1} GiB free. Free some space or lower \
+                "Stopped: the cache drive has less than {:.1} GB free. Free some space or lower \
                  the floor in Settings, then play it again.",
-                floor as f64 / (1u64 << 30) as f64
+                floor as f64 / 1e9
             )
             .into();
         }

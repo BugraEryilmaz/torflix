@@ -795,7 +795,10 @@ mod tests {
             r.tx.execute("UPDATE profile_settings SET json = 'not json'", [])?;
             assert_eq!(r.profile_settings(p.id)?, ProfileSettings::default());
             r.tx.execute("INSERT INTO device_settings VALUES (1, '{\"cache_limit_mib\": 1}')", [])?;
-            assert_eq!(r.device_settings()?.cache_limit_mib, 2048);
+            assert_eq!(
+                r.device_settings()?.cache_limit_mib,
+                DeviceSettings::default().cache_limit_mib
+            );
             Ok(())
         })
         .unwrap();

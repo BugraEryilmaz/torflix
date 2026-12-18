@@ -15,7 +15,7 @@ use crate::ui::card::MUTED;
 use crate::ui::home::Shell;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::settings::{chip, choices, note, setting};
-use crate::ui::status::said;
+use crate::ui::status::of;
 use crate::ui::style;
 
 /// The active profile's follow of the open series.
@@ -81,7 +81,7 @@ impl Following {
         let show = self.show.as_ref().filter(|s| s.next == Some(number))?;
         match show.readiness {
             Readiness::CaughtUp | Readiness::Unannounced | Readiness::Scheduled { .. } => None,
-            _ => Some(said(&show.readiness, now_ms())),
+            _ => Some(of(show, now_ms())),
         }
     }
 }
@@ -395,7 +395,7 @@ impl Shell {
         let profile_prepares = self.settings.prepare;
         let mut row = None;
         if let Some(show) = following.show.as_ref().filter(|_| !quiet) {
-            let said = said(&show.readiness, now_ms());
+            let said = of(show, now_ms());
             let episode = match show.next {
                 Some((season, number)) if show.episode.is_empty() => {
                     format!("Next: S{season} E{number}")
@@ -418,6 +418,7 @@ impl Shell {
             row = Some(
                 div()
                     .id("follow-readiness")
+                    .debug_selector(|| "follow-readiness".into())
                     .role(Role::Status)
                     .aria_label(SharedString::from(line))
                     .flex()

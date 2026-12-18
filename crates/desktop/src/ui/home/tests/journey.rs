@@ -346,6 +346,10 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
         tree.contains("Coastline · S1 E2 · Lies. Available. A source is known"),
         "{tree}"
     );
+    // Its heading says "Available": the row does not say it again in a
+    // pill beside Play.
+    assert!(cx.debug_bounds("activity-pill-0").is_none());
+    assert!(tree.contains("\"Play Coastline · S1 E2 · Lies\""), "{tree}");
 
     // Its start is being saved, as the background reports it.
     shell.update(cx, |s, cx| {
@@ -362,19 +366,24 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
             running: true,
             error: None,
         }];
-        page.progress("a".repeat(40), 1, 184 << 20, 310 << 20, 2 << 20);
+        page.progress("a".repeat(40), 1, 184_000_000, 310_000_000, 2_000_000);
         cx.notify();
     });
     let tree = a11y(cx);
     assert!(tree.contains("\"label\": \"Getting ready\""), "{tree}");
+    // The pill counts what playing at once needs, and the line beside it
+    // gives the rate: no second count that reads otherwise.
     assert!(
         tree.contains(
-            "Coastline · S1 E2 · Lies. Getting ready · 40%. Its first minute is being saved, \
-             so it starts at once. Being saved now · 184 MB of 310 MB · "
+            "Coastline · S1 E2 · Lies. Getting ready · 40%. It starts at once when its first \
+             minute is saved. Being saved now · "
         ),
         "{tree}"
     );
+    assert!(!tree.contains("184 MB of 310 MB"), "{tree}");
     assert!(cx.debug_bounds("activity-arriving").is_some());
+    // A pill that says more than its heading stays.
+    assert!(cx.debug_bounds("activity-pill-0").is_some());
     // No second card for the same episode.
     assert!(!tree.contains("Getting ready: Coastline"), "{tree}");
     assert!(cx.debug_bounds("activity-live").is_none());
@@ -391,7 +400,48 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
         tree.contains("Getting ready: Harbour S01E01. 184 MB of 310 MB"),
         "{tree}"
     );
-    assert!(cx.debug_bounds("activity-arriving").is_none());
+    // The row that has part of its start and is not the one arriving says
+    // that it waits, and not that it is being saved.
+    assert!(
+        tree.contains(
+            "It starts at once when its first minute is saved. Waiting its turn, after \
+             Harbour S01E01"
+        ),
+        "{tree}"
+    );
+    assert!(!tree.contains("Being saved now"), "{tree}");
+
+    // An episode the viewer started is gone on with, in the word its card
+    // on Home uses.
+    shell.update(cx, |s, cx| {
+        s.activity.shows[0].resumes = true;
+        cx.notify();
+    });
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("\"Resume Coastline · S1 E2 · Lies\""),
+        "{tree}"
+    );
+    assert!(!tree.contains("\"Play Coastline"), "{tree}");
+
+    // Its source gave out: it stands under a heading that says so, in its
+    // status's own words, apart from episodes no source was found for.
+    shell.update(cx, |s, cx| {
+        let slow = "Too slow to play: its swarm sends 2.3 of the 15.2 Mbit/s it needs";
+        s.activity.shows[0].readiness = Readiness::Unavailable(slow.into());
+        s.activity.queue.clear();
+        cx.notify();
+    });
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("\"label\": \"Finding another source\""),
+        "{tree}"
+    );
+    assert!(
+        !tree.contains("\"label\": \"Looking for a source\""),
+        "{tree}"
+    );
+    assert!(cx.debug_bounds("activity-pill-0").is_none());
 }
 
 /// A series the viewer is caught up on opens at its top and says so: what
@@ -438,6 +488,9 @@ fn a_series_the_viewer_caught_up_on_says_so_at_its_top(cx: &mut TestAppContext) 
         actions.top() > px(0.) && actions.top() < px(400.),
         "{actions:?}"
     );
+    // That it is caught up is said first, above what can still be done.
+    let said = cx.debug_bounds("follow-readiness").expect("its status");
+    assert!(said.bottom() <= actions.top(), "{said:?} {actions:?}");
 }
 
 #[gpui::test]

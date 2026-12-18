@@ -403,11 +403,34 @@ pub struct Candidate {
     pub verified: Option<Verified>,
 }
 
+/// A release's name without the pictures some sites decorate their listings
+/// with: a star before the name of an upload they vouch for, a flag, a
+/// flame. They say nothing of the release, and a star among them reads as
+/// the app's own mark for the best match.
+fn undecorated(name: String) -> String {
+    let picture = |c: char| {
+        matches!(
+            u32::from(c),
+            // Symbols and dingbats, stars, and the emoji planes; then what
+            // joins and styles them.
+            0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF | 0x200D | 0xFE0F
+        )
+    };
+    if !name.contains(picture) {
+        return name;
+    }
+    // The gap a picture leaves between two words closes.
+    name.replace(picture, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Candidate {
     pub fn new(name: impl Into<String>, locator: Locator, provenance: Provenance) -> Self {
         let locator_hash = locator.info_hash();
         Self {
-            name: name.into(),
+            name: undecorated(name.into()),
             info_hash: locator_hash,
             locators: vec![locator],
             file: None,
@@ -456,21 +479,22 @@ impl Candidate {
     /// A short quality label: "2160p · WEB-DL · HDR10 · HEVC".
     pub fn quality(&self) -> String {
         let t = self.traits();
-        let mut parts = vec![match t.height {
-            Some(h) => format!("{h}p"),
-            None => "Resolution unknown".into(),
-        }];
+        // Only what is known: a headline of unknowns is longer and says less.
+        let mut parts: Vec<String> = t.height.map(|h| format!("{h}p")).into_iter().collect();
         if let Some(origin) = t.origin {
             parts.push(origin.label().into());
         }
         if let Some(hdr) = t.hdr {
             parts.push(hdr.label().into());
         }
-        if let Some(codec) = t.codec {
+        if let Some(codec) = t.codec.filter(|c| *c != Codec::Other) {
             parts.push(codec.label().into());
         }
         if let Some(edition) = &t.edition {
             parts.push(title_case(edition));
+        }
+        if parts.is_empty() {
+            return "Quality unknown".into();
         }
         parts.join(" · ")
     }
@@ -736,6 +760,33 @@ const UNANSWERED_POINTS: i64 = 150;
 /// wins at the same quality unless the pack is far better seeded. Old
 /// series are often seeded only as packs.
 const PACK_POINTS: i64 = 60;
+/// Smaller than this, a file is a clip whatever the runtime: even a short
+/// episode at a bitrate too low to watch is larger.
+const SMALLEST: u64 = 25 << 20;
+/// Under this many bits a second over the runtime, a file is a clip and
+/// not the work.
+const CLIP_BPS: u64 = 250_000;
+/// The same for a release that says it is 1080p or more: the smallest real
+/// ones run at several times this.
+const CLIP_HD_BPS: u64 = 500_000;
+/// With no runtime to go by, a video that says itself that it runs for less
+/// than this is not an episode or a film: the shortest episodes run eleven
+/// minutes.
+const SHORTEST_SECONDS: u32 = 8 * 60;
+
+/// What a doubt of the matcher means when it says the release is another
+/// work than the one asked for, in the viewer's words. Such a release is
+/// set aside, not offered as one that may not match.
+fn another_work(doubt: &str) -> Option<&'static str> {
+    match doubt {
+        "different episode number" => {
+            Some("Not this episode: its name gives another episode number")
+        }
+        "not the episode" => Some("Not this episode: its name does not say this episode"),
+        "earlier than the series" => Some("Not this episode: it is older than the series"),
+        _ => None,
+    }
+}
 
 fn score(
     index: usize,
@@ -1006,20 +1057,49 @@ fn score(
         want.runtime_minutes.filter(|m| *m > 0),
     ) {
         let bps = size.saturating_mul(8) / (u64::from(minutes) * 60);
-        if bps < 200_000 {
+        let hd = t.height.filter(|h| *h >= 1080);
+        if bps < CLIP_BPS {
             reject(
                 &mut rejected,
                 "Too small for the runtime: a clip or promo".into(),
+            );
+        } else if let Some(height) = hd.filter(|_| bps < CLIP_HD_BPS) {
+            reject(
+                &mut rejected,
+                format!("Too small to be {height}p over the runtime: a clip or promo"),
             );
         } else {
             // A word joiner keeps the unit on one line.
             reasons.push(format!("About {:.1} Mbit/\u{2060}s", bps as f64 / 1e6));
         }
     }
+    // With no runtime to go by, a few megabytes are still a clip.
+    if want.runtime_minutes.filter(|m| *m > 0).is_none()
+        && c.size
+            .filter(|_| !c.pack)
+            .is_some_and(|size| size < SMALLEST)
+    {
+        reject(
+            &mut rejected,
+            "Too small to be the whole video: a clip or promo".into(),
+        );
+    }
     if let (Some(seconds), Some(minutes)) = (c.seconds, want.runtime_minutes.filter(|m| *m > 0))
         && seconds < minutes * 60 / 2
     {
         reject(&mut rejected, "Shorter than half the runtime".into());
+    }
+    // With no runtime to go by, a few minutes are still a clip.
+    if want.runtime_minutes.filter(|m| *m > 0).is_none()
+        && c.seconds.is_some_and(|seconds| seconds < SHORTEST_SECONDS)
+    {
+        reject(
+            &mut rejected,
+            "Shorter than an episode or a film: a clip or promo".into(),
+        );
+    }
+    if let Some(why) = c.doubt.as_deref().and_then(another_work) {
+        reject(&mut rejected, why.into());
     }
 
     let providers = c
@@ -1034,9 +1114,11 @@ fn score(
     }
 
     // The viewer's trust in the indexer settles otherwise similar releases.
+    // It is a reason like the others, for the row's details: on every row
+    // of a list it would say the same of most of them.
     if let Some((points, why)) = trust(c, &prefs.trusted) {
         score += points;
-        note(&mut reasons, &mut notes, why);
+        reasons.push(why);
     }
 
     // Confidence decides whether it may be chosen without asking.
@@ -1050,8 +1132,8 @@ fn score(
                 300
             };
             let why = match &c.doubt {
-                Some(doubt) => format!("Uncertain match: {doubt}"),
-                None => "Uncertain match".into(),
+                Some(doubt) => format!("May not match: {doubt}"),
+                None => "May not match".into(),
             };
             notes.insert(0, why.clone());
             reasons.insert(0, why);
@@ -1079,6 +1161,23 @@ pub fn confident(ranked: &[Ranked]) -> impl Iterator<Item = &Ranked> {
 
 #[cfg(test)]
 mod tests {
+    /// A site's decorations are not part of a release's name, and a name
+    /// in another script is left as it is.
+    #[test]
+    fn a_name_loses_its_decorations() {
+        let named = |name: &str| super::undecorated(name.to_owned());
+        assert_eq!(
+            named("\u{2B50} The.Flash.S07.1080p.BluRay \u{2B50}"),
+            "The.Flash.S07.1080p.BluRay"
+        );
+        assert_eq!(
+            named("Film \u{1F525}\u{1F1EE}\u{1F1F9} 2021 \u{2764}\u{FE0F} 1080p"),
+            "Film 2021 1080p"
+        );
+        let russian = "\u{411}\u{43E}\u{441}\u{445} / Bosch / S4E1-10  [WEBRip 1080p]";
+        assert_eq!(named(russian), russian);
+    }
+
     use super::*;
 
     fn listing(provider: &str, name: &str, locator: Locator) -> Candidate {
@@ -1459,6 +1558,143 @@ mod tests {
             ranked[1..]
                 .iter()
                 .all(|r| matches!(r.tier, Tier::Rejected(_)))
+        );
+    }
+
+    /// A file far too small for the runtime is a clip, whatever its name
+    /// says, and one that claims 1080p is held to more: 120 MB for 42
+    /// minutes is no 1080p episode. A small encode that says what it is
+    /// stays.
+    #[test]
+    fn a_file_too_small_for_what_it_claims_is_a_clip() {
+        let mut promo = listing("t", "Show S07E01 1080p WEB-DL", magnet('1'));
+        promo.size = Some(120_000_000);
+        let mut small = listing("t", "Show S07E01 480p WEB x265", magnet('2'));
+        small.size = Some(110_000_000);
+        let mut clip = listing("t", "Show S07E01 480p WEB", magnet('3'));
+        clip.size = Some(60_000_000);
+        let mut real = listing("t", "Show S07E01 1080p WEB-DL x265", magnet('4'));
+        real.size = Some(400_000_000);
+        let candidates = vec![promo, small, clip, real];
+        let want = Want {
+            runtime_minutes: Some(42),
+            ..Default::default()
+        };
+        let ranked = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &want,
+        );
+        let tier = |index: usize| &ranked.iter().find(|r| r.index == index).unwrap().tier;
+        assert_eq!(
+            *tier(0),
+            Tier::Rejected("Too small to be 1080p over the runtime: a clip or promo".into())
+        );
+        assert!(!matches!(tier(1), Tier::Rejected(_)), "{:?}", tier(1));
+        assert_eq!(
+            *tier(2),
+            Tier::Rejected("Too small for the runtime: a clip or promo".into())
+        );
+        assert!(!matches!(tier(3), Tier::Rejected(_)), "{:?}", tier(3));
+    }
+
+    /// A promo that says how long it runs is refused when the episode's
+    /// runtime is unknown, and a release the matcher found to be another
+    /// episode is set aside, while one it only doubts stays on offer.
+    #[test]
+    fn a_short_promo_and_another_episode_are_set_aside() {
+        // An archive item of 77 MB that runs 186 s, listed for an episode
+        // whose runtime no catalog knows.
+        let mut promo = listing("archive", "Show Cast Meet-and-Greet 1080p", magnet('1'));
+        promo.size = Some(76_893_363);
+        promo.seconds = Some(186);
+        let mut whole = listing("t", "Show S03E08 1080p WEB", magnet('2'));
+        whole.size = Some(1_691_000_000);
+        whole.seconds = Some(41 * 60);
+        let mut other = listing("archive", "Show Season 1 Episode 3", magnet('3'));
+        other.confidence = Confidence::Low;
+        other.doubt = Some("different episode number".into());
+        let mut unsaid = listing("archive", "Show extras", magnet('4'));
+        unsaid.confidence = Confidence::Low;
+        unsaid.doubt = Some("not the episode".into());
+        let mut translated = listing("t", "Show 3x08 Un Altro Titolo 1080p", magnet('5'));
+        translated.confidence = Confidence::Low;
+        translated.doubt = Some("different episode title".into());
+        let candidates = vec![promo, whole, other, unsaid, translated];
+        let ranked = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &Want::default(),
+        );
+        let tier = |index: usize| &ranked.iter().find(|r| r.index == index).unwrap().tier;
+        assert!(
+            matches!(tier(0), Tier::Rejected(why) if why.starts_with("Shorter than")),
+            "{:?}",
+            tier(0)
+        );
+        assert_eq!(*tier(1), Tier::Recommended);
+        for index in [2, 3] {
+            assert!(
+                matches!(tier(index), Tier::Rejected(why) if why.starts_with("Not this episode: ")),
+                "{:?}",
+                tier(index)
+            );
+        }
+        // Only doubted: the viewer may still play it.
+        assert_eq!(*tier(4), Tier::Uncertain);
+        // With a runtime the same promo was refused already.
+        let known = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &Want {
+                runtime_minutes: Some(41),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            known.iter().find(|r| r.index == 0).unwrap().tier,
+            Tier::Rejected(_)
+        ));
+    }
+
+    /// A series often has no runtime listed. A file of a few megabytes is
+    /// still a clip, and a headline names only what is known.
+    #[test]
+    fn a_clip_is_refused_without_a_runtime_and_unknowns_stay_out_of_the_headline() {
+        let mut clip = listing("t", "Show S07E01 2360p", magnet('1'));
+        clip.size = Some(17 << 20);
+        let mut episode = listing("t", "Show S07E01 WEB-DL x264", magnet('2'));
+        episode.size = Some(400 << 20);
+        let mut pack = listing("t", "Show S07 1080p", magnet('3'));
+        pack.pack = true;
+        pack.size = Some(10 << 20);
+        let candidates = vec![clip, episode, pack];
+        let ranked = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &Want::default(),
+        );
+        let tier = |index: usize| &ranked.iter().find(|r| r.index == index).unwrap().tier;
+        assert!(
+            matches!(tier(0), Tier::Rejected(why) if why.starts_with("Too small")),
+            "{:?}",
+            tier(0)
+        );
+        assert!(!matches!(tier(1), Tier::Rejected(_)), "{:?}", tier(1));
+        // A pack's size is not its episode's.
+        assert!(
+            !matches!(tier(2), Tier::Rejected(why) if why.starts_with("Too small")),
+            "{:?}",
+            tier(2)
+        );
+        assert_eq!(candidates[1].quality(), "WEB-DL · H.264");
+        assert_eq!(
+            listing("t", "Show S07E01", magnet('4')).quality(),
+            "Quality unknown"
         );
     }
 

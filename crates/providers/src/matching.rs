@@ -102,21 +102,37 @@ fn tag(word: &str) -> bool {
 
 /// Release names end the show's name right before the episode or season
 /// number. More title words there name another show: Dark Hole for Dark,
-/// Doctor Who Confidential for Doctor Who, or Bosch Legacy for Bosch.
-fn another_show(before: &[String], show: &[String]) -> bool {
+/// Doctor Who Confidential for Doctor Who, or Bosch Legacy for Bosch. When
+/// the words do not even begin as the show's name does, it is more likely
+/// the show under a translated name, and the reason says that instead.
+fn another_show(before: &[String], show: &[String]) -> Option<&'static str> {
     // The show's own words stay, so a name of numbers such as 9-1-1 is
     // still seen.
     let named: Vec<&String> = before
         .iter()
         .filter(|w| !tag(w) || show.contains(w))
         .collect();
-    named.len() >= show.len()
+    let another = named.len() >= show.len()
         && named.iter().any(|w| show.contains(w))
         && !named[named.len() - show.len()..]
             .iter()
             .copied()
-            .eq(show.iter())
+            .eq(show.iter());
+    if !another {
+        return None;
+    }
+    let longer = named.len() > show.len() && named[..show.len()].iter().copied().eq(show.iter());
+    Some(if longer {
+        ANOTHER_SERIES
+    } else {
+        NAMED_DIFFERENTLY
+    })
 }
+
+/// The show's whole name and then more of a title: another series.
+pub const ANOTHER_SERIES: &str = "it is another series, with a longer name";
+/// Some of the show's words in another name: a translation, most likely.
+pub const NAMED_DIFFERENTLY: &str = "it is named differently, perhaps in another language";
 
 /// The episode a series search is looking for.
 pub struct EpisodeWant<'a> {
@@ -160,9 +176,9 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
             }
         });
         if let Some((start, _)) = token
-            && another_show(&found[..start], &show)
+            && let Some(why) = another_show(&found[..start], &show)
         {
-            return Some("different show");
+            return Some(why);
         }
         // They put the episode title right after the number and end it at
         // the first tag: Show.S04E01.Partners.in.Crime.720p.
@@ -241,7 +257,7 @@ pub fn season_pack(candidate: &str, show: &str, season: u32) -> bool {
         _ => from == season,
     };
     (0..found.len()).any(|i| {
-        if another_show(&found[..i], &show) {
+        if another_show(&found[..i], &show).is_some() {
             return false;
         }
         let next = found.get(i + 1).map(String::as_str);
@@ -367,7 +383,22 @@ mod tests {
         );
         assert_eq!(
             episode_mismatch("Doctor Who Confidential S04E01", &who),
-            Some("different show")
+            Some(ANOTHER_SERIES)
+        );
+        // The same show under its Italian name is not called another series.
+        let percy = EpisodeWant {
+            show: "Percy Jackson and the Olympians",
+            year: 2023,
+            episode: (3, 8),
+            name: None,
+        };
+        assert_eq!(
+            episode_mismatch("Percy Jackson e gli Dei dell'Olimpo S03E08 1080p", &percy),
+            Some(NAMED_DIFFERENTLY)
+        );
+        assert_eq!(
+            episode_mismatch("Percy Jackson and the Olympians S03E08 1080p", &percy),
+            None
         );
         assert_eq!(
             episode_mismatch("S04E02 - The Fires of Pompeii.mp4", &who),
@@ -386,7 +417,7 @@ mod tests {
         assert_eq!(episode_mismatch("Dark Episode 1", &dark), None);
         assert_eq!(
             episode_mismatch("Dark hole 2021 - Dark hole 2021 S01E01", &dark),
-            Some("different show")
+            Some(ANOTHER_SERIES)
         );
         assert_eq!(
             episode_mismatch("[Group] Dark (2017) S01E01 1080p", &dark),

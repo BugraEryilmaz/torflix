@@ -5,7 +5,8 @@
 //! season pack below it answers in a second. So the best releases are asked
 //! for their file lists at the same time, and the best-ranked one that
 //! answers is used. A better-ranked release that stays silent is waited for
-//! a few seconds only, so a dead torrent costs seconds, not its timeout.
+//! a few seconds only, so a dead torrent costs seconds, not its timeout,
+//! and the start of the best one that has answered is read during that wait.
 //! The others keep being asked meanwhile: when the first choice disappoints,
 //! the next is the best of those that have answered since.
 //!
@@ -19,14 +20,22 @@ pub const WIDTH: usize = 8;
 /// before a worse one is used: a healthy torrent answers within it.
 pub const SETTLE_MS: u64 = 2_500;
 /// A release that ranks clearly above the best one that answered, by
-/// [`MARGIN`], gets this long.
-pub const GRACE_MS: u64 = 5_000;
+/// [`MARGIN`], gets this long. Torrents that answer at all answer in a
+/// second or two; an old title's best listings are often dead, and every
+/// start of it pays this wait in full.
+pub const GRACE_MS: u64 = 3_500;
+/// While better-ranked releases are given their time, the start of the best
+/// one that has answered is read, once every better one has been silent for
+/// this long: a healthy torrent has answered by then, and a list whose top
+/// is dead does not cost the read's time on top of the wait.
+pub const EARLY_MS: u64 = 1_000;
 /// A release silent for this long after it was asked is given up.
 pub const DEADLINE_MS: u64 = 20_000;
 /// While nothing plays, the next [`WIDTH`] releases are asked this long
 /// after the last, beside the ones still silent: a list whose top is all
 /// dead must not cost its whole deadline before the living are asked. When
-/// none has answered at all after [`SETTLE_MS`], they are asked then.
+/// none has sent a byte after [`SETTLE_MS`], they are asked then: a torrent
+/// that answers and has nobody sending is no more alive than a silent one.
 pub const WAVE_MS: u64 = 5_000;
 /// A silent release is waited for past [`SETTLE_MS`] only if it ranks at
 /// least this much above the best one that answered: less is not worth the
@@ -40,10 +49,24 @@ pub const KEEPS_UP_PERCENT: u64 = 70;
 const LIGHTER_PERCENT: u64 = 70;
 
 /// A read of a playing source that has waited this long with nothing
-/// received shows a torrent nobody is sending.
-pub const START_SILENCE_MS: u64 = 15_000;
+/// received shows a torrent nobody is sending. A swarm that sends answers
+/// a new engine within two to five seconds; a viewer who pressed Play
+/// should not look at a dead one for longer than this.
+pub const START_SILENCE_MS: u64 = 7_000;
+/// The same read with not one peer connected shows it sooner. A swarm that
+/// lives connects its first peer to a new engine within a second (0.3 to
+/// 0.6 s in the starts of the live report), so this is several times that,
+/// and three seconds less of looking at a source nobody is there for.
+pub const START_NOBODY_MS: u64 = 4_000;
 /// A playing source's rate is judged this long after its first byte.
 pub const START_JUDGE_MS: u64 = 20_000;
+/// A playing source that sends less than [`FAR_PERCENT`] of its bitrate is
+/// judged this long after its first byte, once the player has waited
+/// [`STALLED_MS`] for it: it is not on its way to a rate that plays, and
+/// the viewer is looking at it.
+pub const START_EARLY_MS: u64 = 10_000;
+const FAR_PERCENT: u64 = 35;
+const STALLED_MS: u64 = 2_000;
 
 /// How a release's torrent has answered so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +143,15 @@ pub enum Start {
     },
 }
 
+/// Whether a playing source that has received `received` bytes has nobody
+/// to send it: no peer is connected, and the player's read has waited
+/// `waiting_ms` for data. A source with no peers to count (a web server)
+/// is not judged here, and one whose peers are connected and silent is
+/// given the longer [`START_SILENCE_MS`].
+pub fn nobody_there(peers: Option<usize>, received: u64, waiting_ms: Option<u64>) -> bool {
+    received == 0 && peers == Some(0) && waiting_ms.is_some_and(|waited| waited >= START_NOBODY_MS)
+}
+
 /// Judge the start of a playing source that has received `received` bytes,
 /// the first of them `since_first_ms` ago, while the player's read has
 /// waited `waiting_ms` for data. `needed_bps` is the bitrate it plays at,
@@ -133,19 +165,28 @@ pub fn start(
     match since_first_ms {
         None if waiting_ms.is_some_and(|waited| waited >= START_SILENCE_MS) => Start::Silent,
         None => Start::Wait,
-        Some(ms) if ms < START_JUDGE_MS => Start::Wait,
+        Some(ms) if ms < START_EARLY_MS => Start::Wait,
         Some(ms) => {
             let rate_bps = received.saturating_mul(8_000) / ms.max(1);
-            match needed_bps {
+            let judged = ms >= START_JUDGE_MS;
+            let slow = match needed_bps {
                 // A player that is not waiting has what it needs whatever
                 // the rate: it is paused, or plays what was prepared.
-                Some(needed_bps) if waiting_ms.is_some() && !keeps_up(rate_bps, needed_bps) => {
-                    Start::Slow {
-                        rate_bps,
-                        needed_bps,
-                    }
+                Some(needed_bps) if waiting_ms.is_some() => {
+                    let far = far_too_slow(rate_bps, needed_bps);
+                    let stalled = waiting_ms.is_some_and(|waited| waited >= STALLED_MS);
+                    ((judged && !keeps_up(rate_bps, needed_bps)) || (far && stalled))
+                        .then_some(needed_bps)
                 }
-                _ => Start::Fine,
+                _ => None,
+            };
+            match slow {
+                Some(needed_bps) => Start::Slow {
+                    rate_bps,
+                    needed_bps,
+                },
+                None if judged => Start::Fine,
+                None => Start::Wait,
             }
         }
     }
@@ -186,10 +227,19 @@ pub fn worth_measuring(
     larger || lighter
 }
 
-/// The slow release that came closest to its bitrate, by its place.
+/// Whether a rate is nowhere near what a file needs. Such a source is not
+/// on its way to a rate that plays.
+pub fn far_too_slow(rate_bps: u64, needed_bps: u64) -> bool {
+    rate_bps.saturating_mul(100) < needed_bps.saturating_mul(FAR_PERCENT)
+}
+
+/// The slow release that came closest to its bitrate, by its place. None
+/// when even that one is nowhere near it: it would show no picture, and be
+/// given up seconds after it began.
 pub fn least_slow(slow: &[Slow]) -> Option<usize> {
     slow.iter()
         .enumerate()
+        .filter(|(_, s)| !far_too_slow(s.rate_bps, s.needed_bps))
         .max_by_key(|(i, s)| {
             (
                 s.rate_bps.saturating_mul(1000) / s.needed_bps.max(1),
@@ -300,6 +350,14 @@ mod tests {
         // one seeder it was listed with sends nothing.
         assert_eq!(start(0, None, Some(3_000), None), Start::Wait);
         assert_eq!(start(0, None, Some(START_SILENCE_MS), None), Start::Silent);
+        // With no peer at all it is known sooner; with peers that are
+        // connected and silent, or a web server, not before the longer wait.
+        assert!(nobody_there(Some(0), 0, Some(START_NOBODY_MS)));
+        assert!(!nobody_there(Some(0), 0, Some(START_NOBODY_MS - 1)));
+        assert!(!nobody_there(Some(2), 0, Some(START_SILENCE_MS - 1)));
+        assert!(!nobody_there(None, 0, Some(START_SILENCE_MS - 1)));
+        assert!(!nobody_there(Some(0), 4096, Some(START_SILENCE_MS)));
+        assert!(!nobody_there(Some(0), 0, None));
         // A start that plays from what was prepared waits for nothing.
         assert_eq!(start(0, None, None, Some(15_000_000)), Start::Wait);
         // 1.2 Mbit/s of the 15 it needs, twenty seconds in.
@@ -332,6 +390,49 @@ mod tests {
                 Some(15_000_000)
             ),
             Start::Fine
+        );
+        // A trickle is known for one sooner: 1.2 Mbit/s of the 15 it needs
+        // ten seconds after its first byte, with the player stalled.
+        let trickle = 1_200_000 / 8 * 10;
+        assert_eq!(
+            start(trickle, Some(START_EARLY_MS), Some(3_000), Some(15_000_000)),
+            Start::Slow {
+                rate_bps: 1_200_000,
+                needed_bps: 15_000_000
+            }
+        );
+        // Not while the player has only just begun to wait, not before
+        // those ten seconds, and not a start at half its bitrate, which may
+        // still get there: that one has its twenty seconds.
+        assert_eq!(
+            start(trickle, Some(START_EARLY_MS), Some(500), Some(15_000_000)),
+            Start::Wait
+        );
+        assert_eq!(
+            start(
+                trickle,
+                Some(START_EARLY_MS - 1),
+                Some(3_000),
+                Some(15_000_000)
+            ),
+            Start::Wait
+        );
+        let half = 7_500_000 / 8 * 10;
+        assert_eq!(
+            start(half, Some(START_EARLY_MS), Some(3_000), Some(15_000_000)),
+            Start::Wait
+        );
+        assert_eq!(
+            start(
+                half * 2,
+                Some(START_JUDGE_MS),
+                Some(3_000),
+                Some(15_000_000)
+            ),
+            Start::Slow {
+                rate_bps: 7_500_000,
+                needed_bps: 15_000_000
+            }
         );
     }
 
@@ -384,5 +485,9 @@ mod tests {
         ];
         assert_eq!(least_slow(&slow), Some(1));
         assert_eq!(least_slow(&[]), None);
+        // One that sends a twentieth of what it needs is no fallback.
+        assert_eq!(least_slow(&slow[..1]), None);
+        assert!(far_too_slow(1_000_000, 20_000_000));
+        assert!(!far_too_slow(2_000_000, 4_000_000));
     }
 }

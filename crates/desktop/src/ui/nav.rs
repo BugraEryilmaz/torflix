@@ -364,25 +364,40 @@ impl Shell {
                     ),
             )
             .child(
-                style::button(
-                    "profile",
-                    &if compact {
-                        "👤".to_owned()
-                    } else {
-                        format!("👤 {profile}")
-                    },
-                    false,
-                )
-                .aria_label(SharedString::from(format!(
-                    "Profile {profile}. Switch profile"
-                )))
-                .aria_keyshortcuts("P")
-                .debug_selector(|| "profile".into())
-                .ml_1()
-                .max_w(px(200.))
-                .truncate()
-                .text_sm()
-                .on_click(cx.listener(|this, _, window, cx| this.show_profiles(window, cx))),
+                // The profile's initial in a circle, as on the profile page,
+                // and its name while there is room.
+                style::button("profile", "", false)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "profile-initial".into())
+                            .flex_none()
+                            .size(px(22.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(0x5b3f8a))
+                            .text_color(rgb(0xffffff))
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .child(profile.chars().take(1).collect::<String>().to_uppercase()),
+                    )
+                    .when(!compact, |button| {
+                        button.child(div().min_w_0().truncate().child(profile.to_string()))
+                    })
+                    .aria_label(SharedString::from(format!(
+                        "Profile {profile}. Switch profile"
+                    )))
+                    .aria_keyshortcuts("P")
+                    .debug_selector(|| "profile".into())
+                    .ml_1()
+                    .max_w(px(200.))
+                    .truncate()
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, window, cx| this.show_profiles(window, cx))),
             );
         div()
             .id("header")
