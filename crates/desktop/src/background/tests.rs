@@ -1575,6 +1575,10 @@ fn live_following_report() {
                         let said = crate::ui::status::of(show, now_ms());
                         format!("{} · {}", said.short, said.detail)
                     }
+                    // While a start is being saved, the pill the pages
+                    // show: a source that took another's place says so and
+                    // shows no smaller number than the one before it.
+                    Readiness::Preparing { .. } => crate::ui::status::of(show, now_ms()).short,
                     other => other.label(),
                 };
                 (format!("{}{episode}", show.follow.name), label)

@@ -335,6 +335,8 @@ impl Shell {
     /// One followed series: its artwork, its next episode, how ready that
     /// is in a pill and a sentence, and Play when it can start. `live` is
     /// what is arriving for it right now, when it is the one being saved.
+    /// A pill that would only say the heading the row sits under again is
+    /// left out.
     fn show_row(
         &mut self,
         index: usize,
@@ -394,7 +396,15 @@ impl Shell {
             Group::Ready | Group::Preparing | Group::Available
         );
         // Out with no source that plays: Play can still look right now.
-        let tryable = group(&show.readiness) == Group::Waiting && open.is_some();
+        let tryable =
+            matches!(group(&show.readiness), Group::Replacing | Group::Waiting) && open.is_some();
+        // The verb every other page uses for an episode that was started.
+        let (verb, play) = match show.resumes {
+            true => ("Resume", "▶ Resume"),
+            false => ("Play", "▶ Play"),
+        };
+        let under = headed(group(&show.readiness)).1;
+        let pill = Some(said.short.clone()).filter(|short| short != under);
         let try_open = open.clone();
         let preparing = match show.readiness {
             Readiness::Preparing { done, total } if total > 0 => Some(done as f32 / total as f32),
@@ -482,11 +492,16 @@ impl Shell {
                         )
                     }),
             )
-            .child(style::pill(said.short, said.tone))
+            .when_some(pill, |row, short| {
+                row.child(
+                    style::pill(short, said.tone)
+                        .debug_selector(move || format!("activity-pill-{index}")),
+                )
+            })
             .when(startable, |row| {
                 row.child(
-                    style::button(("activity-play", index), "▶ Play", true)
-                        .aria_label(SharedString::from(format!("Play {heading}")))
+                    style::button(("activity-play", index), play, true)
+                        .aria_label(SharedString::from(format!("{verb} {heading}")))
                         .text_sm()
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
@@ -606,14 +621,7 @@ impl Shell {
             }
             if last != Some(part) {
                 last = Some(part);
-                // The words the pills under each heading use.
-                let (id, title) = match part {
-                    Group::Ready => ("activity-ready", "Ready to play"),
-                    Group::Preparing => ("activity-preparing", "Getting ready"),
-                    Group::Available => ("activity-available", "Available"),
-                    Group::Waiting => ("activity-waiting", "Looking for a source"),
-                    _ => ("activity-coming", "Coming up"),
-                };
+                let (id, title) = headed(part);
                 followed = followed.child(section(id, title).mb_1());
             }
             let fetched = running
@@ -902,12 +910,7 @@ impl Shell {
             )
             .child(tasks);
 
-        // The heading starts where the column under it starts.
-        let header = self
-            .page_header("activity", "Activity".into(), SharedString::default(), cx)
-            .w_full()
-            .max_w(px(COLUMN + 48.))
-            .mx_auto();
+        let header = self.page_header("activity", "Activity".into(), SharedString::default(), cx);
         div()
             .id("activity")
             .key_context("Activity")
@@ -934,11 +937,10 @@ impl Shell {
                     .px_6()
                     .pb_6()
                     .child(
-                        // One readable column, in the middle of a wide window.
+                        // As wide as Home and Discover, and starting where
+                        // they start.
                         div()
                             .w_full()
-                            .max_w(px(COLUMN))
-                            .mx_auto()
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -970,9 +972,6 @@ const THUMB: u64 = 1 << 61;
 const THUMB_WIDTH: f32 = 46.;
 const THUMB_HEIGHT: f32 = 69.;
 
-/// The width of the page's one column.
-const COLUMN: f32 = 1040.;
-
 /// What the viewer can do with a followed series' next episode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
@@ -982,6 +981,8 @@ enum Group {
     Preparing,
     /// It has a source, which starts a few seconds after Play.
     Available,
+    /// Its source gave out, and another is being looked for.
+    Replacing,
     /// It has aired and no source plays yet.
     Waiting,
     /// It has not aired.
@@ -990,9 +991,22 @@ enum Group {
     Done,
 }
 
+/// A group's heading, in the words the pills under it use: its element's
+/// name and what it says.
+fn headed(part: Group) -> (&'static str, &'static str) {
+    match part {
+        Group::Ready => ("activity-ready", "Ready to play"),
+        Group::Preparing => ("activity-preparing", "Getting ready"),
+        Group::Available => ("activity-available", "Available"),
+        Group::Replacing => ("activity-replacing", "Finding another source"),
+        Group::Waiting => ("activity-waiting", "Looking for a source"),
+        Group::Coming | Group::Done => ("activity-coming", "Coming up"),
+    }
+}
+
 fn group(readiness: &Readiness) -> Group {
     if crate::ui::status::replacing(readiness) {
-        return Group::Waiting;
+        return Group::Replacing;
     }
     match readiness {
         Readiness::Preparing { .. } | Readiness::Partial { .. } => Group::Preparing,
@@ -1042,6 +1056,10 @@ mod tests {
         assert!(group(&found) == Group::Available);
         assert!(Group::Ready < Group::Preparing && Group::Preparing < Group::Available);
         let slow = "Too slow to play: its swarm sends 2.3 of the 15.2 Mbit/s it needs";
-        assert!(group(&Readiness::Unavailable(slow.into())) == Group::Waiting);
+        // A source that gave out is said apart from an episode nobody has
+        // found a source for yet, in the words its pill uses.
+        assert!(group(&Readiness::Unavailable(slow.into())) == Group::Replacing);
+        let none = "No source was found for this episode yet";
+        assert!(group(&Readiness::Unavailable(none.into())) == Group::Waiting);
     }
 }

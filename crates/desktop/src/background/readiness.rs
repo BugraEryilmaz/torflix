@@ -27,6 +27,8 @@ pub struct Show {
     pub prepare: bool,
     /// The source being saved took the place of one that gave out.
     pub replaced: bool,
+    /// This viewer started the next episode, so Play goes on from there.
+    pub resumes: bool,
 }
 
 /// Every series `profile` follows and its next episode's readiness.
@@ -56,6 +58,7 @@ pub fn shows(
             moved_from: next.and_then(|n| r.revisions(catalog.id).ok()?.remove(&n)),
             prepare,
             replaced: false,
+            resumes: false,
             follow,
         };
         let (Some(number), Some(episode)) = (next, episode) else {
@@ -83,6 +86,7 @@ pub fn shows(
                     Some(work) => r.progress(profile, work.id)?.resume_at(),
                     None => 0.,
                 };
+                show.resumes = resume > 0.;
                 aired(
                     r,
                     &show,

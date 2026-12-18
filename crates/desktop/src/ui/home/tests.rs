@@ -1677,7 +1677,8 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
     assert!(tree.contains("Movie · 2021 · 10 min · Comedy, Horror · Released"));
     assert!(tree.contains("mushroom folk"));
     // The profile's region decides which dates show.
-    assert!(tree.contains("Releases: Digital 5 Nov 2021"), "{tree}");
+    assert!(tree.contains("First released 5 Nov 2021"), "{tree}");
+    assert!(!tree.contains("Releases:"), "{tree}");
     assert!(!tree.contains("(DE)"), "{tree}");
     assert!(!tree.contains("29 Oct 2021"));
 
@@ -2221,7 +2222,8 @@ fn the_star_follows_the_source_that_plays(cx: &mut TestAppContext) {
     assert!(!silent.contains("★ Best match"), "{silent}");
 }
 
-/// Two starts can be read at once, and each row says so. The one still
+/// Two starts can be read at once. One row says "Starting…", the one the
+/// banner names, and the other says it is being checked. The one still
 /// being read when the other plays says how that ended, and is not left
 /// saying that it has not answered.
 #[gpui::test]
@@ -2255,7 +2257,8 @@ fn a_start_still_being_read_says_another_started_first(cx: &mut TestAppContext) 
         s.choosing_step(&asked, Step::Measuring(1), window, cx);
     });
     cx.run_until_parked();
-    assert!(row(cx, best).contains("Starting…"), "{}", row(cx, best));
+    assert!(row(cx, best).contains("Checking…"), "{}", row(cx, best));
+    assert!(!row(cx, best).contains("Starting…"), "{}", row(cx, best));
     assert!(
         row(cx, lighter).contains("Starting…"),
         "{}",
@@ -2662,6 +2665,21 @@ fn a_source_row_is_short_until_more_is_asked(cx: &mut TestAppContext) {
     let name = |row: usize| -> &'static str { format!("source-name-{row}").leak() };
     assert!(cx.debug_bounds(name(first)).is_none());
     assert!(cx.debug_bounds(name(second)).is_none());
+    // A row's facts stand across it: its columns are wider in a wider
+    // window, and line up from row to row.
+    let site = |cx: &mut VisualTestContext, row: usize| {
+        cx.debug_bounds(format!("source-from-{row}").leak())
+            .expect("its site")
+            .left()
+    };
+    let at = site(cx, first);
+    assert_eq!(at, site(cx, second));
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    cx.run_until_parked();
+    assert!(site(cx, first) > at + px(150.), "{at:?}");
+    assert_eq!(site(cx, first), site(cx, second));
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    cx.run_until_parked();
     let tree = a11y(cx);
     // Its name stays the row's accessible name.
     assert!(tree.contains("Sprite.Fright.2021.1080p.WEB"), "{tree}");
@@ -3046,9 +3064,11 @@ fn a_source_given_up_from_home_is_replaced_on_its_title_page(cx: &mut TestAppCon
 }
 
 /// Play does not spend its wait on an indexer that is always slower than
-/// the wait: with a confident source known it starts when the others have
-/// answered. It still waits for one that usually answers in time, and for
-/// one it has never timed.
+/// the wait: with a confident source known that is well shared, it starts
+/// when the others have answered. It still waits for one that usually
+/// answers in time, and for one it has never timed. With only a barely
+/// shared source known it waits for the slow one too: what that one lists
+/// may be all that plays.
 #[gpui::test]
 fn play_does_not_wait_for_an_indexer_that_is_always_slow(cx: &mut TestAppContext) {
     use crate::ui::discover::ProviderState;
@@ -3058,7 +3078,7 @@ fn play_does_not_wait_for_an_indexer_that_is_always_slow(cx: &mut TestAppContext
     let (shell, cx, _sent) = film_in_library(cx);
     // A search of two indexers, of which the quick one answers with a
     // confident source. Whether Play started on it without the other.
-    let mut starts = |usual: Option<i64>| {
+    let mut starts = |usual: Option<i64>, seeders: u32| {
         shell.update_in(cx, |s, window, cx| {
             s.find_sources(window, cx);
             s.health.clear();
@@ -3081,7 +3101,7 @@ fn play_does_not_wait_for_an_indexer_that_is_always_slow(cx: &mut TestAppContext
                         "Sprite.Fright.2021.1080p.WEB",
                         'b',
                         "torznab",
-                        40,
+                        seeders,
                         Confidence::High,
                     )],
                     elapsed: Duration::from_millis(300),
@@ -3110,14 +3130,18 @@ fn play_does_not_wait_for_an_indexer_that_is_always_slow(cx: &mut TestAppContext
         })
     };
     assert!(
-        starts(Some(10_100)),
+        starts(Some(10_100), 40),
         "an indexer that lately took ten seconds is not waited for"
     );
     assert!(
-        !starts(Some(1_200)),
+        !starts(Some(1_200), 40),
         "one that answers within Play's wait is waited for"
     );
-    assert!(!starts(None), "and so is one never timed");
+    assert!(!starts(None, 40), "and so is one never timed");
+    assert!(
+        !starts(Some(10_100), 1),
+        "with one seeder on the only source known, the slow indexer is waited for too"
+    );
 }
 
 /// From a card on Home to a film that plays, when its saved source has gone
@@ -4802,13 +4826,15 @@ fn the_downloads_total_is_its_rows_added_up(cx: &mut TestAppContext) {
         tree.contains("Downloads take 184 MB on this computer"),
         "{tree}"
     );
-    // The heading, the total and the rows share one column in a wide window.
+    // The total and the rows start where Home's and Discover's content
+    // starts, in a wide window too, and the rows end where the total ends.
     let heading = cx.debug_bounds("downloads-status").expect("the header");
     let total = cx.debug_bounds("downloads-usage").expect("the total");
     let row = cx
         .debug_bounds(&*format!("download-{id}-size").leak())
         .expect("its size");
-    assert!(total.left() > px(200.), "{total:?}");
+    assert_eq!(total.left(), px(24.), "{total:?}");
+    assert!(total.right() >= px(1576.), "{total:?}");
     assert!(heading.left() > total.left(), "{heading:?} {total:?}");
     assert!(row.right() <= total.right(), "{row:?} {total:?}");
 }

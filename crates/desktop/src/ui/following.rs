@@ -418,6 +418,7 @@ impl Shell {
             row = Some(
                 div()
                     .id("follow-readiness")
+                    .debug_selector(|| "follow-readiness".into())
                     .role(Role::Status)
                     .aria_label(SharedString::from(line))
                     .flex()

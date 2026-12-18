@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
 use torflix_core::policy::availability::{
-    DEADLINE_MS, GRACE_MS, Probe, SETTLE_MS, START_SILENCE_MS, Slow, Start, Verdict, WAVE_MS,
-    WIDTH, bitrate, decide, keeps_up, least_slow, start, worth_measuring,
+    DEADLINE_MS, EARLY_MS, GRACE_MS, Probe, SETTLE_MS, START_SILENCE_MS, Slow, Start, Verdict,
+    WAVE_MS, WIDTH, bitrate, decide, keeps_up, least_slow, start, worth_measuring,
 };
 use torflix_core::policy::health::Health;
 use torflix_core::policy::prefetch::TOO_SLOW;
@@ -95,6 +95,12 @@ const MEASURE_TRIES: usize = 6;
 /// A start that has sent nothing after this long gets company: the next
 /// release that answered is read beside it.
 const HEDGE: Duration = Duration::from_secs(3);
+/// A start read ahead of its turn gets company sooner. Whatever it sends is
+/// kept until its turn comes, so reading the next release beside it decides
+/// nothing: it only finds out sooner which of them has anybody sending. A
+/// swarm that sends has usually sent its first byte by then, and reads that
+/// arrive together share the line.
+const EARLY_HEDGE: Duration = Duration::from_secs(2);
 /// So does a start that has been arriving for this long, slower than its
 /// file plays: its verdict takes [`MEASURE_MAX`], and the next release
 /// need not wait for it.
@@ -114,6 +120,11 @@ fn head_due(needed_bps: Option<u64>, most: Duration) -> Duration {
 }
 /// Starts read at the same time at most.
 const READS: usize = 3;
+/// A start that has had nothing for this long no longer counts among them:
+/// three torrents that answer and send nothing must not keep a fourth from
+/// being read until one of them is given up. A read that receives nothing
+/// takes none of the line from the others.
+const STALE: Duration = Duration::from_secs(3);
 /// A start's rate is also taken over its last seconds: a swarm speeds up
 /// as its peers connect.
 const RECENT: Duration = Duration::from_secs(2);
@@ -710,10 +721,8 @@ impl Race {
         }
     }
 
-    /// The release to use next, if [`decide`] has settled on one: the
-    /// best-ranked that has answered and was not taken before.
-    pub fn poll(&mut self) -> Next {
-        self.advance();
+    /// What [`decide`] says of the releases asked so far.
+    fn verdict(&self) -> Verdict {
         let scores: Vec<i64> = self.picks[..self.asked.len()]
             .iter()
             .map(|(_, score, _)| *score)
@@ -727,7 +736,50 @@ impl Race {
                 Asked::Over(_) => Probe::Dead,
             })
             .collect();
-        match decide(&scores, &probes) {
+        decide(&scores, &probes)
+    }
+
+    /// The best-ranked release that has answered and is not among `tried`,
+    /// by candidate index, whether or not its turn has come: its start can
+    /// be read while better-ranked ones are still given their time. `None`
+    /// while a better one was asked less than [`EARLY_MS`] ago. The release
+    /// stays in the race, and [`Race::poll`] hands it out when its turn
+    /// comes.
+    pub fn early(&self, tried: &[usize]) -> Option<(usize, Box<Metainfo>, usize)> {
+        for (place, asked) in self.asked.iter().enumerate() {
+            match asked {
+                Asked::Pending(since) if (since.elapsed().as_millis() as u64) < EARLY_MS => {
+                    return None;
+                }
+                Asked::Answered(metainfo, file) if !tried.contains(&self.picks[place].0) => {
+                    return Some((self.picks[place].0, metainfo.clone(), *file));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the release at candidate `index` is the one [`Race::poll`]
+    /// would hand out now.
+    pub fn turn(&mut self, index: usize) -> bool {
+        self.advance();
+        matches!(self.verdict(), Verdict::Use(place) if self.picks[place].0 == index)
+    }
+
+    /// The release at candidate `index` was used when its turn came.
+    pub fn take(&mut self, index: usize) {
+        let asked = self.asked.len();
+        if let Some(place) = self.picks[..asked].iter().position(|(i, ..)| *i == index) {
+            self.asked[place] = Asked::Over(None);
+        }
+    }
+
+    /// The release to use next, if [`decide`] has settled on one: the
+    /// best-ranked that has answered and was not taken before.
+    pub fn poll(&mut self) -> Next {
+        self.advance();
+        match self.verdict() {
             Verdict::Wait => Next::Waiting,
             // `advance` asked more when none was left alive.
             Verdict::Nothing => Next::Exhausted,
@@ -1161,6 +1213,8 @@ struct Signs {
 
 /// A start being read to see whether it plays.
 struct Trial {
+    /// Which read this is: a release may be read a second time.
+    serial: usize,
     index: usize,
     metainfo: Box<Metainfo>,
     file: usize,
@@ -1292,23 +1346,55 @@ fn choose_running(
 /// two; one that takes ten should not hold Play.
 pub const PLAY_WAIT: Duration = Duration::from_secs(4);
 
-/// Whether Play waits for an indexer that has not answered yet. One whose
-/// answers lately took longer than Play waits would not make it anyway, so
-/// Play does not spend its wait on it: every start would be seconds later
-/// for nothing. Its answer still joins the list when it comes.
-pub fn awaited(health: Option<&Health>) -> bool {
-    let wait = PLAY_WAIT.as_millis() as i64;
-    health
-        .and_then(|health| health.answer_ms)
-        .is_none_or(|usual| usual <= wait)
+/// How long Play waits for an indexer nothing is known of yet. Most answer
+/// well within it, and one that does not is as likely slow as quick: the
+/// first Play after an indexer is added does not spend the whole of Play's
+/// wait finding that out.
+pub const FRESH_WAIT: Duration = Duration::from_secs(2);
+
+/// How long Play waits for every indexer still searching while no source
+/// known so far is well shared. Choosing among releases hardly anybody
+/// shares takes far longer than a slow indexer's answer, and can end on one
+/// too slow to play while the indexer that lists the good ones is seconds
+/// away.
+pub const WEAK_WAIT: Duration = Duration::from_secs(10);
+/// The seeders a release is listed with from which it counts as well shared.
+const WELL_SHARED: u32 = 5;
+
+/// Whether a confident source that is well shared is known: one a site
+/// serves itself, or one listed with enough seeders. Only a claim, and
+/// enough to tell a list worth choosing from at once from one that is not.
+pub fn well_shared(ranked: &[Ranked], candidates: &[Candidate]) -> bool {
+    torflix_core::policy::release::confident(ranked).any(|r| {
+        candidates.get(r.index).is_some_and(|c| {
+            c.web_seeded || c.seeders().is_some_and(|seeders| seeders >= WELL_SHARED)
+        })
+    })
 }
 
-/// Whether Play starts choosing now, `waited` after the click: a confident
-/// source is known, and every indexer Play waits for (see [`awaited`]) has
-/// answered or Play's wait is over. `awaiting` says that one has not. The
-/// choice is made on the list as it is at that moment.
-pub fn play_starts(ranked: &[Ranked], awaiting: bool, waited: Duration) -> bool {
-    torflix_core::policy::release::automatic(ranked).is_some() && (!awaiting || waited >= PLAY_WAIT)
+/// Whether Play, `waited` after the click, waits for an indexer that has
+/// not answered yet. One whose answers lately took longer than Play waits
+/// would not make it anyway, so Play does not spend its wait on it: every
+/// start would be seconds later for nothing. One never timed is waited for
+/// [`FRESH_WAIT`]. While nothing known is well shared (`shared`, see
+/// [`well_shared`]) every indexer is waited for, the slow ones too, for
+/// [`WEAK_WAIT`]. Its answer still joins the list when it comes.
+pub fn awaited(health: Option<&Health>, waited: Duration, shared: bool) -> bool {
+    let patience = match health.and_then(|health| health.answer_ms) {
+        _ if !shared => WEAK_WAIT,
+        Some(usual) if usual > PLAY_WAIT.as_millis() as i64 => Duration::ZERO,
+        Some(_) => PLAY_WAIT,
+        None => FRESH_WAIT,
+    };
+    waited < patience
+}
+
+/// Whether Play starts choosing now: a confident source is known, and no
+/// indexer Play still waits for (see [`awaited`]) is searching. `awaiting`
+/// says that one is. The choice is made on the list as it is at that
+/// moment.
+pub fn play_starts(ranked: &[Ranked], awaiting: bool) -> bool {
+    torflix_core::policy::release::automatic(ranked).is_some() && !awaiting
 }
 
 /// The releases [`choose`] asks, in the order it asks them: candidate
@@ -1354,6 +1440,16 @@ fn choose_on(
     let mut trials: Vec<Trial> = Vec::new();
     let mut slow: Vec<(Slow, Picked)> = Vec::new();
     let (mut announced, mut measured, mut exhausted) = (0, 0, false);
+    // Starts read ahead of their turn, while better-ranked releases are
+    // still given their time to answer: the releases, by candidate index,
+    // the ones that arrived and wait for their turn, and the ones that did
+    // not. The viewer is told of such a read when its turn comes.
+    let mut early: Vec<usize> = Vec::new();
+    let mut held: Vec<(usize, Picked, Option<Ahead>)> = Vec::new();
+    let mut judged: Vec<(usize, Verified)> = Vec::new();
+    // Every release whose start has been read, or is being read.
+    let mut started: Vec<usize> = Vec::new();
+    let mut serials = 0;
     loop {
         if cancel.is_cancelled() {
             return Chosen::Cancelled;
@@ -1364,111 +1460,200 @@ fn choose_on(
         }
         let (asked, _) = race.counts();
         // Not over the news that a start is being read.
-        if asked > announced && trials.is_empty() {
+        if asked > announced && trials.iter().all(|t| early.contains(&t.index)) {
             announced = asked;
             progress(Step::Asking(asked));
         }
         // Another start is read when none is, or when the ones being read
         // have sent nothing for a while or arrive too slowly: a torrent
         // that answers may still have nobody who sends it fast enough.
-        let quiet = trials.iter().all(|t| {
+        let silent = |t: &Trial| {
+            let hedge = match early.contains(&t.index) {
+                true => EARLY_HEDGE,
+                false => HEDGE,
+            };
             t.signs.lagging.load(Ordering::Acquire)
-                || (!t.signs.first.load(Ordering::Acquire) && t.started.elapsed() >= HEDGE)
-        });
-        if quiet && !exhausted && measured < MEASURE_TRIES && trials.len() < READS {
-            match race.poll() {
-                Next::Waiting => {}
-                Next::Exhausted => exhausted = true,
-                Next::Ready(index, metainfo, file) => {
-                    let candidate = &candidates[index];
-                    let needed =
-                        bitrate(metainfo.files[file].size, runtime_seconds(candidate, title));
-                    let known: Vec<Slow> = slow.iter().map(|(s, _)| *s).collect();
-                    if !worth_measuring(candidate.seeders(), candidate.web_seeded, needed, &known) {
-                        continue;
-                    }
-                    measured += 1;
+                || (!t.signs.first.load(Ordering::Acquire) && t.started.elapsed() >= hedge)
+        };
+        // A start read ahead of its turn does not hold back a release whose
+        // turn has come.
+        let quiet = trials
+            .iter()
+            .filter(|t| !early.contains(&t.index))
+            .all(silent);
+        let idle = trials.iter().all(silent);
+        // A read that has had nothing for a while gives its place to the
+        // next one.
+        let reading = trials
+            .iter()
+            .filter(|t| t.signs.first.load(Ordering::Acquire) || t.started.elapsed() < STALE)
+            .count();
+        // A start that was read ahead of its turn and arrived plays the
+        // moment its turn comes.
+        // So is one still being read, or one that did not arrive: its turn
+        // starts nothing new, so it does not wait for a read to end.
+        if quiet && let Some(index) = early.iter().copied().find(|index| race.turn(*index)) {
+            race.take(index);
+            early.retain(|i| *i != index);
+            progress(Step::Measuring(index));
+            if let Some(place) = held.iter().position(|(i, ..)| *i == index) {
+                let (_, picked, reading) = held.swap_remove(place);
+                progress(Step::Measured(index, picked.verified.clone()));
+                return play(
+                    &race,
+                    &trials,
+                    keep.as_deref_mut(),
+                    picked,
+                    reading,
+                    progress,
+                );
+            }
+            if let Some(place) = judged.iter().position(|(i, _)| *i == index) {
+                progress(Step::Measured(index, judged.swap_remove(place).1));
+            }
+            continue;
+        }
+        if quiet && !exhausted && measured < MEASURE_TRIES && reading < READS {
+            let next = match race.poll() {
+                Next::Exhausted => {
+                    exhausted = true;
+                    None
+                }
+                // Its turn has come, and its start is being read already or
+                // has been.
+                Next::Ready(index, ..) if early.contains(&index) => {
+                    early.retain(|i| *i != index);
                     progress(Step::Measuring(index));
-                    let trial = Trial {
-                        index,
-                        metainfo,
-                        file,
-                        needed,
-                        started: Instant::now(),
-                        signs: Arc::default(),
-                        cancel: cancel.child(),
-                    };
-                    let (engine, cache) = (engine.clone(), cache.clone());
-                    let peers = fetch.config.peers.clone();
-                    let bytes = trial.metainfo.bytes.clone();
-                    let size = trial.metainfo.files[file].size;
-                    let (signs, cancel) = (trial.signs.clone(), trial.cancel.clone());
-                    let send = send.clone();
-                    let patience = if fetch.patient {
-                        Patience::BACKGROUND
-                    } else {
-                        Patience::PLAY
-                    };
-                    // Web seeds have no peers to keep at work.
-                    let ahead = keep.is_some() && !candidate.web_seeded;
-                    let beside: Vec<Beside> = if ahead {
-                        let files = &trial.metainfo.files;
-                        sidecars(files, file)
-                            .into_iter()
-                            .map(|s| (s.index, files[s.index].path.clone(), s.language))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    std::thread::spawn(move || {
-                        let mut reading = None;
-                        let measured = engine
-                            .open_file(&bytes, file, peers.clone(), &cache, &cancel)
-                            .map_err(torrents::describe)
-                            .and_then(|stream| {
-                                if ahead {
-                                    let open = || {
-                                        engine
-                                            .open_file(&bytes, file, peers.clone(), &cache, &cancel)
-                                            .ok()
-                                    };
-                                    let subtitles = (!beside.is_empty())
-                                        .then(open)
-                                        .flatten()
-                                        .map(|stream| (stream, beside));
-                                    reading = open().map(|stream| {
-                                        Ahead::read(stream, size, signs.clone(), subtitles)
-                                    });
-                                }
-                                measure(stream, size, needed, patience, &signs, &cancel)
-                            });
-                        // Only a start that arrived goes on being read.
-                        let reading = reading.filter(|_| measured.is_ok());
-                        // What nobody receives stops here, before this
-                        // thread lets go of the engine.
-                        drop(send.send((index, measured, reading)));
-                        drop(engine);
-                    });
-                    trials.push(trial);
+                    if let Some(place) = held.iter().position(|(i, ..)| *i == index) {
+                        let (_, picked, reading) = held.swap_remove(place);
+                        progress(Step::Measured(index, picked.verified.clone()));
+                        return play(
+                            &race,
+                            &trials,
+                            keep.as_deref_mut(),
+                            picked,
+                            reading,
+                            progress,
+                        );
+                    }
+                    if let Some(place) = judged.iter().position(|(i, _)| *i == index) {
+                        progress(Step::Measured(index, judged.swap_remove(place).1));
+                    }
+                    None
+                }
+                Next::Ready(index, metainfo, file) => Some((index, metainfo, file, false)),
+                // Nobody's turn yet: better-ranked releases are given their
+                // time to answer. The best one that has answered is read
+                // meanwhile, so that it can play the moment they are given
+                // up, instead of being read only then.
+                Next::Waiting if idle => race
+                    .early(&started)
+                    .map(|(index, metainfo, file)| (index, metainfo, file, true)),
+                Next::Waiting => None,
+            };
+            if let Some((index, metainfo, file, ahead_of_turn)) = next {
+                started.push(index);
+                let candidate = &candidates[index];
+                let needed = bitrate(metainfo.files[file].size, runtime_seconds(candidate, title));
+                let known: Vec<Slow> = slow.iter().map(|(s, _)| *s).collect();
+                if !worth_measuring(candidate.seeders(), candidate.web_seeded, needed, &known) {
                     continue;
                 }
+                measured += 1;
+                if ahead_of_turn {
+                    early.push(index);
+                } else {
+                    progress(Step::Measuring(index));
+                }
+                serials += 1;
+                let serial = serials;
+                let trial = Trial {
+                    serial,
+                    index,
+                    metainfo,
+                    file,
+                    needed,
+                    started: Instant::now(),
+                    signs: Arc::default(),
+                    cancel: cancel.child(),
+                };
+                let (engine, cache) = (engine.clone(), cache.clone());
+                let peers = fetch.config.peers.clone();
+                let bytes = trial.metainfo.bytes.clone();
+                let size = trial.metainfo.files[file].size;
+                let (signs, cancel) = (trial.signs.clone(), trial.cancel.clone());
+                let send = send.clone();
+                let patience = if fetch.patient {
+                    Patience::BACKGROUND
+                } else {
+                    Patience::PLAY
+                };
+                // Web seeds have no peers to keep at work.
+                let ahead = keep.is_some() && !candidate.web_seeded;
+                let beside: Vec<Beside> = if ahead {
+                    let files = &trial.metainfo.files;
+                    sidecars(files, file)
+                        .into_iter()
+                        .map(|s| (s.index, files[s.index].path.clone(), s.language))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                std::thread::spawn(move || {
+                    let mut reading = None;
+                    let measured = engine
+                        .open_file(&bytes, file, peers.clone(), &cache, &cancel)
+                        .map_err(torrents::describe)
+                        .and_then(|stream| {
+                            if ahead {
+                                let open = || {
+                                    engine
+                                        .open_file(&bytes, file, peers.clone(), &cache, &cancel)
+                                        .ok()
+                                };
+                                let subtitles = (!beside.is_empty())
+                                    .then(open)
+                                    .flatten()
+                                    .map(|stream| (stream, beside));
+                                reading = open().map(|stream| {
+                                    Ahead::read(stream, size, signs.clone(), subtitles)
+                                });
+                            }
+                            measure(stream, size, needed, patience, &signs, &cancel)
+                        });
+                    // Only a start that arrived goes on being read.
+                    let reading = reading.filter(|_| measured.is_ok());
+                    // What nobody receives stops here, before this
+                    // thread lets go of the engine.
+                    drop(send.send((serial, measured, reading)));
+                    drop(engine);
+                });
+                trials.push(trial);
+                continue;
             }
         }
         if trials.is_empty() && (exhausted || measured == MEASURE_TRIES) {
             break;
         }
-        let Ok((index, measured, reading)) = receive.recv_timeout(Duration::from_millis(50)) else {
+        let Ok((serial, measured, reading)) = receive.recv_timeout(Duration::from_millis(50))
+        else {
             continue;
         };
-        let Some(place) = trials.iter().position(|t| t.index == index) else {
+        let Some(place) = trials.iter().position(|t| t.serial == serial) else {
             continue;
         };
         let trial = trials.swap_remove(place);
+        let index = trial.index;
         if cancel.is_cancelled() {
             return Chosen::Cancelled;
         }
         let verified = judge(measured, trial.needed, fetch.device);
-        progress(Step::Measured(index, verified.clone()));
+        let ahead_of_turn = early.contains(&index);
+        if !ahead_of_turn {
+            progress(Step::Measured(index, verified.clone()));
+        } else if !matches!(verified, Verified::Readable { .. }) {
+            judged.push((index, verified.clone()));
+        }
         let picked = Picked {
             index,
             metainfo: *trial.metainfo,
@@ -1476,18 +1661,18 @@ fn choose_on(
             verified: verified.clone(),
         };
         match verified {
+            // Read ahead of its turn: it plays when its turn comes, unless
+            // a better-ranked release answers and plays first.
+            Verified::Readable { .. } if ahead_of_turn => held.push((index, picked, reading)),
             Verified::Readable { .. } => {
-                for index in race.silent() {
-                    progress(Step::Marked(index, Verified::Unanswered));
-                }
-                // The others being read end here too, and say so.
-                for trial in &trials {
-                    progress(Step::Passed(trial.index));
-                }
-                if let Some(keep) = keep.as_mut() {
-                    **keep = reading;
-                }
-                return Chosen::Play(picked);
+                return play(
+                    &race,
+                    &trials,
+                    keep.as_deref_mut(),
+                    picked,
+                    reading,
+                    progress,
+                );
             }
             Verified::Slow {
                 rate_bps,
@@ -1502,6 +1687,18 @@ fn choose_on(
             )),
             Verified::Failed(_) | Verified::Unanswered => {}
         }
+    }
+    // Whatever was read ahead of a turn that never came is told now, and a
+    // start that arrived plays before one known to be slow.
+    for (index, verified) in judged {
+        progress(Step::Measuring(index));
+        progress(Step::Measured(index, verified));
+    }
+    if !held.is_empty() {
+        let (index, picked, reading) = held.swap_remove(0);
+        progress(Step::Measuring(index));
+        progress(Step::Measured(index, picked.verified.clone()));
+        return play(&race, &trials, keep, picked, reading, progress);
     }
     let known: Vec<Slow> = slow.iter().map(|(s, _)| *s).collect();
     if let Some(best) = least_slow(&known) {
@@ -1523,6 +1720,29 @@ fn choose_on(
              video. Try again later, or choose another source below."
         )
     })
+}
+
+/// A choice that plays: the releases still silent and the starts still
+/// being read are told, and what reads on for the player is kept.
+fn play(
+    race: &Race,
+    trials: &[Trial],
+    keep: Option<&mut Option<Ahead>>,
+    picked: Picked,
+    reading: Option<Ahead>,
+    progress: &mut dyn FnMut(Step),
+) -> Chosen {
+    for index in race.silent() {
+        progress(Step::Marked(index, Verified::Unanswered));
+    }
+    // The others being read end here too, and say so.
+    for trial in trials {
+        progress(Step::Passed(trial.index));
+    }
+    if let Some(keep) = keep {
+        *keep = reading;
+    }
+    Chosen::Play(picked)
 }
 
 /// A measured rate against the bitrate the file plays at, when known. The
@@ -2455,16 +2675,22 @@ mod tests {
             let (found, ranked) = loop {
                 let found = merge(listed.clone());
                 let ranked = rank(&found, &prefs, &capability, &want(&entry.title));
+                let shared = well_shared(&ranked, &found);
                 let awaiting = searching
-                    && names
-                        .iter()
-                        .any(|name| !heard.contains(name) && awaited(health.get(name)));
+                    && names.iter().any(|name| {
+                        !heard.contains(name) && awaited(health.get(name), click.elapsed(), shared)
+                    });
                 // Without playing, the whole search is listed.
-                let starts = play && play_starts(&ranked, awaiting, click.elapsed());
+                let starts = play && play_starts(&ranked, awaiting);
                 if starts || !searching {
                     break (found, ranked);
                 }
-                let left = PLAY_WAIT.saturating_sub(click.elapsed());
+                // It looks again when each of Play's waits is over.
+                let wake = [FRESH_WAIT, PLAY_WAIT, WEAK_WAIT]
+                    .into_iter()
+                    .find(|wait| click.elapsed() < *wait)
+                    .unwrap_or_default();
+                let left = wake.saturating_sub(click.elapsed());
                 let event = match left.is_zero() {
                     true => answered.recv().ok(),
                     false => match answered.recv_timeout(left) {
@@ -2517,6 +2743,12 @@ mod tests {
                 found.len(),
                 if late.is_empty() {
                     "every indexer having answered".to_owned()
+                } else if !well_shared(&ranked, &found) {
+                    format!(
+                        "nothing well shared being known and Play's longer wait being over, \
+                         without {}",
+                        late.join(", ")
+                    )
                 } else if click.elapsed() >= PLAY_WAIT {
                     format!("Play's wait being over, without {}", late.join(", "))
                 } else {
@@ -2941,16 +3173,20 @@ mod tests {
                     let found = merge(listed.clone());
                     let ranked = rank(&found, &prefs, &capability, &want(title));
                     known.get_or_insert((found.len(), heard.len()));
+                    let shared = well_shared(&ranked, &found);
                     let awaiting = searching
-                        && names
-                            .iter()
-                            .any(|name| !heard.contains(name) && awaited(health.get(name)));
-                    if play_starts(&ranked, awaiting, press.elapsed()) || !searching {
+                        && names.iter().any(|name| {
+                            !heard.contains(name)
+                                && awaited(health.get(name), press.elapsed(), shared)
+                        });
+                    if play_starts(&ranked, awaiting) || !searching {
                         break (found, ranked);
                     }
-                    match answered.recv() {
+                    // It looks again soon: a wait can end with no answer.
+                    match answered.recv_timeout(Duration::from_millis(250)) {
                         Ok(event) => arrived.push(event),
-                        Err(_) => searching = false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => searching = false,
                     }
                 };
                 let (releases, indexers) = known.unwrap_or_default();
@@ -3242,34 +3478,101 @@ mod tests {
         assert!(automatic(&confident).is_some());
         let soon = Duration::from_millis(900);
         // Every indexer answered: Play starts at once.
-        assert!(play_starts(&confident, false, soon));
-        // One it waits for has not: it waits, but no longer than its wait.
-        assert!(!play_starts(&confident, true, soon));
-        assert!(play_starts(&confident, true, PLAY_WAIT));
-        // Without a confident source nothing starts by itself, however
-        // long it has been.
-        assert!(!play_starts(&ranked(Tier::Uncertain), false, PLAY_WAIT));
-        assert!(!play_starts(&[], false, PLAY_WAIT));
+        assert!(play_starts(&confident, false));
+        // One it waits for has not: it waits.
+        assert!(!play_starts(&confident, true));
+        // Without a confident source nothing starts by itself.
+        assert!(!play_starts(&ranked(Tier::Uncertain), false));
+        assert!(!play_starts(&[], false));
 
-        // Which indexers it waits for: one never timed, and one whose
-        // answers come within the wait.
-        assert!(awaited(None));
+        // Which indexers it waits for, a well shared source being known:
+        // one never timed, for a shorter wait of its own, and one whose
+        // answers come within the wait, until the wait is over.
+        let late = PLAY_WAIT - Duration::from_millis(100);
+        assert!(awaited(None, soon, true));
+        assert!(!awaited(None, FRESH_WAIT, true));
         let mut health = Health::new("torznab:one");
-        assert!(awaited(Some(&health)));
+        assert!(awaited(Some(&health), soon, true));
+        assert!(!awaited(Some(&health), FRESH_WAIT, true));
         health.answered(1_300);
-        assert!(awaited(Some(&health)));
+        assert!(awaited(Some(&health), late, true));
+        assert!(!awaited(Some(&health), PLAY_WAIT, true));
         // One whose answers lately took longer would not make it anyway.
         health.answered(10_100);
-        assert!(!awaited(Some(&health)));
+        assert!(!awaited(Some(&health), soon, true));
+        // With nothing well shared known it is waited for all the same,
+        // and for longer: what it lists may be all that plays.
+        assert!(awaited(Some(&health), PLAY_WAIT, false));
+        assert!(awaited(None, PLAY_WAIT, false));
+        assert!(!awaited(Some(&health), WEAK_WAIT, false));
         // A quick answer or two (the same search again, from the indexer's
         // own cache) do not make it quick,
         health.answered(0);
         health.answered(0);
-        assert!(!awaited(Some(&health)));
+        assert!(!awaited(Some(&health), soon, true));
         // but several in a row do, and it is waited for again.
         health.answered(0);
         health.answered(0);
-        assert!(awaited(Some(&health)));
+        assert!(awaited(Some(&health), late, true));
+    }
+
+    /// A list is worth choosing from at once when a confident source on it
+    /// is well shared: a few seeders are claimed, or a site serves it.
+    #[test]
+    fn a_list_of_barely_shared_releases_is_not_well_shared() {
+        use torflix_core::policy::release::{Locator, Provenance, Tier};
+        let listed = |seeders: Option<u32>, hash: char| {
+            Candidate::new(
+                "Film.2010.1080p.BluRay",
+                Locator::Magnet(format!(
+                    "magnet:?xt=urn:btih:{}",
+                    hash.to_string().repeat(40)
+                )),
+                Provenance {
+                    provider: "torznab".into(),
+                    host: "torznab.example".into(),
+                    indexer: None,
+                    page: None,
+                    seeders,
+                    peers: None,
+                    published: None,
+                    license: None,
+                },
+            )
+        };
+        let ranked = |tiers: &[Tier]| -> Vec<Ranked> {
+            tiers
+                .iter()
+                .enumerate()
+                .map(|(index, tier)| Ranked {
+                    index,
+                    score: 300 - index as i64,
+                    tier: tier.clone(),
+                    reasons: Vec::new(),
+                    notes: Vec::new(),
+                })
+                .collect()
+        };
+        let both = ranked(&[Tier::Recommended, Tier::Recommended]);
+        let weak = [listed(Some(1), 'a'), listed(Some(0), 'b')];
+        assert!(!well_shared(&both, &weak));
+        assert!(!well_shared(
+            &both,
+            &[listed(None, 'a'), listed(Some(4), 'b')]
+        ));
+        assert!(well_shared(
+            &both,
+            &[listed(Some(1), 'a'), listed(Some(5), 'b')]
+        ));
+        // A site's own server sends it, whatever is claimed of a swarm.
+        let mut served = listed(None, 'a');
+        served.web_seeded = true;
+        assert!(well_shared(&both, &[served, listed(Some(0), 'b')]));
+        // One nothing would play by itself does not count.
+        let doubted = ranked(&[Tier::Recommended, Tier::Uncertain]);
+        let only = [listed(Some(1), 'a'), listed(Some(400), 'b')];
+        assert!(!well_shared(&doubted, &only));
+        assert!(!well_shared(&[], &weak));
     }
 
     #[test]
@@ -3527,7 +3830,7 @@ mod tests {
         assert!(error.contains("no file named S04E01"), "{error}");
         // Another show's season 4, with its own first episode.
         let error = video(&files(&["Bosch.Legacy.S04E01.1080p.mkv"])).unwrap_err();
-        assert!(error.contains("different show"), "{error}");
+        assert!(error.contains("its name is not this show's"), "{error}");
         let error = video(&files(&["S04E01 - The Smugglers.mkv"])).unwrap_err();
         assert!(error.contains("different episode title"), "{error}");
 
@@ -4236,6 +4539,84 @@ mod tests {
         drop(source);
         drop(second.engine);
         assert_eq!(Cache::usage_at(&config.folder()).unwrap().1, 0);
+    }
+
+    /// A release that answers is read while a better-ranked one that stays
+    /// silent is still given its time, and plays the moment that time is
+    /// over: the dead first choice costs its wait, and not the read on top.
+    #[test]
+    fn a_release_that_answered_is_read_while_a_better_one_is_waited_for() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../player/tests/fixtures/pattern-a.mkv");
+        let data = tempfile::tempdir().unwrap();
+        let (seeder, alive) = seeded(
+            data.path(),
+            "Film.2020.720p.WEB.mkv",
+            &std::fs::read(fixture).unwrap(),
+            // Slowed, so that reading its start takes a couple of seconds.
+            Some(96 << 10),
+        );
+        let config = Config {
+            peers: vec![seeder.listen_addr().unwrap()],
+            cache: Some(data.path().join("media")),
+            limit: None,
+        };
+        let device = DeviceSettings {
+            free_space_floor_mib: 0,
+            ..Default::default()
+        };
+        // Accepts and never replies, as a tracker site that hangs does.
+        let silent = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let hangs = Locator::Torrent(format!(
+            "http://{}/film.torrent",
+            silent.local_addr().unwrap()
+        ));
+        let candidates = vec![
+            Candidate::new("Film 2020 1080p WEB-DL", hangs, Default::default()),
+            Candidate::new("Film 2020 720p WEB", alive, Default::default()),
+        ];
+        let http = Arc::new(Http::new(None).unwrap());
+        let fetch = Fetch {
+            http: &http,
+            config: &config,
+            device: &device,
+            limit: 2048,
+            patient: false,
+        };
+        let mut steps = Vec::new();
+        let started = Instant::now();
+        let chosen = choose(
+            &candidates,
+            // The first is clearly better, and gets the longer wait.
+            &recommended(&[400, 300]),
+            &film(),
+            None,
+            &fetch,
+            &Cancel::new(),
+            &mut |step| steps.push((started.elapsed(), step)),
+        );
+        let waited = started.elapsed();
+        let Chosen::Play(picked) = chosen else {
+            panic!("nothing played: {chosen:?}, after {steps:?}");
+        };
+        assert_eq!(picked.index, 1, "{steps:?}");
+        let grace = Duration::from_millis(GRACE_MS);
+        assert!(
+            waited + Duration::from_millis(200) >= grace,
+            "the better release had its time: {waited:?}"
+        );
+        assert!(
+            waited < grace + Duration::from_millis(700),
+            "it played {waited:?} after the start, {steps:?}"
+        );
+        // The viewer hears of the read when its turn has come.
+        let told = steps
+            .iter()
+            .find(|(_, step)| *step == Step::Measuring(1))
+            .map(|(at, _)| *at)
+            .expect("its read was told");
+        assert!(told + Duration::from_millis(200) >= grace, "{steps:?}");
+        drop(seeder);
     }
 
     /// A saved source that nobody sends any more gives way within seconds

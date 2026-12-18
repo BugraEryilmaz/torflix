@@ -746,6 +746,24 @@ const CLIP_BPS: u64 = 250_000;
 /// The same for a release that says it is 1080p or more: the smallest real
 /// ones run at several times this.
 const CLIP_HD_BPS: u64 = 500_000;
+/// With no runtime to go by, a video that says itself that it runs for less
+/// than this is not an episode or a film: the shortest episodes run eleven
+/// minutes.
+const SHORTEST_SECONDS: u32 = 8 * 60;
+
+/// What a doubt of the matcher means when it says the release is another
+/// work than the one asked for, in the viewer's words. Such a release is
+/// set aside, not offered as one that may not match.
+fn another_work(doubt: &str) -> Option<&'static str> {
+    match doubt {
+        "different episode number" => {
+            Some("Not this episode: its name gives another episode number")
+        }
+        "not the episode" => Some("Not this episode: its name does not say this episode"),
+        "earlier than the series" => Some("Not this episode: it is older than the series"),
+        _ => None,
+    }
+}
 
 fn score(
     index: usize,
@@ -1047,6 +1065,18 @@ fn score(
         && seconds < minutes * 60 / 2
     {
         reject(&mut rejected, "Shorter than half the runtime".into());
+    }
+    // With no runtime to go by, a few minutes are still a clip.
+    if want.runtime_minutes.filter(|m| *m > 0).is_none()
+        && c.seconds.is_some_and(|seconds| seconds < SHORTEST_SECONDS)
+    {
+        reject(
+            &mut rejected,
+            "Shorter than an episode or a film: a clip or promo".into(),
+        );
+    }
+    if let Some(why) = c.doubt.as_deref().and_then(another_work) {
+        reject(&mut rejected, why.into());
     }
 
     let providers = c
@@ -1525,6 +1555,67 @@ mod tests {
             Tier::Rejected("Too small for the runtime: a clip or promo".into())
         );
         assert!(!matches!(tier(3), Tier::Rejected(_)), "{:?}", tier(3));
+    }
+
+    /// A promo that says how long it runs is refused when the episode's
+    /// runtime is unknown, and a release the matcher found to be another
+    /// episode is set aside, while one it only doubts stays on offer.
+    #[test]
+    fn a_short_promo_and_another_episode_are_set_aside() {
+        // An archive item of 77 MB that runs 186 s, listed for an episode
+        // whose runtime no catalog knows.
+        let mut promo = listing("archive", "Show Cast Meet-and-Greet 1080p", magnet('1'));
+        promo.size = Some(76_893_363);
+        promo.seconds = Some(186);
+        let mut whole = listing("t", "Show S03E08 1080p WEB", magnet('2'));
+        whole.size = Some(1_691_000_000);
+        whole.seconds = Some(41 * 60);
+        let mut other = listing("archive", "Show Season 1 Episode 3", magnet('3'));
+        other.confidence = Confidence::Low;
+        other.doubt = Some("different episode number".into());
+        let mut unsaid = listing("archive", "Show extras", magnet('4'));
+        unsaid.confidence = Confidence::Low;
+        unsaid.doubt = Some("not the episode".into());
+        let mut translated = listing("t", "Show 3x08 Un Altro Titolo 1080p", magnet('5'));
+        translated.confidence = Confidence::Low;
+        translated.doubt = Some("different episode title".into());
+        let candidates = vec![promo, whole, other, unsaid, translated];
+        let ranked = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &Want::default(),
+        );
+        let tier = |index: usize| &ranked.iter().find(|r| r.index == index).unwrap().tier;
+        assert!(
+            matches!(tier(0), Tier::Rejected(why) if why.starts_with("Shorter than")),
+            "{:?}",
+            tier(0)
+        );
+        assert_eq!(*tier(1), Tier::Recommended);
+        for index in [2, 3] {
+            assert!(
+                matches!(tier(index), Tier::Rejected(why) if why.starts_with("Not this episode: ")),
+                "{:?}",
+                tier(index)
+            );
+        }
+        // Only doubted: the viewer may still play it.
+        assert_eq!(*tier(4), Tier::Uncertain);
+        // With a runtime the same promo was refused already.
+        let known = rank(
+            &candidates,
+            &Preferences::default(),
+            &Capability::default(),
+            &Want {
+                runtime_minutes: Some(41),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            known.iter().find(|r| r.index == 0).unwrap().tier,
+            Tier::Rejected(_)
+        ));
     }
 
     /// A series often has no runtime listed. A file of a few megabytes is

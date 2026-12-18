@@ -475,6 +475,68 @@ fn megabytes(bytes: u64) -> String {
     style::size(bytes)
 }
 
+/// The one release date a film's page says: the day it can be watched at
+/// home while that is ahead or a few weeks past, the day it came to cinemas
+/// while it is only there, else the day it first came out. Dates as the rest
+/// of the app writes them. A release that is ahead or recent names its
+/// country when that is not the viewer's; the day a film first came out is
+/// the same day for everybody.
+fn release_said(
+    releases: &[&torflix_core::catalog::RegionalRelease],
+    region: Option<&str>,
+    today: jiff::civil::Date,
+) -> Option<String> {
+    use torflix_core::catalog::ReleaseKind as Kind;
+    let dated: Vec<(jiff::civil::Date, &torflix_core::catalog::RegionalRelease)> = releases
+        .iter()
+        .filter_map(|r| Some((r.date.parse().ok()?, *r)))
+        .collect();
+    let back = |days: i64| {
+        today
+            .checked_sub(jiff::Span::new().days(days))
+            .unwrap_or(today)
+    };
+    let home = |kind: Kind| matches!(kind, Kind::Digital | Kind::Physical | Kind::Tv);
+    // Long out at home: only the day it first came out is worth a line.
+    let out = dated.iter().any(|(day, r)| home(r.kind) && *day < back(90));
+    let at_home = dated
+        .iter()
+        .find(|(_, r)| home(r.kind))
+        .filter(|_| !out)
+        .map(|(day, r)| {
+            let what = match r.kind {
+                Kind::Physical => "Disc release",
+                Kind::Tv => "TV premiere",
+                _ => "Digital release",
+            };
+            (what, *day, *r)
+        });
+    let cinemas = dated
+        .iter()
+        .find(|(_, r)| matches!(r.kind, Kind::Theatrical | Kind::Limited))
+        .filter(|(day, _)| !out && *day >= back(365))
+        .map(|(day, r)| {
+            let what = match *day > today {
+                true => "In cinemas from",
+                false => "In cinemas since",
+            };
+            (what, *day, *r)
+        });
+    let first = dated
+        .iter()
+        .min_by_key(|(day, _)| *day)
+        .map(|(day, r)| ("First released", *day, *r));
+    let dated = at_home.or(cinemas);
+    let (what, day, release) = dated.or(first)?;
+    let date = day.strftime("%-d %b %Y");
+    Some(
+        match dated.is_none() || region == Some(release.country.as_str()) {
+            true => format!("{what} {date}"),
+            false => format!("{what} {date} ({})", release.country),
+        },
+    )
+}
+
 /// The dates other listings give for an episode, kept as "tmdb lists
 /// 2026-11-01", said as the page says its own date: "TMDB says 1 Nov 2026".
 fn other_dates(conflict: &str) -> String {
@@ -1090,17 +1152,21 @@ impl Shell {
         if !view.autoplay || search.adding.is_some() {
             return;
         }
+        let shared = sources::well_shared(&search.ranked, &search.candidates);
+        let waited = search.started.elapsed();
         let pending = |awaited: bool| {
             !search.done
                 && search.providers.iter().any(|(name, state)| {
                     *state == ProviderState::Searching
-                        && (!awaited || sources::awaited(self.health.get(name)))
+                        && (!awaited || sources::awaited(self.health.get(name), waited, shared))
                 })
         };
         let searching = pending(false);
         // An indexer that is always slower than Play's wait is not waited
-        // for once a confident source is known.
-        if sources::play_starts(&search.ranked, pending(true), search.started.elapsed()) {
+        // for once a confident source that is well shared is known, and one
+        // never timed is waited for half as long. While only barely shared
+        // ones are known, every indexer is waited for, and for longer.
+        if sources::play_starts(&search.ranked, pending(true)) {
             view.autoplay = false;
             self.play_best(window, cx);
         } else if !searching {
@@ -1371,14 +1437,24 @@ impl Shell {
             None => self.ask_providers(enabled, request),
         };
         if self.discover.title.as_ref().is_some_and(|t| t.autoplay) {
-            // Slow providers get this long once a confident source is known.
+            // Slow providers get this long once a confident source is
+            // known, ones never timed the shorter wait, and every provider
+            // the longer one while nothing well shared is known: Play looks
+            // again when each is over.
             cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(sources::PLAY_WAIT).await;
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    if shell.discover.search_generation == generation {
-                        shell.autoplay_check(window, cx);
-                    }
-                });
+                let waits = [
+                    sources::FRESH_WAIT,
+                    sources::PLAY_WAIT - sources::FRESH_WAIT,
+                    sources::WEAK_WAIT - sources::PLAY_WAIT,
+                ];
+                for wait in waits {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update_in(cx, |shell, window, cx| {
+                        if shell.discover.search_generation == generation {
+                            shell.autoplay_check(window, cx);
+                        }
+                    });
+                }
             })
             .detach();
         } else {
@@ -3609,6 +3685,7 @@ impl Shell {
                 frame.child(img(path).size_full())
             });
         // Play and its alternatives, beside the title.
+        let mut rewatch = false;
         let play_label = match to_play.and_then(|i| view.catalog.episodes.get(i)) {
             Some(e) if series => match e.number {
                 Some(n) => {
@@ -3622,6 +3699,7 @@ impl Shell {
                     // One that was watched is watched again: with a series
                     // the viewer is caught up on, that is all Play can do.
                     let seen = view.following.watched.contains(&number);
+                    rewatch = seen && !started;
                     format!(
                         "▶  {} S{} E{n}",
                         match (started, seen) {
@@ -3659,7 +3737,9 @@ impl Shell {
                 .px_5()
                 .py(px(10.))
             } else {
-                style::button("title-play", &play_label, true)
+                // Nothing new to watch: watching again is on offer, and is
+                // not what the page leads with.
+                style::button("title-play", &play_label, !rewatch)
                     .aria_label(SharedString::from(play_description))
                     .aria_keyshortcuts("Enter")
                     .px_5()
@@ -3704,6 +3784,11 @@ impl Shell {
                     .on_click(cx.listener(|this, _, w, cx| this.choose_title_source(w, cx))),
             );
         }
+        // Caught up: that is said first, above what can still be done.
+        let (lead, after) = match rewatch {
+            true => (next, None),
+            false => (None, next),
+        };
         let mut about = div()
             .flex()
             .flex_col()
@@ -3720,8 +3805,9 @@ impl Shell {
                     .text_color(rgb(MUTED))
                     .child(facts.join("  ·  ")),
             )
+            .children(lead)
             .child(actions)
-            .children(next)
+            .children(after)
             .child(
                 div()
                     .id("title-overview")
@@ -3737,32 +3823,15 @@ impl Shell {
                     }),
             );
         let releases = t.releases_in(region.as_deref());
-        if !releases.is_empty() {
-            // Dates as the rest of the app writes them. The country only
-            // when it is not the viewer's own.
-            let line = releases
-                .iter()
-                .map(|r| {
-                    let date = match r.date.parse::<jiff::civil::Date>() {
-                        Ok(day) => day.strftime("%-d %b %Y").to_string(),
-                        Err(_) => r.date.clone(),
-                    };
-                    if region.as_deref() == Some(r.country.as_str()) {
-                        format!("{} {date}", r.kind.label())
-                    } else {
-                        format!("{} {date} ({})", r.kind.label(), r.country)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
+        if let Some(line) = release_said(&releases, region.as_deref(), jiff::Zoned::now().date()) {
             about = about.child(
                 div()
                     .id("title-releases")
                     .role(Role::Paragraph)
-                    .aria_label(SharedString::from(format!("Releases: {line}")))
+                    .aria_label(SharedString::from(line.clone()))
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child(format!("Releases: {line}")),
+                    .child(line),
             );
         }
         let cast: Vec<String> = t
@@ -4401,7 +4470,9 @@ impl Shell {
             .map(|r| r.index);
         let chosen = search.cursor_at();
         // Too narrow for the fact columns: they flow as one line instead.
-        let narrow = window.viewport_size().width / window.rem_size() < 70.;
+        // A wider window gives its room to the columns, so a row's facts
+        // spread over it instead of standing at its left end.
+        let room = f32::from(window.viewport_size().width) - 70. * f32::from(window.rem_size());
         // While Play looks for a source that works: the row being started,
         // and the better ones that were asked and have not answered.
         let playing = search.adding.as_ref().filter(|(_, play, ..)| *play);
@@ -4432,10 +4503,17 @@ impl Shell {
             // The star stays off while another row is being started.
             let top = best == Some(ranked.index) && starting.is_none_or(|i| i == ranked.index);
             let read = |rows: &[Candidate]| rows.iter().any(|r| r.same_release(candidate));
-            let progress = if starting == Some(ranked.index) || (choosing && read(&search.starting))
-            {
-                // Several starts can be read at once: each says so.
+            // Several starts can be read at once. The one the banner names,
+            // the last to begin, is the one being started; the others are
+            // still being checked.
+            let told = search
+                .starting
+                .last()
+                .is_some_and(|last| last.same_release(candidate));
+            let progress = if starting == Some(ranked.index) || (choosing && told) {
                 Progress::Starting
+            } else if choosing && read(&search.starting) {
+                Progress::Checking
             } else if candidate.verified.is_none() && read(&search.passed) {
                 Progress::Passed
             } else if candidate.verified.is_none()
@@ -4467,7 +4545,7 @@ impl Shell {
                 busy,
                 progress,
                 cursor,
-                narrow,
+                room,
                 named,
                 named || alike,
                 cx,
@@ -4732,10 +4810,38 @@ fn rejected_mark(why: &str) -> &'static str {
         "Sample or extra"
     } else if why.starts_with("Recorded in a cinema") {
         "Cinema recording"
+    } else if why.starts_with("Not this episode") {
+        "Not this episode"
     } else if why.contains("Settings insists") {
         "Other resolution"
     } else {
         "Set aside"
+    }
+}
+
+/// One word of how well a release is shared. Before it is checked that is
+/// what the sites claim, from their seeder counts. Once it was checked it is
+/// what the check found: a claim never stands beside the check that
+/// disproved it.
+fn health_word(candidate: &Candidate) -> &'static str {
+    match &candidate.verified {
+        Some(Verified::Readable { .. }) => "Checked: sends",
+        Some(Verified::Slow { .. }) => "Checked: slow",
+        Some(Verified::Unanswered) => "Checked: silent",
+        Some(Verified::Failed(why)) => match failed_mark(why) {
+            "No answer" | "Sent nothing" => "Checked: silent",
+            // Its swarm was not what failed.
+            _ => "",
+        },
+        None => match (candidate.web_seeded, candidate.seeders()) {
+            // Served by a site, not by a swarm: nothing is claimed of it.
+            (true, _) => "Web server",
+            (_, Some(30..)) => "Health: strong",
+            (_, Some(5..)) => "Health: fair",
+            (_, Some(1..)) => "Health: weak",
+            (_, Some(0)) => "No seeders",
+            (_, None) => "Health unknown",
+        },
     }
 }
 
@@ -4803,13 +4909,14 @@ fn source_row(
     busy: bool,
     progress: Progress,
     cursor: Cursor,
-    narrow: bool,
+    room: f32,
     named: bool,
     titled: bool,
     cx: &mut Context<Shell>,
 ) -> impl IntoElement + use<> {
     use style::Tone;
     let index = ranked.index;
+    let narrow = room < 0.;
     let rejected = matches!(ranked.tier, Tier::Rejected(_));
     let mbit = |bps: u64| format!("{:.1}", bps as f64 / 1e6);
     let (badge, tone, shown): (String, Tone, bool) =
@@ -4872,14 +4979,7 @@ fn source_row(
             None => "seeders unknown".to_owned(),
         }
     };
-    let health = match (candidate.web_seeded, candidate.seeders()) {
-        (true, _) | (_, Some(30..)) => "Health: strong",
-        (_, Some(5..)) => "Health: fair",
-        (_, Some(1..)) => "Health: weak",
-        (_, Some(0)) => "No seeders",
-        (_, None) => "Health unknown",
-    }
-    .to_owned();
+    let health = health_word(candidate).to_owned();
     let from = candidate.providers();
     // A reason that quotes a file's own name keeps it for the details.
     let short = |why: &String| match why.find(" (“") {
@@ -5006,20 +5106,35 @@ fn source_row(
                     .debug_selector(move || format!("source-from-{index}"))
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child(format!("{size} · {health} · {from}")),
+                    .child(
+                        [size, health, from]
+                            .into_iter()
+                            .filter(|fact| !fact.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    ),
             )
     } else {
+        // Every row of a list has the same columns, each wider in a wider
+        // window: what a row says stands across it, and lines up with the
+        // rows above and below.
+        let spare = room.min(400.);
+        let (what, weighs, sends) = (
+            (250. + spare * 0.5).round(),
+            (104. + spare * 0.15).round(),
+            (118. + spare * 0.22).round(),
+        );
         div()
             .flex_1()
             // As wide as its columns, so what stands beside it wraps below
             // instead of over them.
-            .min_w(px(572.))
+            .min_w(px(what + weighs + sends + 100.))
             .flex()
             .items_center()
             .gap_x_4()
-            .child(wrapped(250., quality).font_weight(FontWeight::SEMIBOLD))
-            .child(column(104., size).text_sm().text_color(rgb(MUTED)))
-            .child(column(118., health).text_sm().text_color(rgb(MUTED)))
+            .child(wrapped(what, quality).font_weight(FontWeight::SEMIBOLD))
+            .child(column(weighs, size).text_sm().text_color(rgb(MUTED)))
+            .child(column(sends, health).text_sm().text_color(rgb(MUTED)))
             .child(
                 div()
                     .debug_selector(move || format!("source-from-{index}"))
@@ -5118,6 +5233,110 @@ mod tests {
             "A season pack: only this episode's file is fetched"
         ));
         assert!(!repeats_mark("", "Anything"));
+    }
+
+    /// A row's health word is what the sites claim until the release was
+    /// checked, and what the check found after: never a claim beside the
+    /// check that disproved it.
+    #[test]
+    fn the_health_word_follows_the_check() {
+        use torflix_core::policy::release::{Locator, Provenance};
+        let listed = |seeders: Option<u32>| {
+            Candidate::new(
+                "Film.2021.1080p.WEB",
+                Locator::Magnet(format!("magnet:?xt=urn:btih:{}", "a".repeat(40))),
+                Provenance {
+                    provider: "torznab".into(),
+                    host: "torznab.example".into(),
+                    indexer: None,
+                    page: None,
+                    seeders,
+                    peers: None,
+                    published: None,
+                    license: None,
+                },
+            )
+        };
+        assert_eq!(health_word(&listed(Some(40))), "Health: strong");
+        assert_eq!(health_word(&listed(Some(6))), "Health: fair");
+        assert_eq!(health_word(&listed(Some(2))), "Health: weak");
+        assert_eq!(health_word(&listed(Some(0))), "No seeders");
+        assert_eq!(health_word(&listed(None)), "Health unknown");
+        // A site's own server sends it: no swarm is claimed to be strong.
+        let mut served = listed(Some(40));
+        served.web_seeded = true;
+        assert_eq!(health_word(&served), "Web server");
+        let checked = |found: Verified| {
+            let mut candidate = listed(Some(40));
+            candidate.verified = Some(found);
+            health_word(&candidate)
+        };
+        let silent = "No answer from its torrent in 20 s";
+        assert_eq!(checked(Verified::Failed(silent.into())), "Checked: silent");
+        let nothing = "No data arrived in 10 s";
+        assert_eq!(checked(Verified::Failed(nothing.into())), "Checked: silent");
+        assert_eq!(checked(Verified::Unanswered), "Checked: silent");
+        let slow = Verified::Slow {
+            rate_bps: 1_000_000,
+            needed_bps: 8_000_000,
+        };
+        assert_eq!(checked(slow), "Checked: slow");
+        let sends = Verified::Readable {
+            rate_bps: 12_000_000,
+            needed_bps: Some(3_000_000),
+        };
+        assert_eq!(checked(sends), "Checked: sends");
+        // What failed was not its swarm: nothing is said of its health.
+        let other = "The torrent has no .mkv or .mp4 file";
+        assert_eq!(checked(Verified::Failed(other.into())), "");
+    }
+
+    /// A film's page says one release date: the one that tells the viewer
+    /// what to expect of its sources today.
+    #[test]
+    fn a_film_says_one_release_date() {
+        use torflix_core::catalog::{RegionalRelease, ReleaseKind as Kind};
+        let release = |kind, date: &str, country: &str| RegionalRelease {
+            country: country.into(),
+            kind,
+            date: date.into(),
+            note: String::new(),
+        };
+        let today: jiff::civil::Date = "2026-12-18".parse().unwrap();
+        let said = |all: &[RegionalRelease], region| {
+            release_said(&all.iter().collect::<Vec<_>>(), region, today)
+        };
+        // Long out everywhere: the day it first came out, and nothing else.
+        let old = [
+            release(Kind::Theatrical, "2010-02-01", "CA"),
+            release(Kind::Digital, "2010-06-29", "CH"),
+            release(Kind::Physical, "2010-07-01", "SE"),
+            release(Kind::Tv, "2012-01-01", "NL"),
+        ];
+        assert_eq!(
+            said(&old, Some("CH")).as_deref(),
+            Some("First released 1 Feb 2010")
+        );
+        // In cinemas, and at home soon: the day it can be watched at home.
+        let new = [
+            release(Kind::Theatrical, "2026-11-20", "CH"),
+            release(Kind::Digital, "2027-01-12", "CH"),
+        ];
+        assert_eq!(
+            said(&new, Some("CH")).as_deref(),
+            Some("Digital release 12 Jan 2027")
+        );
+        // Only in cinemas so far, which is why its sources are poor.
+        assert_eq!(
+            said(&new[..1], Some("CH")).as_deref(),
+            Some("In cinemas since 20 Nov 2026")
+        );
+        let ahead = [release(Kind::Theatrical, "2027-03-05", "CH")];
+        assert_eq!(
+            said(&ahead, None).as_deref(),
+            Some("In cinemas from 5 Mar 2027 (CH)")
+        );
+        assert_eq!(said(&[], Some("CH")), None);
     }
 
     /// Another listing's date for an episode reads as the page's own date

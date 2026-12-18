@@ -338,6 +338,7 @@ mod tests {
             moved_from: None,
             prepare: true,
             replaced: false,
+            resumes: false,
         };
         let first = of(&show, 0);
         assert_eq!(first.short, "Getting ready · 72%");

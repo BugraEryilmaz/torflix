@@ -25,8 +25,6 @@ use crate::ui::style;
 const THUMB: u64 = 1 << 58;
 const THUMB_WIDTH: f32 = 46.;
 const THUMB_HEIGHT: f32 = 69.;
-/// The width of the page's one column, as on Activity.
-const COLUMN: f32 = 1040.;
 
 /// Progress reaches the page at most this often.
 const REPORT: Duration = Duration::from_millis(500);
@@ -952,12 +950,7 @@ impl Shell {
             style::size(taken),
             size(self.config.limit.unwrap_or(self.device.cache_limit_mib))
         );
-        // The heading starts where the column under it starts.
-        let header = self
-            .page_header("downloads", "Downloads".into(), SharedString::default(), cx)
-            .w_full()
-            .max_w(px(COLUMN + 48.))
-            .mx_auto();
+        let header = self.page_header("downloads", "Downloads".into(), SharedString::default(), cx);
         div()
             .id("downloads")
             .key_context("Downloads")
@@ -979,11 +972,10 @@ impl Shell {
                     .px_6()
                     .pb_6()
                     .child(
-                        // One readable column, in the middle of a wide window.
+                        // As wide as Home and Discover, and starting where
+                        // they start.
                         div()
                             .w_full()
-                            .max_w(px(COLUMN))
-                            .mx_auto()
                             .flex()
                             .flex_col()
                             .gap_4()

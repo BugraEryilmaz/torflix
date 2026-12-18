@@ -41,9 +41,13 @@ Rows are ranked best first, and each row lists its reasons: quality, seeders, pr
 - **HDR.** Automatic accepts HDR and notes when it would be tone mapped. Prefer ranks it higher. Avoid ranks it far below SDR.
 - **Language.** A release in the spoken language the profile prefers, or in the film's original language when it prefers Original, ranks higher, and so does one with several audio languages. One in another language says so.
 - **Availability.** Web-seeded releases (the Archive and PeerTube) serve without a swarm and rank higher. Otherwise the reported seeders count, and none counts against it.
-- **Refused.** A sample, trailer or other extra, a cinema recording or screener, a file far too small for the runtime or shorter than half of it, a resolution other than the one insisted on, or a release whose check failed is listed as not offered, with the reason.
+- **Refused.** A sample, trailer or other extra, a cinema recording or screener, a file far too small for the runtime or shorter than half of it, a file shorter than eight minutes when the runtime is unknown, a file whose name gives another episode, a resolution other than the one insisted on, or a release whose check failed is listed as not offered, with the reason.
 
 **Play best** plays the top row only when it is recommended: a confident match that nothing refused. Otherwise it explains why and leaves the choice to the viewer.
+
+Play does not wait for the whole search. It starts choosing once every indexer it waits for has answered, or 4 seconds after the click when a confident source is known. An indexer whose answers lately took longer than that is not waited for, and one that was never timed is waited for 2 seconds. That holds while a confident source that is well shared is known: one a site serves itself, or one listed with 5 seeders or more. While only barely shared ones are known, Play waits for every indexer, the slow ones too, for up to 10 seconds. Choosing among releases hardly anybody shares takes longer than that, and can end on one too slow to play.
+
+It then asks the eight best releases for their torrents at once (`sources::choose_to_play`, `policy::availability`). The best one that answers has its start read, and it plays if the start arrives at least as fast as the file plays. A better-ranked release that has not answered is waited for 5 seconds. During that wait the best release that did answer is read already, so it plays the moment the wait is over instead of starting its read then. If that read has had nothing after 2 seconds, the next release that answered is read beside it. A read that has sent nothing for 3 seconds no longer keeps the next one from starting. Each row then says what the check found: its health word is the sites' seeder claim only until the release was checked.
 
 ## Adding a source
 

@@ -5,7 +5,8 @@
 //! season pack below it answers in a second. So the best releases are asked
 //! for their file lists at the same time, and the best-ranked one that
 //! answers is used. A better-ranked release that stays silent is waited for
-//! a few seconds only, so a dead torrent costs seconds, not its timeout.
+//! a few seconds only, so a dead torrent costs seconds, not its timeout,
+//! and the start of the best one that has answered is read during that wait.
 //! The others keep being asked meanwhile: when the first choice disappoints,
 //! the next is the best of those that have answered since.
 //!
@@ -21,6 +22,11 @@ pub const SETTLE_MS: u64 = 2_500;
 /// A release that ranks clearly above the best one that answered, by
 /// [`MARGIN`], gets this long.
 pub const GRACE_MS: u64 = 5_000;
+/// While better-ranked releases are given their time, the start of the best
+/// one that has answered is read, once every better one has been silent for
+/// this long: a healthy torrent has answered by then, and a list whose top
+/// is dead does not cost the read's time on top of the wait.
+pub const EARLY_MS: u64 = 1_000;
 /// A release silent for this long after it was asked is given up.
 pub const DEADLINE_MS: u64 = 20_000;
 /// While nothing plays, the next [`WIDTH`] releases are asked this long

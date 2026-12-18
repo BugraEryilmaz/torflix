@@ -720,7 +720,7 @@ mod tests {
         assert!(why.unwrap().contains("season pack"));
         assert_eq!(
             confidence("Doctor Who Confidential S04E01", &who),
-            (Confidence::Low, Some("different show".into()))
+            (Confidence::Low, Some("its name is not this show's".into()))
         );
         assert_eq!(
             confidence("Doctor.Who.S04E02.720p", &who).0,
