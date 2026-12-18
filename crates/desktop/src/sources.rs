@@ -2565,7 +2565,9 @@ mod tests {
     /// torrents and reads the start of the one it settles on, as Play does,
     /// and fails unless every title gets a source that can play.
     /// `TORFLIX_PICK_RESUME` plays each again some minutes in from its saved
-    /// source, and `TORFLIX_PICK_DEAD` starts that many of the titles from a
+    /// source, where nothing is saved, lets it play for a few seconds, and
+    /// resumes it where it stopped; `TORFLIX_PICK_DEAD` starts that many of
+    /// the titles from a
     /// saved source nobody shares, until another source plays. Uses the
     /// network, the OS credential store and, when playing, public swarms,
     /// so it only runs when asked:
@@ -2987,6 +2989,7 @@ mod tests {
                         &config,
                         &device,
                         0.,
+                        0.,
                     ) {
                         Ok((open, playing)) => println!(
                             "  FIRST FRAME {:.1} s after the click: the player, {engine}, had \
@@ -3036,9 +3039,11 @@ mod tests {
             }
         }
         // Play on a title with a saved source, and Resume: the player opens
-        // the saved torrent on an engine of its own, as the app does, some
-        // way into the file where nothing is saved yet. Every title's engine
-        // stopped a while ago by now.
+        // the saved torrent on an engine of its own, as the app does. First
+        // some way into the file where nothing is saved yet, as after a
+        // jump: every title's engine stopped a while ago by now. That one
+        // plays for a few seconds and stops, and the title is resumed where
+        // it stopped, which is what Resume and Continue watching do.
         if let Ok(minutes) = std::env::var("TORFLIX_PICK_RESUME") {
             let minutes: f64 = minutes.parse().expect("TORFLIX_PICK_RESUME is minutes");
             println!("\n# Played again from the saved source, up to {minutes} min in");
@@ -3046,7 +3051,7 @@ mod tests {
                 println!("## {name}");
                 // Never past the middle of a short one.
                 let at = runtime.map_or(minutes.min(4.), |r| minutes.min(f64::from(r) * 0.4));
-                match first_frame(None, metainfo, *file, &config, &device, at * 60.) {
+                match first_frame(None, metainfo, *file, &config, &device, at * 60., WATCHED) {
                     Ok((open, playing)) => println!(
                         "  RESUMED {at:.0} min in: the player, on a new engine, had the file \
                          open {open:.1} s after the press and was playing {playing:.1} s after it"
@@ -3054,6 +3059,18 @@ mod tests {
                     Err(why) => {
                         println!("  NOT RESUMED: {why}");
                         unplayable.push(format!("{name}: not resumed: {why}"));
+                        continue;
+                    }
+                }
+                let stopped = at * 60. + WATCHED;
+                match first_frame(None, metainfo, *file, &config, &device, stopped, 0.) {
+                    Ok((_, playing)) => println!(
+                        "  RESUMED WHERE IT STOPPED, {WATCHED:.0} s on: the player, on a new \
+                         engine, was playing {playing:.1} s after the press"
+                    ),
+                    Err(why) => {
+                        println!("  NOT RESUMED WHERE IT STOPPED: {why}");
+                        unplayable.push(format!("{name}: not resumed where it stopped: {why}"));
                     }
                 }
             }
@@ -3226,6 +3243,7 @@ mod tests {
                             &cold,
                             &device,
                             0.,
+                            0.,
                         ) {
                             Ok((_, playing)) => println!(
                                 "  ANOTHER PLAYS {:.1} s after the press: {} was chosen \
@@ -3310,6 +3328,14 @@ mod tests {
     /// seconds until it has the file open, and until it plays. The saved
     /// torrent is opened as the app's player opens it, on the engine that
     /// chose it when that was left running, with no window and no sound.
+    /// How many seconds the resume pass of the live report watches before
+    /// it stops and resumes.
+    const WATCHED: f64 = 8.;
+
+    /// Play file `file` of a torrent from `start` seconds in a player
+    /// without a window, on `running` or else on a new engine: how long
+    /// until the file was open, and until the first frame. It then plays on
+    /// for `watch` seconds of the film before it stops.
     fn first_frame(
         running: Option<torrents::Running>,
         metainfo: &[u8],
@@ -3317,6 +3343,7 @@ mod tests {
         config: &Config,
         device: &DeviceSettings,
         start: f64,
+        watch: f64,
     ) -> Result<(f64, f64), String> {
         use std::sync::mpsc;
         use torflix_player::{Action, Options, Snapshot, Switch};
@@ -3359,19 +3386,28 @@ mod tests {
             }
         });
         let until = Instant::now() + Duration::from_secs(90);
-        let mut open = None;
+        let (mut open, mut playing) = (None, None);
         let outcome = loop {
             match snapshots.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(snapshot) => {
                     if snapshot.loaded && open.is_none() {
                         open = Some(started.elapsed().as_secs_f64());
                     }
-                    if snapshot.time.is_some_and(|time| time > start) {
-                        let playing = started.elapsed().as_secs_f64();
+                    if snapshot.time.is_some_and(|time| time > start) && playing.is_none() {
+                        playing = Some(started.elapsed().as_secs_f64());
+                    }
+                    if let Some(playing) = playing
+                        && snapshot.time.is_some_and(|time| time >= start + watch)
+                    {
                         break Ok((open.unwrap_or(playing), playing));
                     }
                 }
-                Err(_) => break Err("the player showed nothing in 90 s".to_owned()),
+                // It showed a picture and did not get through what it was
+                // to watch: the start is what is measured.
+                Err(_) => match playing {
+                    Some(playing) => break Ok((open.unwrap_or(playing), playing)),
+                    None => break Err("the player showed nothing in 90 s".to_owned()),
+                },
             }
         };
         let _ = actions.send(Action::Quit);
