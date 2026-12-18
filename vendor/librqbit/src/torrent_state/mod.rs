@@ -258,6 +258,23 @@ impl ManagedTorrent {
         f(&self.locked.read().state)
     }
 
+    /// Torflix: the bytes of a paused torrent's bitfield of the pieces it
+    /// has, each of them written and checked. None unless it is paused.
+    pub fn paused_have(&self) -> Option<Vec<u8>> {
+        self.with_state(|state| match state {
+            ManagedTorrentState::Paused(paused) => {
+                Some(paused.chunk_tracker.get_have_pieces().as_bytes().to_vec())
+            }
+            _ => None,
+        })
+    }
+
+    /// Torflix: whether the torrent is still checking its files, and so
+    /// has written nothing to them.
+    pub fn is_initializing(&self) -> bool {
+        self.with_state(|state| matches!(state, ManagedTorrentState::Initializing(_)))
+    }
+
     pub(crate) fn with_state_mut<R>(&self, f: impl FnOnce(&mut ManagedTorrentState) -> R) -> R {
         f(&mut self.locked.write().state)
     }

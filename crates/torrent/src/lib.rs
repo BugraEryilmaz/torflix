@@ -17,7 +17,7 @@ pub use download::{
 pub use space::free_space;
 pub use torflix_core::policy::torrent::TorrentFile;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -30,7 +30,7 @@ use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, ConnectionOptions,
     CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerOptions, ManagedTorrent,
-    ManagedTorrentState, PeerConnectionOptions, Session, SessionOptions,
+    ManagedTorrentState, OfferedBitVFactory, PeerConnectionOptions, Session, SessionOptions,
     ValidatedTorrentMetaV1Info, create_torrent, spawn_utils::BlockingSpawner,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
@@ -158,6 +158,35 @@ pub struct Engine {
     entries: Mutex<Vec<Entry>>,
     /// Closed as the engine stops, so that nothing of it writes after.
     gate: Arc<webseed::Gate>,
+    /// The pieces on record for the cache entries this engine opens: see
+    /// [`Engine::resume`].
+    have: Arc<OfferedBitVFactory>,
+    /// The cache entry of each torrent this engine opened, by info hash.
+    kept: Mutex<HashMap<String, Kept>>,
+}
+
+/// A cache entry an engine has open: its folder, and the pieces that were
+/// on record for it when it was opened.
+struct Kept {
+    folder: PathBuf,
+    was: Option<Vec<u8>>,
+}
+
+/// The file in a cache entry that says which pieces it holds, written when
+/// an engine closes the entry and taken away while one has it open.
+const HAVE: &str = ".torflix-have";
+/// What that file begins with, before the bitfield.
+const HAVE_MAGIC: &[u8; 8] = b"TFXHAVE1";
+
+/// Put on record which pieces the cache entry in `folder` holds.
+fn keep_have(folder: &Path, have: &[u8]) {
+    let (part, file) = (folder.join(format!("{HAVE}.part")), folder.join(HAVE));
+    let mut bytes = HAVE_MAGIC.to_vec();
+    bytes.extend_from_slice(have);
+    let kept = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, &file));
+    if kept.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
 }
 
 /// How long a stopping engine waits for its runtime to end once nothing of
@@ -230,6 +259,7 @@ impl Engine {
             .enable_all()
             .thread_name("torflix-torrent")
             .build()?;
+        let have = Arc::new(OfferedBitVFactory::default());
         let session = runtime.block_on(Session::new_with_opts(
             folder.to_owned(),
             SessionOptions {
@@ -241,6 +271,7 @@ impl Engine {
                 disable_local_service_discovery: true,
                 persistence: None,
                 fastresume: false,
+                have: Some(have.clone()),
                 listen: listen.map(|listen_addr| ListenerOptions {
                     listen_addr,
                     ..Default::default()
@@ -265,7 +296,46 @@ impl Engine {
             runtime: Some(runtime),
             discovery,
             gate: Arc::default(),
+            have,
+            kept: Mutex::default(),
         })
+    }
+
+    /// Let the torrent that is about to be added to the cache entry in
+    /// `folder` start from what is on record there. librqbit hashes every
+    /// byte of a torrent's files when it is added, the holes of a sparse
+    /// cache file included: twenty seconds for a file of ten gigabytes,
+    /// before the first byte is read, each time a saved title is played. An
+    /// engine that stops puts on record which pieces each entry holds
+    /// ([`HAVE`]), and the next one takes the record instead of hashing:
+    /// librqbit still checks a few of the pieces it claims.
+    ///
+    /// The record is taken away while the entry is open. An engine that
+    /// does not stop cleanly leaves none, and everything is hashed again,
+    /// so a piece that was being written is never taken for whole.
+    fn resume<I>(&self, info_hash: I, key: String, folder: &Path)
+    where
+        I: Into<librqbit::dht::Id20>,
+    {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.contains_key(&key) {
+            return;
+        }
+        let file = folder.join(HAVE);
+        let have = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| bytes.strip_prefix(HAVE_MAGIC).map(<[u8]>::to_vec));
+        let _ = std::fs::remove_file(&file);
+        if let Some(have) = &have {
+            self.have.offer(info_hash.into(), have.clone());
+        }
+        kept.insert(
+            key,
+            Kept {
+                folder: folder.to_owned(),
+                was: have,
+            },
+        );
     }
 
     fn runtime(&self) -> &Runtime {
@@ -517,6 +587,11 @@ impl Engine {
                 state,
             });
         }
+        // A cache entry starts from what is on record for it. A download
+        // is in a folder of the viewer's, where nothing else is written.
+        if !download {
+            self.resume(listing.info_hash, listing.info_hash.as_string(), folder);
+        }
         let add = async {
             let handle = self
                 .session
@@ -592,6 +667,21 @@ impl Drop for Engine {
                         ManagedTorrentState::Paused(_) | ManagedTorrentState::Error(_)
                     )
                 });
+            }
+            // What each cache entry holds goes on record for the engine
+            // that opens it next. A torrent that never got past checking
+            // its files wrote nothing: what was on record still holds.
+            let kept = std::mem::take(&mut *self.kept.lock().unwrap());
+            for torrent in &torrents {
+                let Some(Kept { folder, was }) = kept.get(&torrent.info_hash().as_string()) else {
+                    continue;
+                };
+                let have = torrent
+                    .paused_have()
+                    .or_else(|| was.clone().filter(|_| torrent.is_initializing()));
+                if let Some(have) = have {
+                    keep_have(folder, &have);
+                }
             }
             session.cancellation_token().cancel();
             // A turn for the tasks to see it and let go of their sockets.
@@ -1343,7 +1433,18 @@ mod tests {
     fn a_piece_a_reader_waits_for_comes_from_several_peers() {
         // 8 MiB pieces, and three seeders that send a megabyte a second
         // each: one of them alone needs eight seconds for a piece.
-        const PIECE: usize = 8 << 20;
+        let took = the_end_from_three_seeders(8 << 20, 1 << 20);
+        assert!(
+            took < Duration::from_secs(7),
+            "the end of the file took {took:?}: it came from one peer, or waited for one"
+        );
+    }
+
+    /// How long a reader waits for the last piece of a file of pieces of
+    /// `PIECE` bytes that three seeders share, each sending `rate` bytes a
+    /// second, when it asks while all three are busy with the start.
+    #[allow(non_snake_case)]
+    fn the_end_from_three_seeders(PIECE: usize, rate: u32) -> Duration {
         let seeders: Vec<_> = (0..3)
             .map(|_| {
                 let source = tempfile::tempdir().unwrap();
@@ -1351,7 +1452,7 @@ mod tests {
                 let seeder = Engine::new(
                     source.path(),
                     Some((Ipv4Addr::LOCALHOST, 0).into()),
-                    NonZeroU32::new(1 << 20),
+                    NonZeroU32::new(rate),
                 )
                 .unwrap();
                 let metainfo = seeder.seed_pieces(&path, Some(PIECE as u32)).unwrap();
@@ -1383,10 +1484,75 @@ mod tests {
         reader.read_exact(&mut tail).unwrap();
         let took = started.elapsed();
         assert!(tail == bytes[bytes.len() - PIECE..]);
+        took
+    }
+
+    /// A cache entry that an engine closed is not hashed from end to end by
+    /// the next one: what it holds is on record, and the record is taken
+    /// instead. The record is away while the entry is open, so an engine
+    /// that never closes it leaves none, and then everything is checked.
+    #[test]
+    fn a_cache_entry_closed_cleanly_is_opened_from_its_record() {
+        const LEN: usize = 16 << 20;
+        let source = tempfile::tempdir().unwrap();
+        let (path, bytes) = fixture(source.path(), LEN);
+        let seeder =
+            Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        let torrent = source.path().join("clip.torrent");
+        std::fs::write(&torrent, seeder.seed(&path).unwrap()).unwrap();
+        let peer = seeder.listen_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let torrent = torrent.to_str().unwrap();
+        // Read the first megabytes through an engine of its own. `peers`
+        // is empty once the seeder is gone: only the cache can answer.
+        let head = |peers: Vec<SocketAddr>, wait: Duration| -> Option<(Vec<u8>, PathBuf)> {
+            let engine = Engine::new(dir.path(), None, None).unwrap();
+            let stream = engine.open(torrent, peers, &cache).unwrap();
+            let record = stream.folder.join(HAVE);
+            assert!(!record.exists(), "the record is away while it is open");
+            let mut reader = stream.into_reader();
+            let (send, read) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut head = vec![0; 4 << 20];
+                if reader.read_exact(&mut head).is_ok() {
+                    let _ = send.send(head);
+                }
+            });
+            let head = read.recv_timeout(wait).ok();
+            // Stopping the engine ends a read that waits.
+            drop(engine);
+            head.map(|head| (head, record))
+        };
+
+        let (first, record) = head(vec![peer], Duration::from_secs(30)).expect("from the seeder");
+        assert!(first == bytes[..4 << 20]);
         assert!(
-            took < Duration::from_secs(7),
-            "the end of the file took {took:?}: it came from one peer, or waited for one"
+            record.exists(),
+            "what it holds is on record once it is closed"
         );
+        drop(seeder);
+
+        // Nobody shares it any more: the record says what is there.
+        let (again, _) = head(Vec::new(), Duration::from_secs(30)).expect("from the cache");
+        assert!(again == bytes[..4 << 20]);
+        assert!(record.exists());
+
+        // The record is what the next engine goes by, not the file: one
+        // that says nothing is there is believed, where hashing the file
+        // would have found the pieces.
+        let kept = std::fs::read(&record).unwrap();
+        let mut nothing = kept.clone();
+        nothing[HAVE_MAGIC.len()..].fill(0);
+        std::fs::write(&record, &nothing).unwrap();
+        assert!(head(Vec::new(), Duration::from_secs(3)).is_none());
+
+        // With no record, as after an engine that did not stop cleanly,
+        // the file is checked from end to end, and its pieces are found.
+        std::fs::remove_file(&record).unwrap();
+        let (checked, _) = head(Vec::new(), Duration::from_secs(30)).expect("after a full check");
+        assert!(checked == bytes[..4 << 20]);
+        assert_eq!(std::fs::read(&record).unwrap(), kept, "and on record again");
     }
 
     /// A piece that several peers bring survives one of them leaving half

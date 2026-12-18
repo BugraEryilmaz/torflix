@@ -437,6 +437,10 @@ pub struct SessionOptions {
     /// Enable fastresume, to restore state quickly after restart.
     pub fastresume: bool,
 
+    /// Torflix: bitfields the embedder offers for torrents it adds, used
+    /// in place of what `persistence` and `fastresume` would give.
+    pub have: Option<Arc<crate::bitv_factory::OfferedBitVFactory>>,
+
     /// Turn on to dump session contents into a file periodically, so that on next start
     /// all remembered torrents will continue where they left off.
     pub persistence: Option<SessionPersistenceConfig>,
@@ -495,6 +499,7 @@ impl Default for SessionOptions {
             bind_device_name: None,
             disable_trackers: false,
             fastresume: false,
+            have: None,
             persistence: None,
             peer_id: None,
             listen: None,
@@ -696,6 +701,11 @@ impl Session {
             let (persistence, bitv_factory) = persistence_factory(&opts, spawner.clone())
                 .await
                 .context("error initializing session persistence store")?;
+            // Torflix: the embedder's bitfields come first.
+            let bitv_factory: Arc<dyn BitVFactory> = match &opts.have {
+                Some(offered) => offered.clone(),
+                None => bitv_factory,
+            };
 
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
             let proxy_config = match proxy_url {
