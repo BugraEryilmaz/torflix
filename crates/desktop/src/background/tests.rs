@@ -1568,10 +1568,16 @@ fn live_following_report() {
                     .next
                     .map(|n| format!(" S{:02}E{:02}", n.0, n.1))
                     .unwrap_or_default();
-                (
-                    format!("{}{episode}", show.follow.name),
-                    show.readiness.label(),
-                )
+                // A state with a stored reason is reported as the pages
+                // say it, never as the engine worded it.
+                let label = match &show.readiness {
+                    Readiness::Waiting(why) | Readiness::Unavailable(why) if why != "queued" => {
+                        let said = crate::ui::status::of(show, now_ms());
+                        format!("{} · {}", said.short, said.detail)
+                    }
+                    other => other.label(),
+                };
+                (format!("{}{episode}", show.follow.name), label)
             })
             .collect()
     };

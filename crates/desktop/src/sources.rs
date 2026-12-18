@@ -860,6 +860,14 @@ fn handed_over(folder: &std::path::Path, wanted: impl Fn(&Handover) -> bool) -> 
     Some(left.swap_remove(place))
 }
 
+/// Stop the engine left for a player on this cache, if nobody has taken
+/// it. Whoever opens an engine of their own on a cache calls this first, so
+/// two engines never write the same entry: a source chosen a moment ago
+/// may be the very one that is opened again.
+fn stop_left(folder: &std::path::Path) {
+    drop(handed_over(folder, |_| true));
+}
+
 /// Leave a running engine for the player. One left earlier on the same
 /// cache that nobody took stops first, and this one stops after
 /// [`HANDOVER_FOR`] when nobody takes it: the viewer stopped, or the source
@@ -1203,6 +1211,7 @@ pub fn choose_to_play(
     hold: Option<Box<dyn std::any::Any + Send>>,
     progress: &mut dyn FnMut(Step),
 ) -> Chosen {
+    stop_left(&fetch.config.folder());
     let (chosen, session, keep) = choose_running(
         candidates, ranked, title, episode, fetch, cancel, true, progress,
     );
@@ -1556,6 +1565,7 @@ pub fn verify(
     limit: u64,
     cancel: &Cancel,
 ) -> Verified {
+    stop_left(&config.folder());
     let measured = torrents::open_stream(&metainfo.bytes, file, config, device, limit, cancel)
         .and_then(|streaming| {
             let torrents::Streaming {
@@ -1592,6 +1602,7 @@ pub fn verify_to_play(
     cancel: &Cancel,
     hold: Option<Box<dyn std::any::Any + Send>>,
 ) -> Verified {
+    stop_left(&config.folder());
     let torrents::Streaming {
         stream,
         engine,
@@ -3922,6 +3933,60 @@ mod tests {
         std::thread::sleep(HANDOVER_FOR + Duration::from_secs(1));
         assert_eq!(in_use(), 0);
         assert!(take_over(&folder, &hash).is_none());
+
+        // The same release is opened again while its engine is still
+        // left, as when the viewer adds it from the list a moment after
+        // Play chose it. The one that was left stops before the check
+        // opens its own, so two engines never write the same entry: no
+        // engine runs once the check is done, long before the one left
+        // would have stopped by itself.
+        let picked = play();
+        assert!(in_use() > 0);
+        let cancel = Cancel::new();
+        let checked = verify(
+            &picked.metainfo,
+            picked.file,
+            None,
+            &config,
+            &device,
+            2048,
+            &cancel,
+        );
+        assert!(matches!(checked, Verified::Readable { .. }), "{checked:?}");
+        assert_eq!(in_use(), 0);
+        assert!(take_over(&folder, &hash).is_none());
+
+        // A release the viewer chose to play hands its engine on as one
+        // Play chose does, and the player reads the file through it.
+        let checked = verify_to_play(
+            &picked.metainfo,
+            picked.file,
+            None,
+            &config,
+            &device,
+            2048,
+            &cancel,
+            None,
+        );
+        assert!(matches!(checked, Verified::Readable { .. }), "{checked:?}");
+        let running = take_over(&folder, &hash).expect("its engine was left for the player");
+        let opened = torrents::open_on(
+            Some(running),
+            &picked.metainfo.bytes,
+            picked.file,
+            &config,
+            &device,
+            2048,
+            &cancel,
+        )
+        .unwrap();
+        let mut source = opened.source;
+        let mut read = vec![0; content.len()];
+        source.reader.read_exact(&mut read).unwrap();
+        assert!(read == content);
+        drop(source);
+        drop(opened.engine);
+        assert_eq!(in_use(), 0);
     }
 
     /// An engine is stopped while pieces of a file are arriving, and the

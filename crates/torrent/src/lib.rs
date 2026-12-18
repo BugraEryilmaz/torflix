@@ -1389,6 +1389,61 @@ mod tests {
         );
     }
 
+    /// A piece that several peers bring survives one of them leaving half
+    /// way: what that peer was asked for is asked of the others, and the
+    /// piece arrives whole and correct.
+    #[test]
+    fn a_piece_from_several_peers_survives_one_of_them_leaving() {
+        const PIECE: usize = 8 << 20;
+        let mut seeders: Vec<_> = (0..3)
+            .map(|_| {
+                let source = tempfile::tempdir().unwrap();
+                let (path, bytes) = fixture(source.path(), 6 * PIECE);
+                let seeder = Engine::new(
+                    source.path(),
+                    Some((Ipv4Addr::LOCALHOST, 0).into()),
+                    NonZeroU32::new(1 << 20),
+                )
+                .unwrap();
+                let metainfo = seeder.seed_pieces(&path, Some(PIECE as u32)).unwrap();
+                (source, seeder, metainfo, bytes)
+            })
+            .collect();
+        let peers = seeders
+            .iter()
+            .map(|(_, seeder, ..)| seeder.listen_addr().unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("clip.torrent");
+        std::fs::write(&torrent, &seeders[0].2).unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), peers, &cache)
+            .unwrap();
+        let mut reader = stream.into_reader();
+        std::thread::sleep(Duration::from_secs(1));
+
+        // One of the three leaves while the end of the file is on its way
+        // from all of them.
+        let (_source, leaving, _, bytes) = seeders.pop().unwrap();
+        let left = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(leaving);
+        });
+        let started = Instant::now();
+        let mut tail = vec![0; PIECE];
+        reader.seek(SeekFrom::End(-(PIECE as i64))).unwrap();
+        reader.read_exact(&mut tail).unwrap();
+        let took = started.elapsed();
+        left.join().unwrap();
+        assert!(tail == bytes[bytes.len() - PIECE..]);
+        assert!(
+            took < Duration::from_secs(14),
+            "the end of the file took {took:?} after a peer left"
+        );
+    }
+
     /// A seek is fetched at once. Upstream librqbit lets a peer that has
     /// nothing to ask for wait five seconds before it looks again, and a
     /// seek does not wake it (see `vendor/README.md`): the end of the file,
