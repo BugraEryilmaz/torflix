@@ -1216,6 +1216,112 @@ mod tests {
         assert!(all == bytes);
     }
 
+    /// A slow peer that was handed a piece the player reads next does not
+    /// hold the picture up: a peer that sends many times faster takes the
+    /// piece over within seconds, and goes on from the chunks that arrived.
+    /// Upstream librqbit leaves it with the slow peer for ten times the
+    /// fast peer's own piece time (see `vendor/README.md`), which here is
+    /// the 10 to 20 seconds a viewer used to wait for a first frame now and
+    /// then.
+    #[test]
+    fn a_piece_the_stream_waits_for_leaves_a_slow_peer() {
+        // 2 MiB pieces. One seeder sends a piece a second, the other needs
+        // a minute for one, and takes one of the first when it connects.
+        const PIECE: usize = 2 << 20;
+        let seeders: Vec<_> = [32 << 10, PIECE as u32]
+            .into_iter()
+            .map(|upload_bps| {
+                let source = tempfile::tempdir().unwrap();
+                let (path, bytes) = fixture(source.path(), 32 * PIECE);
+                let seeder = Engine::new(
+                    source.path(),
+                    Some((Ipv4Addr::LOCALHOST, 0).into()),
+                    NonZeroU32::new(upload_bps),
+                )
+                .unwrap();
+                let metainfo = seeder.seed(&path).unwrap();
+                (source, seeder, metainfo, bytes)
+            })
+            .collect();
+        assert!(seeders[0].2 == seeders[1].2, "one torrent, two seeders");
+        let peers = seeders
+            .iter()
+            .map(|(_, seeder, ..)| seeder.listen_addr().unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let torrent = dir.path().join("clip.torrent");
+        std::fs::write(&torrent, &seeders[0].2).unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), peers, &cache)
+            .unwrap();
+
+        // The first four pieces, in order, as a player reads them. The fast
+        // seeder alone brings them in about four seconds; with upstream's rule
+        // they take fifteen.
+        let started = Instant::now();
+        let mut reader = stream.into_reader();
+        let mut head = vec![0; 4 * PIECE];
+        reader.read_exact(&mut head).unwrap();
+        let took = started.elapsed();
+        assert!(head == seeders[0].3[..4 * PIECE]);
+        assert!(
+            took < Duration::from_secs(10),
+            "the start of the file took {took:?}: a slow peer kept a piece of it"
+        );
+    }
+
+    /// A seek is fetched at once. Upstream librqbit lets a peer that has
+    /// nothing to ask for wait five seconds before it looks again, and a
+    /// seek does not wake it (see `vendor/README.md`): the end of the file,
+    /// which a player reads before its first frame, and every seek while
+    /// the swarm had caught up waited for that.
+    #[test]
+    fn a_seek_is_noticed_at_once() {
+        const PIECE: usize = 2 << 20;
+        let source = tempfile::tempdir().unwrap();
+        let (path, bytes) = fixture(source.path(), 40 * PIECE);
+        let seeder =
+            Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        let torrent = source.path().join("clip.torrent");
+        std::fs::write(&torrent, seeder.seed(&path).unwrap()).unwrap();
+        let peer = seeder.listen_addr().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let stream = leecher
+            .open(torrent.to_str().unwrap(), vec![peer], &cache)
+            .unwrap();
+        let transfer = stream.transfer();
+        let mut reader = stream.into_reader();
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        // The peer has sent all the stream wants around its start, and has
+        // nothing left to ask for.
+        let mut received = (0, Instant::now());
+        while received.1.elapsed() < Duration::from_millis(500) {
+            let now = transfer(false).received;
+            if now != received.0 {
+                received = (now, Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(received.0 < 30 * PIECE as u64, "only around the start");
+
+        let far = 36 * PIECE;
+        let started = Instant::now();
+        reader.seek(SeekFrom::Start(far as u64)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        let took = started.elapsed();
+        assert_eq!(byte[0], bytes[far]);
+        assert!(
+            took < Duration::from_millis(1500),
+            "the seek waited {took:?} for a peer's next turn"
+        );
+    }
+
     /// What Play does when a tracker's name is slow to look up: the engine
     /// that chose the source stops while a thread of it is still stuck, and
     /// the player's engine opens the same cache folder at once. The first

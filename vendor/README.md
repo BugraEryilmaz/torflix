@@ -5,3 +5,25 @@
 GPUI's Direct3D 11 renderer for Windows, copied unchanged from crates.io except for one line in `src/directx_renderer.rs`: `DirectComposition::new` creates its target with `CreateTargetForHwnd(hwnd, true)` instead of `false`. That puts GPUI's visual tree above the window's child windows. libmpv presents video into a child window, so with the upstream setting nothing GPUI draws can cover the video; with this change the player's controls and panels are drawn over it, and the video shows through wherever GPUI leaves the window transparent.
 
 The workspace's `[patch.crates-io]` points at this copy. When GPUI is upgraded, copy the new release here and reapply the change, or drop the copy if GPUI gains an option for it.
+
+## librqbit 9.1.0
+
+The torrent engine, copied from crates.io without its web UI and test resources (only its own optional `webui` feature and its tests use them), with two changes for streams. Every changed place is marked `Torflix:`.
+
+**A piece a stream waits for changes hands sooner.**
+
+A piece belongs to one peer until it has arrived. Upstream lets another peer take it over only once it has been under way for ten times that peer's own average piece time. For a download that costs nothing. For a stream it is what a viewer waits for: when a slow or silent peer happens to be handed the one piece the player reads next (the start of the file, its end, or the piece playback has reached), the first frame or the picture waits 10 to 20 seconds while the rest of the swarm sends many times faster.
+
+With the change, the piece each stream is waiting for is taken over by another peer once its peer has had it for two seconds and, at the pace its chunks have arrived, still needs more than twice what the other peer would take for the chunks that are missing. A peer that is nearly done keeps its piece. What has arrived is kept: the new peer is asked for the missing chunks only, where upstream asks for the whole piece again, so a piece that changes hands never starts over. Everything else, upstream's own rule included, is as it was.
+
+- `src/piece_tracker.rs`: `PieceTracker::try_steal_waited`, tried first in `acquire_piece`, and the `waited_pieces` field of `AcquireRequest`.
+- `src/torrent_state/streaming.rs`: `TorrentStreams::waited_pieces`, the first piece of each stream's window that is not there yet.
+- `src/torrent_state/live/mod.rs`: `acquire_next_piece` passes them on, and `task_peer_chunk_requester` skips the chunks of a piece that have arrived.
+- `src/chunk_tracker.rs`: `ChunkTracker::piece_chunks_arrived` and `is_chunk_arrived`.
+
+**A stream that is opened, or seeks, is noticed at once.** A peer that finds nothing to ask for waits up to five seconds before it looks again, and upstream wakes it early only when a piece comes back from a peer that died or sent bad data. A stream that is opened or that seeks wants pieces nobody asked for before, and its first read waited for a peer's next turn: up to five seconds for the end of the file a player reads before its first frame, and for every seek while the swarm had caught up. With the change, opening a stream, seeking, and reading on into the next piece wake those peers. A peer that was told the torrent wants nothing, because no stream was open, waits the same way instead of sleeping.
+
+- `src/torrent_state/live/mod.rs`: `TorrentStateLive::notify_new_pieces`, and the wait in `task_peer_chunk_requester` when nothing is wanted.
+- `src/torrent_state/streaming.rs`: `FileStream::wake_peers`, called when a stream is made, in `start_seek` and in `advance`.
+
+`crates/torrent` has a test for each against seeders on the loopback interface (`a_piece_the_stream_waits_for_leaves_a_slow_peer`, `a_seek_is_noticed_at_once`). With upstream's behaviour the first takes 15 seconds for the start of a file where it now takes 6, and the second 4.5 seconds for a seek where it now takes a few hundredths. When librqbit is upgraded, copy the new release here and reapply the changes, or drop the copy if librqbit gains deadlines for the pieces a stream waits for and wakes its peers for a stream.
