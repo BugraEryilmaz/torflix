@@ -334,6 +334,8 @@ pub(crate) enum Retry {
     Import(String),
     /// The TMDB token, in Settings.
     Accounts,
+    /// Nothing to try again: what went wrong, and its details.
+    Nothing,
 }
 
 pub struct Shell {
@@ -991,8 +993,21 @@ impl Shell {
 
     pub(crate) fn report(&mut self, message: String, cx: &mut Context<Self>) {
         log::warn!("{message}");
-        self.notice = message.into();
-        cx.notify();
+        // What went wrong in a plain sentence; what the engine said behind
+        // Details.
+        match message.split_once(": ") {
+            Some((said, detail)) => self.fail(
+                format!("{}.", said.trim_end_matches('.')),
+                Retry::Nothing,
+                detail.to_owned(),
+                cx,
+            ),
+            None => {
+                self.failure = None;
+                self.notice = message.into();
+                cx.notify();
+            }
+        }
     }
 
     /// Switch to another profile. A running session stops and saves first.
@@ -1285,11 +1300,15 @@ impl Shell {
     ) {
         let reply = self.store.run(move |r| {
             let mut added = Vec::new();
-            let mut skipped = 0;
+            let mut skipped = Vec::new();
             for path in paths {
                 match crate::local_media(&path) {
                     Ok((path, size)) => added.push(r.add_local_file(&path, size)?.id),
-                    Err(_) => skipped += 1,
+                    Err(_) => skipped.push(
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                    ),
                 }
             }
             Ok((added, skipped))
@@ -1298,11 +1317,7 @@ impl Shell {
             let added = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match added {
                 Ok((added, skipped)) => {
-                    shell.notice = match (added.len(), skipped) {
-                        (_, 0) => SharedString::default(),
-                        (0, _) => torflix_player::NOT_VIDEO.into(),
-                        (_, n) => format!("Skipped {n} files that are not videos").into(),
-                    };
+                    shell.notice = skipped_notice(added.len(), &skipped).into();
                     let card = added.first().map(|w| w.0 as u64);
                     shell.refresh(card, window, cx);
                 }
@@ -1519,7 +1534,7 @@ impl Shell {
                 .border_color(rgb(SURFACE))
                 .text_color(rgb(MUTED))
                 .child(
-                    "No titles yet. Add files (O) adds a .mkv or .mp4 file. Add torrent (I) takes a magnet link or .torrent file.",
+                    "No titles yet. Add files (O) adds video files (.mkv, .mp4, .mov, .avi, .webm and more). Add torrent (I) takes a magnet link or .torrent file.",
                 )
         });
         div()
@@ -1958,3 +1973,35 @@ pub fn button_style(active: bool) -> gpui::Div {
 
 #[cfg(test)]
 mod tests;
+
+/// What Add files says about the files it left out, by name: nothing when
+/// it took them all.
+pub(crate) fn skipped_notice(added: usize, skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    const NAMED: usize = 3;
+    let mut names = skipped
+        .iter()
+        .take(NAMED)
+        .map(|n| format!("“{n}”"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if skipped.len() > NAMED {
+        names.push_str(&format!(" and {} more", skipped.len() - NAMED));
+    }
+    let added = match added {
+        0 => String::new(),
+        1 => "Added 1 video. ".to_owned(),
+        n => format!("Added {n} videos. "),
+    };
+    let them = if skipped.len() == 1 {
+        "it is not a video"
+    } else {
+        "they are not videos"
+    };
+    format!(
+        "{added}Skipped {names}: {them}. {}.",
+        torflix_player::NOT_VIDEO
+    )
+}

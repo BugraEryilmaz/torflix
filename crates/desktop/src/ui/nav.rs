@@ -472,13 +472,28 @@ impl Shell {
                                 _ => None,
                             }
                             .map(|w| (w.id, detail.clone().unwrap_or_default()));
-                            let (label, said) = match &retry {
-                                Retry::Play(_) => ("Try again", "Try playing it again"),
-                                Retry::Search => ("Try again", "Search again"),
-                                Retry::Import(_) => ("Try again", "Open the torrent again"),
+                            // A local file that failed can be pointed at
+                            // where it is now.
+                            let locate = match &retry {
+                                Retry::Play(card) => self
+                                    .card(*card)
+                                    .filter(|w| {
+                                        matches!(
+                                            w.source,
+                                            Some(crate::ui::library::Source::File(_))
+                                        )
+                                    })
+                                    .and_then(|w| w.work),
+                                _ => None,
+                            };
+                            let action = match &retry {
+                                Retry::Play(_) => Some(("Try again", "Try playing it again")),
+                                Retry::Search => Some(("Try again", "Search again")),
+                                Retry::Import(_) => Some(("Try again", "Open the torrent again")),
                                 Retry::Accounts => {
-                                    ("Open Settings", "Open the TMDB token in Settings")
+                                    Some(("Open Settings", "Open the TMDB token in Settings"))
                                 }
+                                Retry::Nothing => None,
                             };
                             line.flex()
                                 .flex_col()
@@ -490,15 +505,35 @@ impl Shell {
                                         .items_center()
                                         .gap_3()
                                         .child(div().flex_1().min_w(px(200.)).child(notice.clone()))
-                                        .child(
-                                            style::tab_button("failure-retry", label, true)
-                                                .debug_selector(|| "failure-retry".into())
-                                                .aria_label(said)
+                                        .when_some(action, |row, (label, said)| {
+                                            row.child(
+                                                style::tab_button("failure-retry", label, true)
+                                                    .debug_selector(|| "failure-retry".into())
+                                                    .aria_label(said)
+                                                    .text_sm()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, w, cx| {
+                                                            this.retry(retry.clone(), w, cx)
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when_some(locate, |row, work| {
+                                            row.child(
+                                                style::tab_button(
+                                                    "failure-locate",
+                                                    "Locate the file…",
+                                                    false,
+                                                )
+                                                .debug_selector(|| "failure-locate".into())
+                                                .aria_label("Locate the file where it is now")
+                                                .aria_keyshortcuts("E")
                                                 .text_sm()
                                                 .on_click(cx.listener(move |this, _, w, cx| {
-                                                    this.retry(retry.clone(), w, cx)
+                                                    this.locate_work(work, w, cx)
                                                 })),
-                                        )
+                                            )
+                                        })
                                         .when_some(swap, |row, (card, error)| {
                                             row.child(
                                                 style::tab_button(
@@ -570,6 +605,7 @@ impl Shell {
             Retry::Search => self.search_titles(window, cx),
             Retry::Import(input) => self.resolve_input(input, window, cx),
             Retry::Accounts => self.connect_catalog(window, cx),
+            Retry::Nothing => {}
         }
         cx.notify();
     }

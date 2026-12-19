@@ -5796,10 +5796,17 @@ fn a_missing_file_played_from_home_is_found_again_from_correct(cx: &mut TestAppC
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
         assert_eq!(s.page, Page::Home);
-        assert!(s.notice.contains("E locates it again"), "{}", s.notice);
+        // Buttons sit beside the notice, so it promises no keys.
+        assert!(!s.notice.contains("Enter"), "{}", s.notice);
         assert!(!s.notice.contains("replaces"), "{}", s.notice);
     });
-    // E, as the notice says: the Correct page offers to locate the file.
+    // Beside Try again, a button to point at where the file is now.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("failure-retry").is_some());
+    assert!(cx.debug_bounds("failure-locate").is_some());
+    assert!(cx.debug_bounds("failure-swap").is_none());
+    // E on the card: the Correct page offers to locate the file.
     shell.update_in(cx, |s, window, cx| s.select(shelf, item, window, cx));
     cx.simulate_keystrokes("e");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Import));
@@ -5965,4 +5972,53 @@ fn a_cold_play_holds_the_player_until_it_plays_or_says_why(cx: &mut TestAppConte
         assert!(s.session.is_none());
     });
     assert!(cx.debug_bounds("player-opening").is_none());
+}
+
+#[gpui::test]
+fn an_error_reads_as_a_sentence_with_the_engine_behind_details(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 5);
+    shell.update(cx, |s, cx| {
+        s.report(
+            "“Night Train” could not be downloaded: os error 112: disk full".into(),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice.as_ref(), "“Night Train” could not be downloaded.");
+        let failure = s.failure.as_ref().expect("details kept");
+        assert_eq!(failure.detail, "os error 112: disk full");
+    });
+    // Nothing to try again, so no Try again; Details holds the rest.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("failure-retry").is_none());
+    assert!(cx.debug_bounds("failure-details").is_some());
+    // A message with nothing behind it stays as it is.
+    shell.update(cx, |s, cx| s.report("Saved".into(), cx));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice.as_ref(), "Saved");
+        assert!(s.failure.is_none());
+    });
+}
+
+#[test]
+fn add_files_names_what_it_skipped() {
+    use crate::ui::home::skipped_notice;
+    assert_eq!(skipped_notice(2, &[]), "");
+    let one = skipped_notice(0, &["notes.txt".into()]);
+    assert!(
+        one.starts_with("Skipped “notes.txt”: it is not a video. Choose a video file"),
+        "{one}"
+    );
+    let many: Vec<String> = ["a.txt", "b.pdf", "c.zip", "d.doc"]
+        .map(String::from)
+        .into();
+    let said = skipped_notice(1, &many);
+    assert!(
+        said.starts_with(
+            "Added 1 video. Skipped “a.txt”, “b.pdf”, “c.zip” and 1 more: they are not videos."
+        ),
+        "{said}"
+    );
 }

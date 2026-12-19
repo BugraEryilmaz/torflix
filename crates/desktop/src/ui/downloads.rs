@@ -264,7 +264,11 @@ impl Shell {
                         format!("“{title}” is already downloaded, and now kept for you too").into()
                     }
                     Ok(_) => format!("“{title}” is already downloading").into(),
-                    Err(e) => format!("Cannot download: {e:#}").into(),
+                    Err(e) => {
+                        shell.reload_downloads(cx);
+                        shell.report(format!("“{title}” could not be downloaded: {e:#}"), cx);
+                        return;
+                    }
                 };
                 shell.reload_downloads(cx);
                 cx.notify();

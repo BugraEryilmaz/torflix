@@ -771,13 +771,10 @@ impl Shell {
                         self.card(session.card).and_then(|c| c.source),
                         Some(crate::ui::library::Source::File(_))
                     );
-                    // Try again sits beside it; keys are offered where they act.
+                    // Try again, and another source or the file's new place,
+                    // sit beside it as buttons; a title's page lists sources.
                     let remedy = match (self.page, local) {
-                        (Page::Home, true) => {
-                            " Enter retries; if the file moved, E locates it again."
-                        }
-                        (Page::Home, false) => " Enter retries; E replaces the source.",
-                        (Page::Title, _) => " Or pick another source on this page.",
+                        (Page::Title, false) => " Or pick another source on this page.",
                         _ => "",
                     };
                     // Its first clause names what failed; the rest is for Details.
