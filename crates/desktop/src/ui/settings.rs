@@ -99,7 +99,7 @@ impl Category {
         match self {
             Category::Playback => "Languages, subtitles, volume",
             Category::Home => "Genres, next episode, text size",
-            Category::Sources => "Quality, providers, torrents",
+            Category::Sources => "Providers, quality, torrents",
             Category::Accounts => "TMDB, subtitle sites",
             Category::Following => "New episodes, saving ahead",
             Category::Sync => "Watch progress across devices",
@@ -1975,9 +1975,10 @@ impl Shell {
         let sections: Vec<AnyElement> = match self.settings_page.category {
             Category::Playback => vec![self.playback_section(cx).into_any_element()],
             Category::Home => vec![self.home_section(cx).into_any_element()],
+            // Where titles come from first: what Set up sources opens to.
             Category::Sources => vec![
-                self.quality_section(cx).into_any_element(),
                 self.providers_section(window, cx).into_any_element(),
+                self.quality_section(cx).into_any_element(),
                 self.torrents_section(window, cx).into_any_element(),
             ],
             Category::Accounts => vec![self.keys_section(window, cx).into_any_element()],
