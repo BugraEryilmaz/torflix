@@ -1691,6 +1691,69 @@ fn text_fields_edit_like_any_text_box(cx: &mut TestAppContext) {
     assert_eq!(text(cx), "Bay");
     cx.simulate_keystrokes("home delete");
     assert_eq!(text(cx), "ay");
+
+    // The pointer: a click places the caret, Shift+click selects to it,
+    // a double click picks a word, and a drag selects what it crosses.
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
+    let field = cx
+        .debug_bounds("field-Search movies and series")
+        .expect("the search field");
+    let start = point(field.left() + px(14.), field.center().y);
+    let far = point(field.right() - px(4.), field.center().y);
+    let press = |cx: &mut VisualTestContext, at, modifiers, click_count| {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count,
+        });
+    };
+    cx.simulate_keystrokes("ctrl-a a l p h a space b e t a");
+    press(cx, start, Modifiers::default(), 1);
+    cx.simulate_keystrokes("X");
+    assert_eq!(text(cx), "Xalpha beta");
+    press(cx, far, Modifiers::default(), 1);
+    cx.simulate_keystrokes("s");
+    assert_eq!(text(cx), "Xalpha betas");
+    press(cx, start, Modifiers::shift(), 1);
+    cx.simulate_keystrokes("Y");
+    assert_eq!(text(cx), "Y");
+    cx.simulate_keystrokes("backspace a l p h a space b e t a");
+    press(
+        cx,
+        point(start.x + px(8.), start.y),
+        Modifiers::default(),
+        2,
+    );
+    cx.simulate_keystrokes("Z");
+    assert_eq!(text(cx), "Z beta");
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: start,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseMoveEvent {
+        position: far,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: far,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    cx.simulate_keystrokes("Q");
+    assert_eq!(text(cx), "Q");
 }
 
 /// Settings works from the keyboard: Shift+Tab reaches the list of parts,
