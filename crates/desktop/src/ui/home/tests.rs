@@ -3961,7 +3961,36 @@ fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
     );
     // The choices stay folded away until they are asked for.
     assert!(!tree.contains("Profile default (off)"), "{tree}");
-    click(cx, "follow-options");
+    // From the keyboard: Tab from Following reaches its options, and
+    // Enter unfolds them.
+    let press = |key: &'static str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    };
+    shell.update_in(cx, |_, window, cx| {
+        window.focus_next(cx);
+    });
+    let focused_options = |cx: &mut VisualTestContext| {
+        let tree = a11y(cx);
+        let json: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let key = json["gpui_focus"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        json["nodes"][key.as_str()]["aria"]["label"].as_str()
+            == Some("Options for following this series")
+    };
+    for _ in 0..40 {
+        if focused_options(cx) {
+            break;
+        }
+        press("tab", cx);
+    }
+    assert!(focused_options(cx), "Tab reaches the follow options");
+    press("enter", cx);
     assert!(a11y(cx).contains("Profile default (off)"));
 
     // Watched up to the second episode: the next one has no date yet.

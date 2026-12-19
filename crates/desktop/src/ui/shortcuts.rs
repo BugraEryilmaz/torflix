@@ -86,10 +86,8 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("[ and ]", "Previous or next season"),
             ("F", "Find sources"),
             ("B", "Play the best source"),
-            (
-                "S or Tab",
-                "Into the source list, finding sources first if needed",
-            ),
+            ("Tab, Shift+Tab", "Next or previous button on the page"),
+            ("S", "Into the source list, finding sources first if needed"),
             (
                 "Up, Down in the source list",
                 "Move between sources; Up from the top leaves",

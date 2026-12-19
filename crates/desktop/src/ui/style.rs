@@ -48,11 +48,6 @@ pub fn tab_button_style(active: bool) -> gpui::Div {
     tabbable(button_style(active))
 }
 
-/// [`quiet`], reachable with Tab.
-pub fn tab_quiet(id: impl Into<ElementId>, text: &str) -> Stateful<gpui::Div> {
-    tabbable(quiet(id, text))
-}
-
 /// [`button`], reachable with Tab.
 pub fn tab_button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<gpui::Div> {
     tabbable(button(id, text, primary))
@@ -107,10 +102,12 @@ pub fn button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<g
 /// stay out of the way of the page's main one. With no `text` the caller
 /// draws its face.
 pub fn quiet(id: impl Into<ElementId>, text: &str) -> Stateful<gpui::Div> {
-    div()
-        .id(id)
+    // Reached with Tab like any button, ringed while it has the keys.
+    tabbable(div().id(id))
         .role(Role::Button)
         .aria_label(SharedString::from(text.to_owned()))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .rounded_md()
         .px_3()
         .py_2()

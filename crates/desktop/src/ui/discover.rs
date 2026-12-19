@@ -2603,7 +2603,6 @@ impl Shell {
             "b" if busy => {}
             "b" => self.play_best(window, cx),
             "s" => self.choose_title_source(window, cx),
-            "tab" => self.enter_source_list(window),
             "enter" | "p" if series => match view.episode {
                 Some(index) => self.play_episode(index, window, cx),
                 None => self.step_episode(1, window, cx),
@@ -2663,18 +2662,16 @@ impl Shell {
         true
     }
 
-    /// Move the keys into the source list, on its best row.
-    fn enter_source_list(&mut self, window: &mut Window) {
-        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
-            return;
-        };
-        if search.ranked.is_empty() {
+    /// Tab moves on: the source list and the related titles give the
+    /// arrows back.
+    fn leave_lists(&mut self) {
+        if self.page != Page::Title {
             return;
         }
-        search.cursor = Some(search.ranked[0].index);
-        self.discover
-            .source_rows
-            .reveal(&self.discover.title_scroll, 0, window);
+        let _ = self.leave_related();
+        if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
+            search.cursor = None;
+        }
     }
 
     /// Give the keys back to the page. False if they were not on the titles
@@ -5142,26 +5139,21 @@ impl Shell {
             .role(Role::Main)
             .aria_label(heading)
             .track_focus(&self.discover.focus)
-            // Tab goes through the results, the field and the filters. A
-            // title page keeps Tab for its own lists.
+            // Tab goes through the page's controls in order, as on every
+            // page: a title page's lists keep their arrows, and leave the
+            // keys to the controls when Tab moves on.
             .on_action(
                 cx.listener(|this, _: &crate::ui::home::TabNext, window, cx| {
-                    if this.page == Page::Title {
-                        cx.propagate();
-                    } else {
-                        window.focus_next(cx);
-                        cx.notify();
-                    }
+                    this.leave_lists();
+                    window.focus_next(cx);
+                    cx.notify();
                 }),
             )
             .on_action(
                 cx.listener(|this, _: &crate::ui::home::TabPrevious, window, cx| {
-                    if this.page == Page::Title {
-                        cx.propagate();
-                    } else {
-                        window.focus_prev(cx);
-                        cx.notify();
-                    }
+                    this.leave_lists();
+                    window.focus_prev(cx);
+                    cx.notify();
                 }),
             )
             .on_key_down(cx.listener(Self::discover_key))

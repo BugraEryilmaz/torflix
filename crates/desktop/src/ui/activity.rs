@@ -1062,7 +1062,7 @@ impl Shell {
             .gap_2()
             .child(
                 div().flex().child(
-                    style::tab_quiet(
+                    style::quiet(
                         "activity-tasks",
                         if unfolded {
                             "Hide background tasks ▴"
