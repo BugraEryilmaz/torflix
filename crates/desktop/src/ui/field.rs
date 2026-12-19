@@ -171,6 +171,11 @@ impl Field {
         if std::mem::take(&mut self.dead) && text {
             return true;
         }
+        // macOS: Option makes letters and dead keys (Option-E then E is
+        // é), which its input method composes with the field's handler.
+        if cfg!(target_os = "macos") && keystroke.modifiers.alt && text {
+            return true;
+        }
         if event.prefer_character_input && text {
             // A dead key has no modifier; AltGr and Option make a letter
             // at once.
