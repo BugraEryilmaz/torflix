@@ -306,7 +306,7 @@ impl Shell {
                         .into_iter()
                         .filter(|n| page.fresh.contains(&n.id) && !listed.contains(&n.id));
                     notifications.extend(kept);
-                    notifications.sort_by(|a, b| (b.created_ms, b.id).cmp(&(a.created_ms, a.id)));
+                    notifications.sort_by_key(|n| std::cmp::Reverse((n.created_ms, n.id)));
                     page.notifications = notifications;
                     page.usage = Usage {
                         idle,
