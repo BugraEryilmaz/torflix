@@ -328,6 +328,34 @@ pub fn record(laid: &Laid, key: u64) -> impl IntoElement + use<> {
     .size_full()
 }
 
+/// A control's name and key, shown when the pointer rests on it: what an
+/// icon alone does not say.
+pub struct Tip(SharedString);
+
+impl gpui::Render for Tip {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .debug_selector(|| "tip".into())
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(ROW_HOVER))
+            .text_xs()
+            .text_color(rgb(0xffffff))
+            .child(self.0.clone())
+    }
+}
+
+/// What `.tooltip` takes to show `text` as a [`Tip`].
+pub fn tip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

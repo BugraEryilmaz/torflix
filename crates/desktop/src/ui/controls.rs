@@ -26,6 +26,7 @@ use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{Shell, button_style};
 use crate::ui::icons::{Icon, icon};
 use crate::ui::style;
+use crate::ui::style::tip;
 
 /// The bar shows this long after a key.
 const BAR_TIMEOUT: Duration = Duration::from_secs(3);
@@ -883,6 +884,7 @@ impl Shell {
             "Turn the sound off"
         })
         .aria_keyshortcuts("M")
+        .tooltip(tip(if muted { "Unmute (M)" } else { "Mute (M)" }))
         .on_click(cx.listener(|this, _, window, cx| this.perform(Action::Mute, window, cx)));
         let slider = div()
             .id("volume")
@@ -1024,6 +1026,7 @@ impl Shell {
             .px(inset)
             .aria_label(SharedString::from(format!("Next episode: {line}")))
             .aria_keyshortcuts("N")
+            .tooltip(tip("Next episode (N)"))
             .on_click(cx.listener(|this, _, window, cx| this.play_next(window, cx)))
         });
         let panels = [
@@ -1066,6 +1069,7 @@ impl Shell {
                 .px(inset)
                 .aria_label(description)
                 .aria_keyshortcuts(key)
+                .tooltip(tip(format!("{text} ({key})")))
                 .aria_expanded(open)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.toggle_panel(panel, window, cx)),
@@ -1158,6 +1162,7 @@ impl Shell {
                         .px(inset)
                         .aria_label(SharedString::from(format!("Back to {back}")))
                         .aria_keyshortcuts("Backspace")
+                        .tooltip(tip(format!("Back to {back} (Backspace)")))
                         .max_w(px(220.))
                         .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
                     )
@@ -1176,6 +1181,11 @@ impl Shell {
                             "Pause playback"
                         })
                         .aria_keyshortcuts("Space")
+                        .tooltip(tip(if paused {
+                            "Play (Space)"
+                        } else {
+                            "Pause (Space)"
+                        }))
                         .flex_none()
                         .mx_1()
                         .size(gpui::rems(2.5))
@@ -1204,6 +1214,7 @@ impl Shell {
                         .role(Role::Button)
                         .aria_label("Back ten seconds")
                         .aria_keyshortcuts("Left")
+                        .tooltip(tip("Back 10 seconds (←)"))
                         .flex_none()
                         .py_2()
                         .px(px(if tight { 4. } else { 8. }))
@@ -1225,6 +1236,7 @@ impl Shell {
                         .role(Role::Button)
                         .aria_label("Forward ten seconds")
                         .aria_keyshortcuts("Right")
+                        .tooltip(tip("Forward 10 seconds (→)"))
                         .flex_none()
                         .py_2()
                         .px(px(if tight { 4. } else { 8. }))
@@ -1246,15 +1258,19 @@ impl Shell {
                         self.bar_action(Icon::Windowed, "Exit fullscreen", Action::Windowed, cx)
                             .px(inset)
                             .aria_keyshortcuts("F")
+                            .tooltip(tip("Exit fullscreen (F)"))
                     } else {
                         self.bar_action(Icon::Fullscreen, "Fullscreen", Action::Fullscreen, cx)
                             .px(inset)
                             .aria_keyshortcuts("F")
+                            .tooltip(tip("Fullscreen (F)"))
                     })
                     .child(
                         self.bar_action(Icon::Stop, "Stop playback", Action::Quit, cx)
                             .track_focus(&self.bar_ends.1)
-                            .px(inset),
+                            .px(inset)
+                            .aria_keyshortcuts("Q")
+                            .tooltip(tip("Stop (Q)")),
                     ),
             )
     }

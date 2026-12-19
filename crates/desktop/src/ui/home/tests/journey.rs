@@ -1265,6 +1265,27 @@ fn shortcuts_and_large_text_fit_any_window_shape(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|window, _| window.rem_size()), px(28.));
 }
 
+/// A player icon shown without its name says it, with its key, when the
+/// pointer rests on it.
+#[gpui::test]
+fn the_players_icons_say_what_they_do_on_hover(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 3);
+    let _sent = super::fake_session(&shell, cx);
+    cx.simulate_resize(size(px(900.), px(640.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tip").is_none());
+    let at = cx.debug_bounds("Fullscreen").expect("fullscreen");
+    cx.simulate_mouse_move(at.center(), None, gpui::Modifiers::default());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(800));
+    cx.run_until_parked();
+    let tip = cx.debug_bounds("tip").expect("a tip over the hovered icon");
+    assert!(
+        tip.bottom() <= px(640.) && tip.right() <= px(900.),
+        "{tip:?}"
+    );
+}
+
 #[gpui::test]
 fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
