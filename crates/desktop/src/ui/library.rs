@@ -347,6 +347,20 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
         card
     };
     let mut continuing: Vec<Work> = saved.continuing.iter().map(card).collect();
+    // One card per series: the episode watched last (the list comes most
+    // recent first), as Netflix keeps one row per show.
+    let mut series = std::collections::HashSet::new();
+    continuing.retain(|work| {
+        match work
+            .open
+            .as_ref()
+            .filter(|open| open.episode.is_some())
+            .and_then(|open| open.catalog)
+        {
+            Some(catalog) => series.insert(catalog),
+            None => true,
+        }
+    });
     let (library, folded) = one_per_series(saved.library.iter().map(card).collect());
     let mut shelves = Vec::new();
     if samples == 0 {

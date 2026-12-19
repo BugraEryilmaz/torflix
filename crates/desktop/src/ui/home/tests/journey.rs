@@ -3156,3 +3156,32 @@ fn connecting_tmdb_leads_back_to_discover(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
 }
+
+/// Two unfinished episodes of one series are one card in Continue
+/// Watching: the one watched last.
+#[gpui::test]
+fn continue_watching_keeps_one_card_per_series(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    for work in [first, second] {
+        play_work(&shell, cx, work);
+        play_through(&shell, cx, &mut clock, 0., 100.);
+        end(&shell, cx, End::Stopped);
+    }
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        let shelf = s
+            .shelves
+            .iter()
+            .find(|shelf| shelf.title == "Continue Watching")
+            .expect("Continue Watching");
+        let ids: Vec<u64> = shelf.works.iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![second.0 as u64], "the episode watched last, once");
+    });
+}
