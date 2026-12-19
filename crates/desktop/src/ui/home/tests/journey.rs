@@ -2991,3 +2991,50 @@ fn a_subtitle_file_that_fails_is_said_in_its_panel(cx: &mut TestAppContext) {
     );
     assert!(tree.contains("Load subtitles from a file"), "{tree}");
 }
+
+/// Clearing the media cache says what it deletes, saved starts included,
+/// and waits for a yes; Keep it and Escape leave everything.
+#[gpui::test]
+fn clearing_the_cache_asks_first(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.update(cx, |s, cx| {
+        s.activity.usage.idle = 3 << 30;
+        s.activity.usage.prepared = 1 << 30;
+        cx.notify();
+    });
+    let click = |id: &'static str, cx: &mut VisualTestContext| {
+        let at = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+        cx.simulate_click(at.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+    click("activity-clear", cx);
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Delete 3.2 GB of cached video, 1.1 GB of it saved starts?"),
+        "{tree}"
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(s.notice.is_empty(), "nothing cleared yet")
+    });
+    click("activity-clear-keep", cx);
+    assert!(cx.debug_bounds("activity-clear-confirm").is_none());
+    click("activity-clear", cx);
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("activity-clear-confirm").is_none());
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Activity, "Escape only closed the question")
+    });
+    click("activity-clear", cx);
+    click("activity-clear-confirm", cx);
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.notice.starts_with("Cleared"), "{}", s.notice);
+    });
+}

@@ -145,6 +145,8 @@ pub struct DownloadsPage {
     /// A download whose Cancel or Delete would delete what it saved: its
     /// row asks first.
     pub(crate) confirm: Option<i64>,
+    /// The question's safe answer, which takes the keys when it is asked.
+    keep_focus: FocusHandle,
 }
 
 impl DownloadsPage {
@@ -158,6 +160,7 @@ impl DownloadsPage {
             job: None,
             loaded: false,
             confirm: None,
+            keep_focus: cx.focus_handle(),
         }
     }
 
@@ -500,9 +503,12 @@ impl Shell {
     /// set and no other profile keeps it.
     /// Cancel or Delete: at once when nothing saved would go, else the row
     /// asks first.
-    fn ask_remove(&mut self, id: i64, loses: bool, cx: &mut Context<Self>) {
+    fn ask_remove(&mut self, id: i64, loses: bool, window: &mut Window, cx: &mut Context<Self>) {
         if loses {
             self.downloads.confirm = Some(id);
+            // The pressed button gives way to the question: its safe
+            // answer takes the keys.
+            self.downloads.keep_focus.focus(window, cx);
             cx.notify();
         } else {
             self.remove_download(id, true, cx);
@@ -634,6 +640,7 @@ impl Shell {
             // A question first: Escape keeps the download.
             "escape" if self.downloads.confirm.is_some() => {
                 self.downloads.confirm = None;
+                self.downloads.focus.focus(window, cx);
                 cx.notify();
             }
             "escape" | "backspace" => self.go_back(window, cx),
@@ -712,7 +719,7 @@ impl Shell {
                         ),
                     )
                     .child(button("cancel", "Cancel", cancel_said.clone()).on_click(
-                        cx.listener(move |this, _, _, cx| this.ask_remove(id, loses, cx)),
+                        cx.listener(move |this, _, w, cx| this.ask_remove(id, loses, w, cx)),
                     ));
             }
             State::Paused | State::Failed => {
@@ -723,7 +730,7 @@ impl Shell {
                         ),
                     )
                     .child(button("cancel", "Cancel", cancel_said.clone()).on_click(
-                        cx.listener(move |this, _, _, cx| this.ask_remove(id, loses, cx)),
+                        cx.listener(move |this, _, w, cx| this.ask_remove(id, loses, w, cx)),
                     ));
             }
             State::Missing => {
@@ -787,7 +794,7 @@ impl Shell {
                             format!("Delete {title}'s files from this computer"),
                         )
                         .on_click(
-                            cx.listener(move |this, _, _, cx| this.ask_remove(id, loses, cx)),
+                            cx.listener(move |this, _, w, cx| this.ask_remove(id, loses, w, cx)),
                         ),
                     );
                 }
@@ -863,31 +870,33 @@ impl Shell {
             } else {
                 format!("Cancel and delete {}", style::size(done))
             };
-            actions =
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        button_style(false)
-                            .debug_selector(move || format!("download-{id}-confirm"))
-                            .id(SharedString::from(format!("download-{id}-confirm")))
-                            .role(Role::Button)
-                            .aria_label(SharedString::from(format!("{yes} of {title}")))
-                            .text_sm()
-                            .text_color(rgb(style::CAUTION))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.downloads.confirm = None;
-                                this.remove_download(id, true, cx)
-                            }))
-                            .child(yes),
-                    )
-                    .child(button("keep", "Keep it", format!("Keep {title}")).on_click(
-                        cx.listener(|this, _, _, cx| {
+            actions = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    button_style(false)
+                        .debug_selector(move || format!("download-{id}-confirm"))
+                        .id(SharedString::from(format!("download-{id}-confirm")))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!("{yes} of {title}")))
+                        .text_sm()
+                        .text_color(rgb(style::CAUTION))
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.downloads.confirm = None;
+                            this.remove_download(id, true, cx)
+                        }))
+                        .child(yes),
+                )
+                .child(
+                    button("keep", "Keep it", format!("Keep {title}"))
+                        .track_focus(&self.downloads.keep_focus)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.downloads.confirm = None;
+                            this.downloads.focus.focus(window, cx);
                             cx.notify();
-                        }),
-                    ));
+                        })),
+                );
         }
         let owners = match (d.owners.is_empty(), others) {
             (true, _) => "Kept by no profile. Delete its files when you no longer need them".into(),

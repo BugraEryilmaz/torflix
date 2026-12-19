@@ -4968,7 +4968,7 @@ fn cancelling_a_download_asks_before_deleting_what_it_saved(cx: &mut TestAppCont
             Ok((saved.id, empty.id))
         })
         .unwrap();
-    let (_shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     cx.simulate_resize(size(px(1200.), px(1200.)));
     cx.simulate_keystrokes("g");
@@ -4989,6 +4989,17 @@ fn cancelling_a_download_asks_before_deleting_what_it_saved(cx: &mut TestAppCont
         cx.debug_bounds(format!("download-{saved}-confirm").leak())
             .is_none()
     );
+    assert_eq!(store.run_blocking(|r| r.downloads()).unwrap().len(), 2);
+    // From the keyboard: the question takes the keys on Keep it, and
+    // Escape closes it, staying on Downloads.
+    click(cx, &*format!("download-{saved}-cancel").leak());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(format!("download-{saved}-confirm").leak())
+            .is_none()
+    );
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
     assert_eq!(store.run_blocking(|r| r.downloads()).unwrap().len(), 2);
     click(cx, &*format!("download-{saved}-cancel").leak());
     click(cx, &*format!("download-{saved}-confirm").leak());

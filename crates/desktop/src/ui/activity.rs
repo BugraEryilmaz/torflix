@@ -94,6 +94,10 @@ pub struct ActivityPage {
     pub fresh: std::collections::HashSet<i64>,
     /// The background queue is unfolded.
     pub show_tasks: bool,
+    /// Clear was pressed: it asks before discarding the cache.
+    pub confirm_clear: bool,
+    /// The question's safe answer, which takes the keys when it is asked.
+    keep_focus: FocusHandle,
 }
 
 impl ActivityPage {
@@ -111,6 +115,8 @@ impl ActivityPage {
             unread: 0,
             fresh: std::collections::HashSet::new(),
             show_tasks: false,
+            confirm_clear: false,
+            keep_focus: cx.focus_handle(),
         }
     }
 
@@ -156,6 +162,7 @@ impl Shell {
         // marks read is in view.
         if self.page != Page::Activity {
             self.activity.scroll.set_offset(gpui::Point::default());
+            self.activity.confirm_clear = false;
         }
         self.navigate(Page::Activity);
         self.activity.focus.focus(window, cx);
@@ -418,6 +425,11 @@ impl Shell {
 
     fn activity_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
+            "escape" if self.activity.confirm_clear => {
+                self.activity.confirm_clear = false;
+                self.activity.focus.focus(window, cx);
+                cx.notify();
+            }
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
             _ => {}
@@ -1006,6 +1018,76 @@ impl Shell {
                 .text_sm()
                 .child(text)
         };
+        // Clearing discards what is saved ahead: it says how much, and
+        // what that costs, before it is done.
+        let idle = usage.idle;
+        let prepared = usage.prepared.min(idle);
+        let clear = if page.confirm_clear {
+            let said = match prepared {
+                0 => format!(
+                    "Delete {} of cached video? Titles still play; they load from their sources again.",
+                    style::size(idle)
+                ),
+                _ => format!(
+                    "Delete {} of cached video, {} of it saved starts? Episodes that started at once \
+                     take a few seconds to start until their starts are saved again.",
+                    style::size(idle),
+                    style::size(prepared)
+                ),
+            };
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("activity-clear-question")
+                        .role(Role::Alert)
+                        .aria_label(SharedString::from(said.clone()))
+                        .text_sm()
+                        .child(said),
+                )
+                .child(
+                    button_style(false)
+                        .id("activity-clear-confirm")
+                        .debug_selector(|| "activity-clear-confirm".into())
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "Delete {} of cached video",
+                            style::size(idle)
+                        )))
+                        .text_sm()
+                        .text_color(rgb(style::CAUTION))
+                        .child(format!("Delete {}", style::size(idle)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.activity.confirm_clear = false;
+                            this.clear_cache(cx);
+                        })),
+                )
+                .child(
+                    button("activity-clear-keep", "Keep the cache", "Keep it")
+                        .track_focus(&page.keep_focus)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activity.confirm_clear = false;
+                            this.activity.focus.focus(window, cx);
+                            cx.notify();
+                        })),
+                )
+        } else {
+            div().flex().child(
+                button(
+                    "activity-clear",
+                    "Clear the media cache, saved starts included",
+                    "Clear media cache",
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.activity.confirm_clear = true;
+                    this.activity.keep_focus.focus(window, cx);
+                    cx.notify();
+                })),
+            )
+        };
         let pause = if paused {
             "Resume background work"
         } else {
@@ -1144,16 +1226,7 @@ impl Shell {
                             }))
                             .child(section("activity-space", "Storage"))
                             .child(space)
-                            .child(
-                                div().flex().child(
-                                    button(
-                                        "activity-clear",
-                                        "Clear the media cache, saved starts included",
-                                        "Clear media cache",
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| this.clear_cache(cx))),
-                                ),
-                            )
+                            .child(clear)
                             .child(tasks),
                     ),
             )
