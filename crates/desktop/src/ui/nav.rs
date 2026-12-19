@@ -34,6 +34,7 @@ impl Shell {
         if page != Page::Player && !finding {
             self.handoff = false;
             self.holding = None;
+            self.hold_here = false;
         }
         // A title still opening belongs to the page it was asked on.
         self.discover.open_epoch += 1;

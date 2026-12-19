@@ -483,7 +483,14 @@ impl Shell {
         }
         self.handoff = false;
         self.holding = None;
-        if self.session.is_none() && self.page == Page::Title {
+        if std::mem::take(&mut self.hold_here) {
+            // Play was pressed on this page: stopping stays on it, at its
+            // sources.
+            if self.session.is_none() && self.page == Page::Title {
+                self.cancel_autoplay_start(cx);
+                self.restore_focus(window, cx);
+            }
+        } else if self.session.is_none() && self.page == Page::Title {
             // The next episode's page was looking for a source under the
             // Up next card: that stops, and the viewer goes back.
             self.cancel_autoplay_start(cx);

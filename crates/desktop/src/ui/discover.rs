@@ -3640,7 +3640,25 @@ impl Shell {
         } else {
             self.autoplay_check(window, cx);
         }
+        self.hold_from_title(window, cx);
         cx.notify();
+    }
+
+    /// Play pressed on the title page, and nothing plays yet: the player's
+    /// opening card holds the screen while its source is found, as it does
+    /// for Play anywhere else. Escape stops there and stays on this page.
+    fn hold_from_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The next episode's Up next card holds the screen already.
+        if self.handoff || self.session.is_some() || self.page != Page::Title || !self.starting() {
+            return;
+        }
+        let Some(view) = self.discover.title.as_ref() else {
+            return;
+        };
+        self.handoff = true;
+        self.holding = Some(view.catalog.title.name.clone().into());
+        self.hold_here = true;
+        self.player_focus.focus(window, cx);
     }
 
     /// Play an episode: from the library, or its best source.
@@ -3676,6 +3694,7 @@ impl Shell {
                 self.continue_autoplay(window, cx);
             }
         }
+        self.hold_from_title(window, cx);
         cx.notify();
     }
 

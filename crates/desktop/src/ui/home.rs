@@ -402,6 +402,9 @@ pub struct Shell {
     /// the player's opening card holds the screen, named so, until it plays
     /// or the page shows why it cannot. None for the next episode's handoff.
     pub(crate) holding: Option<SharedString>,
+    /// The hold began on the title page's own Play: stopping it stays on
+    /// that page.
+    pub(crate) hold_here: bool,
     /// What an input method is composing in the focused field, in UTF-16.
     pub(crate) composing: Option<(FocusHandle, std::ops::Range<usize>)>,
     /// A field left this key to the platform to make text of: the pages
@@ -551,6 +554,7 @@ impl Shell {
             handoff: false,
             handoff_ticking: false,
             holding: None,
+            hold_here: false,
             composing: None,
             deferred: false,
             started: Instant::now(),
@@ -1783,6 +1787,11 @@ impl Render for Shell {
         {
             self.handoff = false;
             self.holding = None;
+            self.hold_here = false;
+            // Not played: the page that says why has the keys.
+            if self.session.is_none() && self.player_focus.is_focused(window) {
+                self.restore_focus(window, cx);
+            }
         }
         let finding_next = self.finding_next();
         if finding_next && !self.player_focus.contains_focused(window, cx) {

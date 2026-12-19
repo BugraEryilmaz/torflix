@@ -1812,6 +1812,109 @@ fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
     opened("the title page's Play", pressed, cx);
 }
 
+/// Play on a title whose source must be found first is answered within
+/// 100 ms as well: the player's opening card names what opens, from the
+/// title page and from an Activity row, and holds the screen while the
+/// source is found. Escape stops there: the title page's Play stays on
+/// that page.
+#[gpui::test]
+fn plays_that_must_find_a_source_are_answered_within_100_ms(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            let ada = r.profiles()?[0].id;
+            r.follow(ada, id)?;
+            r.mark_episodes(ada, id, &[(1, 1)], true)?;
+            r.notify(
+                ada,
+                &format!("release:{id}:1:2"),
+                "release",
+                "New episode: Coastline S1 E2",
+                "A source was found",
+            )?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    // Its one indexer never answers: the source is still being found.
+    let silent = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        let (answer, events) = async_channel::unbounded();
+        std::mem::forget(answer);
+        shell.update(cx, |s, _| {
+            s.discover.fake_sources = Some((vec!["torznab:Home".into()], events))
+        });
+    };
+    let held = |what: &str, pressed: std::time::Instant, cx: &mut VisualTestContext| {
+        let took = pressed.elapsed();
+        assert!(
+            cx.debug_bounds("player-opening").is_some(),
+            "{what}: no opening card"
+        );
+        assert!(
+            took < Duration::from_millis(100),
+            "{what}: answered in {took:?}"
+        );
+        assert!(cx.debug_bounds("title-play").is_none(), "{what}: a page");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("player-opening").is_some(),
+            "{what}: held while the source is found"
+        );
+        let tree = a11y(cx);
+        assert!(tree.contains("Opening: Coastline"), "{what}: {tree}");
+    };
+
+    // The title page's Play.
+    silent(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved.clone(), None, false, window, cx)
+    });
+    cx.run_until_parked();
+    let at = cx
+        .debug_bounds("title-play")
+        .expect("the title's Play")
+        .center();
+    let pressed = std::time::Instant::now();
+    click_frame(cx, at);
+    held("the title page's Play", pressed, cx);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title, "stopped on the page it was pressed on");
+        assert!(!s.handoff && !s.starting());
+    });
+    assert!(cx.debug_bounds("title-play").is_some());
+
+    // An Activity row's Play for an episode with no source yet.
+    silent(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let play = (0..3)
+        .find_map(|i| cx.debug_bounds(format!("notification-play-{i}").leak()))
+        .expect("the notification's Play");
+    let pressed = std::time::Instant::now();
+    click_frame(cx, play.center());
+    held("the Activity row's Play", pressed, cx);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Activity, "back where Play was pressed");
+        assert!(!s.handoff);
+    });
+}
+
 /// Press at `at` with nothing else run, then draw one frame: what the
 /// viewer sees in the frame after the press.
 fn click_frame(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
