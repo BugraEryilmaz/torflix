@@ -228,9 +228,6 @@ impl Shell {
             // Every notification marked read is one the page lists.
             let unread = r.unread_notifications(profile)?;
             let notifications = r.notifications(profile, (unread + kept).max(20))?;
-            if here {
-                r.read_notifications(profile)?;
-            }
             let mut plans = Vec::new();
             let mut prepared = 0;
             for plan in r.plans()? {
@@ -299,6 +296,11 @@ impl Shell {
             });
             let _ = this.update(cx, |shell, cx| match read {
                 Ok(read) if shell.profile.as_ref().map(|p| p.id) == Some(profile) => {
+                    // Left before the rows came: nothing was read, and the
+                    // tab counts it again.
+                    if here && shell.page != Page::Activity {
+                        shell.count_unread(cx);
+                    }
                     let page = &mut shell.activity;
                     page.shows = read.shows;
                     page.plans = read.plans;
@@ -307,11 +309,28 @@ impl Shell {
                     }
                     page.queue = read.queue;
                     let mut notifications = read.notifications;
+                    // Marked read once they are on the page in front of the
+                    // viewer: left before, they stay unread.
+                    let shown = here && shell.page == Page::Activity;
+                    let mut listed_unread = Vec::new();
                     for n in &mut notifications {
-                        if !n.read {
+                        if !n.read && shown {
                             page.fresh.insert(n.id);
+                            listed_unread.push(n.id);
                         }
-                        n.read = !page.fresh.contains(&n.id);
+                        n.read = !page.fresh.contains(&n.id) && n.read;
+                    }
+                    if !listed_unread.is_empty() {
+                        let marked = shell
+                            .store
+                            .run(move |r| r.read_listed_notifications(profile, &listed_unread));
+                        cx.background_executor()
+                            .spawn(async move {
+                                if let Err(e) = marked.await {
+                                    log::warn!("Cannot mark notifications read: {e:#}");
+                                }
+                            })
+                            .detach();
                     }
                     // A read that overlapped an earlier one may have asked
                     // for fewer rows than that one marked read: what the

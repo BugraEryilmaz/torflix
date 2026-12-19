@@ -3730,7 +3730,7 @@ fn escape_from_a_control_closes_the_credits_card(cx: &mut TestAppContext) {
     let (store, first, _second) = two_episodes();
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     cx.simulate_accessibility_activation();
-    let _sent = fake_player(&shell, cx);
+    let sent = fake_player(&shell, cx);
     let mut clock = 0.;
     play_work(&shell, cx, first);
     play_through(&shell, cx, &mut clock, 0., 30.);
@@ -3747,6 +3747,35 @@ fn escape_from_a_control_closes_the_credits_card(cx: &mut TestAppContext) {
     });
     play_through(&shell, cx, &mut clock, 555.5, 562.);
     assert!(cx.debug_bounds("credits-card").is_some());
+    assert!(a11y(cx).contains("Enter plays it now; Escape watches the credits."));
+    // An open panel keeps Enter, choices or not, and the card says so;
+    // Escape still closes the card first.
+    shell.update(cx, |s, cx| {
+        s.panel = Some(crate::ui::controls::Panel::Audio);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("Play now plays it; Escape watches the credits."));
+    let _ = sent.try_iter().count();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        sent.try_iter().all(|a| a != Action::Quit),
+        "Enter stayed in the panel"
+    );
+    assert_eq!(playing(&shell, cx), Some(first));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("credits-card").is_none());
+    shell.read_with(cx, |s, _| assert!(s.panel.is_some(), "the panel stays"));
+    // The card again, for the next check.
+    shell.update(cx, |s, cx| {
+        s.panel = None;
+        s.session.as_mut().unwrap().credits.dismissed = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("credits-card").is_some());
     // Tab to a control on the bar, then Escape.
     cx.simulate_keystrokes("tab");
     cx.run_until_parked();
@@ -3760,4 +3789,52 @@ fn escape_from_a_control_closes_the_credits_card(cx: &mut TestAppContext) {
         assert!(s.player_focus.is_focused(window))
     });
     assert_eq!(playing(&shell, cx), Some(first));
+}
+
+/// Activity marks read only what it put in front of the viewer: left
+/// before its rows arrive, the news stays unread for the next visit.
+#[gpui::test]
+fn activity_left_before_its_rows_arrive_keeps_the_news_unread(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    store
+        .run_blocking(|r| {
+            let ada = r.profiles()?[0].id;
+            for i in 0..3 {
+                r.notify(ada, &format!("n{i}"), "ready", &format!("Item {i}"), "")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_activity(window, cx);
+        s.show_home(window, cx);
+    });
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let unread = store
+        .run_blocking(|r| r.unread_notifications(r.profiles()?[0].id))
+        .unwrap();
+    assert_eq!(unread, 3, "nothing was shown, so nothing is read");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.activity.unread, 3, "the tab counts them")
+    });
+    // Opened and shown: now they are read.
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let unread = store
+        .run_blocking(|r| r.unread_notifications(r.profiles()?[0].id))
+        .unwrap();
+    assert_eq!(unread, 0);
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.activity.notifications.iter().all(|n| !n.read),
+            "shown as new"
+        );
+    });
 }

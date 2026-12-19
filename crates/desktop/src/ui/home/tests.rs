@@ -6022,3 +6022,42 @@ fn add_files_names_what_it_skipped() {
         "{said}"
     );
 }
+
+#[test]
+fn a_full_disk_says_what_to_do() {
+    use crate::ui::downloads::plain_error;
+    let said =
+        plain_error("Cannot write piece: There is not enough space on the disk. (os error 112)")
+            .expect("a full disk");
+    assert!(said.starts_with("The disk is full"), "{said}");
+    assert!(said.contains("Resume"), "{said}");
+    assert!(plain_error("Access is denied. (os error 5)").is_some());
+    assert!(plain_error("tracker said no").is_none());
+}
+
+/// Enter on a title page's focused button presses that button, not the
+/// page's Play.
+#[gpui::test]
+fn enter_on_a_focused_title_button_is_that_buttons(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_in_library(cx);
+    shell.update_in(cx, |s, window, cx| s.discover.focus.focus(window, cx));
+    // Shift+Tab from the page reaches the tabs at the top first.
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    let focused_page = shell.update_in(cx, |s, window, _| s.discover.focus.is_focused(window));
+    assert!(!focused_page, "a button has the keys");
+    // Only the key going down: a button acts on the key's release, so a
+    // page Enter on key down would be the only thing to start playback.
+    shell.update_in(cx, |s, window, cx| {
+        let event = gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        s.discover_key(&event, window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.is_none(), "nothing started");
+    });
+}

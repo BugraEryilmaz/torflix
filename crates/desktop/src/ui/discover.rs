@@ -2568,7 +2568,12 @@ impl Shell {
         .detach();
     }
 
-    fn discover_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn discover_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A key a field left to the platform to make text of.
         if self.deferred {
             return;
@@ -2661,6 +2666,12 @@ impl Shell {
                 window,
             );
             cx.notify();
+            return;
+        }
+        // A focused button (Favorite, Back, a source's Play) takes Enter
+        // and Space itself, on their release: the page's own Enter is for
+        // when the page has the keys.
+        if matches!(key, "enter" | "space") && !self.discover.focus.is_focused(window) {
             return;
         }
         let Some(view) = self.discover.title.as_ref() else {
@@ -3212,7 +3223,12 @@ impl Shell {
             return;
         }
         cx.stop_propagation();
-        if event.keystroke.key == "down" && self.results_count() > 0 {
+        // Plain Down goes to the results; with a modifier it is the
+        // field's (Cmd+Down and Shift+Down move or select to the end).
+        if event.keystroke.key == "down"
+            && !event.keystroke.modifiers.modified()
+            && self.results_count() > 0
+        {
             self.discover.focus.focus(window, cx);
             cx.notify();
             return;

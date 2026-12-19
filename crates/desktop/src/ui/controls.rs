@@ -549,7 +549,7 @@ impl Shell {
 
     /// A control in the player has the keys, reached with Tab: the bar
     /// stays, and Enter and Space press that control.
-    fn control_focused(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn control_focused(&self, window: &Window, cx: &App) -> bool {
         self.player_focus.contains_focused(window, cx) && !self.player_focus.is_focused(window)
     }
 
@@ -577,19 +577,25 @@ impl Shell {
                 _ => {}
             }
         }
+        let credits = self.credits_card().is_some();
+        // The card is the topmost thing: Escape closes it before a panel
+        // or a panel's question.
+        if credits && event.keystroke.key == "escape" {
+            self.watch_credits(cx);
+            return;
+        }
         if self.panel.is_some()
             && !event.keystroke.modifiers.modified()
             && self.panel_key(event.keystroke.key.as_str(), window, cx)
         {
             return;
         }
-        let credits = self.credits_card().is_some();
         match event.keystroke.key.as_str() {
+            // An open panel keeps Enter, choices or not.
+            "enter" if credits && self.panel.is_some() => {}
             "enter" if credits && !event.keystroke.modifiers.modified() => {
                 self.play_next(window, cx)
             }
-            // The card is the topmost thing: Escape closes it first.
-            "escape" if credits => self.watch_credits(cx),
             "h" => self.show_home(window, cx),
             "backspace" => self.go_back(window, cx),
             "escape" if !window.is_fullscreen() && self.panel.is_some() => {
@@ -1811,7 +1817,7 @@ impl Shell {
             })
             // The next episode, over the end credits: at the right, or at
             // the left while a panel takes the right.
-            .children(self.credits_view(cx).map(|card| {
+            .children(self.credits_view(window, cx).map(|card| {
                 div()
                     .absolute()
                     .right(px(24.))

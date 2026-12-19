@@ -198,8 +198,15 @@ impl Shell {
     }
 
     /// The card over the credits: what is next, and when it plays.
-    pub(crate) fn credits_view(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    pub(crate) fn credits_view(
+        &mut self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let card = self.credits_card()?;
+        // Enter is the card's only while no panel is open and no bar
+        // control has the keys; the card says so only then.
+        let enter = self.panel.is_none() && !self.control_focused(window, cx);
         let status = match card.left {
             Some(left) => format!("Next episode in {left} s"),
             None => "Next episode".to_owned(),
@@ -210,8 +217,13 @@ impl Shell {
                 .debug_selector(|| "credits-card".into())
                 .role(Role::Alert)
                 .aria_label(SharedString::from(format!(
-                    "{status}: {}. Enter plays it now; Escape watches the credits.",
-                    card.line
+                    "{status}: {}. {} Escape watches the credits.",
+                    card.line,
+                    if enter {
+                        "Enter plays it now;"
+                    } else {
+                        "Play now plays it;"
+                    }
                 )))
                 .w(gpui::rems(22.))
                 .max_w_full()
@@ -248,10 +260,17 @@ impl Shell {
                                 .debug_selector(|| "credits-next".into())
                                 .role(Role::Button)
                                 .aria_label("Play the next episode now")
-                                .aria_keyshortcuts("Enter")
+                                .when(enter, |b| b.aria_keyshortcuts("Enter"))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .on_click(cx.listener(|this, _, w, cx| this.play_next(w, cx)))
-                                .child("▶ Play now · Enter"),
+                                .flex()
+                                .child("▶ Play now")
+                                // The key's hint keeps its room when Enter is
+                                // another control's, so a click that focuses
+                                // the button lands where it was aimed.
+                                .child(
+                                    div().when(!enter, |d| d.opacity(0.)).child("\u{a0}· Enter"),
+                                ),
                         )
                         .child(
                             crate::ui::style::tab_button_style(false)

@@ -266,7 +266,12 @@ impl Shell {
                     Ok(_) => format!("“{title}” is already downloading").into(),
                     Err(e) => {
                         shell.reload_downloads(cx);
-                        shell.report(format!("“{title}” could not be downloaded: {e:#}"), cx);
+                        let detail = format!("{e:#}");
+                        let said = match plain_error(&detail) {
+                            Some(plain) => format!("“{title}” could not be downloaded. {plain}"),
+                            None => format!("“{title}” could not be downloaded."),
+                        };
+                        shell.fail(said, crate::ui::home::Retry::Nothing, detail, cx);
                         return;
                     }
                 };
@@ -810,7 +815,10 @@ impl Shell {
                 doing(p.rate, d.size.saturating_sub(done), p.peers, &p.status)
             }
             (State::Running, None) => ("Starting".into(), false),
-            (State::Failed | State::Missing, _) => (d.error.clone().unwrap_or_default(), true),
+            (State::Failed | State::Missing, _) => {
+                let error = d.error.clone().unwrap_or_default();
+                (plain_error(&error).unwrap_or(error), true)
+            }
             _ => (String::new(), false),
         };
         // Its source was given up for another since: one press moves the
@@ -1127,6 +1135,36 @@ impl Shell {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// What a download error means for the viewer, in plain words, when it is
+/// one they can fix: a full disk, or a folder Torflix may not write to.
+pub(crate) fn plain_error(error: &str) -> Option<String> {
+    let lower = error.to_lowercase();
+    let full = [
+        "not enough space",
+        "no space left",
+        "disk full",
+        "os error 112",
+        "os error 28",
+    ];
+    let denied = [
+        "permission denied",
+        "access is denied",
+        "os error 5)",
+        "os error 13)",
+    ];
+    if full.iter().any(|w| lower.contains(w)) {
+        Some("The disk is full: free up space, then press Resume in Downloads.".into())
+    } else if denied.iter().any(|w| lower.contains(w)) {
+        Some(
+            "Torflix may not write to the download folder: choose another in Settings, then \
+             press Resume in Downloads."
+                .into(),
+        )
+    } else {
+        None
     }
 }
 
