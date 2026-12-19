@@ -3419,6 +3419,23 @@ fn a_subtitle_file_that_fails_is_said_in_its_panel(cx: &mut TestAppContext) {
     cx.simulate_click(details.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     assert!(a11y(cx).contains("the site answered 503"));
+    // A search and a download in progress are statuses a screen reader
+    // speaks as they change.
+    for (online, said) in [
+        (crate::ui::captions::Online::Searching, "Searching…"),
+        (crate::ui::captions::Online::Fetching, "Downloading…"),
+    ] {
+        shell.update(cx, |s, cx| {
+            if let Some(session) = s.session.as_mut() {
+                session.captions.online = online;
+            }
+            cx.notify();
+        });
+        let tree = a11y(cx);
+        let at = tree.find(said).expect(said);
+        let before = &tree[tree[..at].rfind('{').unwrap_or(0)..at];
+        assert!(before.contains("\"role\": \"Status\""), "{before}");
+    }
 }
 
 /// Clearing the media cache says what it deletes, saved starts included,

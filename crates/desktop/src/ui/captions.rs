@@ -874,22 +874,30 @@ impl Shell {
                     }),
             );
         }
+        // Said as it changes, for screen readers too.
+        let said = |text: SharedString, color: u32| {
+            div()
+                .id("online-status")
+                .debug_selector(|| "online-status".into())
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .text_color(rgb(color))
+                .child(text)
+        };
         match &captions.online {
             Online::Idle => {}
-            Online::Searching => {
-                online = online.child(div().text_color(rgb(MUTED)).child("Searching…"))
-            }
-            Online::Fetching => {
-                online = online.child(div().text_color(rgb(MUTED)).child("Downloading…"))
-            }
-            Online::Failed(reason) => {
-                online = online.child(div().text_color(rgb(0xff956b)).child(reason.clone()))
-            }
+            Online::Searching => online = online.child(said("Searching…".into(), MUTED)),
+            Online::Fetching => online = online.child(said("Downloading…".into(), MUTED)),
+            Online::Failed(reason) => online = online.child(said(reason.clone().into(), 0xff956b)),
             Online::Found(candidates) => {
+                let shown = candidates.len().min(12);
                 let mut list = div()
                     .id("online-subtitles")
                     .role(Role::List)
-                    .aria_label("Subtitles found online")
+                    .aria_label(SharedString::from(format!(
+                        "{shown} subtitle{} found online",
+                        if shown == 1 { "" } else { "s" }
+                    )))
                     .flex()
                     .flex_col()
                     .gap_1();
