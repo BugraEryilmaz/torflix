@@ -1052,44 +1052,52 @@ impl Shell {
                     style::size(prepared)
                 ),
             };
+            // The question wraps in the column; the answers sit under it.
             div()
+                .w_full()
                 .flex()
-                .flex_wrap()
-                .items_center()
+                .flex_col()
                 .gap_2()
                 .child(
                     div()
                         .id("activity-clear-question")
+                        .debug_selector(|| "activity-clear-question".into())
                         .role(Role::Alert)
                         .aria_label(SharedString::from(said.clone()))
+                        .w_full()
                         .text_sm()
                         .child(said),
                 )
                 .child(
-                    button_style(false)
-                        .id("activity-clear-confirm")
-                        .debug_selector(|| "activity-clear-confirm".into())
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(format!(
-                            "Delete {} of cached video",
-                            style::size(idle)
-                        )))
-                        .text_sm()
-                        .text_color(rgb(style::CAUTION))
-                        .child(format!("Delete {}", style::size(idle)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.activity.confirm_clear = false;
-                            this.clear_cache(cx);
-                        })),
-                )
-                .child(
-                    button("activity-clear-keep", "Keep the cache", "Keep it")
-                        .track_focus(&page.keep_focus)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.activity.confirm_clear = false;
-                            this.activity.focus.focus(window, cx);
-                            cx.notify();
-                        })),
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button_style(false)
+                                .id("activity-clear-confirm")
+                                .debug_selector(|| "activity-clear-confirm".into())
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(format!(
+                                    "Delete {} of cached video",
+                                    style::size(idle)
+                                )))
+                                .text_sm()
+                                .text_color(rgb(style::CAUTION))
+                                .child(format!("Delete {}", style::size(idle)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.activity.confirm_clear = false;
+                                    this.clear_cache(cx);
+                                })),
+                        )
+                        .child(
+                            button("activity-clear-keep", "Keep the cache", "Keep it")
+                                .track_focus(&page.keep_focus)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.activity.confirm_clear = false;
+                                    this.activity.focus.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
                 )
         } else if idle == 0 {
             // Nothing saved ahead: there is no question to ask.

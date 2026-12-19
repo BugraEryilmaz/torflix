@@ -3121,7 +3121,14 @@ fn clearing_the_cache_asks_first(cx: &mut TestAppContext) {
         cx.simulate_click(at.center(), gpui::Modifiers::default());
         cx.run_until_parked();
     };
+    cx.simulate_resize(size(px(900.), px(640.)));
+    cx.run_until_parked();
     click("activity-clear", cx);
+    // The whole question is inside the window, wrapped, at 900 px.
+    let question = cx
+        .debug_bounds("activity-clear-question")
+        .expect("the question");
+    assert!(question.right() <= px(900.), "{question:?}");
     let tree = a11y(cx);
     assert!(
         tree.contains("Delete 3.2 GB of cached video, 1.1 GB of it saved starts?"),
