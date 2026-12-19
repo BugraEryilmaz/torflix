@@ -1472,7 +1472,12 @@ fn a_failed_play_on_home_offers_another_source(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| {
         assert!(s.failure.is_none());
         assert_eq!(s.page, Page::Title, "its page looks for another source");
-        assert!(s.discover.title.as_ref().is_some_and(|t| t.search.is_some()));
+        assert!(
+            s.discover
+                .title
+                .as_ref()
+                .is_some_and(|t| t.search.is_some())
+        );
     });
 }
 
@@ -3371,6 +3376,37 @@ fn a_subtitle_file_that_fails_is_said_in_its_panel(cx: &mut TestAppContext) {
         "{tree}"
     );
     assert!(tree.contains("Load subtitles from a file"), "{tree}");
+    // A download the site did not deliver: said plainly, with Try again,
+    // and what the site answered behind Details. Others are offered only
+    // when some are listed.
+    shell.update(cx, |s, cx| {
+        if let Some(session) = s.session.as_mut() {
+            session.captions.problem = Some(crate::ui::captions::Problem {
+                said: "Those subtitles could not be downloaded: the subtitle site did not \
+                       deliver them."
+                    .into(),
+                detail: Some("the site answered 503".into()),
+                retry: Some(0),
+                open: false,
+            });
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("did not deliver them. Try again, or load a file."),
+        "{tree}"
+    );
+    assert!(!tree.contains("503"), "{tree}");
+    assert!(!tree.contains("choose others below"), "{tree}");
+    assert!(cx.debug_bounds("subtitles-retry").is_some());
+    let details = cx
+        .debug_bounds("subtitles-problem-details")
+        .expect("Details");
+    cx.simulate_click(details.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("the site answered 503"));
 }
 
 /// Clearing the media cache says what it deletes, saved starts included,
