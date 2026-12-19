@@ -3137,6 +3137,18 @@ fn discover_filters_by_kind_and_genre(cx: &mut TestAppContext) {
     assert_eq!(shown(cx).len(), 3);
     let tree = a11y(cx);
     assert!(tree.contains("\"label\": \"Drama\""), "{tree}");
+    // The same genres whatever is suggested, and the rest of the catalog's
+    // behind More.
+    assert!(cx.debug_bounds("filter-genre-Horror").is_some());
+    assert!(cx.debug_bounds("filter-genre-Western").is_none());
+    let more = cx.debug_bounds("filter-genre-more").expect("More genres");
+    cx.simulate_click(more.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("filter-genre-Western").is_some());
+    let more = cx.debug_bounds("filter-genre-more").expect("Fewer genres");
+    cx.simulate_click(more.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("filter-genre-Western").is_none());
     let at = cx.debug_bounds("filter-series").expect("Series").center();
     cx.simulate_click(at, gpui::Modifiers::default());
     assert_eq!(shown(cx), vec!["Coastline"]);

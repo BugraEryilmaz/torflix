@@ -293,6 +293,8 @@ pub struct DiscoverPage {
     /// The genre whose popular titles across the catalog are shown, in
     /// place of search results.
     pub browsing: Option<String>,
+    /// Every genre is offered, not only the common ones.
+    pub more_genres: bool,
     /// The highlighted result, or suggestion before a search.
     pub selected: usize,
     pub searching: bool,
@@ -422,6 +424,7 @@ impl DiscoverPage {
             kind: None,
             genre: None,
             browsing: None,
+            more_genres: false,
             selected: 0,
             searching: false,
             title: None,
@@ -3316,20 +3319,26 @@ impl Shell {
             .collect();
     }
 
-    /// The genres suggestions come in, most common first.
-    fn suggested_genres(&self) -> Vec<String> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
-        for card in &self.all_suggested {
-            let Some(open) = &card.open else { continue };
-            for genre in &open.title.genres {
-                match counts.iter_mut().find(|(g, _)| g == genre) {
-                    Some((_, n)) => *n += 1,
-                    None => counts.push((genre.clone(), 1)),
-                }
-            }
-        }
-        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        counts.into_iter().take(8).map(|(g, _)| g).collect()
+    /// The genres offered, always in the same order: the common ones,
+    /// then, once More is pressed, the rest of the catalog's. The one
+    /// chosen is always among them.
+    fn offered_genres(&self) -> Vec<&'static str> {
+        const COMMON: [&str; 8] = [
+            "Action",
+            "Comedy",
+            "Drama",
+            "Thriller",
+            "Science Fiction",
+            "Animation",
+            "Horror",
+            "Documentary",
+        ];
+        let chosen = self.discover.genre.as_deref();
+        torflix_core::settings::GENRES
+            .iter()
+            .copied()
+            .filter(|g| self.discover.more_genres || COMMON.contains(g) || chosen == Some(g))
+            .collect()
     }
 
     fn result_cards(&self) -> Vec<crate::ui::library::Work> {
@@ -3520,16 +3529,35 @@ impl Shell {
             );
         }
         if suggesting || self.discover.browsing.is_some() {
-            for genre in self.suggested_genres() {
-                let on = self.discover.genre.as_deref() == Some(genre.as_str());
-                let chosen = genre.clone();
-                filters = filters.child(chip(format!("filter-genre-{genre}"), genre, on).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        // A second press shows every genre again.
-                        this.choose_genre((!on).then(|| chosen.clone()), window, cx);
-                    }),
-                ));
+            for genre in self.offered_genres() {
+                let on = self.discover.genre.as_deref() == Some(genre);
+                filters = filters.child(
+                    chip(format!("filter-genre-{genre}"), genre.into(), on).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            // A second press shows every genre again.
+                            this.choose_genre((!on).then(|| genre.to_owned()), window, cx);
+                        },
+                    )),
+                );
             }
+            let more = self.discover.more_genres;
+            filters = filters.child(
+                chip(
+                    "filter-genre-more".into(),
+                    if more {
+                        "Fewer genres ▴"
+                    } else {
+                        "More genres ▾"
+                    }
+                    .into(),
+                    false,
+                )
+                .aria_expanded(more)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.discover.more_genres = !this.discover.more_genres;
+                    cx.notify();
+                })),
+            );
         }
         let mut parts = vec![
             search.into_any_element(),
