@@ -3,7 +3,8 @@
 //! Shift extends a selection, and cut, copy and paste go through the
 //! clipboard. The pointer places the caret, Shift+click and dragging
 //! select, a double click selects a word and a triple click everything. A
-//! secret field shows dots and never copies or cuts. Ctrl+Z (Cmd+Z)
+//! secret field shows dots, and neither it nor a private one (a pairing
+//! code typed in) ever copies or cuts. Ctrl+Z (Cmd+Z)
 //! undoes an edit and Ctrl+Y or Ctrl+Shift+Z (Cmd+Shift+Z) redoes it;
 //! typing a word is one edit. The caret and Backspace move over what a
 //! reader sees as one character: an accented letter or an emoji with its
@@ -97,29 +98,22 @@ fn from16(text: &str, unit: usize) -> usize {
     text.len()
 }
 
-/// Where a word starts, at or before `at`.
+/// Where a word starts, before `at`: words as Unicode bounds them, so an
+/// accent typed as its own code point stays with its letter.
 fn word_start(text: &str, at: usize) -> usize {
-    let trimmed = text[..at].trim_end_matches(|c: char| !c.is_alphanumeric());
-    trimmed
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !c.is_alphanumeric())
-        .map_or(0, |(i, c)| i + c.len_utf8())
+    text.unicode_word_indices()
+        .map(|(i, _)| i)
+        .take_while(|i| *i < at)
+        .last()
+        .unwrap_or(0)
 }
 
-/// Where a word ends, at or after `at`.
+/// Where a word ends, after `at`.
 fn word_end(text: &str, at: usize) -> usize {
-    let tail = &text[at..];
-    let skipped = tail.len()
-        - tail
-            .trim_start_matches(|c: char| !c.is_alphanumeric())
-            .len();
-    let rest = &tail[skipped..];
-    let word = rest
-        .char_indices()
-        .find(|(_, c)| !c.is_alphanumeric())
-        .map_or(rest.len(), |(i, _)| i);
-    at + skipped + word
+    text.unicode_word_indices()
+        .map(|(i, word)| i + word.len())
+        .find(|end| *end > at)
+        .unwrap_or(text.len())
 }
 
 /// The text's byte offset under `position`, from the drawn pieces: each is
@@ -255,10 +249,15 @@ impl Field {
     }
 
     /// Keep the value out of the accessibility tree, which says only how
-    /// long it is.
+    /// long it is, and off the clipboard.
     pub fn private(mut self) -> Self {
         self.private = true;
         self
+    }
+
+    /// Its value never leaves it: not copied, not cut.
+    fn withheld(&self) -> bool {
+        self.secret || self.private
     }
 
     /// The caret and the selection's other end, for the text as it is now.
@@ -454,12 +453,12 @@ impl Field {
             "z" if command => self.travel(!shift),
             "y" if keystroke.modifiers.control => self.travel(false),
             "c" if command => {
-                if let Some(range) = selected.filter(|_| !self.secret) {
+                if let Some(range) = selected.filter(|_| !self.withheld()) {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.text[range].to_owned()));
                 }
                 Outcome::Ignored
             }
-            "x" if command => match selected.filter(|_| !self.secret) {
+            "x" if command => match selected.filter(|_| !self.withheld()) {
                 Some(range) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         self.text[range.clone()].to_owned(),
@@ -474,7 +473,12 @@ impl Field {
                     .read_from_clipboard()
                     .and_then(|item| item.text())
                     .unwrap_or_default();
-                let line = pasted.lines().next().unwrap_or_default().trim().to_owned();
+                // One line, as a browser's text box takes it: line breaks
+                // go, spaces stay.
+                let line: String = pasted
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n'))
+                    .collect();
                 if self.insert(&line) {
                     Outcome::Changed
                 } else {

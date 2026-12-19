@@ -2355,6 +2355,27 @@ fn text_fields_edit_like_any_text_box(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-shift-z");
     assert_eq!(text(cx), "ay");
 
+    // Words as Unicode bounds them: an accent typed as its own code point
+    // stays with its letter.
+    cx.simulate_keystrokes("ctrl-a backspace");
+    shell.update_in(cx, |s, window, cx| {
+        use gpui::EntityInputHandler;
+        s.replace_text_in_range(None, "Ame\u{301}lie Poulain", window, cx)
+    });
+    cx.simulate_keystrokes("ctrl-left ctrl-left ctrl-right X");
+    assert_eq!(text(cx), "Ame\u{301}lieX Poulain");
+    cx.simulate_keystrokes("ctrl-right ctrl-left shift-ctrl-right");
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("Poulain")
+    );
+    // A paste keeps its spaces, as a text box does; only a line break
+    // goes, the field being one line.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("  two  words \n".into()));
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    assert_eq!(text(cx), "  two  words ");
+
     // The pointer: a click places the caret, Shift+click selects to it,
     // a double click picks a word, and a drag selects what it crosses.
     use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
@@ -2532,6 +2553,20 @@ fn pairing_codes_stay_out_of_the_accessibility_tree(cx: &mut TestAppContext) {
     let tree = a11y(cx);
     assert!(!tree.contains("QX7-PAIR-2219"), "{tree}");
     assert!(tree.contains("13 characters entered"), "{tree}");
+    // Typed in, it stays in its field: neither copied nor cut out of it.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+    shell.update_in(cx, |s, window, cx| {
+        s.settings_page.sync.invitation.focus.focus(window, cx)
+    });
+    cx.simulate_keystrokes("ctrl-a ctrl-c");
+    cx.simulate_keystrokes("ctrl-x");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("before")
+    );
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.settings_page.sync.invitation.text, "QX7-PAIR-2219")
+    });
     // Issued here for another device: shown, not said.
     shell.update_in(cx, |s, _, cx| {
         let profile = s.profile.as_ref().unwrap().id;
