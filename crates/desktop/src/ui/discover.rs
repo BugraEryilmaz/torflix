@@ -283,6 +283,9 @@ pub struct DiscoverPage {
     pub columns: std::rc::Rc<std::cell::Cell<usize>>,
     /// Bumped by every request, so stale replies are dropped.
     pub generation: u64,
+    /// Bumped by every change to the query: a search waits for typing to
+    /// pause.
+    pub typed: u64,
     /// Bumped by every source search.
     pub search_generation: u64,
     /// Where the results and the episodes were laid out, to keep the one
@@ -392,6 +395,7 @@ impl DiscoverPage {
             replace: None,
             early: None,
             generation: 0,
+            typed: 0,
             search_generation: 0,
         }
     }
@@ -624,14 +628,10 @@ impl Shell {
         self.discover.asking = query.clone();
         self.discover.status = "Searching TMDB".into();
         let http = self.http.clone();
-        let (send, receive) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = send.send_blocking(torflix_providers::meta::search(&http, &key, &query));
-        });
+        let search = self.search_catalog;
+        let asking = cx.background_spawn(async move { search(&http, &key, &query) });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(found) = receive.recv().await else {
-                return;
-            };
+            let found = asking.await;
             let _ = this.update(cx, |shell, cx| {
                 shell.titles_found(generation, found.map_err(|e| e.to_string()), cx)
             });
@@ -2995,11 +2995,44 @@ impl Shell {
             return;
         }
         match self.discover.query.key(event, cx) {
-            FieldOutcome::Submit => self.search_titles(window, cx),
+            FieldOutcome::Submit => {
+                self.discover.typed += 1;
+                self.search_titles(window, cx)
+            }
             FieldOutcome::Cancel => self.go_back(window, cx),
-            FieldOutcome::Changed | FieldOutcome::Ignored => {}
+            FieldOutcome::Changed => self.search_soon(window, cx),
+            FieldOutcome::Ignored => {}
         }
         cx.notify();
+    }
+
+    /// Search once typing pauses, as a search box does. An emptied query
+    /// goes back to the suggestions.
+    pub(crate) fn search_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discover.typed += 1;
+        let typed = self.discover.typed;
+        let query = self.discover.query.text.trim().to_owned();
+        if query.is_empty() {
+            // Nothing asked: suggestions again, and no answer pending.
+            self.discover.generation += 1;
+            self.discover.searching = false;
+            self.discover.hits.clear();
+            self.discover.searched.clear();
+            self.discover.status = SharedString::default();
+            return;
+        }
+        if query.chars().count() < 2 || self.credentials.get(TMDB).is_none() {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(TYPING_PAUSE).await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.discover.typed == typed && shell.page == Page::Discover {
+                    shell.search_titles(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn manual_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -3211,7 +3244,7 @@ impl Shell {
                     .role(Role::Status)
                     .text_color(rgb(MUTED))
                     .child(if suggesting {
-                        "Type a title above and press Enter to search."
+                        "Type a title above: results come as you type."
                     } else {
                         "Nothing found. Try the original title or fewer words."
                     })
@@ -4799,6 +4832,31 @@ impl Shell {
             .into_any_element()
     }
 }
+
+/// Searches TMDB. Tests answer without the network.
+pub type SearchCatalog =
+    fn(&torflix_providers::Http, &str, &str) -> torflix_providers::Result<Vec<Hit>>;
+
+#[cfg(not(test))]
+pub fn search_catalog(
+    http: &torflix_providers::Http,
+    key: &str,
+    query: &str,
+) -> torflix_providers::Result<Vec<Hit>> {
+    torflix_providers::meta::search(http, key, query)
+}
+
+#[cfg(test)]
+pub fn search_catalog(
+    _: &torflix_providers::Http,
+    _: &str,
+    _: &str,
+) -> torflix_providers::Result<Vec<Hit>> {
+    Ok(Vec::new())
+}
+
+/// How long typing pauses before Discover searches.
+const TYPING_PAUSE: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// A search provider as the viewer knows it: "1337x" for "torznab:1337x".
 pub(crate) fn provider_name(provider: &str) -> String {

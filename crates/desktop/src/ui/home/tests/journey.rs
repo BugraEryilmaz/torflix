@@ -1536,3 +1536,71 @@ fn a_token_tmdb_refuses_is_not_kept(cx: &mut TestAppContext) {
         assert!(s.credentials.get(crate::ui::settings::TMDB).is_none());
     });
 }
+
+/// Discover searches once typing pauses, once for the whole word, and an
+/// emptied box goes back to the suggestions.
+#[gpui::test]
+fn discover_searches_as_the_viewer_types(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.search_catalog = |_, _, _| {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        };
+        s.show_discover(window, cx);
+    });
+    cx.simulate_keystrokes("c o a");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.simulate_keystrokes("s t");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(ASKED.load(Ordering::SeqCst), 0, "still typing");
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(ASKED.load(Ordering::SeqCst), 1, "one search for the word");
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.discover.status.contains("Nothing found"),
+            "{}",
+            s.discover.status
+        )
+    });
+    // Emptied, the box shows the suggestions again.
+    cx.simulate_keystrokes("ctrl-backspace");
+    shell.read_with(cx, |s, _| {
+        assert!(s.discover.hits.is_empty());
+        assert!(s.discover.status.is_empty());
+    });
+}
+
+/// Text fields edit as an OS text box does: the caret moves by character
+/// and word, Shift selects, and cut, copy and paste use the clipboard.
+#[gpui::test]
+fn text_fields_edit_like_any_text_box(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| s.show_discover(window, cx));
+    let text =
+        |cx: &mut VisualTestContext| shell.read_with(cx, |s, _| s.discover.query.text.clone());
+    cx.simulate_keystrokes("t h e space p i e r");
+    // A typo two words back, mended without retyping the rest.
+    cx.simulate_keystrokes("ctrl-left ctrl-left delete T");
+    assert_eq!(text(cx), "The pier");
+    cx.simulate_keystrokes("end shift-ctrl-left");
+    cx.simulate_keystrokes("ctrl-x");
+    assert_eq!(text(cx), "The ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("pier")
+    );
+    cx.simulate_keystrokes("home ctrl-v space");
+    assert_eq!(text(cx), "pier The ");
+    cx.simulate_keystrokes("ctrl-a B a y");
+    assert_eq!(text(cx), "Bay");
+    cx.simulate_keystrokes("home delete");
+    assert_eq!(text(cx), "ay");
+}

@@ -361,6 +361,8 @@ pub struct Shell {
     pub media: Option<crate::platform::media::Media>,
     /// Asks TMDB whether a token works before Settings keeps it.
     pub(crate) check_token: crate::ui::settings::CheckToken,
+    /// Searches the catalog for Discover.
+    pub(crate) search_catalog: crate::ui::discover::SearchCatalog,
     /// Suggestions are being fetched.
     pub(crate) suggesting: bool,
     /// Seeds changed while suggestions were being fetched.
@@ -476,6 +478,7 @@ impl Shell {
             tray: None,
             media: None,
             check_token: crate::ui::settings::check_token,
+            search_catalog: crate::ui::discover::search_catalog,
             suggesting: false,
             suggest_again: false,
             favorites: Default::default(),

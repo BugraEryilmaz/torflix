@@ -86,6 +86,7 @@ impl ImportPage {
             Target::New => String::new(),
             Target::Correct { title, .. } => title.clone(),
         };
+        self.title.select_all();
         self.title_edited = false;
         self.target = target;
         self.stage = Stage::Idle;
@@ -247,6 +248,7 @@ impl Shell {
         *chosen = file;
         if page.target == Target::New && !page.title_edited {
             page.title.text = torrents::suggested_title(metainfo, file);
+            page.title.select_all();
         }
         cx.notify();
     }
