@@ -826,6 +826,9 @@ impl Shell {
                     _ => None,
                 };
                 let stopped = session.saving.as_ref().map(|s| (s.profile, s.work));
+                // The viewer chose to watch the credits: the next episode
+                // is offered at the end, not counted down to.
+                let stayed = session.credits.dismissed;
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(saved) = last {
                         saved.await;
@@ -858,7 +861,7 @@ impl Shell {
                                 shell.load_following(cx);
                             }
                             if let Some(work) = finished {
-                                shell.offer_next(work, window, cx);
+                                shell.offer_next(work, stayed, window, cx);
                                 // A finished title seeds suggestions.
                                 shell.refresh_suggestions(window, cx);
                             }

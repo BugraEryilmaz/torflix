@@ -935,7 +935,7 @@ fn the_next_episode_plays_over_the_credits_in_place(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
+fn the_next_episode_is_offered_at_the_end_and_can_be_cancelled(cx: &mut TestAppContext) {
     let (store, first, second) = two_episodes();
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     cx.simulate_accessibility_activation();
@@ -964,18 +964,19 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
     cx.run_until_parked();
 
-    // Played to the end: the next episode counts down, then plays.
+    // Played to the end after choosing to watch the credits: the next
+    // episode is offered, and waits for Enter; that choice holds to the
+    // end, so nothing counts down.
     play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
     let tree = a11y(cx);
     assert!(
-        tree.contains("Next episode in 10 s: Coastline · S1 E2 · Lies. Enter: Play now."),
+        tree.contains("Next episode: Coastline · S1 E2 · Lies. Enter: Play."),
         "{tree}"
     );
-    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.executor().advance_clock(Duration::from_secs(30));
     cx.run_until_parked();
-    assert!(a11y(cx).contains("Next episode in 6 s"));
     assert_eq!(playing(&shell, cx), None);
-    cx.executor().advance_clock(Duration::from_secs(7));
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(playing(&shell, cx), Some(second));
 
@@ -995,7 +996,7 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| assert!(s.autoplay.is_none()));
     assert_eq!(playing(&shell, cx), None);
 
-    // Escape cancels the countdown.
+    // Escape cancels the offer.
     play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
     shell.read_with(cx, |s, _| assert!(s.autoplay.is_some()));
     cx.simulate_keystrokes("escape");
@@ -1423,11 +1424,18 @@ fn an_episode_finished_from_activity_offers_the_next_at_home(cx: &mut TestAppCon
     cx.run_until_parked();
     play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
     cx.run_until_parked();
+    // The viewer chose to watch the credits: the next episode is offered,
+    // not counted down to.
     shell.read_with(cx, |s, _| {
         assert_eq!(s.page, Page::Home);
-        assert!(s.autoplay.is_some());
+        assert!(s.autoplay.as_ref().is_some_and(|c| c.until.is_none()));
     });
-    assert!(a11y(cx).contains("Next episode in 10 s: Coastline · S1 E2 · Lies"));
+    let tree = a11y(cx);
+    assert!(tree.contains("Coastline · S1 E2 · Lies"), "{tree}");
+    assert!(!tree.contains("Next episode in"), "{tree}");
+    cx.executor().advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), None, "nothing started on its own");
 }
 
 /// A failure is told in the words of the page playback returns to: keys

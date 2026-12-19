@@ -285,10 +285,12 @@ impl Shell {
         }
     }
 
-    /// Offer the episode after `finished`, counting down when it can play.
+    /// Offer the episode after `finished`, counting down when it can play,
+    /// unless the viewer chose to watch the credits (`stayed`).
     pub(crate) fn offer_next(
         &mut self,
         finished: WorkId,
+        stayed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -311,7 +313,7 @@ impl Shell {
                     {
                         return;
                     }
-                    shell.start_countdown(card, line, window, cx);
+                    shell.start_countdown(card, line, stayed, window, cx);
                 }
                 Ok(None) => {}
                 Err(e) => log::warn!("Cannot find the next episode: {e:#}"),
@@ -324,11 +326,12 @@ impl Shell {
         &mut self,
         card: Work,
         line: String,
+        stayed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let seconds = u64::from(self.settings.autoplay_seconds);
-        let counts = self.settings.autoplay && card.source.is_some();
+        let counts = self.settings.autoplay && card.source.is_some() && !stayed;
         let until = counts.then(|| cx.background_executor().now() + Duration::from_secs(seconds));
         let ticks = counts.then(|| {
             cx.spawn_in(window, async move |this, cx| {
