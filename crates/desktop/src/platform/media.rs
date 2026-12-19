@@ -296,7 +296,7 @@ mod tests {
             (0..sessions.Size().unwrap()).find_map(|i| {
                 let one = sessions.GetAt(i).unwrap();
                 let properties = one.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
-                (properties.Title().ok()?.to_string() == title).then(|| {
+                (properties.Title().ok()? == title).then(|| {
                     (
                         properties.Subtitle().unwrap().to_string(),
                         one.GetPlaybackInfo().unwrap().PlaybackStatus().unwrap(),
