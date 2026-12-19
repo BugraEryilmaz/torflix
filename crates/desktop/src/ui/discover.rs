@@ -5023,6 +5023,38 @@ fn rejected_mark(why: &str) -> &'static str {
     }
 }
 
+/// A release's quality in the words a viewer chooses by, "1080p · HDR10",
+/// and how it was made, "WEB-DL · H.264", apart.
+fn plain_quality(candidate: &Candidate) -> (String, String) {
+    let t = candidate.traits();
+    let mut head: Vec<String> = Vec::new();
+    head.extend(t.height.map(|h| match h {
+        2000.. => "4K".to_owned(),
+        h => format!("{h}p"),
+    }));
+    head.extend(t.hdr.map(|h| h.label().to_owned()));
+    if let Some(edition) = &t.edition {
+        let mut letters = edition.chars();
+        head.extend(
+            letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect::<String>()),
+        );
+    }
+    let mut made: Vec<String> = Vec::new();
+    made.extend(t.origin.map(|o| o.label().to_owned()));
+    made.extend(
+        t.codec
+            .filter(|c| *c != torflix_core::policy::release::Codec::Other)
+            .map(|c| c.label().to_owned()),
+    );
+    let head = match head.is_empty() {
+        true => "Quality unknown".to_owned(),
+        false => head.join(" · "),
+    };
+    (head, made.join(" · "))
+}
+
 /// One word of how well a release is shared, as the sites claim it from
 /// their seeder counts. Once the release was checked, its row's mark says
 /// what the check found and this says nothing: a claim never stands beside
@@ -5158,6 +5190,9 @@ fn source_row(
         _ => (badge, None),
     };
     let quality = candidate.quality();
+    // The heading is what a viewer chooses by: how sharp, HDR, which cut.
+    // How it was made (WEB-DL, H.264) is for whoever knows those words.
+    let (headline, made) = plain_quality(candidate);
     // A pack's size is all of its episodes': the row says so, as only
     // this episode's file is fetched.
     let size = match (candidate.size.map(megabytes), candidate.pack) {
@@ -5227,9 +5262,7 @@ fn source_row(
         plays.as_ref().map(|p| format!(". {p}")).unwrap_or_default()
     );
     let column = |width: f32, text: String| div().w(px(width)).flex_none().truncate().child(text);
-    // What it is may be long ("Resolution unknown · WEB-DL · H.264"): it
-    // takes a second line rather than losing its end.
-    let wrapped = |width: f32, text: String| div().w(px(width)).flex_none().child(text);
+
     let mut actions = div().flex().flex_none().items_center().gap_2();
     if shown {
         actions = actions.child(style::pill(badge.clone(), tone));
@@ -5299,14 +5332,14 @@ fn source_row(
             .min_w(px(200.))
             .flex()
             .flex_col()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(quality))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
             .child(
                 div()
                     .debug_selector(move || format!("source-from-{index}"))
                     .text_sm()
                     .text_color(rgb(MUTED))
                     .child(
-                        [size, health, from]
+                        [size, health, made, from]
                             .into_iter()
                             .filter(|fact| !fact.is_empty())
                             .collect::<Vec<_>>()
@@ -5331,7 +5364,17 @@ fn source_row(
             .flex()
             .items_center()
             .gap_x_4()
-            .child(wrapped(what, quality).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                div()
+                    .w(px(what))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
+                    .when(!made.is_empty(), |cell| {
+                        cell.child(div().text_xs().text_color(rgb(MUTED)).child(made))
+                    }),
+            )
             .child(column(weighs, size).text_sm().text_color(rgb(MUTED)))
             .child(column(sends, health).text_sm().text_color(rgb(MUTED)))
             .child(
@@ -5437,6 +5480,32 @@ mod tests {
     /// A row's health word is what the sites claim until the release was
     /// checked. After that the row's mark says what the check found, once:
     /// never a claim beside the check that disproved it.
+    #[test]
+    fn a_source_leads_with_what_a_viewer_chooses_by() {
+        use torflix_core::policy::release::{Locator, Provenance};
+        let named = |name: &str| {
+            Candidate::new(
+                name,
+                Locator::Magnet(format!("magnet:?xt=urn:btih:{}", "a".repeat(40))),
+                Provenance {
+                    provider: "torznab".into(),
+                    host: "torznab.example".into(),
+                    indexer: None,
+                    page: None,
+                    seeders: None,
+                    peers: None,
+                    published: None,
+                    license: None,
+                },
+            )
+        };
+        let (head, made) = plain_quality(&named("Film.2021.2160p.WEB-DL.HDR10.x265"));
+        assert_eq!(head, "4K · HDR10");
+        assert!(made.contains("WEB-DL") && made.contains("HEVC"), "{made}");
+        let (head, made) = plain_quality(&named("Film.2021"));
+        assert_eq!((head.as_str(), made.as_str()), ("Quality unknown", ""));
+    }
+
     #[test]
     fn the_health_word_follows_the_check() {
         use torflix_core::policy::release::{Locator, Provenance};
