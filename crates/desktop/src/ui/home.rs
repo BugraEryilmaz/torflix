@@ -305,6 +305,17 @@ pub(crate) enum AfterStop {
     Next,
 }
 
+/// A title that did not play, told in a sentence with one action beside it.
+pub(crate) struct Failure {
+    /// The notice it belongs to: another notice replaces it.
+    pub notice: SharedString,
+    /// The card Try again plays.
+    pub card: u64,
+    /// What the engine said, shown on request.
+    pub detail: String,
+    pub open: bool,
+}
+
 pub struct Shell {
     pub(crate) shelves: Vec<Shelf>,
     pub(crate) current: usize,
@@ -312,6 +323,9 @@ pub struct Shell {
     pub(crate) session: Option<Session>,
     pub(crate) posters: Posters,
     pub(crate) notice: SharedString,
+    /// A failed play, while its notice is up: what Try again plays and
+    /// the engine's own words, behind Details.
+    pub(crate) failure: Option<Failure>,
     pub(crate) player_focus: FocusHandle,
     /// The bar's first and last controls, where Tab and Shift+Tab land when
     /// the bar was hidden.
@@ -450,6 +464,7 @@ impl Shell {
                 posters
             },
             notice: SharedString::default(),
+            failure: None,
             player_focus: cx.focus_handle(),
             bar_ends: (
                 cx.focus_handle().tab_stop(true),

@@ -1340,6 +1340,35 @@ fn a_failure_on_activity_does_not_offer_home_keys(cx: &mut TestAppContext) {
         assert!(!s.notice.contains("Enter"), "{}", s.notice);
         assert!(!s.notice.contains(" E "), "{}", s.notice);
     });
+    // Its one action is beside it: Try again plays it once more.
+    cx.simulate_accessibility_activation();
+    assert!(a11y(cx).contains("Try playing it again"));
+    let retry = cx.debug_bounds("failure-retry").expect("Try again");
+    cx.simulate_click(retry.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), Some(first));
+    // The engine's own words are behind Details when the sentence leaves
+    // them out.
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(
+            Event::Ended(Err(
+                "Cannot open the file: mpv error -13 (loading failed)".into()
+            )),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice, "Playback failed: cannot open the file.");
+    });
+    let tree = a11y(cx);
+    assert!(!tree.contains("mpv error -13"), "{tree}");
+    let details = cx.debug_bounds("failure-details").expect("Details");
+    cx.simulate_click(details.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("mpv error -13 (loading failed)"), "{tree}");
 }
 
 /// Opening Activity marks read only notifications it lists: every unread

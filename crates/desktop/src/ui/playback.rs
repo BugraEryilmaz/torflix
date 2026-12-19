@@ -764,15 +764,29 @@ impl Shell {
                         self.card(session.card).and_then(|c| c.source),
                         Some(crate::ui::library::Source::File(_))
                     );
+                    // Try again sits beside it; keys are offered where they act.
                     let remedy = match (self.page, local) {
                         (Page::Home, true) => {
-                            "Enter retries; if the file moved, E locates it again"
+                            " Enter retries; if the file moved, E locates it again."
                         }
-                        (Page::Home, false) => "Enter retries; E replaces the source",
-                        (Page::Title, _) => "Play retries, or pick another source on this page",
-                        _ => "Play it again from Home or its page to retry",
+                        (Page::Home, false) => " Enter retries; E replaces the source.",
+                        (Page::Title, _) => " Or pick another source on this page.",
+                        _ => "",
                     };
-                    self.notice = format!("Playback failed: {error}. {remedy}.").into();
+                    // Its first clause names what failed; the rest is for Details.
+                    let plain = sources::plain(error);
+                    let said = plain
+                        .split(": ")
+                        .next()
+                        .unwrap_or(&plain)
+                        .trim_end_matches('.');
+                    self.notice = format!("Playback failed: {said}.{remedy}").into();
+                    self.failure = Some(crate::ui::home::Failure {
+                        notice: self.notice.clone(),
+                        card: session.card,
+                        detail: error.to_string(),
+                        open: false,
+                    });
                 }
                 if after == AfterStop::Return
                     && was_playing

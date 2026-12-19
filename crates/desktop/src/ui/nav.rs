@@ -217,7 +217,24 @@ impl Shell {
             .is_some_and(|i| matches!(i.command, Command::AddFiles));
         // A long notice gets a line of its own under the bar, where it can
         // wrap, rather than an ellipsis before its remedy.
-        let long = self.notice.chars().count() > NOTICE_INLINE || compact;
+        // A failed play: Try again beside it, the engine's words behind
+        // Details.
+        let failure = self
+            .failure
+            .as_ref()
+            .filter(|f| f.notice == self.notice)
+            .map(|f| {
+                let shown = self.notice.to_lowercase();
+                let more = !shown.contains(
+                    f.detail
+                        .trim()
+                        .trim_end_matches('.')
+                        .to_lowercase()
+                        .as_str(),
+                );
+                (f.card, more.then(|| f.detail.clone()), f.open)
+            });
+        let long = self.notice.chars().count() > NOTICE_INLINE || compact || failure.is_some();
         let notice = self.notice.clone();
         let bar = div()
             .id("top-bar")
@@ -425,7 +442,65 @@ impl Shell {
                         .bg(rgb(style::ROW))
                         .text_sm()
                         .text_color(rgb(style::WARNING))
-                        .child(notice),
+                        .when(failure.is_none(), |line| line.child(notice.clone()))
+                        .when_some(failure, |line, (card, detail, open)| {
+                            line.flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(div().flex_1().min_w(px(200.)).child(notice.clone()))
+                                        .child(
+                                            style::tab_button("failure-retry", "Try again", true)
+                                                .debug_selector(|| "failure-retry".into())
+                                                .aria_label("Try playing it again")
+                                                .text_sm()
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    match this.card(card) {
+                                                        Some(found) => this.play_card(&found, w, cx),
+                                                        None => this.report(
+                                                            "That title is no longer in the library"
+                                                                .into(),
+                                                            cx,
+                                                        ),
+                                                    }
+                                                })),
+                                        )
+                                        .when(detail.is_some(), |row| {
+                                            row.child(
+                                                style::tab_button(
+                                                    "failure-details",
+                                                    if open { "Hide details" } else { "Details" },
+                                                    false,
+                                                )
+                                                .debug_selector(|| "failure-details".into())
+                                                .aria_expanded(open)
+                                                .text_sm()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(f) = this.failure.as_mut() {
+                                                        f.open = !f.open;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        }),
+                                )
+                                .when_some(detail.filter(|_| open), |line, detail| {
+                                    line.child(
+                                        div()
+                                            .id("failure-detail")
+                                            .role(Role::Paragraph)
+                                            .aria_label(SharedString::from(detail.clone()))
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(detail),
+                                    )
+                                })
+                        }),
                 )
             })
     }
