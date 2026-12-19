@@ -789,7 +789,7 @@ impl Shell {
                     self.notice = format!("Playback failed: {said}.{remedy}").into();
                     self.failure = Some(crate::ui::home::Failure {
                         notice: self.notice.clone(),
-                        card: session.card,
+                        retry: crate::ui::home::Retry::Play(session.card),
                         detail: error.to_string(),
                         open: false,
                     });

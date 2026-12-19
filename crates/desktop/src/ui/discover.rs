@@ -714,11 +714,36 @@ impl Shell {
                     .set_offset(gpui::Point::default());
             }
             Err(e) => {
-                self.discover.status = format!(
-                    "Search failed: {e}. Check the connection, then press Enter to try again. \
-                     Saved titles still open from Home."
-                )
-                .into();
+                use crate::ui::home::Retry;
+                self.discover.status = SharedString::default();
+                let lower = e.to_lowercase();
+                let (said, retry) = if lower.contains("401")
+                    || lower.contains("unauthori")
+                    || lower.contains("invalid api key")
+                {
+                    (
+                        "TMDB did not accept the token, so search cannot run. Saved titles \
+                         still open from Home.",
+                        Retry::Accounts,
+                    )
+                } else if lower.contains("dns")
+                    || lower.contains("connect")
+                    || lower.contains("timed out")
+                    || lower.contains("network")
+                {
+                    (
+                        "Search could not reach TMDB. Check the connection and try again; \
+                         saved titles still open from Home.",
+                        Retry::Search,
+                    )
+                } else {
+                    (
+                        "TMDB did not answer the search. Try again in a moment; saved titles \
+                         still open from Home.",
+                        Retry::Search,
+                    )
+                };
+                self.fail(said.into(), retry, e, cx);
             }
         }
         cx.notify();

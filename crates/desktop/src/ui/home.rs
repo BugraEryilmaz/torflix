@@ -311,15 +311,28 @@ pub(crate) enum AfterStop {
     Next,
 }
 
-/// A title that did not play, told in a sentence with one action beside it.
+/// Something that did not work, told in a plain sentence with the one
+/// action that mends it beside it, and what the engine said on request.
 pub(crate) struct Failure {
     /// The notice it belongs to: another notice replaces it.
     pub notice: SharedString,
-    /// The card Try again plays.
-    pub card: u64,
+    pub retry: Retry,
     /// What the engine said, shown on request.
     pub detail: String,
     pub open: bool,
+}
+
+/// The action beside a failure.
+#[derive(Clone)]
+pub(crate) enum Retry {
+    /// Play this card again.
+    Play(u64),
+    /// Search the catalog again.
+    Search,
+    /// Open this magnet link or torrent file again.
+    Import(String),
+    /// The TMDB token, in Settings.
+    Accounts,
 }
 
 pub struct Shell {

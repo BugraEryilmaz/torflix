@@ -59,6 +59,8 @@ pub struct ImportPage {
     pub status: SharedString,
     /// Ends the resolution in progress.
     pub cancel: Option<Cancel>,
+    /// The link or file last opened, for Try again.
+    pub asked: String,
 }
 
 impl ImportPage {
@@ -72,6 +74,7 @@ impl ImportPage {
             target: Target::New,
             stage: Stage::Idle,
             status: SharedString::default(),
+            asked: String::new(),
             cancel: None,
         }
     }
@@ -169,6 +172,7 @@ impl Shell {
         }
         let cancel = Cancel::new();
         self.import.cancel = Some(cancel.clone());
+        self.import.asked = input.clone();
         self.import.stage = Stage::Resolving;
         self.import.status =
             "Finding the torrent's file list. A magnet link can take up to a minute.".into();
@@ -230,7 +234,32 @@ impl Shell {
             }
             Err(error) => {
                 self.import.stage = Stage::Idle;
-                self.import.status = format!("Cannot open the torrent: {error}").into();
+                self.import.status = SharedString::default();
+                let lower = error.to_lowercase();
+                let said = if lower.contains("timed out") || lower.contains("no peers") {
+                    "Nobody answered for this torrent, so it is probably not shared any more. \
+                     Try again later, or choose a .torrent file."
+                } else if lower.contains("parse")
+                    || lower.contains("invalid")
+                    || lower.contains("bencode")
+                {
+                    "Torflix cannot read this torrent. Check that the whole magnet link was \
+                     pasted, or choose another file."
+                } else if lower.contains("dns")
+                    || lower.contains("connect")
+                    || lower.contains("network")
+                {
+                    "The torrent could not be reached. Check the connection and try again."
+                } else {
+                    "The torrent could not be opened. Try again, or choose a .torrent file."
+                };
+                let asked = self.import.asked.clone();
+                self.fail(
+                    said.into(),
+                    crate::ui::home::Retry::Import(asked),
+                    error,
+                    cx,
+                );
             }
         }
         cx.notify();

@@ -1285,16 +1285,72 @@ fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
         assert!(s.discover.searching);
         s.titles_found(2, Err("timed out".into()), cx);
         assert!(!s.discover.searching);
+        // A plain sentence and its remedy; the engine's words behind
+        // Details.
         assert!(
-            s.discover
-                .status
-                .starts_with("Search failed: timed out. Check the connection"),
+            s.notice
+                .starts_with("Search could not reach TMDB. Check the connection"),
             "{}",
-            s.discover.status
+            s.notice
         );
+        let failure = s.failure.as_ref().expect("Try again beside it");
+        assert!(matches!(failure.retry, crate::ui::home::Retry::Search));
+        assert_eq!(failure.detail, "timed out");
         s.titles_found(2, Ok(vec![hit("New")]), cx);
         assert_eq!(s.discover.hits[0].name, "New");
     });
+}
+
+/// A refused token says so and leads to where it is entered; a torrent
+/// that cannot be opened says why in plain words, with Try again.
+#[gpui::test]
+fn search_and_add_failures_say_what_to_do(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+    shell.update(cx, |s, cx| {
+        s.discover.generation = 1;
+        s.titles_found(1, Err("HTTP 401 Unauthorized: Invalid API key".into()), cx);
+        assert!(
+            s.notice.starts_with("TMDB did not accept the token"),
+            "{}",
+            s.notice
+        );
+    });
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("Open the TMDB token in Settings"), "{tree}");
+    let at = cx
+        .debug_bounds("failure-retry")
+        .expect("Open Settings")
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    shell.update_in(cx, |s, window, _| {
+        assert_eq!(s.page, Page::Settings);
+        assert!(s.settings_page.tmdb.focus.is_focused(window));
+    });
+
+    shell.update_in(cx, |s, window, cx| {
+        s.show_import(window, cx);
+        s.import.asked = "magnet:?xt=urn:btih:abc".into();
+        s.resolved(Err("bencode parse error at byte 3".into()), window, cx);
+        assert!(
+            s.notice.starts_with("Torflix cannot read this torrent"),
+            "{}",
+            s.notice
+        );
+        assert!(!s.notice.contains("bencode"));
+        assert!(matches!(
+            s.failure.as_ref().map(|f| &f.retry),
+            Some(crate::ui::home::Retry::Import(input)) if input == "magnet:?xt=urn:btih:abc"
+        ));
+    });
+    cx.run_until_parked();
+    let at = cx
+        .debug_bounds("failure-details")
+        .expect("Details")
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    assert!(a11y(cx).contains("bencode parse error at byte 3"));
 }
 
 #[gpui::test]

@@ -242,7 +242,7 @@ impl Shell {
                         .to_lowercase()
                         .as_str(),
                 );
-                (f.card, more.then(|| f.detail.clone()), f.open)
+                (f.retry.clone(), more.then(|| f.detail.clone()), f.open)
             });
         let long = self.notice.chars().count() > NOTICE_INLINE || compact || failure.is_some();
         let notice = self.notice.clone();
@@ -453,7 +453,16 @@ impl Shell {
                         .text_sm()
                         .text_color(rgb(style::WARNING))
                         .when(failure.is_none(), |line| line.child(notice.clone()))
-                        .when_some(failure, |line, (card, detail, open)| {
+                        .when_some(failure, |line, (retry, detail, open)| {
+                            use crate::ui::home::Retry;
+                            let (label, said) = match &retry {
+                                Retry::Play(_) => ("Try again", "Try playing it again"),
+                                Retry::Search => ("Try again", "Search again"),
+                                Retry::Import(_) => ("Try again", "Open the torrent again"),
+                                Retry::Accounts => {
+                                    ("Open Settings", "Open the TMDB token in Settings")
+                                }
+                            };
                             line.flex()
                                 .flex_col()
                                 .gap_2()
@@ -465,19 +474,12 @@ impl Shell {
                                         .gap_3()
                                         .child(div().flex_1().min_w(px(200.)).child(notice.clone()))
                                         .child(
-                                            style::tab_button("failure-retry", "Try again", true)
+                                            style::tab_button("failure-retry", label, true)
                                                 .debug_selector(|| "failure-retry".into())
-                                                .aria_label("Try playing it again")
+                                                .aria_label(said)
                                                 .text_sm()
                                                 .on_click(cx.listener(move |this, _, w, cx| {
-                                                    match this.card(card) {
-                                                        Some(found) => this.play_card(&found, w, cx),
-                                                        None => this.report(
-                                                            "That title is no longer in the library"
-                                                                .into(),
-                                                            cx,
-                                                        ),
-                                                    }
+                                                    this.retry(retry.clone(), w, cx)
                                                 })),
                                         )
                                         .when(detail.is_some(), |row| {
@@ -513,6 +515,47 @@ impl Shell {
                         }),
                 )
             })
+    }
+
+    /// The action beside a failure.
+    pub(crate) fn retry(
+        &mut self,
+        retry: crate::ui::home::Retry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::home::Retry;
+        self.failure = None;
+        self.notice = SharedString::default();
+        match retry {
+            Retry::Play(card) => match self.card(card) {
+                Some(found) => self.play_card(&found, window, cx),
+                None => self.report("That title is no longer in the library".into(), cx),
+            },
+            Retry::Search => self.search_titles(window, cx),
+            Retry::Import(input) => self.resolve_input(input, window, cx),
+            Retry::Accounts => self.connect_catalog(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Say what went wrong in a plain sentence, with `retry` beside it and
+    /// what the engine said behind Details.
+    pub(crate) fn fail(
+        &mut self,
+        said: String,
+        retry: crate::ui::home::Retry,
+        detail: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = said.into();
+        self.failure = Some(crate::ui::home::Failure {
+            notice: self.notice.clone(),
+            retry,
+            detail,
+            open: false,
+        });
+        cx.notify();
     }
 
     pub(crate) fn add_menu(
