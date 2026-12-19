@@ -2720,6 +2720,9 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
         "{tree}"
     );
     assert!(tree.contains("Earlier: New episode"), "{tree}");
+    // The followed list does not offer the same episode a second time
+    // while the news of it is listed as new.
+    assert!(!tree.contains("\"label\": \"Coastline"), "{tree}");
     assert!(!tree.contains("Play New episode"), "{tree}");
     assert!(!tree.contains("Play Downloaded: Gone"), "{tree}");
     let plays: Vec<_> = (0..3)
@@ -2737,6 +2740,17 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     assert_eq!(playing(&shell, cx), Some(second));
+    // Once read, the followed list lists it again.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_home(window, cx);
+        s.show_activity(window, cx);
+    });
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let tree = a11y(cx);
+    assert!(tree.contains("\"label\": \"Coastline"), "{tree}");
 }
 
 /// A source that stalls is not a dead end in the player: its Sources panel

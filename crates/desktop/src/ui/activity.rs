@@ -684,6 +684,14 @@ impl Shell {
                 None => show.follow.name.clone(),
             }
         };
+        // The episodes unread news is about.
+        let unread: std::collections::HashSet<String> = self
+            .activity
+            .notifications
+            .iter()
+            .filter(|n| !n.read)
+            .filter_map(|n| about(&n.key))
+            .collect();
         let mut order: Vec<usize> = (0..shows.len()).collect();
         order.sort_by_key(|i| {
             let at = match shows[*i].readiness {
@@ -736,15 +744,24 @@ impl Shell {
                 done.push(named(show));
                 continue;
             }
+            let fetched = running
+                .as_ref()
+                .and_then(|q| q.work)
+                .is_some_and(|work| show.work == Some(work));
+            // An episode the unread news above already offers to play is
+            // not offered again here, unless something is arriving for it
+            // now; once read, it is listed here as before.
+            let told = show.next.is_some_and(|(season, number)| {
+                unread.contains(&format!("{}:{season}:{number}", show.follow.catalog))
+            });
+            if told && !fetched {
+                continue;
+            }
             if last != Some(part) {
                 last = Some(part);
                 let (id, title) = headed(part);
                 followed = followed.child(section(id, title).mb_1());
             }
-            let fetched = running
-                .as_ref()
-                .and_then(|q| q.work)
-                .is_some_and(|work| show.work == Some(work));
             let live = match (fetched, part) {
                 // Another episode has the turn: which one, when one has.
                 (false, Group::Preparing) if ahead.is_some() => ahead
