@@ -28,7 +28,7 @@ use platform::paths::Paths;
 use platform::{instance, tray};
 use ui::home::{Services, Shell, Start};
 
-const USAGE: &str = "Usage: torflix-desktop [<local.mkv|local.mp4|file.torrent|magnet:...>]... \
+const USAGE: &str = "Usage: torflix-desktop [<video file|file.torrent|magnet:...>]... \
                      [--profile NAME] [--data-dir DIR] [--play] [--peer ADDR]... [--cache DIR] \
                      [--cache-limit MIB] [--samples N] [--artwork-delay MS] [--no-tray] \
                      [--background] [--bench-scroll SECONDS] [--version]";
@@ -139,15 +139,12 @@ pub fn is_torrent(input: &str) -> bool {
     input.starts_with("magnet:") || input.to_ascii_lowercase().ends_with(".torrent")
 }
 
-/// An existing `.mkv` or `.mp4` file, as an absolute path, and its size.
+/// An existing video file the player opens, as an absolute path, and its
+/// size.
 pub fn local_media(path: &Path) -> Result<(PathBuf, u64), String> {
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let supported = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("mkv") || e.eq_ignore_ascii_case("mp4"));
-    if !supported {
-        return Err("Choose an .mkv or .mp4 file".into());
+    if !torflix_player::plays(&path.to_string_lossy()) {
+        return Err(torflix_player::NOT_VIDEO.into());
     }
     let metadata = std::fs::metadata(&path).map_err(|_| "Cannot find that file".to_owned())?;
     if !metadata.is_file() {

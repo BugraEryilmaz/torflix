@@ -452,18 +452,44 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
     }
 }
 
+/// Video files Torflix plays, by extension, and the demuxer each opens
+/// with: the format is named rather than probed, since a stream that is
+/// still arriving cannot be probed reliably.
+pub const VIDEO_FORMATS: &[(&str, &str)] = &[
+    ("mkv", "matroska"),
+    ("webm", "matroska"),
+    ("mp4", "mov"),
+    ("m4v", "mov"),
+    ("mov", "mov"),
+    ("avi", "avi"),
+    ("mpg", "mpeg"),
+    ("mpeg", "mpeg"),
+    ("ts", "mpegts"),
+    ("m2ts", "mpegts"),
+    ("ogv", "ogg"),
+    ("wmv", "asf"),
+];
+
+/// What is said when a file is not one of [`VIDEO_FORMATS`].
+pub const NOT_VIDEO: &str =
+    "Choose a video file: .mkv, .mp4, .webm, .mov, .avi, .m4v, .mpg, .ts, .ogv or .wmv";
+
 /// The demuxer for a file name.
 fn format_of(name: &str) -> Result<&'static str, String> {
-    match Path::new(name)
+    let extension = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("mkv") => Ok("matroska"),
-        Some("mp4") => Ok("mov"),
-        _ => Err("Choose an .mkv or .mp4 file".into()),
-    }
+        .map(str::to_ascii_lowercase);
+    VIDEO_FORMATS
+        .iter()
+        .find(|(e, _)| Some(*e) == extension.as_deref())
+        .map(|(_, format)| *format)
+        .ok_or_else(|| NOT_VIDEO.into())
+}
+
+/// A file name Torflix can play, by its extension.
+pub fn plays(name: &str) -> bool {
+    format_of(name).is_ok()
 }
 
 /// Add a subtitle file. The video's forced demuxer format would apply to
@@ -967,6 +993,22 @@ pub unsafe fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_video_files_open_with_their_demuxer() {
+        for (name, format) in [
+            ("Film.MKV", "matroska"),
+            ("clip.webm", "matroska"),
+            ("Recording.mov", "mov"),
+            ("old.avi", "avi"),
+            ("broadcast.ts", "mpegts"),
+            ("show.m4v", "mov"),
+        ] {
+            assert_eq!(format_of(name), Ok(format), "{name}");
+        }
+        assert!(!plays("notes.txt"));
+        assert!(!plays("Film"));
+    }
 
     #[test]
     fn clock_shows_hours_and_minutes_only_when_needed() {

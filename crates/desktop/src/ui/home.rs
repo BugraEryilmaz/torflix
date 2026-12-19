@@ -1300,8 +1300,8 @@ impl Shell {
                 Ok((added, skipped)) => {
                     shell.notice = match (added.len(), skipped) {
                         (_, 0) => SharedString::default(),
-                        (0, _) => "Choose .mkv or .mp4 files".into(),
-                        (_, n) => format!("Skipped {n} files that are not .mkv or .mp4").into(),
+                        (0, _) => torflix_player::NOT_VIDEO.into(),
+                        (_, n) => format!("Skipped {n} files that are not videos").into(),
                     };
                     let card = added.first().map(|w| w.0 as u64);
                     shell.refresh(card, window, cx);

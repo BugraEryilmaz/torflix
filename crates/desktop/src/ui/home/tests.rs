@@ -3465,7 +3465,7 @@ fn a_missing_local_file_says_how_to_fix_it(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
-        assert!(s.notice.contains(".mkv or .mp4"), "{}", s.notice);
+        assert!(s.notice.starts_with("Choose a video file"), "{}", s.notice);
         assert!(s.discover.title.as_ref().unwrap().missing_file);
     });
     shell.update_in(cx, |s, window, cx| {

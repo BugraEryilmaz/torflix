@@ -2913,10 +2913,7 @@ impl Shell {
         let (path, size) = match crate::local_media(&path) {
             Ok(found) => found,
             Err(e) => {
-                say(
-                    self,
-                    format!("{e}. Choose the film's .mkv or .mp4 file.").into(),
-                );
+                say(self, format!("{e}.").into());
                 cx.notify();
                 return;
             }
