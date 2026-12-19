@@ -69,6 +69,9 @@ struct History {
     after: String,
     /// The last edit typed a letter: the next one joins it.
     typing: bool,
+    /// An input method is composing: the text before it is noted, and its
+    /// commit joins that note, so one Undo gives back what it replaced.
+    composed: bool,
 }
 
 /// The caret, in bytes, and the other end of the selection, if any. Both
@@ -226,7 +229,14 @@ impl Field {
             }
         };
         let range = range.start.min(self.text.len())..range.end.min(self.text.len());
+        // The text before the composition, selection and all, is what
+        // Undo gives back once it is committed.
+        if self.marked.is_none() && !self.history.composed {
+            self.remember(false, false);
+            self.history.composed = true;
+        }
         self.text.replace_range(range.clone(), text);
+        self.edited();
         self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
         let caret = selected16.map_or(text.len(), |s| from16(text, s.end));
         self.settle(range.start + caret, None);
@@ -239,6 +249,7 @@ impl Field {
         let range = if let Some(marked) = self.marked.take() {
             let marked = marked.start.min(self.text.len())..marked.end.min(self.text.len());
             self.text.replace_range(marked.clone(), "");
+            self.edited();
             marked.start..marked.start
         } else if let Some(r) = range16 {
             from16(&self.text, r.start)..from16(&self.text, r.end)
@@ -290,7 +301,9 @@ impl Field {
         if self.history.after != self.text {
             self.history = History::default();
         }
-        let joins = typing && joinable && self.history.typing && !self.history.undo.is_empty();
+        let joins = ((typing && joinable && self.history.typing) || self.history.composed)
+            && !self.history.undo.is_empty();
+        self.history.composed = false;
         if !joins {
             let (caret, _) = self.ends();
             self.history.undo.push((self.text.clone(), caret));

@@ -2305,6 +2305,21 @@ fn text_fields_take_accents_emoji_and_input_methods(cx: &mut TestAppContext) {
     // The commit is one edit, the composition no step of its own.
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(text(cx), "Ame\u{301}lie ");
+    // Composed over a selection, the commit is one edit too: Undo gives
+    // back the text it replaced.
+    cx.simulate_keystrokes("ctrl-a");
+    shell.update_in(cx, |s, window, cx| {
+        s.replace_and_mark_text_in_range(None, "か", None, window, cx);
+        s.replace_and_mark_text_in_range(None, "かん", None, window, cx);
+    });
+    assert_eq!(text(cx), "かん");
+    commit("漢", cx);
+    assert_eq!(text(cx), "漢");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(cx), "Ame\u{301}lie ");
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(text(cx), "漢");
+    cx.simulate_keystrokes("ctrl-z end");
 
     // While composing, the field leaves typed keys to the input method:
     // the window hands them over and they replace the composition.
