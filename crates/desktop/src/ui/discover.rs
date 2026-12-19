@@ -1307,6 +1307,9 @@ impl Shell {
         }
         self.reveal_sources();
         self.autoplay_check(window, cx);
+        // The opening card stays on screen while another is found: the
+        // start goes on, not back to the page.
+        self.hold_from_title(window, cx);
         cx.notify();
         true
     }

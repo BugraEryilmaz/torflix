@@ -1503,6 +1503,12 @@ impl Shell {
                     Some(search) if search.adding.is_some() => {
                         "Connecting to its source".to_owned()
                     }
+                    // Why it is looking, when a saved source gave out.
+                    Some(search) if !search.status.is_empty() => format!(
+                        "{} · {} s",
+                        search.status.trim_end_matches('.'),
+                        search.started.elapsed().as_secs()
+                    ),
                     Some(search) => format!(
                         "Finding a source · {} s",
                         search.started.elapsed().as_secs()

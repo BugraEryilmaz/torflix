@@ -3191,6 +3191,42 @@ fn a_saved_source_that_fails_to_open_falls_back_to_the_best_release(cx: &mut Tes
     });
 }
 
+/// A saved source given up as it starts, with no other source known yet:
+/// the player's opening card stays on screen while another is found,
+/// rather than the title page, and Escape stops there.
+#[gpui::test]
+fn a_saved_source_given_up_keeps_the_opening_card_while_another_is_found(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_in_library(cx);
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| s.play_title(window, cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.session.is_some(), "the saved source opens first");
+        // No other source is known, and the one indexer never answers.
+        s.discover.title.as_mut().unwrap().search = None;
+        let (answer, events) = async_channel::unbounded();
+        std::mem::forget(answer);
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events));
+        let error = "no data in 15 s: nobody seems to be sharing it now";
+        s.handle(Event::Ended(Err(error.into())), window, cx)
+    });
+    shell.read_with(cx, |s, _| {
+        assert!(s.starting(), "it goes on to another source");
+        assert!(s.finding_next(), "the opening card holds the screen");
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("player-opening").is_some());
+    assert!(cx.debug_bounds("title-play").is_none(), "not the page");
+    let tree = a11y(cx);
+    assert!(tree.contains("did not play"), "{tree}");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(!s.starting() && !s.handoff);
+    });
+}
+
 /// A saved source that nobody sends any more is given up as it starts.
 /// The title page says so in plain words and plays the best of the others:
 /// the one that just failed is marked, and not tried again.
