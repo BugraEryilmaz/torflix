@@ -4824,6 +4824,18 @@ fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppConte
         "{tree}"
     );
     assert!(tree.contains("plays from another source now"), "{tree}");
+    // With part of it saved, the button says that moving deletes it.
+    store
+        .run_blocking(move |r| r.download_progress(old, 1 << 20))
+        .unwrap();
+    shell.update_in(cx, |s, _, cx| s.reload_downloads(cx));
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Start Harbour over from the source it plays from now, deleting the"),
+        "{tree}"
+    );
+    assert!(tree.contains("starts over and deletes the"), "{tree}");
 
     click(cx, &*format!("download-{old}-switch").leak());
     cx.run_until_parked();

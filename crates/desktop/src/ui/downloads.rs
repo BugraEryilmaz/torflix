@@ -784,17 +784,38 @@ impl Shell {
             state => state.label(),
         };
         if self.downloads.replaced.contains(&id) && !flowing {
-            status = "This title plays from another source now: the one this download uses \
-                      was given up."
-                .into();
+            // Moving starts over: what came so far is deleted, and it says so.
+            let lost = if done > 0 {
+                format!(
+                    " Moving there starts over and deletes the {} saved so far.",
+                    style::size(done)
+                )
+            } else {
+                String::new()
+            };
+            status = format!(
+                "This title plays from another source now: the one this download uses was given \
+                 up.{lost}"
+            );
             trouble = true;
-            actions = actions.child(
-                button(
-                    "switch",
+            let (label, said) = if done > 0 {
+                (
+                    "Start over from the new source",
+                    format!(
+                        "Start {title} over from the source it plays from now, deleting the {} \
+                         saved so far",
+                        style::size(done)
+                    ),
+                )
+            } else {
+                (
                     "Download from the new source",
                     format!("Download {title} from the source it plays from now"),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
+            };
+            actions = actions.child(
+                button("switch", label, said)
+                    .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
             );
         }
         let owners = match (d.owners.is_empty(), others) {

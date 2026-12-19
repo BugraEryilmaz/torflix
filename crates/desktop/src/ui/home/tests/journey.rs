@@ -2040,3 +2040,50 @@ fn the_player_works_from_the_keyboard_and_a_click(cx: &mut TestAppContext) {
     let actions: Vec<Action> = sent.try_iter().collect();
     assert_eq!(actions, [Action::Pause]);
 }
+
+/// A notification about an episode plays it: it is not a dead end that
+/// leaves the viewer to find the series again.
+#[gpui::test]
+fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    store
+        .run_blocking(move |r| {
+            let ada = r.profiles()?[0].id;
+            let coastline = r.work_link(second)?.expect("a catalog title").id;
+            r.follow(ada, coastline)?;
+            r.mark_episodes(ada, coastline, &[(1, 1)], true)?;
+            r.notify(
+                ada,
+                &format!("release:{coastline}:1:2"),
+                "release",
+                "New episode: Coastline S1 E2",
+                "A source was found",
+            )?;
+            // About something no longer here: nothing to play.
+            r.notify(ada, "download:999", "download", "Downloaded: Gone", "")?;
+            Ok(())
+        })
+        .unwrap();
+    let _ = first;
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let tree = a11y(cx);
+    assert!(tree.contains("Play New episode: Coastline S1 E2"), "{tree}");
+    assert!(!tree.contains("Play Downloaded: Gone"), "{tree}");
+    // Newest first: the download notice leads.
+    let play = cx
+        .debug_bounds("notification-play-1")
+        .expect("the episode's Play");
+    cx.simulate_click(play.center(), gpui::Modifiers::default());
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    assert_eq!(playing(&shell, cx), Some(second));
+}

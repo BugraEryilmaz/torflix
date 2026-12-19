@@ -55,6 +55,15 @@ pub struct Usage {
     pub downloads: u64,
 }
 
+/// What a notification's Play starts.
+#[derive(Clone, Debug)]
+enum Act {
+    /// A library title that plays as it is.
+    Work(torflix_core::WorkId),
+    /// An episode found through its series' page.
+    Open(Open),
+}
+
 pub struct ActivityPage {
     pub focus: FocusHandle,
     pub(crate) scroll: ScrollHandle,
@@ -340,6 +349,48 @@ impl Shell {
                 self.notice = "That episode is not in the library yet".into();
                 cx.notify();
             }
+        }
+    }
+
+    /// What a notification's Play does: the episode it announced, or the
+    /// download that finished. None when it is about something gone.
+    fn notification_act(&self, n: &Notification) -> Option<Act> {
+        let mut parts = n.key.split(':');
+        match (parts.next()?, parts.next()?) {
+            ("release" | "ready", catalog) => {
+                let catalog: i64 = catalog.parse().ok()?;
+                let season: u32 = parts.next()?.parse().ok()?;
+                let number: u32 = parts.next()?.parse().ok()?;
+                let show = self
+                    .activity
+                    .shows
+                    .iter()
+                    .find(|s| s.follow.catalog == catalog)?;
+                let saved = show
+                    .work
+                    .filter(|_| show.next == Some((season, number)) && show.readiness.playable());
+                Some(match saved {
+                    Some(work) => Act::Work(work),
+                    None => Act::Open(Open {
+                        title: show.title.clone()?,
+                        catalog: Some(show.follow.catalog),
+                        episode: Some((season, number)),
+                    }),
+                })
+            }
+            ("download", id) => {
+                let id: i64 = id.parse().ok()?;
+                let work = self.downloads.list.iter().find(|d| d.id == id)?.work?;
+                self.card(work.0 as u64).map(|_| Act::Work(work))
+            }
+            _ => None,
+        }
+    }
+
+    fn act_on(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            Act::Work(work) => self.play_show(work, window, cx),
+            Act::Open(open) => self.open_card(open, true, window, cx),
         }
     }
 
@@ -764,7 +815,9 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2();
-        for (i, n) in page.notifications.iter().enumerate() {
+        let notifications_list = page.notifications.clone();
+        for (i, n) in notifications_list.iter().enumerate() {
+            let act = self.notification_act(n);
             let new = if n.read { "" } else { "New · " };
             let text = format!(
                 "{new}{} · {} · {}",
@@ -812,7 +865,20 @@ impl Shell {
                             .text_xs()
                             .text_color(rgb(style::FAINT))
                             .child(ago(n.created_ms, clock)),
-                    ),
+                    )
+                    .when_some(act, |row, act| {
+                        let said = format!("Play {}", n.title);
+                        row.child(
+                            style::tab_button(("notification-play", i), "▶ Play", false)
+                                .debug_selector(move || format!("notification-play-{i}"))
+                                .aria_label(SharedString::from(said))
+                                .text_sm()
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.act_on(act.clone(), w, cx);
+                                })),
+                        )
+                    }),
             );
         }
         if page.notifications.is_empty() && page.loaded {
