@@ -349,6 +349,8 @@ pub struct Shell {
     /// The bar's first and last controls, where Tab and Shift+Tab land when
     /// the bar was hidden.
     pub(crate) bar_ends: (FocusHandle, FocusHandle),
+    /// The volume slider, which takes the keys from Tab like a button.
+    pub(crate) volume_focus: FocusHandle,
     /// The native surface libmpv presents into, or why there is none.
     pub(crate) video: Result<Rc<video::Host>, String>,
     /// The side panel open on the player page.
@@ -512,6 +514,7 @@ impl Shell {
                 cx.focus_handle().tab_stop(true),
                 cx.focus_handle().tab_stop(true),
             ),
+            volume_focus: cx.focus_handle().tab_stop(true),
             video,
             panel: None,
             bar_until: None,

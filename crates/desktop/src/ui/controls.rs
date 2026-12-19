@@ -552,11 +552,17 @@ impl Shell {
         self.player_focus.contains_focused(window, cx) && !self.player_focus.is_focused(window)
     }
 
+    /// The seek or volume slider has the keys.
+    fn slider_focused(&self, window: &Window) -> bool {
+        self.bar_ends.0.is_focused(window) || self.volume_focus.is_focused(window)
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.control_focused(window, cx) && !event.keystroke.modifiers.modified() {
             match event.keystroke.key.as_str() {
-                // The focused control acts on the key's release.
-                "enter" | "space" => return,
+                // The focused control acts on the key's release; a slider
+                // has no press of its own, so Space still pauses there.
+                "enter" | "space" if !self.slider_focused(window) => return,
                 // Back to the picture's own keys.
                 "escape" => {
                     self.player_focus.focus(window, cx);
@@ -694,8 +700,15 @@ impl Shell {
         let bounds = self.chrome.seek_bounds.clone();
         let scrubbing = self.chrome.scrub.is_some();
         let shell = cx.entity().downgrade();
+        // Tab reaches it first in the bar, tinted while it has the keys (a
+        // ring's border would move the track under the pointer); the arrows
+        // move it as they do everywhere in the player.
         div()
             .id("seek")
+            .tab_index(0)
+            .focus_visible(|s| s.bg(rgba(0xffffff26)))
+            .track_focus(&self.bar_ends.0)
+            .rounded_md()
             .debug_selector(|| "seek".into())
             .role(Role::Slider)
             .aria_label("Position")
@@ -888,6 +901,10 @@ impl Shell {
         .on_click(cx.listener(|this, _, window, cx| this.perform(Action::Mute, window, cx)));
         let slider = div()
             .id("volume")
+            .tab_index(0)
+            .focus_visible(|s| s.bg(rgba(0xffffff26)))
+            .track_focus(&self.volume_focus)
+            .rounded_md()
             .debug_selector(|| "volume".into())
             .role(Role::Slider)
             .aria_label("Volume")
@@ -1158,7 +1175,6 @@ impl Shell {
                             roomy.then_some(back.as_ref()),
                             false,
                         )
-                        .track_focus(&self.bar_ends.0)
                         .px(inset)
                         .aria_label(SharedString::from(format!("Back to {back}")))
                         .aria_keyshortcuts("Backspace")

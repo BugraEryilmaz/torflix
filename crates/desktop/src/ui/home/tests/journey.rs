@@ -2647,8 +2647,20 @@ fn the_player_works_from_the_keyboard_and_a_click(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
     }
-    // Back, then Pause.
+    // The seek slider first: the arrows move it, Space still pauses.
     cx.simulate_accessibility_activation();
+    press(cx, "tab");
+    shell.update_in(cx, |s, window, _| {
+        assert!(
+            s.bar_ends.0.is_focused(window),
+            "Tab lands on the seek slider"
+        )
+    });
+    press(cx, "left");
+    press(cx, "space");
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert_eq!(actions, [Action::Seek(-10), Action::Pause]);
+    // Then Back, then Pause.
     press(cx, "tab");
     press(cx, "tab");
     let tree = a11y(cx);
@@ -2667,6 +2679,22 @@ fn the_player_works_from_the_keyboard_and_a_click(cx: &mut TestAppContext) {
     let actions: Vec<Action> = sent.try_iter().collect();
     assert_eq!(actions, [Action::Pause], "pressed once");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
+    // On through the bar, the volume slider is reached too: Up raises it.
+    let mut volume = false;
+    for _ in 0..8 {
+        press(cx, "tab");
+        if shell.update_in(cx, |s, window, _| s.volume_focus.is_focused(window)) {
+            volume = true;
+            break;
+        }
+    }
+    assert!(volume, "Tab reaches the volume slider");
+    press(cx, "up");
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert!(
+        matches!(actions.as_slice(), [Action::Volume(by)] if *by > 0),
+        "{actions:?}"
+    );
     // Escape: the picture's keys again; Space is the player's pause.
     press(cx, "escape");
     shell.update_in(cx, |s, window, _| {
