@@ -2023,6 +2023,61 @@ fn plays_that_must_find_a_source_are_answered_within_100_ms(cx: &mut TestAppCont
         assert_eq!(s.page, Page::Activity, "back where Play was pressed");
         assert!(!s.handoff);
     });
+
+    // On Home: the lead's Play, Space on the card, and the card menu's
+    // Play, each for the episode whose source is still to be found.
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let back_home = |what: &str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.page, Page::Home, "{what}: back on Home");
+            assert!(!s.handoff && !s.starting(), "{what}");
+        });
+    };
+    silent(&shell, cx);
+    let at = cx
+        .debug_bounds("lead-play")
+        .unwrap_or_else(|| panic!("the lead's Play: {:?}", shelf_titles(&shell, cx)))
+        .center();
+    let pressed = std::time::Instant::now();
+    click_frame(cx, at);
+    held("Home's lead Play", pressed, cx);
+    back_home("the lead", cx);
+
+    silent(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        let (shelf, item) = s
+            .shelves
+            .iter()
+            .enumerate()
+            .find_map(|(i, sh)| {
+                sh.works
+                    .iter()
+                    .position(|w| w.title.contains("Coastline"))
+                    .map(|j| (i, j))
+            })
+            .expect("Coastline on Home");
+        s.select(shelf, item, window, cx);
+        s.focus_shelf(window, cx);
+    });
+    cx.run_until_parked();
+    let pressed = std::time::Instant::now();
+    key_frame(cx, "space");
+    held("Space on Home's card", pressed, cx);
+    back_home("Space", cx);
+
+    silent(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.menu_for_selection(window, cx));
+    cx.run_until_parked();
+    let pressed = std::time::Instant::now();
+    key_frame(cx, "enter");
+    held("the card menu's Play", pressed, cx);
+    back_home("the card menu", cx);
 }
 
 /// A Home card does what its shelf is for: one under Continue Watching
