@@ -3439,7 +3439,7 @@ impl Shell {
         parts.push(
             note(
                 "tmdb-credit",
-                "Click a movie to play its best source, or right-click for more. This \
+                "Click a title to open its page, P plays it, and right-click has more. This \
                  product uses the TMDB API but is not endorsed or certified by TMDB. Episode \
                  schedules come from TVmaze.",
             )

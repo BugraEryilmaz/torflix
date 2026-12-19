@@ -298,7 +298,7 @@ pub(crate) fn plain_chip(
     on: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let selector = id.clone();
-    button_style(on)
+    crate::ui::style::chip_style(on)
         .debug_selector(move || selector)
         .id(SharedString::from(id))
         .role(role)

@@ -463,8 +463,9 @@ impl Shell {
             page: Page::Profiles,
             session: None,
             posters: {
-                let mut posters =
-                    Posters::new(artwork_delay).with_artwork(paths.cache.join("artwork"));
+                let mut posters = Posters::new(artwork_delay)
+                    .with_artwork(paths.cache.join("artwork"))
+                    .painting(samples > 0);
                 if credentials.get(crate::ui::settings::TMDB).is_some() {
                     posters.set_fetch(Some(http.clone()));
                 }

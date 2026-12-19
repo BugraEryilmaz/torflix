@@ -457,7 +457,7 @@ impl Shell {
             let text = describe(source);
             let on = source.current;
             list = list.child(
-                button_style(on)
+                crate::ui::style::chip_style(on)
                     .id(("source-option", index))
                     .role(Role::RadioButton)
                     .aria_label(SharedString::from(format!(
@@ -478,7 +478,11 @@ impl Shell {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(if on { 0x100e17 } else { MUTED }))
+                            .text_color(rgb(if on {
+                                crate::ui::style::CHOSEN_TEXT
+                            } else {
+                                MUTED
+                            }))
                             .truncate()
                             .child(source.path.clone()),
                     ),

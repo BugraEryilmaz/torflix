@@ -69,6 +69,9 @@ pub struct Posters {
     folder: Option<PathBuf>,
     /// Fetches missing artwork. None without a TMDB token, or offline.
     fetch: Option<Arc<Http>>,
+    /// A title with no artwork gets a generated picture, for the sample
+    /// shelves of layout checks. Otherwise it shows its name.
+    paint: bool,
 }
 
 impl Posters {
@@ -80,7 +83,14 @@ impl Posters {
             max_delay,
             folder: None,
             fetch: None,
+            paint: false,
         }
+    }
+
+    /// Paint a picture for titles with no artwork: generated cards only.
+    pub fn painting(mut self, paint: bool) -> Self {
+        self.paint = paint;
+        self
     }
 
     /// Fetch missing artwork with `fetch`, or stop. Posters that were
@@ -158,6 +168,13 @@ impl Posters {
             Some(Slot::Missing(since)) if since.elapsed() < RETRY => return Poster::Missing,
             Some(Slot::Loading(_)) => return Poster::Pending,
             Some(Slot::Missing(_)) | None => {}
+        }
+        // No artwork to read: the card shows the title's name, unless
+        // generated cards want a picture.
+        if artwork.is_none() && !self.paint {
+            self.slots
+                .insert(key, Slot::Missing(std::time::Instant::now()));
+            return Poster::Missing;
         }
         let art = match (artwork, &self.folder) {
             (Some(path), Some(folder)) => {

@@ -159,8 +159,9 @@ pub fn fit(
     text
 }
 
+/// A poster with no artwork: the title's name on a quiet ground, as a
+/// title card reads, rather than a picture that says nothing of it.
 fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
-    let initial: String = title.chars().next().into_iter().collect();
     div()
         .size_full()
         .flex()
@@ -168,12 +169,20 @@ fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
         .items_center()
         .justify_center()
         .gap_2()
+        .p_3()
+        .bg(gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(rgb(0x24223a), 0.),
+            gpui::linear_color_stop(rgb(0x16152a), 1.),
+        ))
         .child(
             div()
-                .text_3xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0x4a4860))
-                .child(initial),
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_center()
+                .line_clamp(4)
+                .text_color(rgb(0xc9c7e0))
+                .child(title.clone()),
         )
         .child(div().text_xs().text_color(rgb(0x6d6b85)).child(note))
 }

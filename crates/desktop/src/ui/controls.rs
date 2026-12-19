@@ -1370,7 +1370,7 @@ impl Shell {
         let cursor = self.chrome.panel_cursor;
         let option = |at: usize, id: String, text: String, on: bool| {
             let keyed = cursor == Some(at);
-            button_style(on)
+            style::chip_style(on)
                 .id(SharedString::from(id))
                 .role(Role::RadioButton)
                 .aria_label(SharedString::from(text.clone()))

@@ -18,6 +18,31 @@ pub fn tabbable<E: InteractiveElement + Styled>(element: E) -> E {
         .focus_visible(|s| s.border_color(rgb(FOCUS)))
 }
 
+/// A choice among others: chosen ones are outlined in the accent on a
+/// dark tint, so they never pass for the page's main action, which is
+/// filled with it, nor for the keyboard's white ring.
+pub fn chip_style(on: bool) -> gpui::Div {
+    div()
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .cursor_pointer()
+        .border_1()
+        .bg(rgb(if on { CHOSEN } else { RAISED }))
+        .text_color(rgb(if on { CHOSEN_TEXT } else { 0xf4f3ff }))
+        .border_color(rgb(if on {
+            crate::ui::card::ACCENT
+        } else {
+            crate::ui::card::SURFACE
+        }))
+        .hover(move |s| s.bg(rgb(if on { CHOSEN_HOVER } else { HOVER })))
+}
+
+/// A chosen value's fill, text and fill under the pointer.
+pub const CHOSEN: u32 = 0x3a2320;
+pub const CHOSEN_TEXT: u32 = 0xffb497;
+pub const CHOSEN_HOVER: u32 = 0x4a2c26;
+
 /// [`button_style`], reachable with Tab.
 pub fn tab_button_style(active: bool) -> gpui::Div {
     tabbable(button_style(active))
