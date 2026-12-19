@@ -1894,6 +1894,22 @@ fn plays_that_must_find_a_source_are_answered_within_100_ms(cx: &mut TestAppCont
     });
     assert!(cx.debug_bounds("title-play").is_some());
 
+    // Stop is a click too.
+    silent(&shell, cx);
+    let at = cx
+        .debug_bounds("title-play")
+        .expect("the title's Play")
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let stop = cx.debug_bounds("handoff-stop").expect("a Stop button");
+    cx.simulate_click(stop.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(!s.handoff && !s.starting());
+    });
+
     // An Activity row's Play for an episode with no source yet.
     silent(&shell, cx);
     shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));

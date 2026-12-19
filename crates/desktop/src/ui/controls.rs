@@ -1560,11 +1560,16 @@ impl Shell {
                             .child(what.unwrap_or_else(|| "Opening the next episode".into())),
                     )
                     .child(div().text_sm().text_color(rgb(MUTED)).child(stage))
+                    // Stopping is a click away as well as a key.
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Esc to stop here"),
+                        style::button("handoff-stop", "Stop · Esc", false)
+                            .debug_selector(|| "handoff-stop".into())
+                            .aria_label("Stop opening it")
+                            .aria_keyshortcuts("Escape")
+                            .text_sm()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.end_handoff(window, cx)),
+                            ),
                     ),
             )
             .into_any_element()
