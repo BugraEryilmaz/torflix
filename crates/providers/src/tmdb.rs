@@ -309,6 +309,19 @@ impl<'a> Tmdb<'a> {
         Ok(hits(found))
     }
 
+    /// Movies, or series, matching `query`, in TMDB's order, at most 20.
+    pub fn search_kind(&self, kind: Kind, query: &str) -> Result<Vec<Hit>> {
+        let path = match kind {
+            Kind::Movie => "/search/movie",
+            Kind::Series => "/search/tv",
+        };
+        let found: Listed = self.get(path, &[("query", query)])?;
+        Ok(suggested(found, Some(kind))
+            .into_iter()
+            .map(|s| s.hit)
+            .collect())
+    }
+
     /// Titles TMDB lists as related to a movie or series, best first.
     pub fn recommendations(&self, kind: Kind, id: u64) -> Result<Vec<Suggested>> {
         let path = match kind {

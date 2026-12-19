@@ -12,9 +12,39 @@ use crate::{Http, Kind, Result};
 /// TMDB season requests per lookup, at most.
 const SEASONS_MAX: usize = 40;
 
-/// Movies and series matching `query`.
+/// Movies and series matching `query`: TMDB's mixed list first, in its
+/// order, then the movies and the series it left out, so narrowing to one
+/// kind still finds what the mixed list's 20 had no room for. The three
+/// are asked at once; the kinds' lists are a bonus, and a failure of one
+/// of them leaves the mixed list as it is.
 pub fn search(http: &Http, key: &str, query: &str) -> Result<Vec<Hit>> {
-    Tmdb::new(http, key.to_owned()).search_titles(query)
+    let tmdb = Tmdb::new(http, key.to_owned());
+    let (mixed, movies, series) = std::thread::scope(|scope| {
+        let movies = scope.spawn(|| tmdb.search_kind(Kind::Movie, query));
+        let series = scope.spawn(|| tmdb.search_kind(Kind::Series, query));
+        let mixed = tmdb.search_titles(query);
+        (
+            mixed,
+            movies.join().unwrap_or_else(|_| Ok(Vec::new())),
+            series.join().unwrap_or_else(|_| Ok(Vec::new())),
+        )
+    });
+    Ok(merge_hits(
+        mixed?,
+        movies.unwrap_or_default(),
+        series.unwrap_or_default(),
+    ))
+}
+
+/// `first` as it is, then the hits of `more` and `others` it lacks.
+fn merge_hits(first: Vec<Hit>, more: Vec<Hit>, others: Vec<Hit>) -> Vec<Hit> {
+    let mut hits = first;
+    for hit in more.into_iter().chain(others) {
+        if !hits.iter().any(|h| h.id == hit.id && h.kind == hit.kind) {
+            hits.push(hit);
+        }
+    }
+    hits
 }
 
 /// Popular movies and series of one genre, from the whole catalog: the
@@ -108,4 +138,38 @@ pub fn lookup(
         listed.extend(tmdb.season_episodes(tmdb_id, season)?);
     }
     Ok((title, merge_episodes(&[scheduled, listed])))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn hit(id: u64, kind: Kind) -> Hit {
+        Hit {
+            id,
+            kind,
+            name: format!("{id}"),
+            year: None,
+            overview: String::new(),
+            poster: None,
+        }
+    }
+
+    #[test]
+    fn a_search_keeps_the_mixed_order_and_adds_what_it_left_out() {
+        let mixed = vec![hit(1, Kind::Series), hit(2, Kind::Movie)];
+        let movies = vec![hit(2, Kind::Movie), hit(3, Kind::Movie)];
+        let series = vec![hit(1, Kind::Series), hit(3, Kind::Series)];
+        let merged = merge_hits(mixed, movies, series);
+        let ids: Vec<_> = merged.iter().map(|h| (h.id, h.kind)).collect();
+        assert_eq!(
+            ids,
+            vec![
+                (1, Kind::Series),
+                (2, Kind::Movie),
+                (3, Kind::Movie),
+                (3, Kind::Series)
+            ]
+        );
+    }
 }
