@@ -8,8 +8,9 @@ use torflix_core::UpdateMode;
 use torflix_update::now_ms;
 
 use crate::ui::card::{ACCENT, MUTED};
-use crate::ui::home::{Shell, button_style};
+use crate::ui::home::Shell;
 use crate::ui::settings::{chip, choices, note, section, setting};
+use crate::ui::style::tab_button_style as button_style;
 use crate::updates::{Status, VERSION};
 
 /// Release notes are shown as text, cut to this many characters.

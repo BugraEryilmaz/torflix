@@ -44,6 +44,8 @@ actions!(
         SelectLast,
         PlaySelected,
         FocusNext,
+        TabNext,
+        TabPrevious,
         FocusPrevious,
         ShowControls,
         OpenFile,
@@ -81,6 +83,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", PlaySelected, home),
         KeyBinding::new("tab", FocusNext, home),
         KeyBinding::new("shift-tab", FocusPrevious, home),
+        // Pages of controls: Tab goes through them in order.
+        KeyBinding::new("tab", TabNext, Some("Settings")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Settings")),
+        KeyBinding::new("tab", TabNext, Some("Activity")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Activity")),
+        KeyBinding::new("tab", TabNext, Some("Downloads")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Downloads")),
         KeyBinding::new("c", ShowControls, home),
         KeyBinding::new("o", OpenFile, home),
         KeyBinding::new("p", ShowProfiles, home),
@@ -338,6 +347,9 @@ pub struct Shell {
     pub(crate) quitting: bool,
     /// Quit when this session ends: the probe's timed runs use it.
     pub(crate) quit_after_play: bool,
+    /// Fullscreen kept with no player while the next episode's page finds
+    /// it a source. Given back when that ends without playing.
+    pub(crate) next_fullscreen: bool,
     pub(crate) started: Instant,
     bench: Option<Bench>,
     pub(crate) background: Option<Background>,
@@ -464,6 +476,7 @@ impl Shell {
             after_stop: AfterStop::Return,
             quitting: false,
             quit_after_play: false,
+            next_fullscreen: false,
             started: Instant::now(),
             bench: None,
             background,
@@ -1587,6 +1600,7 @@ impl Render for Shell {
         if !self.countdown_belongs_here() && self.autoplay.take().is_some() {
             self.notice = SharedString::default();
         }
+        self.release_fullscreen(window);
         let page = match self.page {
             Page::Home => self.home(window, cx).into_any_element(),
             Page::Player => self.player(window, cx),

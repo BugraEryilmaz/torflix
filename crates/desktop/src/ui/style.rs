@@ -9,6 +9,30 @@ use gpui::{
 use crate::ui::home::button_style;
 use crate::ui::icons::{Icon, icon};
 
+/// A control Tab reaches and Enter or Space presses, ringed while it has
+/// the keys. For pages whose own keys leave Enter and Space to their
+/// controls.
+pub fn tabbable<E: InteractiveElement + Styled>(element: E) -> E {
+    element
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(FOCUS)))
+}
+
+/// [`button_style`], reachable with Tab.
+pub fn tab_button_style(active: bool) -> gpui::Div {
+    tabbable(button_style(active))
+}
+
+/// [`quiet`], reachable with Tab.
+pub fn tab_quiet(id: impl Into<ElementId>, text: &str) -> Stateful<gpui::Div> {
+    tabbable(quiet(id, text))
+}
+
+/// [`button`], reachable with Tab.
+pub fn tab_button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<gpui::Div> {
+    tabbable(button(id, text, primary))
+}
+
 /// The page behind everything.
 pub const BG: u32 = 0x100f1c;
 /// Buttons, chips and selected tabs.

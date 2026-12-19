@@ -17,8 +17,9 @@ use crate::platform::credentials::{Credentials, Storage};
 use crate::subtitles::{OPENSUBTITLES_LOGIN, SUBDL, opensubtitles_app_key};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{Page, Shell};
 use crate::ui::source_settings::SourceFields;
+use crate::ui::style::tab_button_style as button_style;
 
 /// The credential name of the TMDB API read access token.
 pub const TMDB: &str = "tmdb";
@@ -166,7 +167,7 @@ impl SettingsPage {
     pub fn new(credentials: &Credentials, cx: &mut App) -> Self {
         Self {
             category: Category::default(),
-            tabs: cx.focus_handle().tab_stop(true),
+            tabs: cx.focus_handle().tab_stop(true).tab_index(0),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             order_rows: Default::default(),
@@ -283,8 +284,19 @@ pub(crate) fn choices() -> gpui::Div {
     div().flex().flex_wrap().gap_2()
 }
 
-/// A radio or check button. `id` must be unique on the page.
+/// A radio or check button that Tab reaches. `id` must be unique on the page.
 pub(crate) fn chip(id: String, text: String, role: Role, on: bool) -> gpui::Stateful<gpui::Div> {
+    crate::ui::style::tabbable(plain_chip(id, text, role, on))
+}
+
+/// A radio or check button, for pages that move between them with their
+/// own keys. `id` must be unique on the page.
+pub(crate) fn plain_chip(
+    id: String,
+    text: String,
+    role: Role,
+    on: bool,
+) -> gpui::Stateful<gpui::Div> {
     let selector = id.clone();
     button_style(on)
         .debug_selector(move || selector)
@@ -1083,8 +1095,9 @@ impl Shell {
             .child(setting("Next episode", autoplay))
             .child(note(
                 "autoplay-note",
-                "Near the end credits the player offers the next episode and, when this is \
-                 on, plays it after a short countdown. Watch credits keeps the credits.",
+                "Over an episode's last 40 seconds the player offers the next one. With this on, \
+                 it plays as soon as this one ends; Play now skips the rest. After Watch \
+                 credits, Home counts down the time chosen here before playing it.",
             ))
             .child(setting("Text size", text))
             .child(note(
@@ -1663,6 +1676,16 @@ impl Shell {
         div()
             .id("settings")
             .key_context("Settings")
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label("Settings")
             .on_key_down(cx.listener(Self::settings_key))

@@ -19,7 +19,7 @@ use crate::torrents;
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Shell, button_style};
-use crate::ui::settings::{chip, choices, note, section, setting};
+use crate::ui::settings::{choices, note, plain_chip as chip, section, setting};
 
 /// What the page is for.
 #[derive(Clone, Debug, PartialEq, Eq)]

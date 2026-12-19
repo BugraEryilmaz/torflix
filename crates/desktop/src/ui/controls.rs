@@ -547,6 +547,8 @@ impl Shell {
             "enter" if credits && !event.keystroke.modifiers.modified() => {
                 self.play_next(window, cx)
             }
+            // The card is the topmost thing: Escape closes it first.
+            "escape" if credits => self.watch_credits(cx),
             "h" => self.show_home(window, cx),
             "backspace" => self.go_back(window, cx),
             "escape" if !window.is_fullscreen() && self.panel.is_some() => {

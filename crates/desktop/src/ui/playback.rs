@@ -671,7 +671,7 @@ impl Shell {
                 {
                     task.detach();
                 }
-                self.follow_credits(window, cx);
+                self.follow_credits(cx);
                 self.sync_media();
             }
             Event::Ended(result) => {

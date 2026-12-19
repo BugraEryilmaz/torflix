@@ -816,8 +816,9 @@ fn media_keys_act_on_the_title_playing(cx: &mut TestAppContext) {
 }
 
 /// Over an episode's end credits the player offers the next one. Its
-/// countdown follows playback and plays it in place; Enter plays it at
-/// once; a seek back takes the card away until the credits come again.
+/// countdown follows playback to the episode's end, so nothing is cut,
+/// and then plays it in place; Enter plays it at once; a seek back takes
+/// the card away until the credits come again.
 #[gpui::test]
 fn the_next_episode_plays_over_the_credits_in_place(cx: &mut TestAppContext) {
     let (store, first, second) = two_episodes();
@@ -833,7 +834,7 @@ fn the_next_episode_plays_over_the_credits_in_place(cx: &mut TestAppContext) {
     play_through(&shell, cx, &mut clock, 555.5, 562.);
     let tree = a11y(cx);
     assert!(
-        tree.contains("Next episode in 8 s: Coastline · S1 E2 · Lies. Enter plays it now."),
+        tree.contains("Next episode in 38 s: Coastline · S1 E2 · Lies. Enter plays it now; Escape watches the credits."),
         "{tree}"
     );
     assert!(sent.try_iter().all(|a| a != Action::Quit));
@@ -843,7 +844,7 @@ fn the_next_episode_plays_over_the_credits_in_place(cx: &mut TestAppContext) {
         clock += 0.5;
     }
     cx.run_until_parked();
-    assert!(a11y(cx).contains("Next episode in 8 s"));
+    assert!(a11y(cx).contains("Next episode in 38 s"));
     assert!(sent.try_iter().all(|a| a != Action::Quit));
     // A panel opened over the credits leaves the card in sight.
     shell.update(cx, |s, cx| {
@@ -856,11 +857,13 @@ fn the_next_episode_plays_over_the_credits_in_place(cx: &mut TestAppContext) {
         s.panel = None;
         cx.notify();
     });
-    // When it ends, the player stops this one, as the player reports a
-    // stop it was asked for, and goes on to the next episode.
-    play_through(&shell, cx, &mut clock, 562.5, 571.);
-    assert!(sent.try_iter().any(|a| a == Action::Quit));
-    end(&shell, cx, End::Stopped);
+    // The countdown runs to the end: the credits are not cut short.
+    play_through(&shell, cx, &mut clock, 562.5, 599.);
+    assert!(a11y(cx).contains("Next episode in 1 s"));
+    assert!(sent.try_iter().all(|a| a != Action::Quit));
+    // When it ends, the next episode plays in place.
+    play_through(&shell, cx, &mut clock, 599.5, 600.);
+    end(&shell, cx, End::Natural);
     assert_eq!(playing(&shell, cx), Some(second));
     shell.read_with(cx, |s, _| {
         assert_eq!(s.page, Page::Player);
@@ -878,6 +881,14 @@ fn the_next_episode_plays_over_the_credits_in_place(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("credits-card").is_some());
     play_through(&shell, cx, &mut clock, 100., 101.);
     assert!(cx.debug_bounds("credits-card").is_none());
+    // Escape closes the card, and the credits play on.
+    play_through(&shell, cx, &mut clock, 561., 562.);
+    shell.update_in(cx, |s, window, cx| s.player_focus.focus(window, cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("credits-card").is_none());
+    assert_eq!(playing(&shell, cx), Some(first));
+    play_through(&shell, cx, &mut clock, 100., 101.);
     // Enter plays it at once.
     play_through(&shell, cx, &mut clock, 561., 562.);
     shell.update_in(cx, |s, window, cx| s.player_focus.focus(window, cx));
@@ -960,7 +971,9 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     shell.update(cx, |s, _| s.settings.autoplay = false);
     play_work(&shell, cx, first);
     play_through(&shell, cx, &mut clock, 0., 600.);
-    assert!(a11y(cx).contains("Next episode: Coastline · S1 E2 · Lies. Enter plays it now."));
+    assert!(a11y(cx).contains(
+        "Next episode: Coastline · S1 E2 · Lies. Enter plays it now; Escape watches the credits."
+    ));
     assert_eq!(playing(&shell, cx), Some(first));
     end(&shell, cx, End::Natural);
     let tree = a11y(cx);
@@ -1107,10 +1120,10 @@ fn a_viewer_goes_from_a_suggestion_to_the_next_episode(cx: &mut TestAppContext) 
     assert!(resumed.is_some_and(|t| t > 90.), "{resumed:?}");
 
     // Over the credits the player offers the next episode, which has no
-    // source yet: when the countdown ends its page opens, and the best
+    // source yet: when this one ends its page opens, and the best
     // release found plays.
     play_through(&shell, cx, &mut clock, 100., 562.);
-    assert!(a11y(cx).contains("Next episode in 8 s: Coastline · S1 E2 · Lies"));
+    assert!(a11y(cx).contains("Next episode in 38 s: Coastline · S1 E2 · Lies"));
     play_through(&shell, cx, &mut clock, 562.5, 600.);
     end(&shell, cx, End::Natural);
     shell.read_with(cx, |s, _| {
@@ -1351,10 +1364,32 @@ fn activity_lists_every_notification_it_marks_read(cx: &mut TestAppContext) {
         .run_blocking(|r| r.unread_notifications(r.profiles()?[0].id))
         .unwrap();
     assert_eq!(unread, 0);
+    // A refresh while the page is open keeps the batch, still marked new,
+    // and lists what arrived meanwhile with it.
+    store
+        .run_blocking(|r| {
+            r.notify(r.profiles()?[0].id, "late", "ready", "Item late", "")?;
+            Ok(())
+        })
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| s.background_changed(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        let page = &s.activity;
+        assert_eq!(page.notifications.len(), 31);
+        assert!(page.notifications.iter().all(|n| !n.read), "all still new");
+    });
+    let tree = a11y(cx);
+    let late = tree.find("Item late").expect("the late notification");
+    let follows = tree.find("You follow no series yet").expect("the follows");
+    assert!(late < follows, "{tree}");
 }
 
 /// A short episode left for the next one over its credits counts as
-/// watched, though its countdown stopped it well before 95 %.
+/// watched, though Play now stopped it well before 95 %.
 #[gpui::test]
 fn an_episode_left_over_its_credits_counts_as_watched(cx: &mut TestAppContext) {
     let (store, first, second) = two_episodes();
@@ -1363,12 +1398,14 @@ fn an_episode_left_over_its_credits_counts_as_watched(cx: &mut TestAppContext) {
     let mut clock = 0.;
     play_work(&shell, cx, first);
     let mut time = 0.;
-    while time <= 175. {
+    while time <= 168. {
         snapshot(&shell, cx, clock, time, 200.);
         time += 0.5;
         clock += 0.5;
     }
     cx.run_until_parked();
+    let now = cx.debug_bounds("credits-next").expect("the credits card");
+    cx.simulate_click(now.center(), gpui::Modifiers::default());
     assert!(sent.try_iter().any(|a| a == Action::Quit));
     end(&shell, cx, End::Stopped);
     assert_eq!(playing(&shell, cx), Some(second));
@@ -1380,6 +1417,51 @@ fn an_episode_left_over_its_credits_counts_as_watched(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert!(watched, "the episode left at 84 % for the next is watched");
+}
+
+/// The next episode keeps the screen while its page looks for a source,
+/// and gives fullscreen back when none is found: the browsing pages are
+/// never left fullscreen with nothing playing.
+#[gpui::test]
+fn a_next_episode_with_no_source_gives_fullscreen_back(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    find_and_save(&shell, cx, 1, 0);
+    assert!(playing(&shell, cx).is_some(), "the first episode plays");
+    cx.update(|window, _| window.toggle_fullscreen());
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        let view = s.discover.title.as_ref().unwrap();
+        assert_eq!(view.link().episode, Some((1, 2)));
+        // Its search ran and found nothing to play.
+        assert!(view.search.is_some() && !view.autoplay);
+    });
+    assert!(
+        !cx.update(|window, _| window.is_fullscreen()),
+        "given back when nothing is found"
+    );
 }
 
 /// Play is answered in the next frame: the player shows what is opening,
@@ -1609,4 +1691,48 @@ fn text_fields_edit_like_any_text_box(cx: &mut TestAppContext) {
     assert_eq!(text(cx), "Bay");
     cx.simulate_keystrokes("home delete");
     assert_eq!(text(cx), "ay");
+}
+
+/// Settings works from the keyboard: Shift+Tab reaches the list of parts,
+/// arrows choose one, Tab goes on into its controls, and Space presses them.
+#[gpui::test]
+fn settings_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_keystrokes("s");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-tab");
+    shell.update_in(cx, |s, window, _| {
+        assert!(
+            s.settings_page.tabs.is_focused(window),
+            "Tab reaches the parts"
+        )
+    });
+    cx.simulate_keystrokes("down");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.settings_page.category,
+            crate::ui::settings::Category::Home
+        )
+    });
+    // On into Home and display, as drawn: its first genre.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    let before = shell.read_with(cx, |s, _| s.settings.genres.clone());
+    // A key press is down then up; the focused control acts on the up.
+    cx.simulate_keystrokes("space");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("space").unwrap(),
+    });
+    cx.run_until_parked();
+    let after = shell.read_with(cx, |s, _| s.settings.genres.clone());
+    assert_ne!(before, after, "Space chose the focused genre");
+    assert!(after.iter().any(|g| g == torflix_core::settings::GENRES[0]));
+    // Shift+Tab goes back to the parts.
+    cx.simulate_keystrokes("shift-tab");
+    shell.update_in(cx, |s, window, _| {
+        assert!(s.settings_page.tabs.is_focused(window))
+    });
 }

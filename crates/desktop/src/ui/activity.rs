@@ -15,11 +15,12 @@ use torflix_torrent::Cache;
 use crate::background::Command as BackgroundCommand;
 use crate::background::readiness::{Show, shows};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{Page, Shell};
 use crate::ui::library::Open;
 use crate::ui::poster::Poster;
 use crate::ui::status::{ago, of};
 use crate::ui::style;
+use crate::ui::style::tab_button_style as button_style;
 
 /// One queued background job, described for the page.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +68,9 @@ pub struct ActivityPage {
     pub loaded: bool,
     /// Notifications the viewer has not seen: the dot on the Activity tab.
     pub unread: usize,
+    /// Notifications that were new when the page opened, or arrived while
+    /// it was open: they stay listed, first and marked new, until it closes.
+    pub fresh: std::collections::HashSet<i64>,
     /// The background queue is unfolded.
     pub show_tasks: bool,
 }
@@ -84,6 +88,7 @@ impl ActivityPage {
             live: None,
             loaded: false,
             unread: 0,
+            fresh: std::collections::HashSet::new(),
             show_tasks: false,
         }
     }
@@ -129,6 +134,7 @@ impl Shell {
         self.navigate(Page::Activity);
         self.activity.focus.focus(window, cx);
         self.activity.unread = 0;
+        self.activity.fresh.clear();
         self.reload_activity(true, cx);
     }
 
@@ -172,11 +178,15 @@ impl Shell {
         };
         let device = self.device.clone();
         let allowed = device.torrents_allowed || !self.config.peers.is_empty();
+        // Read while the page is open: what it lists is in front of the
+        // viewer. The batch it opened with stays listed.
+        let here = opened || self.page == Page::Activity;
+        let kept = self.activity.fresh.len();
         let reply = self.store.run(move |r| {
             // Every notification marked read is one the page lists.
             let unread = r.unread_notifications(profile)?;
-            let notifications = r.notifications(profile, unread.max(20))?;
-            if opened {
+            let notifications = r.notifications(profile, (unread + kept).max(20))?;
+            if here {
                 r.read_notifications(profile)?;
             }
             let mut plans = Vec::new();
@@ -254,7 +264,14 @@ impl Shell {
                         page.live = None;
                     }
                     page.queue = read.queue;
-                    page.notifications = read.notifications;
+                    let mut notifications = read.notifications;
+                    for n in &mut notifications {
+                        if !n.read {
+                            page.fresh.insert(n.id);
+                        }
+                        n.read = !page.fresh.contains(&n.id);
+                    }
+                    page.notifications = notifications;
                     page.usage = Usage {
                         idle,
                         active,
@@ -504,7 +521,7 @@ impl Shell {
             })
             .when(startable, |row| {
                 row.child(
-                    style::button(("activity-play", index), play, true)
+                    style::tab_button(("activity-play", index), play, true)
                         .aria_label(SharedString::from(format!("{verb} {heading}")))
                         .text_sm()
                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -519,7 +536,7 @@ impl Shell {
             })
             .when(tryable, |row| {
                 row.child(
-                    style::button(("activity-try", index), "Try now", false)
+                    style::tab_button(("activity-try", index), "Try now", false)
                         .aria_label(SharedString::from(format!(
                             "Try now: look for a source of {heading} and play it"
                         )))
@@ -911,7 +928,7 @@ impl Shell {
             .gap_2()
             .child(
                 div().flex().child(
-                    style::quiet(
+                    style::tab_quiet(
                         "activity-tasks",
                         if unfolded {
                             "Hide background tasks ▴"
@@ -935,6 +952,16 @@ impl Shell {
         div()
             .id("activity")
             .key_context("Activity")
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label("Activity")
             .track_focus(&self.activity.focus)

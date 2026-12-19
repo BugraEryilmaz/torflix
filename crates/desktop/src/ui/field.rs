@@ -40,7 +40,8 @@ impl Field {
     pub fn new(focus: FocusHandle, max: usize, secret: bool) -> Self {
         Self {
             text: String::new(),
-            focus,
+            // Tab reaches every field.
+            focus: focus.tab_stop(true),
             secret,
             max,
             caret: 0,

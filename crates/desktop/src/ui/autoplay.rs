@@ -1,6 +1,7 @@
 //! The next episode. Over an episode's end credits the player offers it in
-//! a card, which counts down with autoplay on and plays it in place, in the
-//! same window or fullscreen. A viewer who chose to watch the credits, or
+//! a card, which with autoplay on counts down to the episode's end and then
+//! plays it in place, in the same window or fullscreen: nothing of this one
+//! is cut short unless the viewer chooses Play now. A viewer who chose to watch the credits, or
 //! has autoplay off, is offered it again where playback returns: Home, or
 //! the series' page, where Enter opens its page to find a source when it
 //! has none. Stopping early never offers anything.
@@ -38,7 +39,7 @@ pub struct Credits {
 pub(crate) struct CreditsCard {
     /// "Coastline · S1 E3 · The Pier".
     pub line: String,
-    /// Seconds until it plays, with autoplay on.
+    /// Seconds until it plays, when this episode ends, with autoplay on.
     pub left: Option<u32>,
 }
 
@@ -132,26 +133,22 @@ impl Shell {
     pub(crate) fn credits_card(&self) -> Option<CreditsCard> {
         let session = self.session.as_ref()?;
         let line = session.next.clone()?;
-        let shown_at = session.credits.shown_at?;
-        if session.credits.dismissed {
+        if session.credits.shown_at.is_none() || session.credits.dismissed {
             return None;
         }
-        let time = session.state.time?;
-        let left = self.settings.autoplay.then(|| {
-            let seconds = f64::from(self.settings.autoplay_seconds);
-            (seconds - (time - shown_at)).ceil().max(0.) as u32
-        });
+        let (time, duration) = (session.state.time?, session.state.duration?);
+        let left = self
+            .settings
+            .autoplay
+            .then(|| (duration - time).ceil().max(0.) as u32);
         Some(CreditsCard { line, left })
     }
 
-    /// Follow playback into the end credits: show the card there, hide it
-    /// again after a seek back, and play the next episode when its
-    /// countdown ends.
-    pub(crate) fn follow_credits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let autoplay = self
-            .settings
-            .autoplay
-            .then_some(f64::from(self.settings.autoplay_seconds));
+    /// Follow playback into the end credits: show the card there, and hide
+    /// it again after a seek back. The next episode plays when this one
+    /// ends (see `continues_after_end`), so no story is cut off where the
+    /// credits start late or a scene follows them.
+    pub(crate) fn follow_credits(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -173,14 +170,10 @@ impl Shell {
         }
         if left <= CREDITS && credits.shown_at.is_none() {
             credits.shown_at = Some(time);
-            cx.notify();
         }
-        let due = match (autoplay, credits.shown_at) {
-            (Some(seconds), Some(shown)) => !credits.dismissed && time - shown >= seconds,
-            _ => false,
-        };
-        if due && self.after_stop == AfterStop::Return {
-            self.play_next(window, cx);
+        // The countdown follows playback.
+        if credits.shown_at.is_some() {
+            cx.notify();
         }
     }
 
@@ -215,7 +208,7 @@ impl Shell {
                 .debug_selector(|| "credits-card".into())
                 .role(Role::Alert)
                 .aria_label(SharedString::from(format!(
-                    "{status}: {}. Enter plays it now.",
+                    "{status}: {}. Enter plays it now; Escape watches the credits.",
                     card.line
                 )))
                 .w(gpui::rems(22.))
@@ -256,16 +249,17 @@ impl Shell {
                                 .aria_keyshortcuts("Enter")
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .on_click(cx.listener(|this, _, w, cx| this.play_next(w, cx)))
-                                .child("▶ Play now"),
+                                .child("▶ Play now · Enter"),
                         )
                         .child(
                             button_style(false)
                                 .id("credits-stay")
                                 .debug_selector(|| "credits-stay".into())
                                 .role(Role::Button)
+                                .aria_keyshortcuts("Escape")
                                 .aria_label("Watch the credits")
                                 .on_click(cx.listener(|this, _, _, cx| this.watch_credits(cx)))
-                                .child("Watch credits"),
+                                .child("Watch credits · Esc"),
                         ),
                 )
                 .into_any_element(),
@@ -443,13 +437,37 @@ impl Shell {
                 match next.filter(|_| here) {
                     // One without a source yet opens its page, which finds
                     // one and plays it, on the screen the last one played on.
-                    Some((card, _)) => shell.play_card(&card, window, cx),
+                    Some((card, _)) => {
+                        shell.next_fullscreen = card.source.is_none() && window.is_fullscreen();
+                        shell.play_card(&card, window, cx)
+                    }
                     None if window.is_fullscreen() => window.toggle_fullscreen(),
                     None => {}
                 }
             });
         })
         .detach();
+    }
+
+    /// Give fullscreen back once the next episode's page stops looking for
+    /// a source without playing one: nothing found, Escape, or another page.
+    pub(crate) fn release_fullscreen(&mut self, window: &mut Window) {
+        if !self.next_fullscreen {
+            return;
+        }
+        if self.session.is_some() || !window.is_fullscreen() {
+            self.next_fullscreen = false;
+            return;
+        }
+        let opening = self.discover.status.starts_with("Opening");
+        let finding = self.page == Page::Title
+            && self.discover.title.as_ref().is_some_and(|view| {
+                view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some())
+            });
+        if !opening && !finding {
+            self.next_fullscreen = false;
+            window.toggle_fullscreen();
+        }
     }
 
     /// Play the offered episode now, or open its page to find a source.

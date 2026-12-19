@@ -16,10 +16,11 @@ use torflix_torrent::{Cancel, Downloaded};
 
 use crate::downloads::{self, Stopped};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{Page, Shell};
 use crate::ui::poster::Poster;
 use crate::ui::settings::size;
 use crate::ui::style;
+use crate::ui::style::tab_button_style as button_style;
 
 /// The poster cache's ID space for this page's thumbnails.
 const THUMB: u64 = 1 << 58;
@@ -972,6 +973,16 @@ impl Shell {
         div()
             .id("downloads")
             .key_context("Downloads")
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label("Downloads")
             .track_focus(&self.downloads.focus)

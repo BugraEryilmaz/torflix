@@ -18,8 +18,9 @@ use crate::platform::credentials::Storage;
 use crate::sync::{Command, credential_name};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
-use crate::ui::home::{Shell, button_style};
+use crate::ui::home::Shell;
 use crate::ui::settings::{choices, label, note, section, setting};
+use crate::ui::style::tab_button_style as button_style;
 
 /// The service Torflix's own builds offer by default.
 pub const DEFAULT_SERVER: &str = "https://torflix.thiscord.com.tr";

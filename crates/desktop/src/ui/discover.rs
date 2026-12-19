@@ -31,7 +31,7 @@ use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::field::{Field, Outcome as FieldOutcome};
 use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::menu::{Command, MenuItem};
-use crate::ui::settings::{TMDB, chip, choices, note, section, setting};
+use crate::ui::settings::{TMDB, choices, note, plain_chip as chip, section, setting};
 use crate::ui::style;
 
 /// The source search gives up waiting for providers after this long.

@@ -10,7 +10,7 @@ use torflix_core::settings::GENRES;
 
 use crate::ui::card::MUTED;
 use crate::ui::home::{Shell, button_style};
-use crate::ui::settings::{TMDB, chip, choices};
+use crate::ui::settings::{TMDB, choices, plain_chip as chip};
 
 actions!(
     welcome,
