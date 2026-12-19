@@ -92,6 +92,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", TabPrevious, Some("Downloads")),
         KeyBinding::new("tab", TabNext, Some("Discover")),
         KeyBinding::new("shift-tab", TabPrevious, Some("Discover")),
+        KeyBinding::new("tab", TabNext, Some("Profiles")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Profiles")),
+        KeyBinding::new("tab", TabNext, Some("Import")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Import")),
         KeyBinding::new("tab", TabNext, Some("Player")),
         KeyBinding::new("shift-tab", TabPrevious, Some("Player")),
         KeyBinding::new("c", ShowControls, home),
@@ -1826,6 +1830,10 @@ pub fn button_style(active: bool) -> gpui::Div {
         .border_1()
         .border_color(rgb(SURFACE))
         .hover(move |s| s.bg(rgb(if active { ACCENT_HOVER } else { HOVER })))
+        // Once it has an id, Tab reaches it and Enter or Space presses it,
+        // ringed while it has the keys.
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(crate::ui::style::FOCUS)))
 }
 
 #[cfg(test)]

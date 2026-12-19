@@ -131,6 +131,8 @@ impl Shell {
             "right" => self.picker.selected = (self.picker.selected + 1).min(count - 1),
             "home" => self.picker.selected = 0,
             "end" => self.picker.selected = count - 1,
+            // A focused button presses itself.
+            "enter" | "space" if !self.picker.focus.is_focused(window) => return,
             "enter" | "space" => self.choose(self.picker.selected, window, cx),
             "escape" if self.profile.is_some() => self.go_back(window, cx),
             _ => return,
@@ -300,6 +302,17 @@ impl Shell {
         div()
             .id("profiles")
             .key_context("Profiles")
+            // Tab goes through the name field and its buttons.
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label("Profiles")
             .track_focus(&self.picker.focus)

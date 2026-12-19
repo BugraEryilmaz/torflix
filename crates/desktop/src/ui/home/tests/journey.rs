@@ -1875,6 +1875,82 @@ fn discover_searches_as_the_viewer_types(cx: &mut TestAppContext) {
     });
 }
 
+/// The control that has the keys, as a screen reader names it.
+fn focused_label(cx: &mut VisualTestContext) -> String {
+    let tree: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
+    let focus = tree["gpui_focus"].as_str().unwrap_or_default();
+    tree["nodes"][focus]["aria"]["label"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The player's panels are reached with Tab like its bar: the framing
+/// panel's crop buttons press with Enter.
+#[gpui::test]
+fn the_framing_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    cx.simulate_keystrokes("i");
+    let _ = sent.try_iter().count();
+    let press = |key: &'static str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    };
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        press("tab", cx);
+        let label = focused_label(cx);
+        if label == "Crop Left edge" {
+            break;
+        }
+        seen.push(label);
+    }
+    assert_eq!(
+        focused_label(cx),
+        "Crop Left edge",
+        "reached through {seen:?}"
+    );
+    press("enter", cx);
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert_eq!(
+        actions,
+        [Action::Crop(torflix_player::Edge::Left, 4)],
+        "pressed once"
+    );
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
+}
+
+/// Add's torrent page is reached with Tab from its link field: Find
+/// files, then the .torrent file chooser.
+#[gpui::test]
+fn adding_a_torrent_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| s.show_import(window, cx));
+    shell.update_in(cx, |s, window, cx| s.import.link.focus.focus(window, cx));
+    let mut seen = vec![focused_label(cx)];
+    for _ in 0..3 {
+        cx.simulate_keystrokes("tab");
+        seen.push(focused_label(cx));
+    }
+    assert!(
+        seen.iter()
+            .any(|l| l == "Find the files of this magnet link")
+            && seen.iter().any(|l| l == "Choose a .torrent file"),
+        "{seen:?}"
+    );
+}
+
 /// Text a reader sees as one character is one: the caret and Backspace go
 /// over an accented letter or an emoji with its skin tone whole. An input
 /// method composes in place, underlined, and its commit is one edit; a dead
@@ -2504,11 +2580,11 @@ fn discover_filters_by_kind_and_genre(cx: &mut TestAppContext) {
         .center();
     cx.simulate_click(at, gpui::Modifiers::default());
     assert_eq!(shown(cx).len(), 3);
-    // From the keyboard: Tab from the search field reaches the filters,
-    // Space chooses one.
+    // From the keyboard: Tab from the search field reaches its Search
+    // button, then the filters; Space chooses one.
     shell.update_in(cx, |s, window, cx| s.discover.query.focus.focus(window, cx));
     cx.run_until_parked();
-    for key in ["tab", "tab", "space"] {
+    for key in ["tab", "tab", "tab", "space"] {
         cx.simulate_keystrokes(key);
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse(key).unwrap(),

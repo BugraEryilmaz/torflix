@@ -740,6 +740,17 @@ impl Shell {
         div()
             .id("import")
             .key_context("Import")
+            // Tab goes through the page's fields and buttons.
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label(heading.clone())
             .track_focus(&self.import.focus)
