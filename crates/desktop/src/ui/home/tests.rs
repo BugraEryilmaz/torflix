@@ -1803,7 +1803,11 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
 
     // No provider is enabled, so the search says so and asks nothing.
     shell.update_in(cx, |s, window, cx| s.find_sources(window, cx));
-    assert!(a11y(cx).contains("No source providers are enabled"));
+    assert!(a11y(cx).contains("No source providers are turned on"));
+    assert!(
+        cx.debug_bounds("sources-settings").is_some(),
+        "with Settings beside it"
+    );
 
     // Answers arrive per provider. The same torrent from two providers is
     // one row that names both.
@@ -1978,8 +1982,18 @@ fn direct_play_with_no_providers_says_so_and_stops(cx: &mut TestAppContext) {
         assert!(s.session.is_none());
     });
     let tree = a11y(cx);
-    assert!(tree.contains("No source providers are enabled"), "{tree}");
+    assert!(tree.contains("No source providers are turned on"), "{tree}");
     assert!(!tree.contains("Finding the best source"), "{tree}");
+    // Its one way on: Settings, at Sources.
+    assert!(!tree.contains("Try again"), "{tree}");
+    click(cx, "trouble-settings");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Settings);
+        assert_eq!(
+            s.settings_page.category,
+            crate::ui::settings::Category::Sources
+        );
+    });
 }
 
 #[gpui::test]

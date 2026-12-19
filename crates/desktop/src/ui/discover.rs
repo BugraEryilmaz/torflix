@@ -1587,8 +1587,8 @@ impl Shell {
         if stopped {
             view.autoplay = false;
             view.trouble = Some(
-                "No source providers are enabled, so there is nowhere to look. Settings \
-                 lists them."
+                "No source providers are turned on, so there is nowhere to look. Turn some on \
+                 in Settings."
                     .into(),
             );
             self.discover
@@ -1610,7 +1610,7 @@ impl Shell {
             passed: Vec::new(),
             adding: None,
             status: if none && !stopped {
-                "No source providers are enabled. Settings lists them.".into()
+                "No source providers are turned on.".into()
             } else {
                 SharedString::default()
             },
@@ -3942,6 +3942,33 @@ impl Shell {
         };
         if !view.autoplay && !adding_to_play {
             let why = view.trouble.clone()?;
+            // With no provider on, the one way on is Settings' Sources.
+            let unsourced = view.search.as_ref().is_some_and(|s| s.providers.is_empty());
+            let ways = if unsourced {
+                div().child(
+                    style::button("trouble-settings", "Open Sources settings", true)
+                        .text_sm()
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.show_settings_at(crate::ui::settings::Category::Sources, w, cx)
+                        })),
+                )
+            } else {
+                div()
+                    .child(
+                        style::button("trouble-retry", "Try again", true)
+                            .debug_selector(|| "trouble-retry".into())
+                            .aria_label("Try again: look for sources afresh and play the best")
+                            .text_sm()
+                            .on_click(cx.listener(|this, _, w, cx| this.retry_play(w, cx))),
+                    )
+                    .child(
+                        style::button("trouble-sources", "Choose a source", false)
+                            .text_sm()
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.choose_title_source(w, cx)),
+                            ),
+                    )
+            };
             return Some(
                 panel(
                     "play-trouble",
@@ -3954,27 +3981,7 @@ impl Shell {
                 .border_color(rgb(0x6b5630))
                 // The two ways on stay side by side: in a narrow window
                 // they go under the words together, not one of them alone.
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            style::button("trouble-retry", "Try again", true)
-                                .debug_selector(|| "trouble-retry".into())
-                                .aria_label("Try again: look for sources afresh and play the best")
-                                .text_sm()
-                                .on_click(cx.listener(|this, _, w, cx| this.retry_play(w, cx))),
-                        )
-                        .child(
-                            style::button("trouble-sources", "Choose a source", false)
-                                .text_sm()
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.choose_title_source(w, cx)),
-                                ),
-                        ),
-                )
+                .child(ways.flex().flex_none().items_center().gap_3())
                 .into_any_element(),
             );
         }
@@ -4982,7 +4989,21 @@ impl Shell {
                         .text_color(rgb(0xff956b))
                         .child(search.status.clone()),
                 )
-            });
+            })
+            // Said once: a Play that stopped for want of providers has the
+            // way to Settings in its banner.
+            .when(
+                search.providers.is_empty() && !starting && view.trouble.is_none(),
+                |group| {
+                    group.child(
+                        style::button("sources-settings", "Open Sources settings", true)
+                            .text_sm()
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.show_settings_at(crate::ui::settings::Category::Sources, w, cx)
+                            })),
+                    )
+                },
+            );
         if let Some((
             _,
             _,
