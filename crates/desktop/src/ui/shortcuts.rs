@@ -78,8 +78,8 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Down from the search field", "Into the results"),
             ("Arrows", "Move between results"),
-            ("Enter", "Play a movie, or open a series' episodes"),
-            ("T", "A result's page without playing"),
+            ("Enter or click", "A result's page"),
+            ("P", "Play a movie, or open a series' episodes"),
             ("Up, Down", "Episodes on a series' page"),
             ("Enter or P", "Play the movie or episode"),
             ("M", "Mark the episode watched or unwatched"),

@@ -725,7 +725,7 @@ impl Shell {
             }
             State::Complete => {
                 // Its card plays it from disk, where Home would.
-                if let Some(work) = d.work.filter(|w| self.find(w.0 as u64).is_some()) {
+                if let Some(work) = d.work.filter(|w| self.card(w.0 as u64).is_some()) {
                     actions = actions.child(
                         button_style(true)
                             .debug_selector(move || format!("download-{id}-play"))
@@ -735,8 +735,8 @@ impl Shell {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .on_click(cx.listener(move |this, _, w, cx| {
-                                if let Some((shelf, item)) = this.find(work.0 as u64) {
-                                    this.play(shelf, item, w, cx);
+                                if let Some(card) = this.card(work.0 as u64) {
+                                    this.play_card(&card, w, cx);
                                 }
                             }))
                             .child("▶ Play"),
@@ -931,8 +931,8 @@ impl Shell {
             // Its title's poster, from the card the library has for it.
             let artwork = d
                 .work
-                .and_then(|work| self.find(work.0 as u64))
-                .and_then(|(shelf, item)| self.shelves[shelf].works[item].artwork.clone());
+                .and_then(|work| self.card(work.0 as u64))
+                .and_then(|card| card.artwork);
             let art = self.posters.get(
                 THUMB | d.work.map_or(d.id as u64, |work| work.0 as u64),
                 artwork.as_deref(),

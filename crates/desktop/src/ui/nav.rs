@@ -117,6 +117,13 @@ impl Shell {
             self.discover.search_generation += 1;
             // Nothing comes back to it once left this way.
             self.discover.title = None;
+            // Opened from another title's page: back to that one.
+            if self.discover.title_back() {
+                self.discover.focus.focus(window, cx);
+                self.load_following(cx);
+                cx.notify();
+                return;
+            }
         }
         match self.previous() {
             Page::Home => self.show_home(window, cx),

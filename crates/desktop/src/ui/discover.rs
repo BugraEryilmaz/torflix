@@ -270,7 +270,10 @@ pub struct DiscoverPage {
     /// The results and the title page scroll apart, so Back finds the
     /// results where they were left.
     pub(crate) results_scroll: ScrollHandle,
-    title_scroll: ScrollHandle,
+    pub(crate) title_scroll: ScrollHandle,
+    /// Title pages left for a related title, newest last, with where each
+    /// was scrolled: Back returns to them as they were.
+    pub(crate) title_back: Vec<(TitleView, gpui::Point<gpui::Pixels>)>,
     pub query: Field,
     pub manual: Field,
     pub status: SharedString,
@@ -370,11 +373,23 @@ impl DiscoverPage {
         self.title_scroll.set_offset(gpui::Point::default());
     }
 
+    /// Back on a title page opened from another: that one again, scrolled
+    /// and selected as it was left. False when there is none.
+    pub(crate) fn title_back(&mut self) -> bool {
+        let Some((view, offset)) = self.title_back.pop() else {
+            return false;
+        };
+        self.title = Some(view);
+        self.title_scroll.set_offset(offset);
+        true
+    }
+
     pub fn new(cx: &mut App) -> Self {
         Self {
             focus: cx.focus_handle(),
             results_scroll: ScrollHandle::new(),
             title_scroll: ScrollHandle::new(),
+            title_back: Vec::new(),
             query: Field::new(cx.focus_handle(), 200, false),
             manual: Field::new(cx.focus_handle(), 8192, false),
             status: SharedString::default(),
@@ -818,6 +833,29 @@ impl Shell {
     ) {
         let play = play && catalog.title.kind == TitleKind::Movie;
         self.discover.cancel_adding();
+        // A title opened from another's page: Back returns to that one, as
+        // it was. Opened from anywhere else, the trail starts again.
+        let left = self
+            .discover
+            .title
+            .take()
+            .filter(|view| self.page == Page::Title && view.catalog.id != catalog.id);
+        match left {
+            Some(mut view) => {
+                view.autoplay = false;
+                // A search cut off here would never finish: it runs again.
+                if view.search.as_ref().is_some_and(|s| !s.done) {
+                    view.search = None;
+                }
+                let offset = self.discover.title_scroll.offset();
+                self.discover.title_back.push((view, offset));
+                if self.discover.title_back.len() > 20 {
+                    self.discover.title_back.remove(0);
+                }
+            }
+            None if self.page != Page::Title => self.discover.title_back.clear(),
+            None => {}
+        }
         // What was said about the title open before is not about this one.
         self.discover.status = SharedString::default();
         let season = match catalog.title.kind {
@@ -2348,8 +2386,8 @@ impl Shell {
                         cx.notify();
                         return;
                     }
-                    match shell.find(card) {
-                        Some((shelf, item)) => shell.play(shelf, item, window, cx),
+                    match shell.card(card) {
+                        Some(found) => shell.play_card(&found, window, cx),
                         None => shell.report("The new title is not in the library".into(), cx),
                     }
                 }
@@ -2426,8 +2464,9 @@ impl Shell {
                 "up" => self.discover.selected -= columns,
                 "home" => self.discover.selected = 0,
                 "end" if count > 0 => self.discover.selected = count - 1,
-                "enter" | "space" => self.activate_result(selected, true, window, cx),
-                "t" => self.activate_result(selected, false, window, cx),
+                // A result opens its page, as a click does; P plays.
+                "enter" | "space" | "t" => self.activate_result(selected, false, window, cx),
+                "p" => self.activate_result(selected, true, window, cx),
                 "/" => self.discover.query.focus.focus(window, cx),
                 _ => return,
             }
@@ -3182,7 +3221,7 @@ impl Shell {
                     .position(i, count)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.discover.focus.focus(w, cx);
-                        this.activate_result(i, true, w, cx)
+                        this.activate_result(i, false, w, cx)
                     }))
                     .on_menu(
                         cx.listener(move |this, event: &gpui::MouseDownEvent, w, cx| {

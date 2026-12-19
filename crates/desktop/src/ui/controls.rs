@@ -283,12 +283,13 @@ impl Shell {
         self.activity(window, cx);
     }
 
-    /// Playback has not reported a length yet: the stream is still
-    /// opening, so Stop stays in reach and the page says what is happening.
+    /// Playback has not reported a length and a playing position yet: the
+    /// stream is still opening, so Stop stays in reach and the page says
+    /// what is happening.
     pub(crate) fn opening(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|s| s.state.duration.is_none())
+            .is_some_and(|s| s.state.duration.is_none() || s.state.time.is_none())
     }
 
     /// What the opening waits on, in plain words, and for how long.

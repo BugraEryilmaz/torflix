@@ -57,7 +57,7 @@ pub struct Usage {
 
 pub struct ActivityPage {
     pub focus: FocusHandle,
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
     pub shows: Vec<Show>,
     pub plans: Vec<PlanRow>,
     pub queue: Vec<QueueRow>,
@@ -130,6 +130,11 @@ impl Shell {
     pub(crate) fn show_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile.is_none() {
             return;
+        }
+        // It opens at its top, where what is new is listed: whatever it
+        // marks read is in view.
+        if self.page != Page::Activity {
+            self.activity.scroll.set_offset(gpui::Point::default());
         }
         self.navigate(Page::Activity);
         self.activity.focus.focus(window, cx);
@@ -329,8 +334,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.find(work.0 as u64) {
-            Some((shelf, item)) => self.play(shelf, item, window, cx),
+        match self.card(work.0 as u64) {
+            Some(card) => self.play_card(&card, window, cx),
             None => {
                 self.notice = "That episode is not in the library yet".into();
                 cx.notify();
@@ -760,7 +765,13 @@ impl Shell {
             .flex_col()
             .gap_2();
         for (i, n) in page.notifications.iter().enumerate() {
-            let text = format!("{} · {} · {}", when(n.created_ms, false), n.title, n.body);
+            let new = if n.read { "" } else { "New · " };
+            let text = format!(
+                "{new}{} · {} · {}",
+                when(n.created_ms, false),
+                n.title,
+                n.body
+            );
             notifications = notifications.child(
                 div()
                     .id(("notification", i))

@@ -36,7 +36,11 @@ pub struct SyncPanel {
     /// Works where the viewer keeps this device's side.
     pub keep_local: HashSet<String>,
     pub conflicts: Vec<Conflict>,
+    /// An invitation for another device: what the page shows, and the
+    /// code itself, which stays out of the accessibility tree; Copy code
+    /// hands it over.
     pub invitation_code: Option<SharedString>,
+    pub(crate) invitation_value: Option<String>,
     pub devices: Option<Vec<Device>>,
     /// Delete was pressed once.
     pub confirm_delete: bool,
@@ -65,7 +69,8 @@ impl SyncPanel {
         name.text = device_name();
         Self {
             server,
-            invitation: Field::new(cx.focus_handle(), 32, false),
+            // A pairing code grants access: kept out of the tree.
+            invitation: Field::new(cx.focus_handle(), 32, false).private(),
             name,
             status: SharedString::default(),
             link: None,
@@ -73,6 +78,7 @@ impl SyncPanel {
             keep_local: HashSet::new(),
             conflicts: Vec::new(),
             invitation_code: None,
+            invitation_value: None,
             devices: None,
             confirm_delete: false,
             busy: false,
@@ -89,6 +95,7 @@ impl SyncPanel {
         self.keep_local.clear();
         self.conflicts.clear();
         self.invitation_code = None;
+        self.invitation_value = None;
         self.devices = None;
         self.confirm_delete = false;
         self.busy = false;
@@ -456,6 +463,7 @@ impl Shell {
                         )
                         .into(),
                     );
+                    shell.settings_page.sync.invitation_value = Some(invitation.code.clone());
                 }
                 Err(e) => shell.settings_page.sync.status = e.to_string().into(),
             },
@@ -921,8 +929,35 @@ impl Shell {
                     .id("sync-invitation-code")
                     .debug_selector(|| "sync-invitation-code".into())
                     .role(Role::Status)
-                    .aria_label(code.clone())
-                    .child(code.clone()),
+                    // The code itself is shown, never said: Copy code hands
+                    // it to the other device's screen reader user.
+                    .aria_label(
+                        "An invitation is ready: it is shown on screen and works once. Copy \
+                         code puts it on the clipboard.",
+                    )
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(code.clone())
+                    .child(
+                        button_style(false)
+                            .id("sync-copy-code")
+                            .debug_selector(|| "sync-copy-code".into())
+                            .role(Role::Button)
+                            .aria_label("Copy the invitation code")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(code) = &this.settings_page.sync.invitation_value {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        code.clone(),
+                                    ));
+                                    this.settings_page.sync.status =
+                                        "Invitation code copied".into();
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Copy code"),
+                    ),
             );
         }
         if let Some(devices) = &panel.devices {

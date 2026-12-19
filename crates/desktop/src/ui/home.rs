@@ -121,6 +121,8 @@ const CONTINUING: usize = 40;
 pub struct Shelf {
     pub(crate) title: &'static str,
     pub(crate) works: Vec<Work>,
+    /// What the shelf holds without showing: see `ShelfData::folded`.
+    pub(crate) folded: Vec<Work>,
     pub(crate) selected: usize,
     scroll: ScrollHandle,
     pub(crate) focus: FocusHandle,
@@ -682,8 +684,8 @@ impl Shell {
     /// probes did. Exits with status 1 if there is no such card.
     pub fn play_work(&mut self, work: WorkId, window: &mut Window, cx: &mut Context<Self>) {
         self.quit_after_play = true;
-        match self.find(work.0 as u64) {
-            Some((shelf, item)) => self.play(shelf, item, window, cx),
+        match self.card(work.0 as u64) {
+            Some(card) => self.play_card(&card, window, cx),
             None => {
                 log::error!("--play: no card plays work {}", work.0);
                 std::process::exit(1);
@@ -714,6 +716,7 @@ impl Shell {
             .map(|(i, data)| Shelf {
                 title: data.title,
                 works: data.works,
+                folded: data.folded,
                 selected: 0,
                 scroll: ScrollHandle::new(),
                 focus: cx.focus_handle().tab_stop(true).tab_index(i as isize),

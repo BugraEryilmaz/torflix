@@ -33,6 +33,9 @@ pub struct Field {
     pub focus: FocusHandle,
     /// Shown as dots: provider keys and passwords.
     pub secret: bool,
+    /// Shown, but its value stays out of the accessibility tree: a
+    /// pairing code.
+    private: bool,
     max: usize,
     /// Shared with the pointer handlers of the field as drawn.
     cursor: Rc<RefCell<Cursor>>,
@@ -97,9 +100,17 @@ impl Field {
             // Tab reaches every field.
             focus: focus.tab_stop(true),
             secret,
+            private: false,
             max,
             cursor: Rc::default(),
         }
+    }
+
+    /// Keep the value out of the accessibility tree, which says only how
+    /// long it is.
+    pub fn private(mut self) -> Self {
+        self.private = true;
+        self
     }
 
     /// The caret and the selection's other end, for the text as it is now.
@@ -427,8 +438,12 @@ impl Field {
             .role(Role::TextInput)
             .aria_label(SharedString::from(label.to_owned()))
             .aria_placeholder(SharedString::from(placeholder.to_owned()))
-            .when(!self.secret, |field| {
+            .when(!self.secret && !self.private, |field| {
                 field.aria_value(SharedString::from(self.text.clone()))
+            })
+            .when(self.private && !self.text.is_empty(), |field| {
+                let count = self.text.chars().count();
+                field.aria_value(SharedString::from(format!("{count} characters entered")))
             })
             .min_w(px(280.))
             .px_3()

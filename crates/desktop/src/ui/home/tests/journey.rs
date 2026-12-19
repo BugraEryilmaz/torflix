@@ -701,9 +701,10 @@ fn two_episodes() -> (Store, torflix_core::WorkId, torflix_core::WorkId) {
 }
 
 fn play_work(shell: &Entity<Shell>, cx: &mut VisualTestContext, work: torflix_core::WorkId) {
+    // Shown, or folded into its series' card: either plays.
     shell.update_in(cx, |s, window, cx| {
-        let (shelf, item) = s.find(work.0 as u64).expect("a card");
-        s.play(shelf, item, window, cx);
+        let card = s.card(work.0 as u64).expect("a card");
+        s.play_card(&card, window, cx);
     });
     cx.run_until_parked();
     assert_eq!(playing(shell, cx), Some(work));
@@ -906,16 +907,24 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     let _sent = fake_player(&shell, cx);
     let mut clock = 0.;
 
-    // A library card opens its title page at its episode.
+    // The library shows the series once, at the episode to watch next,
+    // with how many are saved; its card opens the page at that episode.
+    shell.read_with(cx, |s, _| {
+        assert!(s.find(second.0 as u64).is_none(), "one card per series");
+        assert!(s.card(second.0 as u64).is_some(), "still playable by id");
+        let (shelf, item) = s.find(first.0 as u64).expect("the series' card");
+        let card = &s.shelves[shelf].works[item];
+        assert_eq!(card.lines().1.as_ref(), "S1 E1 · 2 episodes");
+    });
     shell.update_in(cx, |s, window, cx| {
-        let (shelf, item) = s.find(second.0 as u64).expect("a card");
+        let (shelf, item) = s.find(first.0 as u64).expect("a card");
         s.select(shelf, item, window, cx);
     });
     cx.simulate_keystrokes("t");
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
         let view = s.discover.title.as_ref().expect("the title page");
-        assert_eq!(view.link().episode, Some((1, 2)));
+        assert_eq!(view.link().episode, Some((1, 1)));
     });
     shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
     cx.run_until_parked();
@@ -1386,6 +1395,29 @@ fn activity_lists_every_notification_it_marks_read(cx: &mut TestAppContext) {
     let late = tree.find("Item late").expect("the late notification");
     let follows = tree.find("You follow no series yet").expect("the follows");
     assert!(late < follows, "{tree}");
+    // Left scrolled down, then opened again for something new: it opens at
+    // its top, where the new item is.
+    shell.update_in(cx, |s, window, cx| {
+        s.activity.scroll.set_offset(gpui::point(px(0.), px(-500.)));
+        s.show_home(window, cx);
+    });
+    store
+        .run_blocking(|r| {
+            r.notify(r.profiles()?[0].id, "later", "ready", "Item later", "")?;
+            Ok(())
+        })
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.activity.scroll.offset(), gpui::Point::default());
+        let first = s.activity.notifications.first().expect("a notification");
+        assert_eq!(first.title, "Item later");
+        assert!(!first.read, "shown as new");
+    });
 }
 
 /// A short episode left for the next one over its credits counts as
@@ -1513,6 +1545,39 @@ fn play_is_answered_at_once_and_the_opening_says_where_it_is(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     assert!(a11y(cx).contains("Buffering · 12 peers · 4.2 Mbit/s · 6 s"));
+    // A length is known but nothing plays yet: still opening.
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(
+            Event::Snapshot(Box::new(Snapshot {
+                clock: 7.,
+                duration: Some(600.),
+                starving: true,
+                ..Default::default()
+            })),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("player-opening").is_some(),
+        "until a position"
+    );
+    // The first position ends the opening.
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(
+            Event::Snapshot(Box::new(Snapshot {
+                clock: 8.,
+                time: Some(0.),
+                duration: Some(600.),
+                ..Default::default()
+            })),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("player-opening").is_none());
 }
 
 /// A stall mid-play is said over the picture, with what it waits on, and
@@ -1798,4 +1863,107 @@ fn settings_work_from_the_keyboard(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, _| {
         assert!(s.settings_page.tabs.is_focused(window))
     });
+}
+
+/// Back from a title opened from another title's page returns to that page
+/// as it was left: the same episode chosen, scrolled where it was.
+#[gpui::test]
+fn back_from_a_related_title_returns_to_the_page_as_it_was(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    let (first, second) = store
+        .run_blocking(|r| {
+            // Enough episodes for the page to scroll.
+            let episodes: Vec<_> = (1..=30)
+                .map(|n| episode(n, &format!("Part {n}"), Some("2020-01-01"), None))
+                .collect();
+            let a = r.save_catalog(&series("Coastline", "100"), &episodes)?;
+            let b = r.save_catalog(
+                &series("Harbour", "200"),
+                &[episode(1, "Tide", Some("2021-01-01"), None)],
+            )?;
+            Ok((r.catalog(a)?.unwrap(), r.catalog(b)?.unwrap()))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let (a, b) = (first.id, second.id);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(first, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    let scrolled = gpui::point(px(0.), px(-120.));
+    shell.update_in(cx, |s, window, cx| {
+        assert_eq!(s.discover.title.as_ref().unwrap().episode, Some(0));
+        s.discover.title_scroll.set_offset(scrolled);
+        // A related title opens from this page.
+        s.show_title(second, None, false, window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.discover.title.as_ref().unwrap().catalog.id, b);
+    });
+    shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        let view = s.discover.title.as_ref().unwrap();
+        assert_eq!(view.catalog.id, a);
+        assert_eq!(view.episode, Some(0), "the episode chosen there");
+        assert_eq!(s.discover.title_scroll.offset(), scrolled, "where it was");
+    });
+    // Back again leaves the titles for where they were opened from.
+    shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert!(s.discover.title_back.is_empty());
+    });
+}
+
+/// A sync pairing code grants access to the space: it never enters the
+/// accessibility tree, typed in or issued; Copy code hands an issued one
+/// over.
+#[gpui::test]
+fn pairing_codes_stay_out_of_the_accessibility_tree(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Sync, window, cx);
+        s.settings_page.sync.invitation.text = "QX7-PAIR-2219".into();
+    });
+    let tree = a11y(cx);
+    assert!(!tree.contains("QX7-PAIR-2219"), "{tree}");
+    assert!(tree.contains("13 characters entered"), "{tree}");
+    // Issued here for another device: shown, not said.
+    shell.update_in(cx, |s, _, cx| {
+        let profile = s.profile.as_ref().unwrap().id;
+        let sync = &mut s.settings_page.sync;
+        sync.link = Some(torflix_store::SyncLink {
+            profile,
+            server: "https://sync.example".into(),
+            space: "space".into(),
+            device: 1,
+            enabled: true,
+            reviewing: false,
+            etag: None,
+            linked_ms: 0,
+            last_success_ms: None,
+            last_error: None,
+            failures: 0,
+            pending: 0,
+        });
+        sync.invitation_code =
+            Some("Invitation ZZ9-CODE-7781: enter it on the other device within 9 min.".into());
+        sync.invitation_value = Some("ZZ9-CODE-7781".into());
+        cx.notify();
+    });
+    let tree = a11y(cx);
+    assert!(!tree.contains("ZZ9-CODE-7781"), "{tree}");
+    assert!(tree.contains("Copy the invitation code"), "{tree}");
+    let copy = cx.debug_bounds("sync-copy-code").expect("Copy code");
+    cx.simulate_click(copy.center(), gpui::Modifiers::default());
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("ZZ9-CODE-7781")
+    );
 }
