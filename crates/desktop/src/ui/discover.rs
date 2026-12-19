@@ -238,6 +238,8 @@ pub struct TitleView {
 const BACKDROP: u64 = 1 << 62;
 /// The space at each side of a page's content: `px_6`.
 const PAGE_PAD: f32 = 24.;
+/// Shorter than this, in rems, the results page stands its parts closer.
+const SHORT_REMS: f32 = 50.;
 /// A title page lists at most this many titles like it.
 const RELATED: usize = 12;
 
@@ -3428,7 +3430,15 @@ impl Shell {
         // The cards share the row out between them, so the grid ends where
         // the page does and leaves no gutter at its right.
         let room = f32::from(window.viewport_size().width) - 2. * PAGE_PAD;
+        // A short window keeps the first row's names in view: closer
+        // parts, and cards no wider than a shelf's by more than a little.
+        let short = window.viewport_size().height / window.rem_size() < SHORT_REMS;
         let (_, card_width) = crate::ui::card::fill(room);
+        let card_width = if short {
+            card_width.min(crate::ui::card::CARD_WIDTH * 1.15)
+        } else {
+            card_width
+        };
         let (poster_w, poster_h) = crate::ui::card::poster_size(card_width, scale);
         let heading = if suggesting {
             "Suggested for you".to_owned()
@@ -3574,7 +3584,7 @@ impl Shell {
             .role(Role::Heading)
             .aria_level(2)
             .aria_label(SharedString::from(heading.clone()))
-            .pt_2()
+            .when(!short, |heading| heading.pt_2())
             .text_lg()
             .font_weight(FontWeight::SEMIBOLD)
             .child(heading)
@@ -5265,6 +5275,8 @@ impl Shell {
             self.discover.status.clone(),
             cx,
         );
+        let short = window.viewport_size().height / window.rem_size() < SHORT_REMS;
+        let headed = title || !short || !self.discover.status.is_empty();
         let scroll = if title {
             &self.discover.title_scroll
         } else {
@@ -5298,7 +5310,9 @@ impl Shell {
             .flex()
             .flex_col()
             .child(nav)
-            .child(header)
+            // A short window gives the results the room of the page's
+            // heading, which the bar already names; a status still shows.
+            .when(headed, |page| page.child(header))
             .child(
                 div()
                     .id(if title {
@@ -5310,11 +5324,11 @@ impl Shell {
                     .overflow_y_scroll()
                     .track_scroll(scroll)
                     .px_6()
-                    .pt_2()
+                    .pt(px(if headed { 8. } else { 20. }))
                     .pb_6()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap(px(if !title && short { 12. } else { 20. }))
                     .children(parts),
             )
             .into_any_element()

@@ -312,6 +312,18 @@ fn a_short_window_shows_the_first_results_with_their_names(cx: &mut TestAppConte
         all.top() < field.bottom(),
         "beside the search: {field:?} {all:?}"
     );
+    // A genre browsed, with its row of genres: the names still show.
+    shell.update_in(cx, |s, _, cx| {
+        s.discover.genre = Some("Drama".into());
+        s.discover.browsing = Some("Drama".into());
+        s.filter_results();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let first = shell.read_with(cx, |s, _| {
+        s.card_bounds.borrow()[&crate::ui::menu::result_key(0)]
+    });
+    assert!(first.bottom() <= px(640.), "{first:?}");
 }
 
 #[gpui::test]
