@@ -241,7 +241,7 @@ impl Shell {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            button_style(true)
+                            crate::ui::style::tab_button_style(true)
                                 .id("credits-next")
                                 .debug_selector(|| "credits-next".into())
                                 .role(Role::Button)
@@ -252,7 +252,7 @@ impl Shell {
                                 .child("▶ Play now · Enter"),
                         )
                         .child(
-                            button_style(false)
+                            crate::ui::style::tab_button_style(false)
                                 .id("credits-stay")
                                 .debug_selector(|| "credits-stay".into())
                                 .role(Role::Button)

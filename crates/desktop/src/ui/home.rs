@@ -90,6 +90,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", TabPrevious, Some("Activity")),
         KeyBinding::new("tab", TabNext, Some("Downloads")),
         KeyBinding::new("shift-tab", TabPrevious, Some("Downloads")),
+        KeyBinding::new("tab", TabNext, Some("Player")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Player")),
         KeyBinding::new("c", ShowControls, home),
         KeyBinding::new("o", OpenFile, home),
         KeyBinding::new("p", ShowProfiles, home),
@@ -311,6 +313,9 @@ pub struct Shell {
     pub(crate) posters: Posters,
     pub(crate) notice: SharedString,
     pub(crate) player_focus: FocusHandle,
+    /// The bar's first and last controls, where Tab and Shift+Tab land when
+    /// the bar was hidden.
+    pub(crate) bar_ends: (FocusHandle, FocusHandle),
     /// The native surface libmpv presents into, or why there is none.
     pub(crate) video: Result<Rc<video::Host>, String>,
     /// The side panel open on the player page.
@@ -446,6 +451,10 @@ impl Shell {
             },
             notice: SharedString::default(),
             player_focus: cx.focus_handle(),
+            bar_ends: (
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ),
             video,
             panel: None,
             bar_until: None,

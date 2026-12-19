@@ -1967,3 +1967,76 @@ fn pairing_codes_stay_out_of_the_accessibility_tree(cx: &mut TestAppContext) {
         Some("ZZ9-CODE-7781")
     );
 }
+
+/// The player works from the keyboard as well as by its shortcuts: Tab
+/// reaches the bar's controls and keeps the bar in sight, Space presses
+/// the focused one (once), and Escape gives the keys back to the picture.
+/// A click on the picture pauses, as in browser video.
+#[gpui::test]
+fn the_player_works_from_the_keyboard_and_a_click(cx: &mut TestAppContext) {
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    let bar = |cx: &mut VisualTestContext| cx.update(|w, cx| shell.read(cx).bar_visible(w, cx));
+    assert!(!bar(cx), "the bar has gone");
+    let _: Vec<Action> = sent.try_iter().collect();
+    fn press(cx: &mut VisualTestContext, key: &'static str) {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    }
+    // Back, then Pause.
+    cx.simulate_accessibility_activation();
+    press(cx, "tab");
+    press(cx, "tab");
+    let tree = a11y(cx);
+    let focus = tree
+        .split("\"gpui_focus\": \"")
+        .nth(1)
+        .map(|t| t.split('"').next());
+    assert!(focus.flatten().is_some(), "a control has the keys");
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    assert!(
+        bar(cx),
+        "the bar stays while one of its controls has the keys"
+    );
+    press(cx, "space");
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert_eq!(actions, [Action::Pause], "pressed once");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
+    // Escape: the picture's keys again; Space is the player's pause.
+    press(cx, "escape");
+    shell.update_in(cx, |s, window, _| {
+        assert!(s.player_focus.is_focused(window))
+    });
+    press(cx, "space");
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert_eq!(actions, [Action::Pause]);
+    // A click on the picture.
+    let video = cx.debug_bounds("video-input").expect("the picture");
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: video.center(),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: video.center(),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    cx.run_until_parked();
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert_eq!(actions, [Action::Pause]);
+}

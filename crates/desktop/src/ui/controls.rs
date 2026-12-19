@@ -53,6 +53,8 @@ pub enum Panel {
 pub struct Chrome {
     /// The pointer is in the bottom zone.
     pub pointer_in_bar: bool,
+    /// The last click on the picture closed a panel rather than pausing.
+    pub click_closed_panel: bool,
     /// Where the seek bar was laid out.
     pub seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The fraction of the file under the pointer over the seek bar.
@@ -125,8 +127,8 @@ fn bar_button(
     text: Option<&str>,
     on: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+    // Tab reaches it, ringed while it has the keys.
+    crate::ui::style::tabbable(div().id(id).border_1().border_color(rgba(0)))
         .role(Role::Button)
         .flex()
         .flex_none()
@@ -324,9 +326,10 @@ impl Shell {
         })
     }
 
-    pub(crate) fn bar_visible(&self, _window: &Window, cx: &App) -> bool {
+    pub(crate) fn bar_visible(&self, window: &Window, cx: &App) -> bool {
         let now = cx.background_executor().now();
         self.panel.is_some()
+            || self.control_focused(window, cx)
             || self.opening()
             || self.chrome.pointer_in_bar
             || self.chrome.scrub.is_some()
@@ -537,7 +540,26 @@ impl Shell {
         true
     }
 
+    /// A control in the player has the keys, reached with Tab: the bar
+    /// stays, and Enter and Space press that control.
+    fn control_focused(&self, window: &Window, cx: &App) -> bool {
+        self.player_focus.contains_focused(window, cx) && !self.player_focus.is_focused(window)
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.control_focused(window, cx) && !event.keystroke.modifiers.modified() {
+            match event.keystroke.key.as_str() {
+                // The focused control acts on the key's release.
+                "enter" | "space" => return,
+                // Back to the picture's own keys.
+                "escape" => {
+                    self.player_focus.focus(window, cx);
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.panel.is_some()
             && !event.keystroke.modifiers.modified()
             && self.panel_key(event.keystroke.key.as_str(), window, cx)
@@ -1127,6 +1149,7 @@ impl Shell {
                             roomy.then_some(back.as_ref()),
                             false,
                         )
+                        .track_focus(&self.bar_ends.0)
                         .px(inset)
                         .aria_label(SharedString::from(format!("Back to {back}")))
                         .aria_keyshortcuts("Backspace")
@@ -1135,75 +1158,78 @@ impl Shell {
                     )
                     .child(
                         // The one filled control: what the hand looks for.
-                        div()
-                            .id("Pause")
-                            .debug_selector(|| "Pause".into())
-                            .role(Role::Button)
-                            .aria_label(if paused {
-                                "Resume playback"
-                            } else {
-                                "Pause playback"
-                            })
-                            .aria_keyshortcuts("Space")
-                            .flex_none()
-                            .mx_1()
-                            .size(gpui::rems(2.5))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .bg(rgb(0xffffff))
-                            .hover(|s| s.bg(rgb(0xe6e5f5)))
-                            .active(|s| s.bg(rgb(0xcfcde6)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.perform(Action::Pause, window, cx)
-                            }))
-                            .child(icon(
-                                if paused { Icon::Play } else { Icon::Pause },
-                                20.,
-                                0x0b0a14,
-                            )),
+                        crate::ui::style::tabbable(
+                            div().id("Pause").border_2().border_color(rgba(0)),
+                        )
+                        .debug_selector(|| "Pause".into())
+                        .role(Role::Button)
+                        .aria_label(if paused {
+                            "Resume playback"
+                        } else {
+                            "Pause playback"
+                        })
+                        .aria_keyshortcuts("Space")
+                        .flex_none()
+                        .mx_1()
+                        .size(gpui::rems(2.5))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(rgb(0xffffff))
+                        .hover(|s| s.bg(rgb(0xe6e5f5)))
+                        .active(|s| s.bg(rgb(0xcfcde6)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.perform(Action::Pause, window, cx)
+                        }))
+                        .child(icon(
+                            if paused { Icon::Play } else { Icon::Pause },
+                            20.,
+                            0x0b0a14,
+                        )),
                     )
                     .child(
-                        div()
-                            .id("Seek(-10)")
-                            .debug_selector(|| "Seek(-10)".into())
-                            .role(Role::Button)
-                            .aria_label("Back ten seconds")
-                            .aria_keyshortcuts("Left")
-                            .flex_none()
-                            .py_2()
-                            .px(px(if tight { 4. } else { 8. }))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_color(rgb(0xffffff))
-                            .hover(|s| s.bg(rgba(0xffffff26)))
-                            .active(|s| s.bg(rgba(0xffffff40)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.perform(Action::Seek(-10), window, cx)
-                            }))
-                            .child(skip_glyph(Icon::Replay)),
+                        crate::ui::style::tabbable(
+                            div().id("Seek(-10)").border_1().border_color(rgba(0)),
+                        )
+                        .debug_selector(|| "Seek(-10)".into())
+                        .role(Role::Button)
+                        .aria_label("Back ten seconds")
+                        .aria_keyshortcuts("Left")
+                        .flex_none()
+                        .py_2()
+                        .px(px(if tight { 4. } else { 8. }))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_color(rgb(0xffffff))
+                        .hover(|s| s.bg(rgba(0xffffff26)))
+                        .active(|s| s.bg(rgba(0xffffff40)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.perform(Action::Seek(-10), window, cx)
+                        }))
+                        .child(skip_glyph(Icon::Replay)),
                     )
                     .child(
-                        div()
-                            .id("Seek(10)")
-                            .debug_selector(|| "Seek(10)".into())
-                            .role(Role::Button)
-                            .aria_label("Forward ten seconds")
-                            .aria_keyshortcuts("Right")
-                            .flex_none()
-                            .py_2()
-                            .px(px(if tight { 4. } else { 8. }))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_color(rgb(0xffffff))
-                            .hover(|s| s.bg(rgba(0xffffff26)))
-                            .active(|s| s.bg(rgba(0xffffff40)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.perform(Action::Seek(10), window, cx)
-                            }))
-                            .child(skip_glyph(Icon::Forward)),
+                        crate::ui::style::tabbable(
+                            div().id("Seek(10)").border_1().border_color(rgba(0)),
+                        )
+                        .debug_selector(|| "Seek(10)".into())
+                        .role(Role::Button)
+                        .aria_label("Forward ten seconds")
+                        .aria_keyshortcuts("Right")
+                        .flex_none()
+                        .py_2()
+                        .px(px(if tight { 4. } else { 8. }))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_color(rgb(0xffffff))
+                        .hover(|s| s.bg(rgba(0xffffff26)))
+                        .active(|s| s.bg(rgba(0xffffff40)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.perform(Action::Seek(10), window, cx)
+                        }))
+                        .child(skip_glyph(Icon::Forward)),
                     )
                     .children(next)
                     .child(volume)
@@ -1220,6 +1246,7 @@ impl Shell {
                     })
                     .child(
                         self.bar_action(Icon::Stop, "Stop playback", Action::Quit, cx)
+                            .track_focus(&self.bar_ends.1)
                             .px(inset),
                     ),
             )
@@ -1434,6 +1461,30 @@ impl Shell {
         div()
             .id("player")
             .key_context("Player")
+            // Tab brings the bar back if it had gone, at its first control
+            // (Shift+Tab at its last), then goes through it.
+            .on_action(
+                cx.listener(|this, _: &crate::ui::home::TabNext, window, cx| {
+                    if this.bar_visible(window, cx) {
+                        window.focus_next(cx);
+                    } else {
+                        this.bar_ends.0.focus(window, cx);
+                    }
+                    this.activity(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ui::home::TabPrevious, window, cx| {
+                    if this.bar_visible(window, cx) {
+                        window.focus_prev(cx);
+                    } else {
+                        this.bar_ends.1.focus(window, cx);
+                    }
+                    this.activity(window, cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Region)
             .aria_label(SharedString::from(format!("Playing {title}")))
             .track_focus(&self.player_focus)
@@ -1459,12 +1510,31 @@ impl Shell {
                     .child(
                         div()
                             .id("video-input")
+                            .debug_selector(|| "video-input".into())
                             .absolute()
                             .inset_0()
                             .occlude()
+                            // A click pauses or plays, or closes an open
+                            // panel; a double click is fullscreen, and
+                            // undoes its first click's pause, as in browser
+                            // video.
                             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                if event.click_count() == 2 {
-                                    this.perform(Action::Fullscreen, window, cx);
+                                match event.click_count() {
+                                    1 => {
+                                        let closing = this.panel.take().is_some();
+                                        this.chrome.click_closed_panel = closing;
+                                        if !closing {
+                                            this.perform(Action::Pause, window, cx);
+                                        }
+                                        cx.notify();
+                                    }
+                                    2 => {
+                                        if !this.chrome.click_closed_panel {
+                                            this.perform(Action::Pause, window, cx);
+                                        }
+                                        this.perform(Action::Fullscreen, window, cx);
+                                    }
+                                    _ => {}
                                 }
                             }))
                             .on_mouse_move(cx.listener(|this, _, window, cx| {
