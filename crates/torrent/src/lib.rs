@@ -859,6 +859,33 @@ impl Transfer {
         self.starving && self.waiting.is_some_and(|w| w >= STALL)
     }
 
+    /// A few plain words for the viewer waiting on it: who sends, how
+    /// fast, and why it waits.
+    pub fn summary(&self) -> String {
+        let seconds = self.waiting.map_or(0, |w| w.as_secs());
+        if self.stalled() {
+            return match self.peers {
+                Some(0) => format!("Waiting {seconds} s: nobody is sharing it right now"),
+                Some(_) => format!("Waiting {seconds} s: peers are not sending this part yet"),
+                None => format!("Waiting {seconds} s: the web server is not answering"),
+            };
+        }
+        let who = match self.peers {
+            Some(0) => "Looking for peers".to_owned(),
+            Some(1) => "1 peer".to_owned(),
+            Some(n) => format!("{n} peers"),
+            None => match &self.host {
+                Some(host) => format!("From {host}"),
+                None => "From a web server".to_owned(),
+            },
+        };
+        if self.rate >= 0.05 {
+            format!("{who} · {:.1} Mbit/s", self.rate)
+        } else {
+            who
+        }
+    }
+
     pub fn describe(&self) -> String {
         let mb = |bytes: u64| bytes as f64 / 1e6;
         let mut line = format!(
@@ -1291,6 +1318,36 @@ mod tests {
         let rate = sustained(&mut history, start + Duration::from_secs(25), 20_000_000);
         assert!((3.0..=6.0).contains(&rate), "{rate}");
         assert!(history.len() <= 12, "old samples are dropped");
+    }
+
+    #[test]
+    fn the_viewer_is_told_who_sends_and_why_it_waits() {
+        let mut transfer = Transfer {
+            source: "Torrent",
+            host: None,
+            verified: 2_000_000,
+            size: 10_000_000,
+            rate: 4.25,
+            received: 2_000_000,
+            peers: Some(12),
+            waiting: None,
+            cache: String::new(),
+            starving: true,
+        };
+        assert_eq!(transfer.summary(), "12 peers · 4.2 Mbit/s");
+        transfer.peers = Some(0);
+        transfer.rate = 0.;
+        assert_eq!(transfer.summary(), "Looking for peers");
+        transfer.waiting = Some(Duration::from_secs(25));
+        assert_eq!(
+            transfer.summary(),
+            "Waiting 25 s: nobody is sharing it right now"
+        );
+        transfer.peers = Some(3);
+        assert_eq!(
+            transfer.summary(),
+            "Waiting 25 s: peers are not sending this part yet"
+        );
     }
 
     #[test]

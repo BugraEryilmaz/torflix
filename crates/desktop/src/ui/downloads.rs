@@ -723,6 +723,24 @@ impl Shell {
                     );
             }
             State::Complete => {
+                // Its card plays it from disk, where Home would.
+                if let Some(work) = d.work.filter(|w| self.find(w.0 as u64).is_some()) {
+                    actions = actions.child(
+                        button_style(true)
+                            .debug_selector(move || format!("download-{id}-play"))
+                            .id(SharedString::from(format!("download-{id}-play")))
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!("Play {title}")))
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if let Some((shelf, item)) = this.find(work.0 as u64) {
+                                    this.play(shelf, item, w, cx);
+                                }
+                            }))
+                            .child("▶ Play"),
+                    );
+                }
                 actions = actions.child(
                     button(
                         "remove",

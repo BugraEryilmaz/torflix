@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ffi::{END_EOF, Mpv, Update};
 pub use framing::{Action, Edge, Framing};
 use stream::Input;
-pub use stream::{ReadSeek, Source};
+pub use stream::{Progress, ReadSeek, Source};
 use torflix_core::policy::switch::{self, Compat, Handoff};
 pub use torflix_core::policy::tracks::{Track, TrackKind};
 pub use torflix_core::policy::watch::End;
@@ -205,6 +205,10 @@ pub struct Snapshot {
     pub time: Option<f64>,
     pub duration: Option<f64>,
     pub transfer: String,
+    /// What the viewer waits on, in plain words: see [`Progress::summary`].
+    pub summary: String,
+    /// Playback waits for data: opening, after a seek, or buffering.
+    pub starving: bool,
     pub paused: bool,
     pub framing: Framing,
     pub notice: String,
@@ -342,6 +346,8 @@ fn sample(
             }
             line
         },
+        summary: String::new(),
+        starving,
         paused: get("pause") == "yes",
         framing,
         notice: notice.into(),
@@ -478,7 +484,7 @@ fn add_subtitle(mpv: &Mpv, add: &AddSubtitle) -> Result<(), String> {
     added
 }
 
-type Status = Box<dyn Fn(bool) -> String + Send>;
+type Status = Box<dyn Fn(bool) -> Progress + Send>;
 type Rollback = Box<dyn FnOnce() -> Result<Source, String> + Send>;
 
 /// Open `source` as the next load, paused at `start` seconds. Returns its
@@ -926,15 +932,16 @@ pub unsafe fn play(
             let starving = mpv.get("paused-for-cache") == "yes"
                 || (mpv.get("core-idle") == "yes" && mpv.get("pause") != "yes")
                 || mpv.get("time-pos").parse::<f64>().is_err();
-            let transfer = status(starving);
+            let progress = status(starving);
             last = sample(
                 &mpv,
                 began.elapsed().as_secs_f64(),
                 framing,
                 &notice,
-                transfer,
+                progress.detail,
                 starving,
             );
+            last.summary = progress.summary;
             last.generation = generation;
             last.loaded = loaded;
             last.switch = switch_status.clone();

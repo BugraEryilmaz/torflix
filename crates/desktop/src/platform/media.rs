@@ -275,7 +275,7 @@ mod tests {
             )
         }
         .expect("a hidden window");
-        let (send, _buttons) = async_channel::unbounded();
+        let (send, buttons) = async_channel::unbounded();
         let session = windows_media::Session::for_window(hwnd, send).expect("a media session");
         let title = format!("Torflix check {}", std::process::id());
         let now = NowPlaying {
@@ -300,6 +300,7 @@ mod tests {
                     (
                         properties.Subtitle().unwrap().to_string(),
                         one.GetPlaybackInfo().unwrap().PlaybackStatus().unwrap(),
+                        one,
                     )
                 })
             })
@@ -312,9 +313,24 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let (subtitle, status) = found.expect("Windows lists the session");
+        let (subtitle, status, listed) = found.expect("Windows lists the session");
         assert_eq!(subtitle, "S1 E3 · The Pier");
         assert_eq!(status, Status::Playing);
+        // What a media key or the overlay's buttons do: Windows asks the
+        // session, and the press reaches Torflix.
+        let pressed = |what: &str| {
+            for _ in 0..50 {
+                if let Ok(button) = buttons.try_recv() {
+                    return button;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("{what} did not reach Torflix");
+        };
+        assert!(listed.TryPauseAsync().unwrap().get().unwrap());
+        assert_eq!(pressed("pause"), Button::Pause);
+        assert!(listed.TrySkipNextAsync().unwrap().get().unwrap());
+        assert_eq!(pressed("next"), Button::Next);
         session
             .show(Some(&NowPlaying {
                 paused: true,
@@ -323,7 +339,7 @@ mod tests {
             .expect("paused");
         let mut paused = false;
         for _ in 0..50 {
-            if find().is_some_and(|(_, status)| status == Status::Paused) {
+            if find().is_some_and(|(_, status, _)| status == Status::Paused) {
                 paused = true;
                 break;
             }

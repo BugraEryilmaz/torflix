@@ -1375,3 +1375,125 @@ fn an_episode_left_over_its_credits_counts_as_watched(cx: &mut TestAppContext) {
         .unwrap();
     assert!(watched, "the episode left at 84 % for the next is watched");
 }
+
+/// Play is answered in the next frame: the player shows what is opening,
+/// then the stage it reached and how long it has taken, in plain words.
+#[gpui::test]
+fn play_is_answered_at_once_and_the_opening_says_where_it_is(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    let pressed = std::time::Instant::now();
+    shell.update_in(cx, |s, window, cx| {
+        let (shelf, item) = s.find(first.0 as u64).expect("a card");
+        s.play(shelf, item, window, cx);
+    });
+    // One frame later, with nothing else run: the player and its card.
+    assert!(cx.debug_bounds("player-opening").is_some());
+    assert!(
+        pressed.elapsed() < Duration::from_millis(100),
+        "answered in {:?}",
+        pressed.elapsed()
+    );
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
+    // The stage the opening reports, then the transfer it waits on.
+    let state = |notice: &str, summary: &str, clock: f64| {
+        Event::Snapshot(Box::new(Snapshot {
+            clock,
+            notice: notice.into(),
+            summary: summary.into(),
+            starving: true,
+            ..Default::default()
+        }))
+    };
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(
+            state("Opening the torrent and checking cached pieces", "", 0.),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(
+        a11y(cx).contains("Opening the torrent and checking cached pieces"),
+        "{}",
+        a11y(cx)
+    );
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(state("", "12 peers · 4.2 Mbit/s", 6.), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("Buffering · 12 peers · 4.2 Mbit/s · 6 s"));
+}
+
+/// A stall mid-play is said over the picture, with what it waits on, and
+/// goes when playback does.
+#[gpui::test]
+fn a_stall_mid_play_says_it_is_buffering(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    assert!(cx.debug_bounds("player-buffering").is_none());
+    let stalled = |starving: bool, clock: f64| {
+        Event::Snapshot(Box::new(Snapshot {
+            clock,
+            time: Some(30.),
+            duration: Some(600.),
+            starving,
+            summary: "Waiting 12 s: peers are not sending this part yet".into(),
+            ..Default::default()
+        }))
+    };
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(stalled(true, clock), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("player-buffering").is_some());
+    assert!(a11y(cx).contains("Buffering · Waiting 12 s: peers are not sending this part yet"));
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(stalled(false, clock + 0.5), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("player-buffering").is_none());
+}
+
+/// A finished download plays from the Downloads page.
+#[gpui::test]
+fn a_finished_download_plays_from_downloads(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_owned();
+    let video = store
+        .run_blocking(move |r| {
+            let ada = r.profiles()?[0].id;
+            let (download, _) = r.start_download(ada, first, &path)?;
+            let done = r.complete_download(download.id, &[])?;
+            Ok((done.video(), done.size))
+        })
+        .unwrap();
+    // Its file, at full length.
+    let (video, size) = video;
+    std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+    std::fs::File::create(&video).unwrap().set_len(size).unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.show_downloads(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    assert!(a11y(cx).contains("Play Coastline S01E01"), "{}", a11y(cx));
+    let id = shell.read_with(cx, |s, _| s.downloads.list[0].id);
+    let play = cx
+        .debug_bounds(Box::leak(format!("download-{id}-play").into_boxed_str()))
+        .expect("a Play button");
+    cx.simulate_click(play.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), Some(first));
+}

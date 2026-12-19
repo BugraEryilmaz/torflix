@@ -236,7 +236,16 @@ pub fn into_source(stream: torflix_torrent::Stream) -> Source {
     Source {
         name: stream.name.clone(),
         size: stream.size,
-        status: Box::new(stream.status()),
+        status: {
+            let transfer = stream.transfer();
+            Box::new(move |starving| {
+                let now = transfer(starving);
+                torflix_player::Progress {
+                    detail: now.describe(),
+                    summary: now.summary(),
+                }
+            })
+        },
         interrupt: Box::new(stream.interrupt()),
         reader: Box::new(stream.into_reader()),
     }

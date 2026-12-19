@@ -60,10 +60,29 @@ pub struct Source {
     /// Wakes a blocked read. It must not block, may run on any thread and must
     /// stay in effect, so a read that starts afterwards fails too.
     pub interrupt: Box<dyn Fn() + Send + Sync>,
-    /// One line describing the transfer, sampled with each snapshot. The
-    /// argument says whether the player is short of data: it has not
-    /// started, or it paused to buffer.
-    pub status: Box<dyn Fn(bool) -> String + Send>,
+    /// The transfer, sampled with each snapshot. The argument says whether
+    /// the player is short of data: it has not started, or it paused to
+    /// buffer.
+    pub status: Box<dyn Fn(bool) -> Progress + Send>,
+}
+
+/// How a stream's transfer goes, sampled with each snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Progress {
+    /// Every figure, for the Details panel.
+    pub detail: String,
+    /// A few plain words for the viewer while it waits, such as
+    /// "12 peers · 4.2 Mbit/s". Empty when there is nothing to wait for.
+    pub summary: String,
+}
+
+impl From<&str> for Progress {
+    fn from(detail: &str) -> Self {
+        Self {
+            detail: detail.into(),
+            summary: String::new(),
+        }
+    }
 }
 
 impl Source {
@@ -307,7 +326,7 @@ mod tests {
                 *wake.0.lock().unwrap() = true;
                 wake.1.notify_all();
             }),
-            status: Box::new(|_| String::new()),
+            status: Box::new(|_| Progress::default()),
         });
         let data = std::ptr::from_ref(&source).cast_mut().cast();
         let mut out = MaybeUninit::uninit();

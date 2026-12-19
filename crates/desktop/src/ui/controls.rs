@@ -290,6 +290,38 @@ impl Shell {
             .is_some_and(|s| s.state.duration.is_none())
     }
 
+    /// What the opening waits on, in plain words, and for how long.
+    pub(crate) fn opening_stage(&self) -> String {
+        let Some(state) = self.session.as_ref().map(|s| &s.state) else {
+            return String::new();
+        };
+        let stage = if !state.notice.is_empty() {
+            state.notice.clone()
+        } else if !state.summary.is_empty() {
+            format!("Buffering · {}", state.summary)
+        } else {
+            "Starting".to_owned()
+        };
+        if state.clock >= 2. {
+            format!("{stage} · {} s", state.clock as u64)
+        } else {
+            stage
+        }
+    }
+
+    /// Playing, and waiting for data: what it waits on.
+    pub(crate) fn buffering(&self) -> Option<String> {
+        let state = &self.session.as_ref()?.state;
+        if !state.starving || state.paused || state.time.is_none() || self.opening() {
+            return None;
+        }
+        Some(if state.summary.is_empty() {
+            "Buffering".to_owned()
+        } else {
+            format!("Buffering · {}", state.summary)
+        })
+    }
+
     pub(crate) fn bar_visible(&self, _window: &Window, cx: &App) -> bool {
         let now = cx.background_executor().now();
         self.panel.is_some()
@@ -1384,6 +1416,7 @@ impl Shell {
         let bar = self.bar_visible(window, cx).then(|| self.bar(window, cx));
         let zone = bar_zone(window);
         let panel_open = self.panel.is_some();
+        let stage = self.opening_stage();
         let panel = match self.panel {
             Some(Panel::Details) => Some(self.details_panel(cx).into_any_element()),
             Some(Panel::Audio) => Some(self.tracks_panel(TrackKind::Audio, cx).into_any_element()),
@@ -1461,6 +1494,30 @@ impl Shell {
                     }))
                     .children(bar),
             )
+            // Mid-play, waiting for data: said over the picture, with who
+            // sends and how fast, until playback goes on.
+            .children(self.buffering().map(|line| {
+                div()
+                    .absolute()
+                    .top(px(64.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("player-buffering")
+                            .debug_selector(|| "player-buffering".into())
+                            .role(Role::Status)
+                            .aria_label(SharedString::from(line.clone()))
+                            .px_4()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(rgba(0x100f1ccc))
+                            .text_sm()
+                            .child(line),
+                    )
+            }))
             // Above the middle, clear of a video error shown there.
             .when(self.opening(), |page| {
                 page.child(
@@ -1476,7 +1533,7 @@ impl Shell {
                                 .id("player-opening")
                                 .debug_selector(|| "player-opening".into())
                                 .role(Role::Status)
-                                .aria_label(SharedString::from(format!("Opening {title}")))
+                                .aria_label(SharedString::from(format!("Opening {title}. {stage}")))
                                 .px_5()
                                 .py_3()
                                 .rounded_lg()
@@ -1490,6 +1547,7 @@ impl Shell {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(format!("Opening {title}…")),
                                 )
+                                .child(div().text_sm().child(stage.clone()))
                                 .child(
                                     div()
                                         .text_xs()
