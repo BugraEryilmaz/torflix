@@ -3,8 +3,9 @@
 //! Shift extends a selection, and cut, copy and paste go through the
 //! clipboard. The pointer places the caret, Shift+click and dragging
 //! select, a double click selects a word and a triple click everything. A
-//! secret field shows dots and never copies or cuts. No IME composition
-//! yet.
+//! secret field shows dots and never copies or cuts. Ctrl+Z (Cmd+Z)
+//! undoes an edit and Ctrl+Y or Ctrl+Shift+Z (Cmd+Shift+Z) redoes it;
+//! typing a word is one edit. No IME composition yet.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -39,6 +40,20 @@ pub struct Field {
     max: usize,
     /// Shared with the pointer handlers of the field as drawn.
     cursor: Rc<RefCell<Cursor>>,
+    history: History,
+}
+
+/// What Undo and Redo go back and forth through: the text and caret
+/// before each edit, for the text as this field last left it.
+#[derive(Default)]
+struct History {
+    undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
+    /// The text after the last edit here. Text set from outside starts
+    /// a new history.
+    after: String,
+    /// The last edit typed a letter: the next one joins it.
+    typing: bool,
 }
 
 /// The caret, in bytes, and the other end of the selection, if any. Both
@@ -103,6 +118,7 @@ impl Field {
             private: false,
             max,
             cursor: Rc::default(),
+            history: History::default(),
         }
     }
 
@@ -137,6 +153,50 @@ impl Field {
         };
     }
 
+    /// Note the text before an edit, for Undo. Letters typed in a row
+    /// are one edit.
+    fn remember(&mut self, typing: bool, joinable: bool) {
+        if self.history.after != self.text {
+            self.history = History::default();
+        }
+        let joins = typing && joinable && self.history.typing && !self.history.undo.is_empty();
+        if !joins {
+            let (caret, _) = self.ends();
+            self.history.undo.push((self.text.clone(), caret));
+            if self.history.undo.len() > 100 {
+                self.history.undo.remove(0);
+            }
+        }
+        self.history.redo.clear();
+        self.history.typing = typing;
+    }
+
+    /// The edit just made, for Undo.
+    fn edited(&mut self) {
+        self.history.after = self.text.clone();
+    }
+
+    /// Undo (`back`) or redo the last edit.
+    fn travel(&mut self, back: bool) -> Outcome {
+        if self.history.after != self.text {
+            self.history = History::default();
+        }
+        let (now, _) = self.ends();
+        let (from, to) = if back {
+            (&mut self.history.undo, &mut self.history.redo)
+        } else {
+            (&mut self.history.redo, &mut self.history.undo)
+        };
+        let Some((text, caret)) = from.pop() else {
+            return Outcome::Ignored;
+        };
+        to.push((std::mem::replace(&mut self.text, text), now));
+        self.history.typing = false;
+        self.settle(caret.min(self.text.len()), None);
+        self.edited();
+        Outcome::Changed
+    }
+
     /// Replace the selection, or insert at the caret.
     fn insert(&mut self, typed: &str) -> bool {
         let (caret, _) = self.ends();
@@ -151,8 +211,13 @@ impl Field {
         if typed.is_empty() && range.is_empty() {
             return false;
         }
+        // Letters typed in a row are one edit; one typed over a
+        // selection starts it.
+        let letter = typed.chars().all(|c| c.is_alphanumeric());
+        self.remember(letter, range.is_empty());
         self.text.replace_range(range.clone(), &typed);
         self.settle(range.start + typed.len(), None);
+        self.edited();
         true
     }
 
@@ -160,8 +225,10 @@ impl Field {
         if range.is_empty() {
             return false;
         }
+        self.remember(false, false);
         self.text.replace_range(range.clone(), "");
         self.settle(range.start, None);
+        self.edited();
         true
     }
 
@@ -244,6 +311,8 @@ impl Field {
                 }
             }
             "a" if command => self.go_all(),
+            "z" if command => self.travel(!shift),
+            "y" if keystroke.modifiers.control => self.travel(false),
             "c" if command => {
                 if let Some(range) = selected.filter(|_| !self.secret) {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.text[range].to_owned()));

@@ -1789,6 +1789,15 @@ fn text_fields_edit_like_any_text_box(cx: &mut TestAppContext) {
     assert_eq!(text(cx), "Bay");
     cx.simulate_keystrokes("home delete");
     assert_eq!(text(cx), "ay");
+    // Undo goes back an edit at a time, a typed word at once; Redo again.
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(cx), "Bay");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(cx), "pier The ");
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(text(cx), "Bay");
+    cx.simulate_keystrokes("ctrl-shift-z");
+    assert_eq!(text(cx), "ay");
 
     // The pointer: a click places the caret, Shift+click selects to it,
     // a double click picks a word, and a drag selects what it crosses.
@@ -2115,14 +2124,21 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let tree = a11y(cx);
-    assert!(tree.contains("Play Ready to play: Coastline S1 E2"), "{tree}");
+    assert!(
+        tree.contains("Play Ready to play: Coastline S1 E2"),
+        "{tree}"
+    );
     assert!(tree.contains("Earlier: New episode"), "{tree}");
     assert!(!tree.contains("Play New episode"), "{tree}");
     assert!(!tree.contains("Play Downloaded: Gone"), "{tree}");
     let plays: Vec<_> = (0..3)
         .filter_map(|i| cx.debug_bounds(format!("notification-play-{i}").leak()))
         .collect();
-    assert_eq!(plays.len(), 1, "one row for the episode, none for what is gone");
+    assert_eq!(
+        plays.len(),
+        1,
+        "one row for the episode, none for what is gone"
+    );
     let play = plays[0];
     cx.simulate_click(play.center(), gpui::Modifiers::default());
     for _ in 0..3 {

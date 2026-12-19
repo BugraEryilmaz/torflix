@@ -67,6 +67,9 @@ impl SyncPanel {
         server.text = DEFAULT_SERVER.into();
         let mut name = Field::new(cx.focus_handle(), MAX_NAME, false);
         name.text = device_name();
+        // Filled in for the viewer: typing replaces them.
+        server.select_all();
+        name.select_all();
         Self {
             server,
             // A pairing code grants access: kept out of the tree.
