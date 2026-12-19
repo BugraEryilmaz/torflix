@@ -794,6 +794,13 @@ impl Shell {
             ));
         }
 
+        let fresh = page.notifications.iter().any(|n| !n.read);
+        let (notifications_first, notifications_later) = if fresh {
+            (notifications, None)
+        } else {
+            (div().id("activity-notifications-none"), Some(notifications))
+        };
+
         let usage = page.usage;
         let target = self.config.limit.unwrap_or(self.device.cache_limit_mib) << 20;
         let total = usage.idle + usage.active;
@@ -958,10 +965,22 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap_3()
+                            // Unread notifications, which the badge
+                            // counted, come first.
+                            .when(fresh, |list| {
+                                list.child(section("activity-notifications-heading", "New for you"))
+                                    .child(notifications_first)
+                            })
                             .children(now)
                             .child(followed)
-                            .child(section("activity-notifications-heading", "New for you"))
-                            .child(notifications)
+                            .children(notifications_later.map(|n| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(section("activity-notifications-heading", "New for you"))
+                                    .child(n)
+                            }))
                             .child(section("activity-space", "Storage"))
                             .child(space)
                             .child(

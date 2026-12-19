@@ -1335,12 +1335,18 @@ fn activity_lists_every_notification_it_marks_read(cx: &mut TestAppContext) {
         })
         .unwrap();
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
     shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
     for _ in 0..2 {
         store.run_blocking(|_| Ok(())).unwrap();
         cx.run_until_parked();
     }
     shell.read_with(cx, |s, _| assert_eq!(s.activity.notifications.len(), 30));
+    // The unread ones the badge counted come first on the page.
+    let tree = a11y(cx);
+    let new = tree.find("Item 29").expect("the newest notification");
+    let follows = tree.find("You follow no series yet").expect("the follows");
+    assert!(new < follows, "{tree}");
     let unread = store
         .run_blocking(|r| r.unread_notifications(r.profiles()?[0].id))
         .unwrap();
