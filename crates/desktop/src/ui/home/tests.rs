@@ -4934,7 +4934,7 @@ fn cancelling_a_download_asks_before_deleting_what_it_saved(cx: &mut TestAppCont
             Ok((saved.id, empty.id))
         })
         .unwrap();
-    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let (_shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     cx.simulate_resize(size(px(1200.), px(1200.)));
     cx.simulate_keystrokes("g");
