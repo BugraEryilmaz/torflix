@@ -260,32 +260,53 @@ impl RenderOnce for PosterCard {
                     // Pressed: the poster dims under the pointer.
                     .group_active(group.clone(), |s| s.opacity(0.8))
                     .child(art)
-                    // A card that plays says so where the pointer is.
+                    // A card that plays says so on every card of its shelf,
+                    // small in a corner, and large where the pointer is.
                     .when(self.plays, |frame| {
-                        frame.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(if selected { 1. } else { 0. })
-                                .group_hover(group.clone(), |s| s.opacity(1.))
-                                .child(
-                                    div()
-                                        .size(px(44.))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(gpui::rgba(0x100f1cb3))
-                                        .child(crate::ui::icons::icon(
-                                            crate::ui::icons::Icon::Play,
-                                            20.,
-                                            0xffffff,
-                                        )),
-                                ),
-                        )
+                        frame
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_2()
+                                    .right_2()
+                                    .size(px(26.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(gpui::rgba(0x100f1cc7))
+                                    .opacity(if selected { 0. } else { 1. })
+                                    .group_hover(group.clone(), |s| s.opacity(0.))
+                                    .child(crate::ui::icons::icon(
+                                        crate::ui::icons::Icon::Play,
+                                        12.,
+                                        0xffffff,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(if selected { 1. } else { 0. })
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
+                                    .child(
+                                        div()
+                                            .size(px(44.))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(gpui::rgba(0x100f1cb3))
+                                            .child(crate::ui::icons::icon(
+                                                crate::ui::icons::Icon::Play,
+                                                20.,
+                                                0xffffff,
+                                            )),
+                                    ),
+                            )
                     })
                     .when_some(badge, |frame, badge| {
                         frame.child(

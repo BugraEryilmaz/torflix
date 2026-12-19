@@ -602,6 +602,8 @@ impl Shell {
                 self.panel = None;
                 cx.notify();
             }
+            // Still opening: Escape gives up, as on the card before it.
+            "escape" if self.opening() => self.perform(Action::Quit, window, cx),
             "escape" if !window.is_fullscreen() => self.go_back(window, cx),
             "i" => self.toggle_panel(Panel::Details, window, cx),
             "l" => self.toggle_panel(Panel::Audio, window, cx),
@@ -1806,11 +1808,17 @@ impl Shell {
                                         .child(title.clone()),
                                 )
                                 .child(div().text_center().child(stage.clone()))
+                                // Where the card before it had Stop: one
+                                // place to give up through the whole opening.
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(MUTED))
-                                        .child("Q or ■ Stop to give up"),
+                                    style::button("opening-stop", "Stop · Esc", false)
+                                        .debug_selector(|| "opening-stop".into())
+                                        .aria_label("Stop opening it")
+                                        .aria_keyshortcuts("Escape")
+                                        .text_sm()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.perform(Action::Quit, window, cx)
+                                        })),
                                 ),
                         ),
                 )

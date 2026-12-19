@@ -3838,3 +3838,29 @@ fn activity_left_before_its_rows_arrive_keeps_the_news_unread(cx: &mut TestAppCo
         );
     });
 }
+
+/// Through the whole opening, Stop sits on the opening card and Escape
+/// gives up, as on the card that came before it.
+#[gpui::test]
+fn stop_stays_on_the_opening_card(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    play_work(&shell, cx, first);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_controls(window, cx);
+        s.player_focus.focus(window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert!(s.opening()));
+    let card = cx.debug_bounds("player-opening").expect("the opening card");
+    let stop = cx.debug_bounds("opening-stop").expect("Stop on it");
+    assert!(card.contains(&stop.center()));
+    let _ = sent.try_iter().count();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        sent.try_iter().any(|a| a == Action::Quit),
+        "Escape gives up"
+    );
+}
