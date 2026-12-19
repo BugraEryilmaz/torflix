@@ -1314,6 +1314,57 @@ fn the_players_icons_say_what_they_do_on_hover(cx: &mut TestAppContext) {
     assert!(stop.right() <= px(900.), "{stop:?}");
 }
 
+/// An edit to the query stops the answer in flight from showing: what
+/// shows is for what is typed. Moving the caret is not an edit and asks
+/// nothing again; a query cut to one letter shows the suggestions.
+#[gpui::test]
+fn an_edit_outdates_the_search_in_flight(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    let hit = |name: &str| torflix_providers::tmdb::Hit {
+        id: 1,
+        kind: torflix_providers::Kind::Movie,
+        name: name.into(),
+        year: None,
+        overview: String::new(),
+        poster: None,
+    };
+    shell.update_in(cx, |s, window, cx| {
+        s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.show_discover(window, cx);
+        s.discover.query.focus.focus(window, cx);
+    });
+    cx.simulate_input("flas");
+    // The search for "flas" is under way when "h" is typed.
+    let asked = shell.update_in(cx, |s, window, cx| {
+        s.search_titles(window, cx);
+        s.discover.generation
+    });
+    cx.simulate_input("h");
+    shell.update(cx, |s, cx| {
+        s.titles_found(asked, Ok(vec![hit("Flash Gordon")]), cx);
+        assert!(s.discover.hits.is_empty(), "the old answer is not shown");
+    });
+    // The caret moves: nothing is asked again.
+    let now = shell.read_with(cx, |s, _| (s.discover.generation, s.discover.typed));
+    cx.simulate_keystrokes("left shift-left home");
+    assert_eq!(
+        shell.read_with(cx, |s, _| (s.discover.generation, s.discover.typed)),
+        now
+    );
+    // Cut to one letter: the suggestions, not the last results.
+    shell.update(cx, |s, cx| {
+        let generation = s.discover.generation;
+        s.titles_found(generation, Ok(vec![hit("The Flash")]), cx);
+        assert!(!s.discover.hits.is_empty());
+    });
+    cx.simulate_keystrokes("end backspace backspace backspace backspace");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.discover.query.text, "f");
+        assert!(s.discover.hits.is_empty(), "back to the suggestions");
+        assert!(!s.discover.searching);
+    });
+}
+
 #[gpui::test]
 fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);

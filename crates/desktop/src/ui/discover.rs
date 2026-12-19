@@ -3214,14 +3214,18 @@ impl Shell {
             cx.notify();
             return;
         }
+        let before = self.discover.query.text.clone();
         match self.discover.query.key(event, cx) {
             FieldOutcome::Submit => {
                 self.discover.typed += 1;
                 self.search_titles(window, cx)
             }
             FieldOutcome::Cancel => self.go_back(window, cx),
-            FieldOutcome::Changed => self.search_soon(window, cx),
-            FieldOutcome::Ignored => {}
+            // Only an edit searches: moving the caret or selecting does not.
+            FieldOutcome::Changed if self.discover.query.text != before => {
+                self.search_soon(window, cx)
+            }
+            FieldOutcome::Changed | FieldOutcome::Ignored => {}
         }
         cx.notify();
     }
@@ -3232,10 +3236,11 @@ impl Shell {
         self.discover.typed += 1;
         let typed = self.discover.typed;
         let query = self.discover.query.text.trim().to_owned();
-        if query.is_empty() {
-            // Nothing asked: suggestions again, and no answer pending.
-            self.discover.generation += 1;
-            self.discover.searching = false;
+        // Whatever was asked before this edit no longer answers it.
+        self.discover.generation += 1;
+        self.discover.searching = false;
+        if query.chars().count() < 2 {
+            // Too little to ask: suggestions again.
             self.discover.hits.clear();
             self.discover.all_hits.clear();
             self.discover.browsing = None;
@@ -3244,7 +3249,7 @@ impl Shell {
             self.discover.status = SharedString::default();
             return;
         }
-        if query.chars().count() < 2 || self.credentials.get(TMDB).is_none() {
+        if self.credentials.get(TMDB).is_none() {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
