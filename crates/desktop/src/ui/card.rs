@@ -202,10 +202,14 @@ impl RenderOnce for PosterCard {
         let rem = window.rem_size();
         let ring = match (self.selected, self.focused) {
             (true, true) => rgb(ACCENT),
-            (true, false) => rgb(0x8a88a6),
+            // Remembered on a shelf the keys are not on: a quiet edge, so
+            // the only strong outline is where the keys are.
+            (true, false) => rgb(0x45435c),
             _ => rgb(SURFACE),
         };
         let selected = self.selected;
+        // The large play mark is for the card the keys are on.
+        let lit = self.selected && self.focused;
         let group = SharedString::from(format!("card-{:?}", self.id));
         let progress = self.work.progress();
         let (title, caption) = self.work.lines();
@@ -275,7 +279,7 @@ impl RenderOnce for PosterCard {
                                     .items_center()
                                     .justify_center()
                                     .bg(gpui::rgba(0x100f1cc7))
-                                    .opacity(if selected { 0. } else { 1. })
+                                    .opacity(if lit { 0. } else { 1. })
                                     .group_hover(group.clone(), |s| s.opacity(0.))
                                     .child(crate::ui::icons::icon(
                                         crate::ui::icons::Icon::Play,
@@ -290,7 +294,7 @@ impl RenderOnce for PosterCard {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .opacity(if selected { 1. } else { 0. })
+                                    .opacity(if lit { 1. } else { 0. })
                                     .group_hover(group.clone(), |s| s.opacity(1.))
                                     .child(
                                         div()

@@ -2026,10 +2026,17 @@ impl Shell {
                         .pr_6()
                         .pt_2()
                         .pb_6()
-                        .flex()
-                        .flex_col()
-                        .gap_6()
-                        .children(sections),
+                        .child(
+                            // A readable measure: short forms do not stretch
+                            // across a wide window.
+                            div()
+                                .w_full()
+                                .max_w(gpui::rems(56.))
+                                .flex()
+                                .flex_col()
+                                .gap_6()
+                                .children(sections),
+                        ),
                 ),
             )
             .into_any_element()
