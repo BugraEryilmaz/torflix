@@ -466,6 +466,15 @@ impl Shell {
         .detach();
     }
 
+    /// The next episode's page is finding its source under the player's
+    /// Up next card: the viewer sees the player, not the page.
+    pub(crate) fn finding_next(&self) -> bool {
+        self.handoff
+            && self.session.is_none()
+            && self.page == Page::Title
+            && (self.starting() || self.discover.loading_saved)
+    }
+
     /// No next episode after all, or the viewer gave up waiting for it:
     /// back to the page it was started from, out of fullscreen.
     pub(crate) fn end_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,7 +482,15 @@ impl Shell {
             return;
         }
         self.handoff = false;
-        if self.session.is_none() && self.page == Page::Player {
+        self.holding = None;
+        if self.session.is_none() && self.page == Page::Title {
+            // The next episode's page was looking for a source under the
+            // Up next card: that stops, and the viewer goes back.
+            self.cancel_autoplay_start(cx);
+            self.next_fullscreen = false;
+            self.page = self.previous();
+            self.restore_focus(window, cx);
+        } else if self.session.is_none() && self.page == Page::Player {
             self.page = self.previous();
             self.restore_focus(window, cx);
         }

@@ -394,6 +394,12 @@ pub struct Shell {
     /// saying so, while the next is found, rather than the page it was
     /// started from showing for a moment.
     pub(crate) handoff: bool,
+    /// The Up next card's seconds are being counted.
+    handoff_ticking: bool,
+    /// Play was pressed on a title whose source its page must find first:
+    /// the player's opening card holds the screen, named so, until it plays
+    /// or the page shows why it cannot. None for the next episode's handoff.
+    pub(crate) holding: Option<SharedString>,
     /// What an input method is composing in the focused field, in UTF-16.
     pub(crate) composing: Option<(FocusHandle, std::ops::Range<usize>)>,
     /// A field left this key to the platform to make text of: the pages
@@ -538,6 +544,8 @@ impl Shell {
             quit_after_play: false,
             next_fullscreen: false,
             handoff: false,
+            handoff_ticking: false,
+            holding: None,
             composing: None,
             deferred: false,
             started: Instant::now(),
@@ -1762,7 +1770,43 @@ impl Render for Shell {
             self.notice = SharedString::default();
         }
         self.release_fullscreen(window);
+        // The next episode started, or its page stopped finding a source
+        // (none found): the handoff is over, and that page shows why.
+        if self.handoff
+            && (self.session.is_some() || (self.page == Page::Title && !self.finding_next()))
+        {
+            self.handoff = false;
+            self.holding = None;
+        }
+        let finding_next = self.finding_next();
+        if finding_next && !self.player_focus.contains_focused(window, cx) {
+            self.player_focus.focus(window, cx);
+        }
+        // The card says how long finding the source has taken so far.
+        if finding_next && !self.handoff_ticking {
+            self.handoff_ticking = true;
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let going = this.update(cx, |shell, cx| {
+                        let going = shell.finding_next();
+                        match going {
+                            true => cx.notify(),
+                            false => shell.handoff_ticking = false,
+                        }
+                        going
+                    });
+                    if !matches!(going, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let page = match self.page {
+            Page::Title if finding_next => self.handoff_view(cx),
             Page::Home => self.home(window, cx).into_any_element(),
             Page::Player => self.player(window, cx),
             Page::Profiles => self.profiles_page(window, cx),

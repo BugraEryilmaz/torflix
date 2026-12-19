@@ -324,6 +324,12 @@ pub struct DiscoverPage {
     pub replace: Option<(u64, String)>,
     /// What is being looked for while a saved torrent starts.
     pub early: Option<Early>,
+    /// A library title's Play waits for the library to be read again.
+    pub(crate) loading_saved: bool,
+    /// Tests: the providers the next source search asks, and where their
+    /// answers come from, in place of the network.
+    #[cfg(test)]
+    pub(crate) fake_sources: Option<(Vec<String>, async_channel::Receiver<SearchEvent>)>,
     /// The query of the search on its way, and of the results shown: the
     /// heading names what was searched, not what is typed since.
     asking: String,
@@ -427,6 +433,9 @@ impl DiscoverPage {
             direct: None,
             replace: None,
             early: None,
+            loading_saved: false,
+            #[cfg(test)]
+            fake_sources: None,
             generation: 0,
             typed: 0,
             search_generation: 0,
@@ -772,6 +781,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(key) = self.tmdb_key(cx) else {
+            self.end_handoff(window, cx);
             return;
         };
         let kind = match hit.kind {
@@ -856,6 +866,12 @@ impl Shell {
                     Err(e) => {
                         shell.discover.choosing = false;
                         shell.discover.status = format!("Cannot open it: {e}").into();
+                        // Held on the player: back where Play was pressed,
+                        // told why.
+                        if shell.handoff && shell.session.is_none() {
+                            shell.end_handoff(window, cx);
+                            shell.notice = format!("Cannot open it: {e}").into();
+                        }
                         cx.notify();
                     }
                 }
@@ -1158,7 +1174,12 @@ impl Shell {
                 Some((_, error)) => {
                     self.saved_source_failed(card, &error, window, cx);
                 }
-                None => self.play_saved(card, window, cx),
+                // Its card is on a shelf, as the library has it: it starts
+                // now, in this frame.
+                None => match self.card(card).filter(|c| c.source.is_some()) {
+                    Some(found) => self.play_card(&found, window, cx),
+                    None => self.play_saved(card, window, cx),
+                },
             }
             return;
         }
@@ -1466,6 +1487,14 @@ impl Shell {
         }
         let saved = sources::Saved::load(&self.credentials);
         let enabled = sources::sources(&self.device, &saved);
+        #[cfg(test)]
+        let faked = self.discover.fake_sources.take();
+        #[cfg(test)]
+        let names = match &faked {
+            Some((names, _)) => names.clone(),
+            None => sources::provider_names(&enabled),
+        };
+        #[cfg(not(test))]
         let names = sources::provider_names(&enabled);
         let request = sources::request(&view.catalog.title, view.selected_episode());
         // The search begun as its saved source started is this one.
@@ -1531,6 +1560,15 @@ impl Shell {
             return;
         }
         let generation = self.discover.search_generation;
+        #[cfg(test)]
+        let early = match faked {
+            Some((_, events)) => Some(Early {
+                request: request.clone(),
+                started: Instant::now(),
+                events,
+            }),
+            None => early,
+        };
         let receive = match early {
             Some(early) => early.events,
             None => self.ask_providers(enabled, request),
@@ -2423,6 +2461,7 @@ impl Shell {
         };
         // It plays only for the title and episode it was asked for, if
         // nothing dropped the request meanwhile.
+        self.discover.loading_saved = true;
         let epoch = self.discover.play_epoch;
         let link = self.discover.title.as_ref().map(|t| t.link());
         let reply = self
@@ -2430,23 +2469,29 @@ impl Shell {
             .run(move |r| crate::ui::home::load_saved(r, profile));
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
-            let _ = this.update_in(cx, |shell, window, cx| match saved {
-                Ok(saved) => {
-                    let data = crate::ui::library::shelves(&saved, shell.samples);
-                    shell.set_shelves(data, Some(card), window, cx);
-                    let wanted = shell.discover.play_epoch == epoch
-                        && shell.page == Page::Title
-                        && shell.discover.title.as_ref().map(|t| t.link()) == link;
-                    if !wanted {
-                        cx.notify();
-                        return;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.discover.loading_saved = false;
+                match saved {
+                    Ok(saved) => {
+                        let data = crate::ui::library::shelves(&saved, shell.samples);
+                        shell.set_shelves(data, Some(card), window, cx);
+                        let wanted = shell.discover.play_epoch == epoch
+                            && shell.page == Page::Title
+                            && shell.discover.title.as_ref().map(|t| t.link()) == link;
+                        if !wanted {
+                            cx.notify();
+                            return;
+                        }
+                        match shell.card(card) {
+                            Some(found) => shell.play_card(&found, window, cx),
+                            None => shell.report("The new title is not in the library".into(), cx),
+                        }
                     }
-                    match shell.card(card) {
-                        Some(found) => shell.play_card(&found, window, cx),
-                        None => shell.report("The new title is not in the library".into(), cx),
+                    Err(e) => {
+                        shell.end_handoff(window, cx);
+                        shell.report(format!("Cannot load the library: {e:#}"), cx)
                     }
                 }
-                Err(e) => shell.report(format!("Cannot load the library: {e:#}"), cx),
             });
         })
         .detach();
@@ -2586,7 +2631,7 @@ impl Shell {
     }
 
     /// A play on activation or a source being added is under way.
-    fn starting(&self) -> bool {
+    pub(crate) fn starting(&self) -> bool {
         self.discover.title.as_ref().is_some_and(|view| {
             view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some())
         })

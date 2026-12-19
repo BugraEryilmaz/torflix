@@ -748,6 +748,7 @@ impl Shell {
                 // until it opens. Anything else returns to the page it was
                 // started from.
                 self.handoff = after == AfterStop::Next && stopped_saving;
+                self.holding = None;
                 if was_playing && !self.handoff {
                     self.page = self.previous();
                 }

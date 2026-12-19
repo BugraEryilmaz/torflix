@@ -1432,10 +1432,57 @@ impl Shell {
 
     /// Between one episode and the next: the player's black, saying what
     /// is happening, until the next one opens. Escape stops here instead.
-    fn handoff_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn handoff_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.handoff {
             return div().into_any_element();
         }
+        // Once its page is open under this card: which episode, and how
+        // far finding its source has got.
+        let (what, stage) = match self
+            .discover
+            .title
+            .as_ref()
+            .filter(|_| self.page == crate::ui::home::Page::Title)
+        {
+            Some(view) => {
+                let episode = view.episode.and_then(|i| view.catalog.episodes.get(i));
+                let what = match episode {
+                    Some(e) => match e.number {
+                        Some(n) => format!(
+                            "{} · S{} E{} · {}",
+                            view.catalog.title.name, e.season, n, e.name
+                        ),
+                        None => format!("{} · {}", view.catalog.title.name, e.name),
+                    },
+                    None => view.catalog.title.name.clone(),
+                };
+                let stage = match view.search.as_ref() {
+                    Some(search) if search.adding.is_some() => {
+                        "Connecting to its source".to_owned()
+                    }
+                    Some(search) => format!(
+                        "Finding a source · {} s",
+                        search.started.elapsed().as_secs()
+                    ),
+                    None => "Finding a source".to_owned(),
+                };
+                (Some(what), stage)
+            }
+            None if self.holding.is_some() => (None, "Looking it up".to_owned()),
+            None => (None, "Looking up the next episode".to_owned()),
+        };
+        // Play pressed on a title opens as any title does; the next
+        // episode is Up next.
+        let cold = self.holding.clone();
+        let what = what.or_else(|| cold.as_ref().map(|name| name.to_string()));
+        let (heading, selector) = match cold {
+            Some(_) => ("Opening", "player-opening"),
+            None => ("Up next", "player-up-next"),
+        };
+        let said: SharedString = match &what {
+            Some(what) => format!("{heading}: {what}. {stage}").into(),
+            None => format!("Opening the next episode. {stage}").into(),
+        };
         div()
             .id("player-handoff")
             .track_focus(&self.player_focus)
@@ -1454,10 +1501,10 @@ impl Shell {
             }))
             .child(
                 div()
-                    .id("player-up-next")
-                    .debug_selector(|| "player-up-next".into())
+                    .id(selector)
+                    .debug_selector(move || selector.into())
                     .role(Role::Status)
-                    .aria_label("Opening the next episode")
+                    .aria_label(said)
                     .max_w(px(560.))
                     .px_8()
                     .py_6()
@@ -1467,14 +1514,15 @@ impl Shell {
                     .flex_col()
                     .items_center()
                     .gap_3()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child("Up next"))
+                    .child(div().text_sm().text_color(rgb(MUTED)).child(heading))
                     .child(
                         div()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_center()
-                            .child("Opening the next episode"),
+                            .child(what.unwrap_or_else(|| "Opening the next episode".into())),
                     )
+                    .child(div().text_sm().text_color(rgb(MUTED)).child(stage))
                     .child(
                         div()
                             .text_xs()

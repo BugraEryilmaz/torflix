@@ -1616,6 +1616,78 @@ fn a_next_episode_with_no_source_gives_fullscreen_back(cx: &mut TestAppContext) 
     );
 }
 
+/// While the next episode's page finds its source, the viewer stays on the
+/// player's Up next card, in fullscreen, told which episode and how far it
+/// got; the page under it is not shown. Escape there stops looking and
+/// gives the screen back.
+#[gpui::test]
+fn the_next_episode_is_found_under_the_up_next_card(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    find_and_save(&shell, cx, 1, 0);
+    assert!(playing(&shell, cx).is_some(), "the first episode plays");
+    cx.update(|window, _| window.toggle_fullscreen());
+    // The next episode's search asks one indexer, which has not answered.
+    let (_answer, events) = async_channel::unbounded();
+    shell.update(cx, |s, _| {
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events))
+    });
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(s.finding_next(), "finding the next episode's source");
+    });
+    assert!(
+        cx.debug_bounds("player-up-next").is_some(),
+        "the Up next card"
+    );
+    assert!(
+        cx.debug_bounds("title-play").is_none(),
+        "not the page under it"
+    );
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Up next: Coastline · S1 E2 · Lies. Finding a source"),
+        "{tree}"
+    );
+    assert!(
+        cx.update(|window, _| window.is_fullscreen()),
+        "still fullscreen"
+    );
+
+    // Escape: stop looking, and the screen is given back.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_ne!(s.page, Page::Title);
+        assert!(!s.handoff);
+        assert!(s.discover.title.as_ref().is_none_or(|t| !t.autoplay));
+    });
+    assert!(cx.debug_bounds("player-up-next").is_none());
+    assert!(!cx.update(|window, _| window.is_fullscreen()));
+}
+
 /// Every way to press Play is answered within 100 ms by the player and
 /// its opening card, while the source is still opening: Enter on a card,
 /// the lead's Play, the card menu's Play and the title page's Play.
@@ -1624,6 +1696,8 @@ fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
     let (store, _first, _second) = two_episodes();
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     let _sent = fake_player(&shell, cx);
+    // Timed from the press to the first frame drawn after it, with
+    // nothing else run in between; the rest runs after.
     let opened = |what: &str, pressed: std::time::Instant, cx: &mut VisualTestContext| {
         let took = pressed.elapsed();
         assert!(
@@ -1635,6 +1709,7 @@ fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
             "{what}: answered in {took:?}"
         );
         shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player, "{what}"));
+        cx.run_until_parked();
     };
     // Watched a while, so the title leads Home as Continue Watching.
     let stop = |cx: &mut VisualTestContext| {
@@ -1644,17 +1719,10 @@ fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
         shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
         cx.run_until_parked();
     };
-    let press = |key: &'static str, cx: &mut VisualTestContext| {
-        cx.simulate_keystrokes(key);
-        cx.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse(key).unwrap(),
-        });
-    };
-
     // Enter on Home's chosen card.
     shell.update_in(cx, |s, window, cx| s.focus_shelf(window, cx));
     let pressed = std::time::Instant::now();
-    press("enter", cx);
+    key_frame(cx, "enter");
     opened("Enter on a card", pressed, cx);
     stop(cx);
 
@@ -1664,7 +1732,7 @@ fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
         .unwrap_or_else(|| panic!("the lead's Play: {:?}", shelf_titles(&shell, cx)))
         .center();
     let pressed = std::time::Instant::now();
-    cx.simulate_click(at, gpui::Modifiers::default());
+    click_frame(cx, at);
     opened("the lead's Play", pressed, cx);
     stop(cx);
 
@@ -1672,7 +1740,7 @@ fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.menu_for_selection(window, cx));
     cx.run_until_parked();
     let pressed = std::time::Instant::now();
-    press("enter", cx);
+    key_frame(cx, "enter");
     opened("the card menu's Play", pressed, cx);
     stop(cx);
 
@@ -1689,8 +1757,54 @@ fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
         .expect("the title's Play")
         .center();
     let pressed = std::time::Instant::now();
-    cx.simulate_click(at, gpui::Modifiers::default());
+    click_frame(cx, at);
     opened("the title page's Play", pressed, cx);
+}
+
+/// Press at `at` with nothing else run, then draw one frame: what the
+/// viewer sees in the frame after the press.
+fn click_frame(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.draw(cx).clear(cx);
+    });
+}
+
+/// Press and release `key` with nothing else run, then draw one frame.
+fn key_frame(cx: &mut VisualTestContext, key: &'static str) {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+    let keystroke = Keystroke::parse(key).unwrap();
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        window.draw(cx).clear(cx);
+    });
 }
 
 /// Play on the Downloads page and on an Activity row is answered within
@@ -1731,6 +1845,8 @@ fn downloads_and_activity_plays_are_answered_within_100_ms(cx: &mut TestAppConte
             cx.run_until_parked();
         }
     };
+    // Timed from the press to the first frame drawn after it, with
+    // nothing else run in between; the rest runs after.
     let opened = |what: &str, pressed: std::time::Instant, cx: &mut VisualTestContext| {
         let took = pressed.elapsed();
         assert!(
@@ -1742,6 +1858,7 @@ fn downloads_and_activity_plays_are_answered_within_100_ms(cx: &mut TestAppConte
             "{what}: answered in {took:?}"
         );
         shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player, "{what}"));
+        cx.run_until_parked();
     };
 
     // A finished download's Play.
@@ -1752,7 +1869,7 @@ fn downloads_and_activity_plays_are_answered_within_100_ms(cx: &mut TestAppConte
         .debug_bounds(Box::leak(format!("download-{id}-play").into_boxed_str()))
         .expect("a Play button");
     let pressed = std::time::Instant::now();
-    cx.simulate_click(play.center(), gpui::Modifiers::default());
+    click_frame(cx, play.center());
     opened("the download's Play", pressed, cx);
     end(&shell, cx, End::Stopped);
     settle(cx);
@@ -1764,7 +1881,7 @@ fn downloads_and_activity_plays_are_answered_within_100_ms(cx: &mut TestAppConte
         .find_map(|i| cx.debug_bounds(format!("notification-play-{i}").leak()))
         .expect("the notification's Play");
     let pressed = std::time::Instant::now();
-    cx.simulate_click(play.center(), gpui::Modifiers::default());
+    click_frame(cx, play.center());
     opened("the Activity row's Play", pressed, cx);
 }
 

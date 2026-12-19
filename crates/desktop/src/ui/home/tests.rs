@@ -3009,9 +3009,10 @@ fn film_in_library(
 #[gpui::test]
 fn a_library_play_left_behind_does_not_start(cx: &mut TestAppContext) {
     let (shell, cx, _sent) = film_in_library(cx);
-    // Play asks the library for the saved source; Home is opened before
-    // it answers.
+    // Play asks the library for the saved source (its card is not on a
+    // shelf yet); Home is opened before it answers.
     shell.update_in(cx, |s, window, cx| {
+        s.shelves.clear();
         s.play_title(window, cx);
         s.show_home(window, cx);
     });
@@ -3540,8 +3541,8 @@ fn right_clicking_another_result_drops_the_one_opening(cx: &mut TestAppContext) 
     let second = shell.read_with(cx, |s, _| {
         s.card_bounds.borrow()[&crate::ui::menu::result_key(1)].center()
     });
-    // Play the first, then right-click the second before the first opens.
-    shell.update_in(cx, |s, window, cx| s.activate_result(0, true, window, cx));
+    // Open the first, then right-click the second before the first opens.
+    shell.update_in(cx, |s, window, cx| s.activate_result(0, false, window, cx));
     assert!(shell.read_with(cx, |s, _| s.result_opening()));
     cx.simulate_event(MouseDownEvent {
         button: MouseButton::Right,
@@ -5631,12 +5632,17 @@ fn a_card_still_opening_is_dropped_when_another_is_selected(cx: &mut TestAppCont
     };
     let (shelf, a) = place(works[0].0 as u64, &shell, cx);
     let (_, b) = place(works[1].0 as u64, &shell, cx);
-    // A recommendation is asked to play from the first card, and the
-    // viewer moves on to the second before it opens.
+    // A recommendation is asked to play from the first card: the player's
+    // opening card holds the screen at once. The viewer gives up with
+    // Escape and moves on to the second card before the title opens.
     shell.update_in(cx, |s, window, cx| {
         s.select(shelf, a, window, cx);
         s.open_card(open.clone(), true, window, cx);
         assert!(s.notice.starts_with("Opening"), "{}", s.notice);
+        assert_eq!(s.page, Page::Player, "held on the player");
+        assert!(s.handoff && s.holding.is_some());
+        s.end_handoff(window, cx);
+        assert_eq!(s.page, Page::Home);
         s.select(shelf, b, window, cx);
     });
     cx.run_until_parked();
@@ -5685,4 +5691,55 @@ fn a_letter_shown_in_a_menu_chooses_its_item(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.read_with(cx, |s, _| assert!(s.menu.is_none(), "the menu closed"));
     assert!(watched(&shell, cx), "M in the menu marked it watched");
+}
+
+/// Play on a title whose source its page must find: the player's opening
+/// card answers at once and holds the screen, saying what it is doing,
+/// while the page looks up the title and finds a source under it. When no
+/// source turns up, the page shows why, with its sources to choose from.
+#[gpui::test]
+fn a_cold_play_holds_the_player_until_it_plays_or_says_why(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let open = crate::ui::library::Open {
+        title: torflix_store::TitleRef::of_catalog(&saved.title).unwrap(),
+        catalog: Some(saved.id),
+        episode: None,
+    };
+    // One indexer, which has not answered yet.
+    let (answer, events) = async_channel::unbounded();
+    shell.update(cx, |s, _| {
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events))
+    });
+    shell.update_in(cx, |s, window, cx| s.open_card(open, true, window, cx));
+    // In the same frame: the player, and its opening card naming the title.
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("player-opening").is_some());
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
+    cx.run_until_parked();
+    // The page opened under it and is finding a source: still the card.
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(s.finding_next());
+    });
+    assert!(cx.debug_bounds("player-opening").is_some());
+    assert!(cx.debug_bounds("title-play").is_none(), "not the page");
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Opening: Sprite Fright. Finding a source"),
+        "{tree}"
+    );
+    // Nothing found: the page says why, and the hold is over.
+    answer
+        .send_blocking(torflix_providers::search::Event::Done)
+        .unwrap();
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(!s.handoff && s.holding.is_none());
+        assert!(s.session.is_none());
+    });
+    assert!(cx.debug_bounds("player-opening").is_none());
 }
