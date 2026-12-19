@@ -1560,6 +1560,83 @@ fn a_next_episode_with_no_source_gives_fullscreen_back(cx: &mut TestAppContext) 
     );
 }
 
+/// Every way to press Play is answered within 100 ms by the player and
+/// its opening card, while the source is still opening: Enter on a card,
+/// the lead's Play, the card menu's Play and the title page's Play.
+#[gpui::test]
+fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let opened = |what: &str, pressed: std::time::Instant, cx: &mut VisualTestContext| {
+        let took = pressed.elapsed();
+        assert!(
+            cx.debug_bounds("player-opening").is_some(),
+            "{what}: no opening card"
+        );
+        assert!(
+            took < Duration::from_millis(100),
+            "{what}: answered in {took:?}"
+        );
+        shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player, "{what}"));
+    };
+    // Watched a while, so the title leads Home as Continue Watching.
+    let stop = |cx: &mut VisualTestContext| {
+        let mut clock = 0.;
+        play_through(&shell, cx, &mut clock, 0., 100.);
+        end(&shell, cx, End::Stopped);
+        shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+        cx.run_until_parked();
+    };
+    let press = |key: &'static str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+    };
+
+    // Enter on Home's chosen card.
+    shell.update_in(cx, |s, window, cx| s.focus_shelf(window, cx));
+    let pressed = std::time::Instant::now();
+    press("enter", cx);
+    opened("Enter on a card", pressed, cx);
+    stop(cx);
+
+    // The lead's Play.
+    let at = cx
+        .debug_bounds("lead-play")
+        .unwrap_or_else(|| panic!("the lead's Play: {:?}", shelf_titles(&shell, cx)))
+        .center();
+    let pressed = std::time::Instant::now();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    opened("the lead's Play", pressed, cx);
+    stop(cx);
+
+    // The card menu's Play, its first item.
+    shell.update_in(cx, |s, window, cx| s.menu_for_selection(window, cx));
+    cx.run_until_parked();
+    let pressed = std::time::Instant::now();
+    press("enter", cx);
+    opened("the card menu's Play", pressed, cx);
+    stop(cx);
+
+    // The title page's Play.
+    let at = cx
+        .debug_bounds("lead-details")
+        .expect("the lead's details")
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+    let at = cx
+        .debug_bounds("title-play")
+        .expect("the title's Play")
+        .center();
+    let pressed = std::time::Instant::now();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    opened("the title page's Play", pressed, cx);
+}
+
 /// Play is answered in the next frame: the player shows what is opening,
 /// then the stage it reached and how long it has taken, in plain words.
 #[gpui::test]

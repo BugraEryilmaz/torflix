@@ -346,9 +346,63 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(paused, "the overlay follows a pause");
+        // Play and Stop from the overlay reach Torflix too.
+        assert!(listed.TryPlayAsync().unwrap().get().unwrap());
+        assert_eq!(pressed("play"), Button::Play);
+        assert!(listed.TryStopAsync().unwrap().get().unwrap());
+        assert_eq!(pressed("stop"), Button::Stop);
+        // The last episode: the overlay offers no Next.
+        let next_enabled = || {
+            find().map(|(_, _, one)| {
+                one.GetPlaybackInfo()
+                    .unwrap()
+                    .Controls()
+                    .unwrap()
+                    .IsNextEnabled()
+                    .unwrap()
+            })
+        };
+        assert_eq!(next_enabled(), Some(true));
+        session
+            .show(Some(
+                &NowPlaying {
+                    next: false,
+                    ..playing(10.)
+                }
+                .with_title(&title),
+            ))
+            .expect("last episode");
+        let mut hidden = false;
+        for _ in 0..50 {
+            if next_enabled() == Some(false) {
+                hidden = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(hidden, "no Next on the last episode");
+        // Playback over: the system lists the title no more.
         session.show(None).expect("closed");
+        let mut gone = false;
+        for _ in 0..50 {
+            if find().is_none_or(|(_, status, _)| status == Status::Closed) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(gone, "the session closes when playback ends");
         drop(session);
         unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    impl NowPlaying {
+        fn with_title(self, title: &str) -> Self {
+            Self {
+                title: title.into(),
+                ..self
+            }
+        }
     }
 
     fn playing(position: f64) -> NowPlaying {

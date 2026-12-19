@@ -92,7 +92,10 @@ pub const OVERLAY: u32 = 0x16152a;
 /// A labelled button. `primary` is the page's main action. With no `text`
 /// the caller draws its face (an icon, or an icon and a word) and names it.
 pub fn button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<gpui::Div> {
+    let id = id.into();
+    let name = id.to_string();
     button_style(primary)
+        .debug_selector(move || name)
         .id(id)
         .role(Role::Button)
         .aria_label(SharedString::from(text.to_owned()))
