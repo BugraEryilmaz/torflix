@@ -2092,6 +2092,14 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
                 "New episode: Coastline S1 E2",
                 "A source was found",
             )?;
+            // Then it got ready: one row says both.
+            r.notify(
+                ada,
+                &format!("ready:{coastline}:1:2"),
+                "ready",
+                "Ready to play: Coastline S1 E2",
+                "Its start is saved on this computer: it starts at once.",
+            )?;
             // About something no longer here: nothing to play.
             r.notify(ada, "download:999", "download", "Downloaded: Gone", "")?;
             Ok(())
@@ -2107,12 +2115,15 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let tree = a11y(cx);
-    assert!(tree.contains("Play New episode: Coastline S1 E2"), "{tree}");
+    assert!(tree.contains("Play Ready to play: Coastline S1 E2"), "{tree}");
+    assert!(tree.contains("Earlier: New episode"), "{tree}");
+    assert!(!tree.contains("Play New episode"), "{tree}");
     assert!(!tree.contains("Play Downloaded: Gone"), "{tree}");
-    // Newest first: the download notice leads.
-    let play = cx
-        .debug_bounds("notification-play-1")
-        .expect("the episode's Play");
+    let plays: Vec<_> = (0..3)
+        .filter_map(|i| cx.debug_bounds(format!("notification-play-{i}").leak()))
+        .collect();
+    assert_eq!(plays.len(), 1, "one row for the episode, none for what is gone");
+    let play = plays[0];
     cx.simulate_click(play.center(), gpui::Modifiers::default());
     for _ in 0..3 {
         store.run_blocking(|_| Ok(())).unwrap();

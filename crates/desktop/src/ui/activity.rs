@@ -55,6 +55,18 @@ pub struct Usage {
     pub downloads: u64,
 }
 
+/// The episode a notification is about, "12:1:3", when it is about one.
+fn about(key: &str) -> Option<String> {
+    let mut parts = key.split(':');
+    match parts.next()? {
+        "release" | "ready" => {
+            let (catalog, season, number) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(format!("{catalog}:{season}:{number}"))
+        }
+        _ => None,
+    }
+}
+
 /// What a notification's Play starts.
 #[derive(Clone, Debug)]
 enum Act {
@@ -815,15 +827,45 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2();
-        let notifications_list = page.notifications.clone();
-        for (i, n) in notifications_list.iter().enumerate() {
+        // One row an episode: the newest news of it, with what came before
+        // ("New episode", then "Ready to play") on a line under it.
+        let mut rows: Vec<(usize, Notification, Vec<Notification>)> = Vec::new();
+        let mut episodes: std::collections::HashMap<String, usize> = Default::default();
+        for (i, n) in page.notifications.iter().enumerate() {
+            match about(&n.key) {
+                Some(episode) => match episodes.get(&episode) {
+                    Some(&at) => rows[at].2.push(n.clone()),
+                    None => {
+                        episodes.insert(episode, rows.len());
+                        rows.push((i, n.clone(), Vec::new()));
+                    }
+                },
+                None => rows.push((i, n.clone(), Vec::new())),
+            }
+        }
+        for (i, n, earlier) in rows {
+            let n = &n;
+            let read = n.read && earlier.iter().all(|e| e.read);
+            let before = earlier
+                .iter()
+                .map(|e| {
+                    let what = e.title.split(": ").next().unwrap_or(&e.title);
+                    format!("{what}, {}", ago(e.created_ms, clock))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let before = (!before.is_empty()).then(|| format!("Earlier: {before}"));
             let act = self.notification_act(n);
-            let new = if n.read { "" } else { "New · " };
+            let new = if read { "" } else { "New · " };
             let text = format!(
-                "{new}{} · {} · {}",
+                "{new}{} · {} · {}{}",
                 when(n.created_ms, false),
                 n.title,
-                n.body
+                n.body,
+                before
+                    .as_ref()
+                    .map(|b| format!(". {b}"))
+                    .unwrap_or_default()
             );
             notifications = notifications.child(
                 div()
@@ -843,7 +885,7 @@ impl Shell {
                             .flex_none()
                             .size(px(7.))
                             .rounded_full()
-                            .when(!n.read, |dot| dot.bg(rgb(ACCENT))),
+                            .when(!read, |dot| dot.bg(rgb(ACCENT))),
                     )
                     .child(
                         div()
@@ -854,10 +896,15 @@ impl Shell {
                             .child(
                                 div()
                                     .text_sm()
-                                    .when(!n.read, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .when(!read, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .child(n.title.clone()),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(n.body.clone())),
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(n.body.clone()))
+                            .when_some(before, |words, before| {
+                                words.child(
+                                    div().text_xs().text_color(rgb(style::FAINT)).child(before),
+                                )
+                            }),
                     )
                     .child(
                         div()
