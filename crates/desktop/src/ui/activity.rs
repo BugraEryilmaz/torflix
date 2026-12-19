@@ -871,7 +871,15 @@ impl Shell {
         let mut notifications = div()
             .id("activity-notifications")
             .role(Role::List)
-            .aria_label("Notifications")
+            .aria_label("New notifications")
+            .flex()
+            .flex_col()
+            .gap_2();
+        // What was read before stays, under a heading of its own.
+        let mut older = div()
+            .id("activity-notifications-earlier")
+            .role(Role::List)
+            .aria_label("Earlier notifications")
             .flex()
             .flex_col()
             .gap_2();
@@ -915,7 +923,8 @@ impl Shell {
                     .map(|b| format!(". {b}"))
                     .unwrap_or_default()
             );
-            notifications = notifications.child(
+            let row = (
+                read,
                 div()
                     .id(("notification", i))
                     .role(Role::ListItem)
@@ -975,6 +984,10 @@ impl Shell {
                         )
                     }),
             );
+            match row {
+                (true, row) => older = older.child(row),
+                (false, row) => notifications = notifications.child(row),
+            }
         }
         if page.notifications.is_empty() && page.loaded {
             notifications = notifications.child(muted(
@@ -984,10 +997,19 @@ impl Shell {
         }
 
         let fresh = page.notifications.iter().any(|n| !n.read);
+        let earlier = page.notifications.iter().any(|n| n.read);
+        // Nothing at all: the empty line sits where the news would.
         let (notifications_first, notifications_later) = if fresh {
-            (notifications, None)
+            (notifications, earlier.then_some(older))
+        } else if earlier {
+            (div().id("activity-notifications-none"), Some(older))
         } else {
             (div().id("activity-notifications-none"), Some(notifications))
+        };
+        let later_heading = if earlier {
+            "Earlier notifications"
+        } else {
+            "New for you"
         };
 
         let usage = page.usage;
@@ -1265,7 +1287,7 @@ impl Shell {
                                     .flex()
                                     .flex_col()
                                     .gap_3()
-                                    .child(section("activity-notifications-heading", "New for you"))
+                                    .child(section("activity-earlier-heading", later_heading))
                                     .child(n)
                             }))
                             .child(section("activity-space", "Storage"))

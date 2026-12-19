@@ -1728,7 +1728,21 @@ fn activity_lists_every_notification_it_marks_read(cx: &mut TestAppContext) {
         let first = s.activity.notifications.first().expect("a notification");
         assert_eq!(first.title, "Item later");
         assert!(!first.read, "shown as new");
+        assert!(s.activity.notifications.iter().any(|n| n.read));
     });
+    // What was read on an earlier visit sits under a heading of its own,
+    // after the follows; the new item stays on top.
+    let tree = a11y(cx);
+    let new = tree.find("Item later").expect("the new item");
+    let follows = tree.find("You follow no series yet").expect("the follows");
+    let heading = tree
+        .find("Earlier notifications")
+        .expect("the earlier heading");
+    let old = tree.find("More 24").expect("an earlier notification");
+    assert!(
+        new < follows && follows < heading && heading < old,
+        "{tree}"
+    );
 }
 
 /// A short episode left for the next one over its credits counts as
@@ -3707,4 +3721,43 @@ fn continue_watching_keeps_one_card_per_series(cx: &mut TestAppContext) {
         let ids: Vec<u64> = shelf.works.iter().map(|w| w.id).collect();
         assert_eq!(ids, vec![second.0 as u64], "the episode watched last, once");
     });
+}
+
+/// Escape over the credits closes the card even when one of the bar's
+/// controls has the keys, and the player says whether it plays or waits.
+#[gpui::test]
+fn escape_from_a_control_closes_the_credits_card(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    assert!(a11y(cx).contains("Playing Coastline"));
+    shell.update(cx, |s, cx| {
+        s.session.as_mut().unwrap().state.paused = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("Paused: Coastline"));
+    shell.update(cx, |s, cx| {
+        s.session.as_mut().unwrap().state.paused = false;
+        cx.notify();
+    });
+    play_through(&shell, cx, &mut clock, 555.5, 562.);
+    assert!(cx.debug_bounds("credits-card").is_some());
+    // Tab to a control on the bar, then Escape.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(shell.update_in(cx, |s, window, cx| {
+        s.player_focus.contains_focused(window, cx) && !s.player_focus.is_focused(window)
+    }));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("credits-card").is_none());
+    shell.update_in(cx, |s, window, _| {
+        assert!(s.player_focus.is_focused(window))
+    });
+    assert_eq!(playing(&shell, cx), Some(first));
 }

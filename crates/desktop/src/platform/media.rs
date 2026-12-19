@@ -46,6 +46,8 @@ pub struct Media {
     /// What the system shows now and when it was shown, to skip updates
     /// that change nothing.
     shown: std::cell::RefCell<Option<(NowPlaying, std::time::Instant)>>,
+    /// The last update failed: the next one is sent whatever it says.
+    failed: std::cell::Cell<bool>,
 }
 
 impl Media {
@@ -63,6 +65,7 @@ impl Media {
         Ok(Self {
             inner,
             shown: Default::default(),
+            failed: Default::default(),
         })
     }
 
@@ -71,12 +74,17 @@ impl Media {
     /// system moves it on by itself.
     pub fn show(&self, now: Option<NowPlaying>) {
         let mut shown = self.shown.borrow_mut();
-        if same(shown.as_ref(), now.as_ref()) {
+        if !self.failed.get() && same(shown.as_ref(), now.as_ref()) {
             return;
         }
         if let Err(e) = self.inner.show(now.as_ref()) {
             log::warn!("Cannot update the system media session: {e}");
+            // Not shown, so the next update tries again rather than
+            // taking it as said.
+            self.failed.set(true);
+            return;
         }
+        self.failed.set(false);
         *shown = now.map(|now| (now, std::time::Instant::now()));
     }
 }

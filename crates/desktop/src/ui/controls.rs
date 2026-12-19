@@ -564,8 +564,12 @@ impl Shell {
                 // The focused control acts on the key's release; a slider
                 // has no press of its own, so Space still pauses there.
                 "enter" | "space" if !self.slider_focused(window) => return,
-                // Back to the picture's own keys.
+                // Back to the picture's own keys, and the credits card, the
+                // topmost thing, closes with it.
                 "escape" => {
+                    if self.credits_card().is_some() {
+                        self.watch_credits(cx);
+                    }
                     self.player_focus.focus(window, cx);
                     cx.notify();
                     return;
@@ -1645,7 +1649,14 @@ impl Shell {
                 }),
             )
             .role(Role::Region)
-            .aria_label(SharedString::from(format!("Playing {title}")))
+            // Says what the picture is doing, as the bar's button does.
+            .aria_label(SharedString::from(if self.opening() {
+                format!("Opening {title}")
+            } else if self.session.as_ref().is_some_and(|s| s.state.paused) {
+                format!("Paused: {title}")
+            } else {
+                format!("Playing {title}")
+            }))
             .track_focus(&self.player_focus)
             .size_full()
             .relative()

@@ -179,6 +179,9 @@ impl Shell {
                 .id(("profile", id))
                 .role(Role::ListBoxOption)
                 .aria_selected(selected)
+                // The list keeps the keys; the chosen tile is what a screen
+                // reader names, as on Home's shelves.
+                .when(selected, |tile| tile.aria_active_descendant())
                 .aria_position_in_set(id + 1)
                 .aria_size_of_set(count)
                 .w(px(150.))
