@@ -3401,7 +3401,7 @@ impl Shell {
                 this.discover.query.focus.focus(window, cx);
                 cx.notify();
             }));
-        let search = div()
+        let mut search = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -3489,8 +3489,8 @@ impl Shell {
                     )),
             );
         }
-        // Movies or series, and before a search a genre: chips that narrow
-        // what is shown.
+        // Movies or series, beside the search, and before a search a genre
+        // under it: chips that narrow what is shown.
         let chip = |id: String, text: String, on: bool| {
             crate::ui::style::tabbable(crate::ui::settings::plain_chip(
                 id,
@@ -3499,10 +3499,11 @@ impl Shell {
                 on,
             ))
         };
-        let mut filters = div()
-            .id("discover-filters")
+        let mut kinds = div()
+            .id("discover-kinds")
             .role(Role::Group)
             .aria_label("Show")
+            .ml_2()
             .flex()
             .flex_wrap()
             .gap_2();
@@ -3511,7 +3512,7 @@ impl Shell {
             ("Movies", Some(TitleKind::Movie)),
             ("Series", Some(TitleKind::Series)),
         ] {
-            filters = filters.child(
+            kinds = kinds.child(
                 chip(
                     format!("filter-{}", name.to_lowercase()),
                     name.into(),
@@ -3525,10 +3526,19 @@ impl Shell {
                 })),
             );
         }
+        search = search.child(kinds);
+        let mut filters = None;
         if suggesting || self.discover.browsing.is_some() {
+            let mut genres = div()
+                .id("discover-filters")
+                .role(Role::Group)
+                .aria_label("Genre")
+                .flex()
+                .flex_wrap()
+                .gap_2();
             for genre in self.offered_genres() {
                 let on = self.discover.genre.as_deref() == Some(genre);
-                filters = filters.child(
+                genres = genres.child(
                     chip(format!("filter-genre-{genre}"), genre.into(), on).on_click(cx.listener(
                         move |this, _, window, cx| {
                             // A second press shows every genre again.
@@ -3538,7 +3548,7 @@ impl Shell {
                 );
             }
             let more = self.discover.more_genres;
-            filters = filters.child(
+            genres = genres.child(
                 chip(
                     "filter-genre-more".into(),
                     if more {
@@ -3555,21 +3565,20 @@ impl Shell {
                     cx.notify();
                 })),
             );
+            filters = Some(genres);
         }
-        let mut parts = vec![
-            search.into_any_element(),
-            filters.into_any_element(),
-            div()
-                .id("results-heading")
-                .role(Role::Heading)
-                .aria_level(2)
-                .aria_label(SharedString::from(heading.clone()))
-                .pt_2()
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(heading)
-                .into_any_element(),
-        ];
+        let mut parts = vec![search.into_any_element()];
+        parts.extend(filters.map(IntoElement::into_any_element));
+        parts.extend([div()
+            .id("results-heading")
+            .role(Role::Heading)
+            .aria_level(2)
+            .aria_label(SharedString::from(heading.clone()))
+            .pt_2()
+            .text_lg()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(heading)
+            .into_any_element()]);
         let connected = self
             .credentials
             .get(crate::ui::settings::TMDB)

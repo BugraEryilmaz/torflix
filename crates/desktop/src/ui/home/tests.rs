@@ -259,6 +259,61 @@ fn the_selected_card_stays_in_view_at_any_width(cx: &mut TestAppContext) {
     }
 }
 
+/// In a short window the lead keeps to its title, episode and buttons,
+/// so the first shelf under it shows its cards' names without a scroll.
+#[gpui::test]
+fn a_short_window_shows_the_first_shelf_under_the_lead(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    for (width, height) in [(900., 640.), (1280., 720.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let under = shell.read_with(cx, |s, _| {
+            // The lead's own shelf, or the next when the lead stands in for it.
+            let (lead, solo) = s.lead().expect("a lead");
+            s.shelves[lead + usize::from(solo)].works[0].id
+        });
+        shell.read_with(cx, |s, _| {
+            let laid = s.card_bounds.borrow();
+            let card = laid.get(&under).expect("the first card under the lead");
+            assert!(card.bottom() <= px(height), "at {width}x{height}: {card:?}");
+        });
+    }
+}
+
+/// Search results start high enough in a short window that the first
+/// row's names show: the kind chips sit beside the search.
+#[gpui::test]
+fn a_short_window_shows_the_first_results_with_their_names(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    shell.update_in(cx, |s, window, cx| {
+        s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.show_discover(window, cx);
+        s.discover.all_hits = (0..8)
+            .map(|i| torflix_providers::tmdb::Hit {
+                id: i,
+                kind: torflix_providers::Kind::Movie,
+                name: format!("Film {i}"),
+                year: None,
+                overview: String::new(),
+                poster: None,
+            })
+            .collect();
+        s.filter_results();
+    });
+    cx.simulate_resize(size(px(900.), px(640.)));
+    cx.run_until_parked();
+    let first = shell.read_with(cx, |s, _| {
+        s.card_bounds.borrow()[&crate::ui::menu::result_key(0)]
+    });
+    assert!(first.bottom() <= px(640.), "{first:?}");
+    let field = cx.debug_bounds("discover-search").expect("the search");
+    let all = cx.debug_bounds("filter-all").expect("the kind chips");
+    assert!(
+        all.top() < field.bottom(),
+        "beside the search: {field:?} {all:?}"
+    );
+}
+
 #[gpui::test]
 fn screen_readers_see_labelled_virtualized_shelves(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 2000);
