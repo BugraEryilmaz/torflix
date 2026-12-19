@@ -2965,3 +2965,29 @@ fn a_short_episode_offers_the_next_over_its_last_quarter(cx: &mut TestAppContext
     cx.run_until_parked();
     assert!(cx.debug_bounds("credits-next").is_some(), "14 s left");
 }
+
+/// Subtitles that could not be used are said in the Subtitles panel,
+/// where they were asked for, beside the ways to get others.
+#[gpui::test]
+fn a_subtitle_file_that_fails_is_said_in_its_panel(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    play_work(&shell, cx, first);
+    shell.update_in(cx, |s, window, cx| {
+        s.toggle_panel(crate::ui::controls::Panel::Subtitles, window, cx);
+        s.add_subtitle_file(std::path::PathBuf::from("Z:/nowhere/missing.srt"), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("subtitles-problem").is_some(),
+        "said in the panel"
+    );
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("That file could not be used as subtitles: Cannot find that file. Load another file, or find some online."),
+        "{tree}"
+    );
+    assert!(tree.contains("Load subtitles from a file"), "{tree}");
+}

@@ -85,6 +85,9 @@ pub struct Captions {
     looked: bool,
     /// Subtitle files the player has listed so far.
     pub externals: usize,
+    /// The last subtitles asked for that could not be used, said in the
+    /// panel where they were asked for, beside what to do instead.
+    pub problem: Option<SharedString>,
 }
 
 impl Captions {
@@ -103,6 +106,7 @@ impl Captions {
             online: Online::Idle,
             looked: false,
             externals: 0,
+            problem: None,
         }
     }
 
@@ -405,7 +409,13 @@ impl Shell {
         let bytes = match read {
             Ok(bytes) => bytes,
             Err(e) => {
-                self.notice = format!("Cannot load subtitles: {e}").into();
+                let said: SharedString =
+                    format!("That file could not be used as subtitles: {e}. Load another file, or find some online.")
+                        .into();
+                match self.session.as_mut() {
+                    Some(session) => session.captions.problem = Some(said),
+                    None => self.notice = said,
+                }
                 cx.notify();
                 return;
             }
@@ -421,6 +431,7 @@ impl Shell {
         let Some(session) = &mut self.session else {
             return;
         };
+        session.captions.problem = None;
         session.captions.control = SubtitleControl::Manual;
         session.tracks_chosen = true;
         let found = SubtitleMatch {
@@ -536,6 +547,7 @@ impl Shell {
             return;
         };
         let previous = std::mem::replace(&mut captions.online, Online::Fetching);
+        captions.problem = None;
         captions.control = SubtitleControl::Manual;
         session.tracks_chosen = true;
         let (http, id) = (self.http.clone(), session.id);
@@ -568,7 +580,13 @@ impl Shell {
                     }
                     Err(e) => {
                         session.captions.online = previous;
-                        shell.notice = format!("Cannot download those subtitles: {e}").into();
+                        session.captions.problem = Some(
+                            format!(
+                                "Those subtitles could not be downloaded ({e}). Choose others \
+                                 below, or load a file."
+                            )
+                            .into(),
+                        );
                     }
                 }
                 cx.notify();
@@ -764,6 +782,17 @@ impl Shell {
             );
         }
         let mut online = div().flex().flex_col().gap_2();
+        if let Some(problem) = &captions.problem {
+            online = online.child(
+                div()
+                    .id("subtitles-problem")
+                    .debug_selector(|| "subtitles-problem".into())
+                    .role(Role::Alert)
+                    .aria_label(problem.clone())
+                    .text_color(rgb(0xff956b))
+                    .child(problem.clone()),
+            );
+        }
         match &captions.online {
             Online::Idle => {}
             Online::Searching => {

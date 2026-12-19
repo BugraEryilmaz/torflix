@@ -409,7 +409,12 @@ impl Shell {
         }));
     }
 
-    fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_panel(
+        &mut self,
+        panel: Panel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.panel = (self.panel != Some(panel)).then_some(panel);
         self.chrome.panel_cursor = None;
         if self.panel == Some(Panel::Sources) {

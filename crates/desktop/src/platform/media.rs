@@ -396,6 +396,8 @@ mod tests {
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
+    // Only the Windows session test names a title of its own.
+    #[cfg(windows)]
     impl NowPlaying {
         fn with_title(self, title: &str) -> Self {
             Self {
