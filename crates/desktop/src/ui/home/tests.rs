@@ -1314,6 +1314,12 @@ fn a_limit_takes_a_value_of_ones_own(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     let tree = a11y(cx);
     assert!(tree.contains("Type a whole number of Mbit/s"), "{tree}");
+    // The field is a number's width: Save stands beside it, not over it.
+    let field = cx
+        .debug_bounds("field-Custom value in Mbit/s")
+        .expect("the field");
+    let save = cx.debug_bounds("custom-save").expect("Save");
+    assert!(field.right() <= save.left(), "{field:?} {save:?}");
     cx.simulate_keystrokes("backspace enter");
     cx.run_until_parked();
     let device = store.run_blocking(|r| r.device_settings()).unwrap();

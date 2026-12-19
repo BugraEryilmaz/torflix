@@ -825,6 +825,9 @@ impl Shell {
                 "",
                 window,
             )
+            // A number's width, not a sentence's.
+            .min_w(px(0.))
+            .w_full()
             .on_key_down(cx.listener(Self::custom_typed))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.settings_page.custom_field.focus.focus(window, cx);
@@ -837,7 +840,7 @@ impl Shell {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(div().w(gpui::rems(6.)).child(field))
+                .child(div().w(gpui::rems(7.)).child(field))
                 .child(label(which.unit()))
                 .child(
                     crate::ui::style::button("custom-save", "Save", true)
