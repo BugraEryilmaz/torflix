@@ -1693,6 +1693,81 @@ fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
     opened("the title page's Play", pressed, cx);
 }
 
+/// Play on the Downloads page and on an Activity row is answered within
+/// 100 ms too: the player and its opening card, in the next frame.
+#[gpui::test]
+fn downloads_and_activity_plays_are_answered_within_100_ms(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_owned();
+    let (video, size) = store
+        .run_blocking(move |r| {
+            let ada = r.profiles()?[0].id;
+            let (download, _) = r.start_download(ada, first, &path)?;
+            let done = r.complete_download(download.id, &[])?;
+            let coastline = r.work_link(second)?.expect("a catalog title").id;
+            r.follow(ada, coastline)?;
+            r.mark_episodes(ada, coastline, &[(1, 1)], true)?;
+            r.notify(
+                ada,
+                &format!("ready:{coastline}:1:2"),
+                "ready",
+                "Ready to play: Coastline S1 E2",
+                "Its start is saved on this computer: it starts at once.",
+            )?;
+            Ok((done.video(), done.size))
+        })
+        .unwrap();
+    std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+    std::fs::File::create(&video)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let settle = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            store.run_blocking(|_| Ok(())).unwrap();
+            cx.run_until_parked();
+        }
+    };
+    let opened = |what: &str, pressed: std::time::Instant, cx: &mut VisualTestContext| {
+        let took = pressed.elapsed();
+        assert!(
+            cx.debug_bounds("player-opening").is_some(),
+            "{what}: no opening card"
+        );
+        assert!(
+            took < Duration::from_millis(100),
+            "{what}: answered in {took:?}"
+        );
+        shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player, "{what}"));
+    };
+
+    // A finished download's Play.
+    shell.update_in(cx, |s, window, cx| s.show_downloads(window, cx));
+    settle(cx);
+    let id = shell.read_with(cx, |s, _| s.downloads.list[0].id);
+    let play = cx
+        .debug_bounds(Box::leak(format!("download-{id}-play").into_boxed_str()))
+        .expect("a Play button");
+    let pressed = std::time::Instant::now();
+    cx.simulate_click(play.center(), gpui::Modifiers::default());
+    opened("the download's Play", pressed, cx);
+    end(&shell, cx, End::Stopped);
+    settle(cx);
+
+    // An Activity row's Play.
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    settle(cx);
+    let play = (0..3)
+        .find_map(|i| cx.debug_bounds(format!("notification-play-{i}").leak()))
+        .expect("the notification's Play");
+    let pressed = std::time::Instant::now();
+    cx.simulate_click(play.center(), gpui::Modifiers::default());
+    opened("the Activity row's Play", pressed, cx);
+}
+
 /// Play is answered in the next frame: the player shows what is opening,
 /// then the stage it reached and how long it has taken, in plain words.
 #[gpui::test]
