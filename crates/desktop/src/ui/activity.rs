@@ -137,12 +137,7 @@ impl Shell {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
-        let reply = self.store.run(move |r| {
-            Ok(r.notifications(profile, 50)?
-                .iter()
-                .filter(|n| !n.read)
-                .count())
-        });
+        let reply = self.store.run(move |r| r.unread_notifications(profile));
         cx.spawn(async move |this, cx| {
             let Ok(unread) = reply.await else {
                 return;
@@ -178,7 +173,9 @@ impl Shell {
         let device = self.device.clone();
         let allowed = device.torrents_allowed || !self.config.peers.is_empty();
         let reply = self.store.run(move |r| {
-            let notifications = r.notifications(profile, 20)?;
+            // Every notification marked read is one the page lists.
+            let unread = r.unread_notifications(profile)?;
+            let notifications = r.notifications(profile, unread.max(20))?;
             if opened {
                 r.read_notifications(profile)?;
             }

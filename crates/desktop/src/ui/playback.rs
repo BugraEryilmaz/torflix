@@ -703,17 +703,6 @@ impl Shell {
                     }
                     // A file is found again, a torrent replaced, both from
                     // Correct (E).
-                    let local = matches!(
-                        self.card(session.card).and_then(|c| c.source),
-                        Some(crate::ui::library::Source::File(_))
-                    );
-                    let remedy = if local {
-                        "If the file moved, E locates it again"
-                    } else {
-                        "E replaces the source"
-                    };
-                    self.notice =
-                        format!("Playback failed: {error}. Enter retries; {remedy}.").into();
                 }
                 let after = if self.quitting || self.quit_after_play {
                     AfterStop::Quit
@@ -749,6 +738,35 @@ impl Shell {
                 let was_playing = self.page == Page::Player;
                 if was_playing {
                     self.page = self.previous();
+                }
+                // An episode finished from a page with no place for the next
+                // one's offer (Activity, Downloads, search) returns Home,
+                // where it is offered.
+                if was_playing
+                    && after == AfterStop::Return
+                    && matches!(result, Ok(End::Natural))
+                    && session.next.is_some()
+                    && !matches!(self.page, Page::Home | Page::Title)
+                {
+                    self.navigate(Page::Home);
+                }
+                if let Err(error) = &result {
+                    // Told in the words of the page it lands on: Enter and E
+                    // act on Home's selected card, Play and the sources on a
+                    // title's page.
+                    let local = matches!(
+                        self.card(session.card).and_then(|c| c.source),
+                        Some(crate::ui::library::Source::File(_))
+                    );
+                    let remedy = match (self.page, local) {
+                        (Page::Home, true) => {
+                            "Enter retries; if the file moved, E locates it again"
+                        }
+                        (Page::Home, false) => "Enter retries; E replaces the source",
+                        (Page::Title, _) => "Play retries, or pick another source on this page",
+                        _ => "Play it again from Home or its page to retry",
+                    };
+                    self.notice = format!("Playback failed: {error}. {remedy}.").into();
                 }
                 if after == AfterStop::Return
                     && was_playing

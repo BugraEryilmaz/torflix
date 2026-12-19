@@ -1263,3 +1263,74 @@ fn a_three_hour_session_keeps_its_place(cx: &mut TestAppContext) {
     assert_eq!(saved.position_ms, 10_800_000);
     assert_eq!(saved.duration_ms, Some(14_400_000));
 }
+
+/// An episode finished from Activity, a page with no room for the next
+/// one's offer, returns Home and offers it there.
+#[gpui::test]
+fn an_episode_finished_from_activity_offers_the_next_at_home(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    cx.run_until_parked();
+    play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert!(s.autoplay.is_some());
+    });
+    assert!(a11y(cx).contains("Next episode in 10 s: Coastline · S1 E2 · Lies"));
+}
+
+/// A failure is told in the words of the page playback returns to: keys
+/// that act on Home's cards are not offered on Activity.
+#[gpui::test]
+fn a_failure_on_activity_does_not_offer_home_keys(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    cx.run_until_parked();
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Err("The decoder stopped".into())), window, cx)
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Activity);
+        assert!(s.notice.contains("Playback failed"), "{}", s.notice);
+        assert!(!s.notice.contains("Enter"), "{}", s.notice);
+        assert!(!s.notice.contains(" E "), "{}", s.notice);
+    });
+}
+
+/// Opening Activity marks read only notifications it lists: every unread
+/// one is listed, however many came in.
+#[gpui::test]
+fn activity_lists_every_notification_it_marks_read(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    store
+        .run_blocking(|r| {
+            let ada = r.profiles()?[0].id;
+            for i in 0..30 {
+                r.notify(ada, &format!("n{i}"), "ready", &format!("Item {i}"), "")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| assert_eq!(s.activity.notifications.len(), 30));
+    let unread = store
+        .run_blocking(|r| r.unread_notifications(r.profiles()?[0].id))
+        .unwrap();
+    assert_eq!(unread, 0);
+}
