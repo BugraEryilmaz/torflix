@@ -103,8 +103,9 @@ pub(crate) fn panel_frame(
         .role(Role::Region)
         .aria_label(title)
         .w(px(width))
-        .h_full()
-        .flex_none()
+        // Shrinks to the room above the bar, and scrolls there.
+        .flex_shrink_1()
+        .min_h_0()
         .overflow_y_scroll()
         .p_4()
         .flex()
@@ -1573,24 +1574,36 @@ impl Shell {
                     .child(card)
             }))
             .children(panel.map(|panel| {
+                // As tall as what it holds, above the bar: a short panel
+                // leaves the picture in sight, a long one scrolls.
                 div()
-                    .id("panel-layer")
-                    .debug_selector(|| "panel-layer".into())
                     .absolute()
                     .top_3()
                     .right_3()
                     .bottom(zone + px(4.))
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgba(0xffffff1f))
-                    .occlude()
-                    // Movement over a panel counts as movement: the pointer
-                    // stays while it is used.
-                    .on_mouse_move(
-                        cx.listener(|this, _, window, cx| this.pointer_moved(false, window, cx)),
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("panel-layer")
+                            .debug_selector(|| "panel-layer".into())
+                            .max_h_full()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .rounded_lg()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(0xffffff1f))
+                            .occlude()
+                            // Movement over a panel counts as movement: the
+                            // pointer stays while it is used.
+                            .on_mouse_move(cx.listener(|this, _, window, cx| {
+                                this.pointer_moved(false, window, cx)
+                            }))
+                            .child(panel),
                     )
-                    .child(panel)
             }))
             .into_any_element()
     }
