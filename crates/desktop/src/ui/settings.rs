@@ -145,6 +145,74 @@ pub struct SettingsPage {
     pub subtitle_status: SharedString,
     pub sources: SourceFields,
     pub sync: crate::ui::sync_settings::SyncPanel,
+    /// The limit being typed in, beside its presets.
+    pub(crate) custom: Option<Custom>,
+    pub(crate) custom_field: Field,
+    pub(crate) custom_status: SharedString,
+}
+
+/// A limit that takes a typed value as well as its presets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Custom {
+    Cache,
+    Download,
+    Upload,
+}
+
+impl Custom {
+    fn id(self) -> &'static str {
+        match self {
+            Custom::Cache => "cache",
+            Custom::Download => "download",
+            Custom::Upload => "upload",
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Custom::Cache => "GB",
+            Custom::Download | Custom::Upload => "Mbit/s",
+        }
+    }
+
+    /// The value now, in the unit it is typed in.
+    fn shown(self, d: &DeviceSettings) -> String {
+        match self {
+            Custom::Cache => {
+                let gb = format!("{:.1}", d.cache_limit_mib as f64 * 1_048_576. / 1e9);
+                gb.trim_end_matches(".0").to_owned()
+            }
+            Custom::Download => d.download_limit_mbps.to_string(),
+            Custom::Upload => d.upload_limit_mbps.to_string(),
+        }
+    }
+
+    /// Read `text` into the settings, or say what it takes.
+    pub(crate) fn read(self, text: &str, d: &mut DeviceSettings) -> Result<(), &'static str> {
+        let text = text.trim().replace(',', ".");
+        match self {
+            Custom::Cache => {
+                let gb = text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|gb| (0.5..=4000.).contains(gb))
+                    .ok_or("Type a size in GB, from 0.5 to 4000.")?;
+                d.cache_limit_mib = (gb * 1e9 / 1_048_576.).round() as u64;
+            }
+            Custom::Download | Custom::Upload => {
+                let mbps = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|mbps| *mbps <= 10_000)
+                    .ok_or("Type a whole number of Mbit/s up to 10000, or 0 for no limit.")?;
+                match self {
+                    Custom::Download => d.download_limit_mbps = mbps,
+                    _ => d.upload_limit_mbps = mbps,
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SettingsPage {
@@ -189,6 +257,9 @@ impl SettingsPage {
             subtitle_status: SharedString::default(),
             sources: SourceFields::new(cx),
             sync: crate::ui::sync_settings::SyncPanel::new(cx),
+            custom: None,
+            custom_field: Field::new(cx.focus_handle(), 8, false),
+            custom_status: SharedString::default(),
         }
     }
 
@@ -659,6 +730,138 @@ impl Shell {
             "i" => self.focus_indexer_order(window, cx),
             _ => {}
         }
+    }
+
+    /// Type `which` in: its field opens with the value now, selected.
+    fn open_custom(&mut self, which: Custom, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = which.shown(&self.device);
+        let page = &mut self.settings_page;
+        page.custom = Some(which);
+        page.custom_status = SharedString::default();
+        page.custom_field.text = shown;
+        page.custom_field.select_all();
+        page.custom_field.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page.custom = None;
+        self.settings_page.custom_status = SharedString::default();
+        self.settings_page.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn save_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(which) = self.settings_page.custom else {
+            return;
+        };
+        let mut device = self.device.clone();
+        match which.read(&self.settings_page.custom_field.text, &mut device) {
+            Ok(()) => {
+                self.change_device(|d| *d = device, window, cx);
+                self.close_custom(window, cx);
+            }
+            Err(why) => {
+                self.settings_page.custom_status = why.into();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn custom_typed(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_page.custom_field.defers(event) {
+            self.deferred = true;
+            return;
+        }
+        cx.stop_propagation();
+        match self.settings_page.custom_field.key(event, cx) {
+            Outcome::Submit => self.save_custom(window, cx),
+            Outcome::Cancel => self.close_custom(window, cx),
+            Outcome::Changed => self.settings_page.custom_status = SharedString::default(),
+            Outcome::Ignored => {}
+        }
+        cx.notify();
+    }
+
+    /// The Custom choice beside `which`'s presets, and its field while it
+    /// is open. `preset` is whether the value now is one of them.
+    fn custom_choice(
+        &mut self,
+        which: Custom,
+        preset: bool,
+        now: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let text = if preset {
+            "Custom…".to_owned()
+        } else {
+            format!("Custom: {now}")
+        };
+        let mut parts = vec![
+            chip(
+                format!("{}-custom", which.id()),
+                text,
+                Role::RadioButton,
+                !preset,
+            )
+            .on_click(cx.listener(move |this, _, w, cx| this.open_custom(which, w, cx)))
+            .into_any_element(),
+        ];
+        if self.settings_page.custom != Some(which) {
+            return parts;
+        }
+        let page = &self.settings_page;
+        let field = page
+            .custom_field
+            .render(
+                SharedString::from(format!("{}-custom-field", which.id())),
+                &format!("Custom value in {}", which.unit()),
+                "",
+                window,
+            )
+            .on_key_down(cx.listener(Self::custom_typed))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.settings_page.custom_field.focus.focus(window, cx);
+                cx.notify();
+            }));
+        let status = page.custom_status.clone();
+        parts.push(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().w(gpui::rems(6.)).child(field))
+                .child(label(which.unit()))
+                .child(
+                    crate::ui::style::button("custom-save", "Save", true)
+                        .on_click(cx.listener(|this, _, w, cx| this.save_custom(w, cx))),
+                )
+                .child(
+                    crate::ui::style::button("custom-cancel", "Cancel", false)
+                        .on_click(cx.listener(|this, _, w, cx| this.close_custom(w, cx))),
+                )
+                .when(!status.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .id("custom-status")
+                            .debug_selector(|| "custom-status".into())
+                            .role(Role::Alert)
+                            .aria_label(status.clone())
+                            .text_sm()
+                            .text_color(rgb(crate::ui::style::WARNING))
+                            .child(status),
+                    )
+                })
+                .into_any_element(),
+        );
+        parts
     }
 
     fn key_field(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1137,7 +1340,11 @@ impl Shell {
             ))
     }
 
-    fn device_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn device_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = self.device.clone();
         let mut cache = choices();
         for mib in CACHE_SIZES {
@@ -1153,9 +1360,13 @@ impl Shell {
                 })),
             );
         }
-        if !CACHE_SIZES.contains(&d.cache_limit_mib) {
-            cache = cache.child(label(size(d.cache_limit_mib)));
-        }
+        cache = cache.children(self.custom_choice(
+            Custom::Cache,
+            CACHE_SIZES.contains(&d.cache_limit_mib),
+            size(d.cache_limit_mib),
+            window,
+            cx,
+        ));
         let tray = chip(
             "close-to-tray".into(),
             "Hide to the tray".into(),
@@ -1337,7 +1548,11 @@ impl Shell {
             ))
     }
 
-    fn torrents_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn torrents_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = self.device.clone();
         let rate = |mbps: u32| {
             if mbps == 0 {
@@ -1372,12 +1587,20 @@ impl Shell {
                 })),
             );
         }
-        if !RATES.contains(&d.download_limit_mbps) {
-            download = download.child(label(rate(d.download_limit_mbps)));
-        }
-        if !RATES.contains(&d.upload_limit_mbps) {
-            upload = upload.child(label(rate(d.upload_limit_mbps)));
-        }
+        download = download.children(self.custom_choice(
+            Custom::Download,
+            RATES.contains(&d.download_limit_mbps),
+            rate(d.download_limit_mbps),
+            window,
+            cx,
+        ));
+        upload = upload.children(self.custom_choice(
+            Custom::Upload,
+            RATES.contains(&d.upload_limit_mbps),
+            rate(d.upload_limit_mbps),
+            window,
+            cx,
+        ));
         let mut floor = choices();
         for mib in FLOORS {
             floor = floor.child(
@@ -1752,13 +1975,13 @@ impl Shell {
             Category::Sources => vec![
                 self.quality_section(cx).into_any_element(),
                 self.providers_section(window, cx).into_any_element(),
-                self.torrents_section(cx).into_any_element(),
+                self.torrents_section(window, cx).into_any_element(),
             ],
             Category::Accounts => vec![self.keys_section(window, cx).into_any_element()],
             Category::Following => vec![self.following_section(cx).into_any_element()],
             Category::Sync => vec![self.sync_section(window, cx).into_any_element()],
             Category::Device => vec![
-                self.device_section(cx).into_any_element(),
+                self.device_section(window, cx).into_any_element(),
                 self.updates_section(cx).into_any_element(),
                 self.storage_section().into_any_element(),
             ],

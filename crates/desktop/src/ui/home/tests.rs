@@ -1283,6 +1283,54 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
 }
 
+/// A limit takes a value of the viewer's own beside its presets: typed in
+/// its unit, refused with what it takes, Escape leaving it as it was.
+#[gpui::test]
+fn a_limit_takes_a_value_of_ones_own(cx: &mut TestAppContext) {
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Sources, window, cx)
+    });
+    cx.simulate_resize(size(px(1280.), px(2400.)));
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("Custom…"));
+    click(cx, "download-custom");
+    // Opened with the value now, selected, so typing replaces it.
+    cx.simulate_input("12x");
+    cx.simulate_keystrokes("enter");
+    let tree = a11y(cx);
+    assert!(tree.contains("Type a whole number of Mbit/s"), "{tree}");
+    cx.simulate_keystrokes("backspace enter");
+    cx.run_until_parked();
+    let device = store.run_blocking(|r| r.device_settings()).unwrap();
+    assert_eq!(device.download_limit_mbps, 12);
+    let tree = a11y(cx);
+    assert!(tree.contains("Custom: 12 Mbit/s"), "{tree}");
+    assert!(
+        cx.debug_bounds("custom-save").is_none(),
+        "closed once saved"
+    );
+    // The cache in GB; Escape keeps what was there.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Device, window, cx)
+    });
+    click(cx, "cache-custom");
+    cx.simulate_input("2.5");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let device = store.run_blocking(|r| r.device_settings()).unwrap();
+    assert_ne!(device.cache_limit_mib, 2384);
+    click(cx, "cache-custom");
+    cx.simulate_input("2.5");
+    click(cx, "custom-save");
+    cx.run_until_parked();
+    let device = store.run_blocking(|r| r.device_settings()).unwrap();
+    assert_eq!(device.cache_limit_mib, 2384);
+    assert!(a11y(cx).contains("Custom: 2.5 GB"));
+}
+
 #[gpui::test]
 fn a_key_pasted_into_settings_stays_out_of_the_tree(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);

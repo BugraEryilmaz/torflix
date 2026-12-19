@@ -33,9 +33,10 @@ pub(crate) enum Site {
     Key(KeyField),
     Source(Input),
     Sync(SyncField),
+    Custom,
 }
 
-const SITES: [Site; 18] = [
+const SITES: [Site; 19] = [
     Site::Query,
     Site::Manual,
     Site::Link,
@@ -54,6 +55,7 @@ const SITES: [Site; 18] = [
     Site::Sync(SyncField::Server),
     Site::Sync(SyncField::Invitation),
     Site::Sync(SyncField::Name),
+    Site::Custom,
 ];
 
 impl Shell {
@@ -67,6 +69,7 @@ impl Shell {
             Site::Key(which) => self.settings_page.field(which),
             Site::Source(input) => self.settings_page.sources.field(input),
             Site::Sync(which) => self.settings_page.sync.field(which),
+            Site::Custom => &mut self.settings_page.custom_field,
         })
     }
 
@@ -102,6 +105,7 @@ impl Shell {
             Site::Key(which) => self.typed(which, event, window, cx),
             Site::Source(input) => self.source_input_key(input, event, window, cx),
             Site::Sync(which) => self.sync_typed(which, event, window, cx),
+            Site::Custom => self.custom_typed(event, window, cx),
         }
     }
 }
