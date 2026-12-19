@@ -158,6 +158,15 @@ impl Shell {
         if self.profile.is_none() {
             return;
         }
+        // Asked for again while open: back to its top, the batch it opened
+        // with still listed as new until the page is left.
+        if self.page == Page::Activity {
+            self.activity.scroll.set_offset(gpui::Point::default());
+            self.activity.focus.focus(window, cx);
+            self.reload_activity(false, cx);
+            cx.notify();
+            return;
+        }
         // It opens at its top, where what is new is listed: whatever it
         // marks read is in view.
         if self.page != Page::Activity {

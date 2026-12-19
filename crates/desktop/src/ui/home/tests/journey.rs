@@ -1665,6 +1665,17 @@ fn activity_lists_every_notification_it_marks_read(cx: &mut TestAppContext) {
     let late = tree.find("Item late").expect("the late notification");
     let follows = tree.find("You follow no series yet").expect("the follows");
     assert!(late < follows, "{tree}");
+    // The open tab clicked again: back to the top, the batch still new.
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    for _ in 0..2 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        let page = &s.activity;
+        assert_eq!(page.notifications.len(), 31);
+        assert!(page.notifications.iter().all(|n| !n.read), "still new");
+    });
     // Opened again while a refresh is still on its way: the refresh
     // asked for fewer rows than the opening marks read, and still none of
     // them leaves the page.
