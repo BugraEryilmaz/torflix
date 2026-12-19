@@ -1095,7 +1095,7 @@ impl Shell {
             .child(setting("Next episode", autoplay))
             .child(note(
                 "autoplay-note",
-                "Over an episode's last 40 seconds the player offers the next one. With this on, \
+                "Over an episode's last 40 seconds (a short one's last quarter) the player offers the next one. With this on, \
                  it plays as soon as this one ends; Play now skips the rest. After Watch \
                  credits, Home counts down the time chosen here before playing it.",
             ))

@@ -2349,3 +2349,28 @@ fn episodes_say_what_they_are_about(cx: &mut TestAppContext) {
     assert!(tree.contains("52 min"), "{tree}");
     assert!(tree.contains("A storm closes the harbour."), "{tree}");
 }
+
+/// A one-minute episode offers the next over its last quarter, not never.
+#[gpui::test]
+fn a_short_episode_offers_the_next_over_its_last_quarter(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    let mut time = 0.;
+    while time <= 40. {
+        snapshot(&shell, cx, clock, time, 60.);
+        time += 0.5;
+        clock += 0.5;
+    }
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("credits-next").is_none(), "20 s left");
+    while time <= 46. {
+        snapshot(&shell, cx, clock, time, 60.);
+        time += 0.5;
+        clock += 0.5;
+    }
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("credits-next").is_some(), "14 s left");
+}

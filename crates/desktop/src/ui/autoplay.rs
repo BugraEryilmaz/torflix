@@ -155,12 +155,14 @@ impl Shell {
         let (Some(time), Some(duration)) = (session.state.time, session.state.duration) else {
             return;
         };
-        if session.next.is_none() || duration <= CREDITS * 2. {
+        if session.next.is_none() {
             return;
         }
+        // A short episode's credits are short too: its last quarter.
+        let window = CREDITS.min(duration / 4.);
         let left = duration - time;
         let credits = &mut session.credits;
-        if left > CREDITS + 5. {
+        if left > window + 5. {
             // Back before the credits: the card comes again when they do.
             if credits.shown_at.is_some() || credits.dismissed {
                 *credits = Credits::default();
@@ -168,7 +170,7 @@ impl Shell {
             }
             return;
         }
-        if left <= CREDITS && credits.shown_at.is_none() {
+        if left <= window && credits.shown_at.is_none() {
             credits.shown_at = Some(time);
         }
         // The countdown follows playback.
