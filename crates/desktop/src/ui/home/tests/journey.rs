@@ -3071,6 +3071,11 @@ fn clearing_the_cache_asks_first(cx: &mut TestAppContext) {
         store.run_blocking(|_| Ok(())).unwrap();
         cx.run_until_parked();
     }
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("activity-clear-empty").is_some(),
+        "an empty cache has nothing to ask about"
+    );
     shell.update(cx, |s, cx| {
         s.activity.usage.idle = 3 << 30;
         s.activity.usage.prepared = 1 << 30;

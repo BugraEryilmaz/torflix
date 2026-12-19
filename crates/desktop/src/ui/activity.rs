@@ -1074,6 +1074,16 @@ impl Shell {
                             cx.notify();
                         })),
                 )
+        } else if idle == 0 {
+            // Nothing saved ahead: there is no question to ask.
+            div().flex().child(
+                style::unavailable(
+                    "activity-clear",
+                    "Nothing to clear",
+                    "The media cache holds no video now",
+                )
+                .debug_selector(|| "activity-clear-empty".into()),
+            )
         } else {
             div().flex().child(
                 button(
