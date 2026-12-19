@@ -1594,36 +1594,44 @@ impl Shell {
                             .child(line),
                     )
             }))
-            // Above the middle, clear of a video error shown there.
+            // In the middle of the picture, where the first frame will be,
+            // until it plays.
             .when(self.opening(), |page| {
                 page.child(
                     div()
                         .absolute()
-                        .top(px(64.))
+                        .top_0()
                         .left_0()
                         .right_0()
+                        .bottom(zone)
                         .flex()
+                        .items_center()
                         .justify_center()
+                        .px_6()
                         .child(
                             div()
                                 .id("player-opening")
                                 .debug_selector(|| "player-opening".into())
                                 .role(Role::Status)
                                 .aria_label(SharedString::from(format!("Opening {title}. {stage}")))
-                                .px_5()
-                                .py_3()
-                                .rounded_lg()
-                                .bg(rgba(0x100f1ccc))
+                                .max_w(px(560.))
+                                .px_8()
+                                .py_6()
+                                .rounded_xl()
+                                .bg(rgba(0x100f1ce6))
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .gap_1()
+                                .gap_3()
+                                .child(div().text_sm().text_color(rgb(MUTED)).child("Opening"))
                                 .child(
                                     div()
+                                        .text_xl()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!("Opening {title}…")),
+                                        .text_center()
+                                        .child(title.clone()),
                                 )
-                                .child(div().text_sm().child(stage.clone()))
+                                .child(div().text_center().child(stage.clone()))
                                 .child(
                                     div()
                                         .text_xs()

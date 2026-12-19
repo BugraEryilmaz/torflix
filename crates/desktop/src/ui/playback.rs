@@ -327,7 +327,7 @@ impl Shell {
                         .map(|source| (source, origin))
                 }
                 Source::Torrent { info_hash, file } => {
-                    notice("Opening the torrent and checking cached pieces");
+                    notice("Connecting to people who share it, and checking what is saved");
                     let hash = info_hash.clone();
                     store
                         .run_blocking(move |r| r.metainfo(&hash))

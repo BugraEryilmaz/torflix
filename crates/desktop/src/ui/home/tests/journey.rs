@@ -1558,14 +1558,18 @@ fn play_is_answered_at_once_and_the_opening_says_where_it_is(cx: &mut TestAppCon
     };
     shell.update_in(cx, |s, window, cx| {
         s.handle(
-            state("Opening the torrent and checking cached pieces", "", 0.),
+            state(
+                "Connecting to people who share it, and checking what is saved",
+                "",
+                0.,
+            ),
             window,
             cx,
         )
     });
     cx.run_until_parked();
     assert!(
-        a11y(cx).contains("Opening the torrent and checking cached pieces"),
+        a11y(cx).contains("Connecting to people who share it, and checking what is saved"),
         "{}",
         a11y(cx)
     );
