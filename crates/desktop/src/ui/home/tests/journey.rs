@@ -1515,6 +1515,36 @@ fn activity_lists_every_notification_it_marks_read(cx: &mut TestAppContext) {
     let late = tree.find("Item late").expect("the late notification");
     let follows = tree.find("You follow no series yet").expect("the follows");
     assert!(late < follows, "{tree}");
+    // Opened again while a refresh is still on its way: the refresh
+    // asked for fewer rows than the opening marks read, and still none of
+    // them leaves the page.
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    store
+        .run_blocking(|r| {
+            let ada = r.profiles()?[0].id;
+            for i in 0..25 {
+                r.notify(ada, &format!("m{i}"), "ready", &format!("More {i}"), "")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_activity(window, cx);
+        s.reload_activity(false, cx);
+    });
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        let page = &s.activity;
+        let more = page
+            .notifications
+            .iter()
+            .filter(|n| n.title.starts_with("More ") && !n.read)
+            .count();
+        assert_eq!(more, 25, "every one marked read is listed, as new");
+    });
     // Left scrolled down, then opened again for something new: it opens at
     // its top, where the new item is.
     shell.update_in(cx, |s, window, cx| {

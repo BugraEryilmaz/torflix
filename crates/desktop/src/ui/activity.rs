@@ -297,6 +297,16 @@ impl Shell {
                         }
                         n.read = !page.fresh.contains(&n.id);
                     }
+                    // A read that overlapped an earlier one may have asked
+                    // for fewer rows than that one marked read: what the
+                    // page marked read stays listed until it is left.
+                    let listed: std::collections::HashSet<i64> =
+                        notifications.iter().map(|n| n.id).collect();
+                    let kept = std::mem::take(&mut page.notifications)
+                        .into_iter()
+                        .filter(|n| page.fresh.contains(&n.id) && !listed.contains(&n.id));
+                    notifications.extend(kept);
+                    notifications.sort_by(|a, b| (b.created_ms, b.id).cmp(&(a.created_ms, a.id)));
                     page.notifications = notifications;
                     page.usage = Usage {
                         idle,
