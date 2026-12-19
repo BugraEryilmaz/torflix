@@ -6,6 +6,7 @@ pub mod credentials;
 pub mod cursor;
 pub mod instance;
 pub mod log;
+pub mod media;
 pub mod notify;
 pub mod paths;
 pub mod power;

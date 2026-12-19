@@ -357,6 +357,8 @@ pub struct Shell {
     pub(crate) activity: crate::ui::activity::ActivityPage,
     /// The tray icon, whose menu shows whether background work is paused.
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
+    /// The system's media session: media keys and the now-playing overlay.
+    pub media: Option<crate::platform::media::Media>,
     /// Suggestions are being fetched.
     pub(crate) suggesting: bool,
     /// Seeds changed while suggestions were being fetched.
@@ -470,6 +472,7 @@ impl Shell {
             update_offer_focus: cx.focus_handle().tab_stop(true).tab_index(-2),
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
+            media: None,
             suggesting: false,
             suggest_again: false,
             favorites: Default::default(),

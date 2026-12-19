@@ -100,6 +100,8 @@ pub struct Session {
     /// "Coastline · S1 E3 · The Pier". None for a film, the last episode
     /// and one that has not aired.
     pub next: Option<String>,
+    /// The next episode's card over the end credits.
+    pub credits: crate::ui::autoplay::Credits,
 }
 
 impl Session {
@@ -122,6 +124,7 @@ impl Session {
             switcher: Switcher::new(mpsc::channel().0),
             captions,
             next: None,
+            credits: Default::default(),
         }
     }
 }
@@ -438,6 +441,7 @@ impl Shell {
             switcher,
             captions: Captions::new(&self.settings),
             next: None,
+            credits: Default::default(),
         });
         if let Some(updater) = &self.updater {
             updater.set_playing(true);
@@ -667,12 +671,16 @@ impl Shell {
                 {
                     task.detach();
                 }
+                self.follow_credits(window, cx);
+                self.sync_media();
             }
             Event::Ended(result) => {
                 let end = match &result {
                     Ok(end) => *end,
                     Err(_) => End::Stopped,
                 };
+                // An episode that ran out under its credits card goes on.
+                let goes_on = end == End::Natural && self.continues_after_end();
                 let last = self
                     .session
                     .as_mut()
@@ -681,6 +689,7 @@ impl Shell {
                 let Some(session) = self.session.take() else {
                     return;
                 };
+                self.sync_media();
                 if let Some(updater) = &self.updater {
                     updater.set_playing(false);
                 }
@@ -714,6 +723,8 @@ impl Shell {
                 // A failure is told where it happened, not skipped past.
                 let after = if after == AfterStop::Next && result.is_err() {
                     AfterStop::Return
+                } else if after == AfterStop::Return && goes_on && result.is_ok() {
+                    AfterStop::Next
                 } else {
                     after
                 };
@@ -783,6 +794,10 @@ impl Shell {
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
                         AfterStop::Next => {
                             shell.refresh(Some(card), window, cx);
+                            if finished.is_some() {
+                                // A finished title seeds suggestions.
+                                shell.refresh_suggestions(window, cx);
+                            }
                             match stopped {
                                 Some((profile, work)) => {
                                     shell.play_following(profile, work, window, cx)

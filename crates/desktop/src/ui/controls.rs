@@ -510,7 +510,11 @@ impl Shell {
         {
             return;
         }
+        let credits = self.credits_card().is_some();
         match event.keystroke.key.as_str() {
+            "enter" if credits && !event.keystroke.modifiers.modified() => {
+                self.play_next(window, cx)
+            }
             "h" => self.show_home(window, cx),
             "backspace" => self.go_back(window, cx),
             "escape" if !window.is_fullscreen() && self.panel.is_some() => {
@@ -1493,6 +1497,20 @@ impl Shell {
                                 ),
                         ),
                 )
+            })
+            // The next episode, over the end credits. A panel open on the
+            // same side keeps it out of the way.
+            .when(self.panel.is_none(), |page| {
+                page.children(self.credits_view(cx).map(|card| {
+                    div()
+                        .absolute()
+                        .right(px(24.))
+                        .bottom(zone + px(12.))
+                        .left(px(24.))
+                        .flex()
+                        .justify_end()
+                        .child(card)
+                }))
             })
             .children(panel.map(|panel| {
                 div()

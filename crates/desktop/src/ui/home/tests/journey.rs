@@ -14,7 +14,7 @@ use torflix_store::{CatalogLink, Find, POPULAR, Store, TitleRef, seed_name};
 
 use super::{
     a11y, candidate, film, memory_store, open, open_store, pack, play_through, session_on,
-    two_profiles,
+    snapshot, two_profiles,
 };
 use crate::ui::home::{Page, Shell};
 use crate::ui::playback::Event;
@@ -756,6 +756,125 @@ fn the_player_goes_on_to_the_next_episode(cx: &mut TestAppContext) {
     assert_eq!(playing(&shell, cx), Some(second));
 }
 
+/// Play `work` through its credits after choosing to watch them, to its
+/// natural end: playback returns where it started from.
+fn play_to_the_end_after_the_credits(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    clock: &mut f64,
+    work: torflix_core::WorkId,
+) {
+    play_work(shell, cx, work);
+    play_through(shell, cx, clock, 0., 562.);
+    let stay = cx.debug_bounds("credits-stay").expect("the credits card");
+    cx.simulate_click(stay.center(), gpui::Modifiers::default());
+    assert!(cx.debug_bounds("credits-card").is_none());
+    play_through(shell, cx, clock, 562.5, 600.);
+    assert_eq!(playing(shell, cx), Some(work));
+    end(shell, cx, End::Natural);
+}
+
+/// Media keys and the system overlay's buttons act on the title playing:
+/// play and pause follow its state, next goes on to the next episode, and
+/// the overlay names the show and episode.
+#[gpui::test]
+fn media_keys_act_on_the_title_playing(cx: &mut TestAppContext) {
+    use crate::platform::media::Button;
+    let (store, first, second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    // Nothing playing: a key does nothing.
+    shell.update_in(cx, |s, window, cx| s.media_button(Button::Play, window, cx));
+    assert!(sent.try_recv().is_err());
+
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    let _ = sent.try_iter().count();
+    let now = shell
+        .read_with(cx, |s, _| s.now_playing())
+        .expect("now playing");
+    assert_eq!(now.title, "Coastline");
+    assert!(now.subtitle.starts_with("S1 E1"), "{now:?}");
+    assert!(now.next && !now.paused);
+    // Play while playing changes nothing; Pause pauses.
+    shell.update_in(cx, |s, window, cx| s.media_button(Button::Play, window, cx));
+    assert!(sent.try_recv().is_err());
+    shell.update_in(cx, |s, window, cx| {
+        s.media_button(Button::Pause, window, cx)
+    });
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), vec![Action::Pause]);
+    shell.update_in(cx, |s, window, cx| {
+        s.media_button(Button::Forward, window, cx)
+    });
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), vec![Action::Seek(10)]);
+    // Next goes on to the next episode.
+    shell.update_in(cx, |s, window, cx| s.media_button(Button::Next, window, cx));
+    assert!(sent.try_iter().any(|a| a == Action::Quit));
+    end(&shell, cx, End::Stopped);
+    assert_eq!(playing(&shell, cx), Some(second));
+}
+
+/// Over an episode's end credits the player offers the next one. Its
+/// countdown follows playback and plays it in place; Enter plays it at
+/// once; a seek back takes the card away until the credits come again.
+#[gpui::test]
+fn the_next_episode_plays_over_the_credits_in_place(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 555.);
+    assert!(cx.debug_bounds("credits-card").is_none());
+    // 40 s from the end the card appears and counts down with playback.
+    play_through(&shell, cx, &mut clock, 555.5, 562.);
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Next episode in 8 s: Coastline · S1 E2 · Lies. Enter plays it now."),
+        "{tree}"
+    );
+    assert!(sent.try_iter().all(|a| a != Action::Quit));
+    // Paused, it holds.
+    for _ in 0..20 {
+        snapshot(&shell, cx, clock, 562., 600.);
+        clock += 0.5;
+    }
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("Next episode in 8 s"));
+    assert!(sent.try_iter().all(|a| a != Action::Quit));
+    // When it ends, the player goes on to the next episode on its page.
+    play_through(&shell, cx, &mut clock, 562.5, 571.);
+    assert!(sent.try_iter().any(|a| a == Action::Quit));
+    end(&shell, cx, End::Natural);
+    assert_eq!(playing(&shell, cx), Some(second));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert!(s.autoplay.is_none());
+    });
+    // The last episode has nothing to offer.
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    assert!(cx.debug_bounds("credits-card").is_none());
+    end(&shell, cx, End::Natural);
+    assert_eq!(playing(&shell, cx), None);
+
+    // A seek back before the credits takes the card away.
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 562.);
+    assert!(cx.debug_bounds("credits-card").is_some());
+    play_through(&shell, cx, &mut clock, 100., 101.);
+    assert!(cx.debug_bounds("credits-card").is_none());
+    // Enter plays it at once.
+    play_through(&shell, cx, &mut clock, 561., 562.);
+    shell.update_in(cx, |s, window, cx| s.player_focus.focus(window, cx));
+    cx.simulate_keystrokes("enter");
+    assert!(sent.try_iter().any(|a| a == Action::Quit));
+    end(&shell, cx, End::Stopped);
+    assert_eq!(playing(&shell, cx), Some(second));
+}
+
 #[gpui::test]
 fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     let (store, first, second) = two_episodes();
@@ -779,9 +898,7 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // Played to the end: the next episode counts down, then plays.
-    play_work(&shell, cx, first);
-    play_through(&shell, cx, &mut clock, 0., 600.);
-    end(&shell, cx, End::Natural);
+    play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
     let tree = a11y(cx);
     assert!(
         tree.contains("Next episode in 10 s: Coastline · S1 E2 · Lies. Enter: Play now."),
@@ -801,9 +918,7 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| assert!(s.autoplay.is_none()));
 
     // Leaving Home ends the offer.
-    play_work(&shell, cx, first);
-    play_through(&shell, cx, &mut clock, 0., 600.);
-    end(&shell, cx, End::Natural);
+    play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
     shell.read_with(cx, |s, _| assert!(s.autoplay.is_some()));
     shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
     cx.run_until_parked();
@@ -814,9 +929,7 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     assert_eq!(playing(&shell, cx), None);
 
     // Escape cancels the countdown.
-    play_work(&shell, cx, first);
-    play_through(&shell, cx, &mut clock, 0., 600.);
-    end(&shell, cx, End::Natural);
+    play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
     shell.read_with(cx, |s, _| assert!(s.autoplay.is_some()));
     cx.simulate_keystrokes("escape");
     shell.read_with(cx, |s, _| {
@@ -830,10 +943,13 @@ fn the_next_episode_counts_down_and_can_be_cancelled(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(playing(&shell, cx), None);
 
-    // With autoplay off it waits for Enter.
+    // With autoplay off the credits card waits to be chosen, and the end
+    // of the episode returns Home, where it waits for Enter.
     shell.update(cx, |s, _| s.settings.autoplay = false);
     play_work(&shell, cx, first);
     play_through(&shell, cx, &mut clock, 0., 600.);
+    assert!(a11y(cx).contains("Next episode: Coastline · S1 E2 · Lies. Enter plays it now."));
+    assert_eq!(playing(&shell, cx), Some(first));
     end(&shell, cx, End::Natural);
     let tree = a11y(cx);
     assert!(
@@ -978,17 +1094,13 @@ fn a_viewer_goes_from_a_suggestion_to_the_next_episode(cx: &mut TestAppContext) 
     let resumed = shell.read_with(cx, |s, _| s.session.as_ref().unwrap().state.time);
     assert!(resumed.is_some_and(|t| t > 90.), "{resumed:?}");
 
-    // Played to the end, the next episode has no source yet: Enter opens
-    // its page, and the best release found plays.
-    play_through(&shell, cx, &mut clock, 100., 600.);
+    // Over the credits the player offers the next episode, which has no
+    // source yet: when the countdown ends its page opens, and the best
+    // release found plays.
+    play_through(&shell, cx, &mut clock, 100., 562.);
+    assert!(a11y(cx).contains("Next episode in 8 s: Coastline · S1 E2 · Lies"));
+    play_through(&shell, cx, &mut clock, 562.5, 600.);
     end(&shell, cx, End::Natural);
-    let tree = a11y(cx);
-    assert!(
-        tree.contains("Next episode · no source yet: Coastline · S1 E2 · Lies"),
-        "{tree}"
-    );
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
     shell.read_with(cx, |s, _| {
         assert_eq!(
             s.discover.title.as_ref().unwrap().link().episode,
@@ -1025,8 +1137,12 @@ fn an_episode_finished_from_its_page_offers_the_next_there(cx: &mut TestAppConte
     cx.simulate_keystrokes("down");
     find_and_save(&shell, cx, 1, 0);
     assert!(playing(&shell, cx).is_some(), "the first episode plays");
+    // The viewer watches the credits to the end.
     let mut clock = 0.;
-    play_through(&shell, cx, &mut clock, 0., 600.);
+    play_through(&shell, cx, &mut clock, 0., 562.);
+    let stay = cx.debug_bounds("credits-stay").expect("the credits card");
+    cx.simulate_click(stay.center(), gpui::Modifiers::default());
+    play_through(&shell, cx, &mut clock, 562.5, 600.);
     end(&shell, cx, End::Natural);
     // Back on the series page, which offers the next episode.
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));

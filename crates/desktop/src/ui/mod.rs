@@ -14,6 +14,7 @@ pub mod home;
 pub mod icons;
 pub mod import;
 pub mod library;
+pub mod media_keys;
 pub mod menu;
 pub mod nav;
 pub mod playback;

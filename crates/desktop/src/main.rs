@@ -365,6 +365,7 @@ fn main() {
                 let shell = cx.new(|cx| {
                     let mut shell = Shell::new(services, start, window, cx);
                     shell.tray = shell_tray;
+                    shell.listen_media(window, cx);
                     shell
                 });
                 let weak = shell.downgrade();

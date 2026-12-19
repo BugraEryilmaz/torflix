@@ -1,7 +1,9 @@
-//! The next episode, offered when one plays to its end. With autoplay on
-//! and a source in the library, a countdown starts it unless the viewer
-//! cancels; otherwise Home offers it, and Enter opens its page to find a
-//! source. Stopping early never offers anything.
+//! The next episode. Over an episode's end credits the player offers it in
+//! a card, which counts down with autoplay on and plays it in place, in the
+//! same window or fullscreen. A viewer who chose to watch the credits, or
+//! has autoplay off, is offered it again where playback returns: Home, or
+//! the series' page, where Enter opens its page to find a source when it
+//! has none. Stopping early never offers anything.
 
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,28 @@ use torflix_store::{CatalogLink, Repo, TitleRef};
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{AfterStop, Page, Shell, button_style};
 use crate::ui::library::{Open, Work};
+
+/// The player offers the next episode over this many final seconds of an
+/// episode: where end credits run.
+pub(crate) const CREDITS: f64 = 40.;
+
+/// The next episode's card over the end credits, in a playing session.
+#[derive(Default)]
+pub struct Credits {
+    /// The playback time the card appeared at. Its countdown follows
+    /// playback, so pausing holds it.
+    pub shown_at: Option<f64>,
+    /// The viewer chose to watch the credits.
+    pub dismissed: bool,
+}
+
+/// What the credits card shows.
+pub(crate) struct CreditsCard {
+    /// "Coastline · S1 E3 · The Pier".
+    pub line: String,
+    /// Seconds until it plays, with autoplay on.
+    pub left: Option<u32>,
+}
 
 pub struct Countdown {
     /// The next episode's card: it plays, or opens its page.
@@ -101,6 +125,150 @@ fn next_card(
 }
 
 impl Shell {
+    /// The credits card, while it shows.
+    pub(crate) fn credits_card(&self) -> Option<CreditsCard> {
+        let session = self.session.as_ref()?;
+        let line = session.next.clone()?;
+        let shown_at = session.credits.shown_at?;
+        if session.credits.dismissed {
+            return None;
+        }
+        let time = session.state.time?;
+        let left = self.settings.autoplay.then(|| {
+            let seconds = f64::from(self.settings.autoplay_seconds);
+            (seconds - (time - shown_at)).ceil().max(0.) as u32
+        });
+        Some(CreditsCard { line, left })
+    }
+
+    /// Follow playback into the end credits: show the card there, hide it
+    /// again after a seek back, and play the next episode when its
+    /// countdown ends.
+    pub(crate) fn follow_credits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let autoplay = self
+            .settings
+            .autoplay
+            .then_some(f64::from(self.settings.autoplay_seconds));
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let (Some(time), Some(duration)) = (session.state.time, session.state.duration) else {
+            return;
+        };
+        if session.next.is_none() || duration <= CREDITS * 2. {
+            return;
+        }
+        let left = duration - time;
+        let credits = &mut session.credits;
+        if left > CREDITS + 5. {
+            // Back before the credits: the card comes again when they do.
+            if credits.shown_at.is_some() || credits.dismissed {
+                *credits = Credits::default();
+                cx.notify();
+            }
+            return;
+        }
+        if left <= CREDITS && credits.shown_at.is_none() {
+            credits.shown_at = Some(time);
+            cx.notify();
+        }
+        let due = match (autoplay, credits.shown_at) {
+            (Some(seconds), Some(shown)) => !credits.dismissed && time - shown >= seconds,
+            _ => false,
+        };
+        if due && self.after_stop == AfterStop::Return {
+            self.play_next(window, cx);
+        }
+    }
+
+    /// "Watch credits": the card goes, and the episode plays to its end.
+    pub(crate) fn watch_credits(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.as_mut() {
+            session.credits.dismissed = true;
+            cx.notify();
+        }
+    }
+
+    /// An episode played to its end goes on to the next one in place,
+    /// unless the viewer chose to watch the credits or turned autoplay off.
+    pub(crate) fn continues_after_end(&self) -> bool {
+        self.settings.autoplay
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.next.is_some() && !s.credits.dismissed)
+    }
+
+    /// The card over the credits: what is next, and when it plays.
+    pub(crate) fn credits_view(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let card = self.credits_card()?;
+        let status = match card.left {
+            Some(left) => format!("Next episode in {left} s"),
+            None => "Next episode".to_owned(),
+        };
+        Some(
+            div()
+                .id("credits-card")
+                .debug_selector(|| "credits-card".into())
+                .role(Role::Alert)
+                .aria_label(SharedString::from(format!(
+                    "{status}: {}. Enter plays it now.",
+                    card.line
+                )))
+                .w(gpui::rems(22.))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded_lg()
+                .bg(gpui::rgba(0x100f1ceb))
+                .border_1()
+                .border_color(gpui::rgba(0xffffff26))
+                .occlude()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(status))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .line_clamp(2)
+                                .child(card.line),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button_style(true)
+                                .id("credits-next")
+                                .debug_selector(|| "credits-next".into())
+                                .role(Role::Button)
+                                .aria_label("Play the next episode now")
+                                .aria_keyshortcuts("Enter")
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(|this, _, w, cx| this.play_next(w, cx)))
+                                .child("▶ Play now"),
+                        )
+                        .child(
+                            button_style(false)
+                                .id("credits-stay")
+                                .debug_selector(|| "credits-stay".into())
+                                .role(Role::Button)
+                                .aria_label("Watch the credits")
+                                .on_click(cx.listener(|this, _, _, cx| this.watch_credits(cx)))
+                                .child("Watch credits"),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Home, or the page of the series whose next episode is offered.
     pub(crate) fn countdown_belongs_here(&self) -> bool {
         match self.page {
