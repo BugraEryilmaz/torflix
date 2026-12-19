@@ -1479,7 +1479,10 @@ fn a_finished_download_plays_from_downloads(cx: &mut TestAppContext) {
     // Its file, at full length.
     let (video, size) = video;
     std::fs::create_dir_all(video.parent().unwrap()).unwrap();
-    std::fs::File::create(&video).unwrap().set_len(size).unwrap();
+    std::fs::File::create(&video)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     let _sent = fake_player(&shell, cx);
@@ -1496,4 +1499,40 @@ fn a_finished_download_plays_from_downloads(cx: &mut TestAppContext) {
     cx.simulate_click(play.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     assert_eq!(playing(&shell, cx), Some(first));
+}
+
+/// A token TMDB refuses is not kept: it stays in the field, and the
+/// viewer is told which token to copy.
+#[gpui::test]
+fn a_token_tmdb_refuses_is_not_kept(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.check_token = |_, _| {
+            Err(torflix_providers::Error {
+                provider: "tmdb",
+                failure: torflix_providers::Failure::Unauthorized,
+                body: String::new(),
+            })
+        };
+        s.connect_catalog(window, cx);
+        s.settings_page.tmdb.text = "wrong-token".into();
+    });
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.settings_page.category,
+            crate::ui::settings::Category::Accounts
+        )
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.settings_page.key_status.contains("refused"),
+            "{}",
+            s.settings_page.key_status
+        );
+        assert_eq!(s.settings_page.tmdb.text, "wrong-token");
+        assert!(s.credentials.get(crate::ui::settings::TMDB).is_none());
+    });
 }

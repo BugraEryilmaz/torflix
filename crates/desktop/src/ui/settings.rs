@@ -24,23 +24,21 @@ use crate::ui::source_settings::SourceFields;
 pub const TMDB: &str = "tmdb";
 
 /// Whether TMDB accepts a token. Tests answer without the network.
-pub type CheckToken = fn(&torflix_providers::Http, &str) -> anyhow::Result<()>;
+pub type CheckToken = fn(&torflix_providers::Http, &str) -> torflix_providers::Result<()>;
 
 #[cfg(not(test))]
-pub fn check_token(http: &torflix_providers::Http, key: &str) -> anyhow::Result<()> {
+pub fn check_token(http: &torflix_providers::Http, key: &str) -> torflix_providers::Result<()> {
     torflix_providers::meta::popular(http, key).map(|_| ())
 }
 
 #[cfg(test)]
-pub fn check_token(_: &torflix_providers::Http, _: &str) -> anyhow::Result<()> {
+pub fn check_token(_: &torflix_providers::Http, _: &str) -> torflix_providers::Result<()> {
     Ok(())
 }
 
 /// TMDB said no to the token itself, rather than not answering.
-fn refused(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<torflix_providers::Error>()
-        .is_some_and(|e| matches!(e.failure, torflix_providers::Failure::Unauthorized))
+fn refused(error: &torflix_providers::Error) -> bool {
+    matches!(error.failure, torflix_providers::Failure::Unauthorized)
 }
 
 /// Where TMDB hands out tokens.
@@ -560,7 +558,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn key_checked(&mut self, key: String, checked: anyhow::Result<()>, cx: &mut Context<Self>) {
+    fn key_checked(
+        &mut self,
+        key: String,
+        checked: torflix_providers::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings_page.tmdb.text.trim() != key {
             // Changed while it was checked: the new text is saved afresh.
             return;
