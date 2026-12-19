@@ -2316,3 +2316,36 @@ fn discover_filters_by_kind_and_genre(cx: &mut TestAppContext) {
     assert_eq!(shown(cx), vec!["Harbour", "Laughs"], "Movies");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
 }
+
+/// A series' episodes say what they are about and how long they run before
+/// one is chosen, where TMDB has it.
+#[gpui::test]
+fn episodes_say_what_they_are_about(cx: &mut TestAppContext) {
+    use torflix_providers::tmdb::EpisodeNote;
+    let (store, first, _second) = two_episodes();
+    let saved = store
+        .run_blocking(move |r| {
+            let id = r.work_link(first)?.expect("a catalog title").id;
+            Ok(r.catalog(id)?.expect("saved"))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.season_notes = |_, _, tmdb, season| {
+            assert_eq!((tmdb, season), (100, 1));
+            Ok(vec![EpisodeNote {
+                season: 1,
+                number: 1,
+                overview: "A storm closes the harbour.".into(),
+                runtime: Some(52),
+            }])
+        };
+        s.show_title(saved, None, false, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_accessibility_activation();
+    let tree = a11y(cx);
+    assert!(tree.contains("52 min"), "{tree}");
+    assert!(tree.contains("A storm closes the harbour."), "{tree}");
+}

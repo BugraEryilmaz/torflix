@@ -281,6 +281,11 @@ pub struct DiscoverPage {
     pub hits: Vec<Hit>,
     /// Every result of the last search.
     pub all_hits: Vec<Hit>,
+    /// What episodes are about and how long they run, by series' TMDB ID
+    /// and season, as read this session.
+    pub notes: std::collections::HashMap<(u64, u32), Vec<torflix_providers::tmdb::EpisodeNote>>,
+    /// Seasons whose notes were asked for, answered or not.
+    notes_asked: std::collections::HashSet<(u64, u32)>,
     /// Only movies or only series, when chosen.
     pub kind: Option<TitleKind>,
     /// Only suggestions of this genre, when chosen.
@@ -403,6 +408,8 @@ impl DiscoverPage {
             status: SharedString::default(),
             hits: Vec::new(),
             all_hits: Vec::new(),
+            notes: Default::default(),
+            notes_asked: Default::default(),
             kind: None,
             genre: None,
             selected: 0,
@@ -4211,11 +4218,50 @@ impl Shell {
         parts
     }
 
+    /// The series and season shown, by TMDB ID, when its notes can be read.
+    fn notes_key(&self) -> Option<(u64, u32)> {
+        let view = self.discover.title.as_ref()?;
+        let tmdb = torflix_store::TitleRef::of_catalog(&view.catalog.title)?.tmdb_id;
+        Some((tmdb, view.season?))
+    }
+
+    /// Read what the shown season's episodes are about, once a session.
+    fn want_notes(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.notes_key() else {
+            return;
+        };
+        let Some(token) = self.credentials.get(TMDB).filter(|k| !k.trim().is_empty()) else {
+            return;
+        };
+        if !self.discover.notes_asked.insert(key) {
+            return;
+        }
+        let (http, read) = (self.http.clone(), self.season_notes);
+        let asking = cx.background_spawn(async move { read(&http, &token, key.0, key.1) });
+        cx.spawn(async move |this, cx| {
+            let found = asking.await;
+            let _ = this.update(cx, |shell, cx| match found {
+                Ok(notes) => {
+                    shell.discover.notes.insert(key, notes);
+                    cx.notify();
+                }
+                Err(e) => log::info!("No episode notes for season {}: {e:#}", key.1),
+            });
+        })
+        .detach();
+    }
+
     fn episodes_view(
         &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.want_notes(cx);
+        let notes = self
+            .notes_key()
+            .and_then(|key| self.discover.notes.get(&key))
+            .cloned()
+            .unwrap_or_default();
         let rows = self.discover.episode_rows.record();
         let laid = self.card_bounds.clone();
         let view = self.discover.title.as_ref().expect("a title");
@@ -4299,9 +4345,16 @@ impl Shell {
                 },
                 (None, None) => "Date not announced".into(),
             };
+            // What it is about and how long it runs, where TMDB says.
+            let note = e
+                .number
+                .and_then(|n| notes.iter().find(|x| x.season == e.season && x.number == n));
+            let runtime = note.and_then(|x| x.runtime).map(|m| format!("{m} min"));
+            let overview = note.map(|x| x.overview.clone()).filter(|o| !o.is_empty());
             // The row's line says another listing's date only when it is
             // far from the page's own; its label says it either way.
             let mut detail = vec![when];
+            detail.extend(runtime.clone());
             let mut said = detail.clone();
             if let Some(conflict) = &e.conflict {
                 said.push(other_dates(conflict));
@@ -4315,11 +4368,15 @@ impl Shell {
             };
             let code_said = code.clone();
             let label = format!(
-                "{code} · {name} · {}{}",
+                "{code} · {name} · {}{}{}",
                 said.join(" · "),
                 status
                     .as_ref()
                     .map(|s| format!(" · {s}"))
+                    .unwrap_or_default(),
+                overview
+                    .as_ref()
+                    .map(|o| format!(". {o}"))
                     .unwrap_or_default()
             );
             let selected = view.episode == Some(i);
@@ -4405,7 +4462,18 @@ impl Shell {
                                     .text_color(rgb(0x8a88a6))
                                     .truncate()
                                     .child(detail.join(" · ")),
-                            ),
+                            )
+                            // The chosen one says it all; the rest two lines.
+                            .when_some(overview, |words, overview| {
+                                words.child(
+                                    div()
+                                        .mt_1()
+                                        .text_xs()
+                                        .text_color(rgb(0xb4b2cc))
+                                        .when(!selected, |d| d.line_clamp(2))
+                                        .child(overview),
+                                )
+                            }),
                     )
                     .children(status.map(|status| {
                         // The followed next episode in the colour its state
@@ -5051,6 +5119,35 @@ pub fn search_catalog(
     _: &str,
     _: &str,
 ) -> torflix_providers::Result<Vec<Hit>> {
+    Ok(Vec::new())
+}
+
+/// Reads what a season's episodes are about from TMDB. Tests answer
+/// without the network.
+pub type SeasonNotes = fn(
+    &torflix_providers::Http,
+    &str,
+    u64,
+    u32,
+) -> torflix_providers::Result<Vec<torflix_providers::tmdb::EpisodeNote>>;
+
+#[cfg(not(test))]
+pub fn season_notes(
+    http: &torflix_providers::Http,
+    key: &str,
+    tmdb_id: u64,
+    season: u32,
+) -> torflix_providers::Result<Vec<torflix_providers::tmdb::EpisodeNote>> {
+    torflix_providers::meta::season_notes(http, key, tmdb_id, season)
+}
+
+#[cfg(test)]
+pub fn season_notes(
+    _: &torflix_providers::Http,
+    _: &str,
+    _: u64,
+    _: u32,
+) -> torflix_providers::Result<Vec<torflix_providers::tmdb::EpisodeNote>> {
     Ok(Vec::new())
 }
 

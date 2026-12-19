@@ -237,6 +237,20 @@ struct Ep {
     #[serde(default)]
     name: String,
     air_date: Option<String>,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    runtime: Option<u32>,
+}
+
+/// What an episode is about and how long it runs, as TMDB says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeNote {
+    pub season: u32,
+    pub number: u32,
+    pub overview: String,
+    /// Minutes.
+    pub runtime: Option<u32>,
 }
 
 impl<'a> Tmdb<'a> {
@@ -315,6 +329,20 @@ impl<'a> Tmdb<'a> {
     pub fn season_episodes(&self, id: u64, season: u32) -> Result<Vec<ProviderEpisode>> {
         let s: Season = self.get(&format!("/tv/{id}/season/{season}"), &[])?;
         Ok(provider_episodes(s))
+    }
+
+    /// What each episode of a season is about, and its length.
+    pub fn season_notes(&self, id: u64, season: u32) -> Result<Vec<EpisodeNote>> {
+        let s: Season = self.get(&format!("/tv/{id}/season/{season}"), &[])?;
+        Ok(s.episodes
+            .into_iter()
+            .map(|e| EpisodeNote {
+                season: e.season_number,
+                number: e.episode_number,
+                overview: e.overview.unwrap_or_default().trim().to_owned(),
+                runtime: e.runtime.filter(|m| *m > 0),
+            })
+            .collect())
     }
 
     /// Episodes of one season. Season 0 holds specials.

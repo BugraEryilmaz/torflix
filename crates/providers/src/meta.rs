@@ -17,6 +17,16 @@ pub fn search(http: &Http, key: &str, query: &str) -> Result<Vec<Hit>> {
     Tmdb::new(http, key.to_owned()).search_titles(query)
 }
 
+/// What each episode of a series' season is about, and its length.
+pub fn season_notes(
+    http: &Http,
+    key: &str,
+    tmdb_id: u64,
+    season: u32,
+) -> Result<Vec<tmdb::EpisodeNote>> {
+    Tmdb::new(http, key.to_owned()).season_notes(tmdb_id, season)
+}
+
 /// Titles related to a saved movie or series, best first.
 pub fn related(
     http: &Http,
