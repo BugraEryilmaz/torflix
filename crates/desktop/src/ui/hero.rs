@@ -77,7 +77,21 @@ impl Shell {
         let (index, solo) = self.lead()?;
         let shelf = &self.shelves[index];
         let shelf_title = shelf.title;
-        let work = shelf.works[0].clone();
+        let mut work = shelf.works[0].clone();
+        // It just failed to play: its pill says so, not that it is ready.
+        let failed = self
+            .failure
+            .as_ref()
+            .filter(|f| f.notice == self.notice)
+            .is_some_and(
+                |f| matches!(f.retry, crate::ui::home::Retry::Play(card) if card == work.id),
+            );
+        if failed {
+            work.badge = Some(crate::ui::library::Badge::new(
+                "Did not play",
+                crate::ui::style::Tone::Caution,
+            ));
+        }
         let focused = solo && shelf.focus.is_focused(window);
         let focus = shelf.focus.clone();
         let scale = window.scale_factor();

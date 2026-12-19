@@ -459,6 +459,19 @@ impl Shell {
                         .when(failure.is_none(), |line| line.child(notice.clone()))
                         .when_some(failure, |line, (retry, detail, open)| {
                             use crate::ui::home::Retry;
+                            // A saved torrent that failed can be swapped for
+                            // another source of the same title.
+                            let swap = match &retry {
+                                Retry::Play(card) => self.card(*card).filter(|w| {
+                                    w.open.is_some()
+                                        && matches!(
+                                            w.source,
+                                            Some(crate::ui::library::Source::Torrent { .. })
+                                        )
+                                }),
+                                _ => None,
+                            }
+                            .map(|w| (w.id, detail.clone().unwrap_or_default()));
                             let (label, said) = match &retry {
                                 Retry::Play(_) => ("Try again", "Try playing it again"),
                                 Retry::Search => ("Try again", "Search again"),
@@ -486,6 +499,24 @@ impl Shell {
                                                     this.retry(retry.clone(), w, cx)
                                                 })),
                                         )
+                                        .when_some(swap, |row, (card, error)| {
+                                            row.child(
+                                                style::tab_button(
+                                                    "failure-swap",
+                                                    "Find another source",
+                                                    false,
+                                                )
+                                                .debug_selector(|| "failure-swap".into())
+                                                .aria_label("Find another source for it")
+                                                .aria_keyshortcuts("E")
+                                                .text_sm()
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.failure = None;
+                                                    this.notice = SharedString::default();
+                                                    this.replace_source(card, &error, w, cx)
+                                                })),
+                                            )
+                                        })
                                         .when(detail.is_some(), |row| {
                                             row.child(
                                                 style::tab_button(

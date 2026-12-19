@@ -1438,6 +1438,44 @@ fn an_episode_finished_from_activity_offers_the_next_at_home(cx: &mut TestAppCon
     assert_eq!(playing(&shell, cx), None, "nothing started on its own");
 }
 
+/// A saved torrent that failed to play on Home is not called ready, and
+/// another source is a button away beside Try again.
+#[gpui::test]
+fn a_failed_play_on_home_offers_another_source(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 100.);
+    end(&shell, cx, End::Stopped);
+    play_work(&shell, cx, first);
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(
+            Event::Ended(Err("Cannot open the file: no peers".into())),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
+    let tree = a11y(cx);
+    assert!(tree.contains("Did not play"), "{tree}");
+    assert!(!tree.contains("\"label\": \"Ready to play\""), "{tree}");
+    let swap = cx
+        .debug_bounds("failure-swap")
+        .expect("Find another source");
+    assert!(cx.debug_bounds("failure-retry").is_some());
+    cx.simulate_click(swap.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.failure.is_none());
+        assert_eq!(s.page, Page::Title, "its page looks for another source");
+        assert!(s.discover.title.as_ref().is_some_and(|t| t.search.is_some()));
+    });
+}
+
 /// A failure is told in the words of the page playback returns to: keys
 /// that act on Home's cards are not offered on Activity.
 #[gpui::test]
