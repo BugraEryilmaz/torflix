@@ -178,6 +178,11 @@ impl Shell {
                 .px(px(if compact { 8. } else { 12. }))
                 .py(px(6.))
                 .rounded_md()
+                // Tab reaches every tab; Enter or Space opens it.
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .tab_index(0)
+                .focus_visible(|s| s.border_color(rgb(style::FOCUS)))
                 .cursor_pointer()
                 .text_sm()
                 .font_weight(if active {

@@ -787,6 +787,49 @@ impl Shell {
         Some(&mut self.shelves[shelf].works[item])
     }
 
+    /// Something on Home other than a shelf has the keys: a tab or button
+    /// in the bar, or one of the page's own controls.
+    fn off_shelves(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return false;
+        };
+        let welcome = self.welcome.as_ref().map(|w| &w.focus);
+        !self.shelves.iter().any(|s| s.focus == focused)
+            && focused != self.update_offer_focus
+            && welcome != Some(&focused)
+    }
+
+    /// Tab can land on a shelf without choosing it: the arrows then move
+    /// in the shelf that shows the ring.
+    fn follow_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let focused = window.focused(cx);
+        if let Some(i) = self
+            .shelves
+            .iter()
+            .position(|s| Some(&s.focus) == focused.as_ref())
+        {
+            self.current = i;
+        }
+        cx.notify();
+    }
+
+    /// Left and Right among the tabs and buttons above the shelves; they
+    /// stop at either end rather than drop into a shelf.
+    fn along_bar(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = window.focused(cx) else {
+            return;
+        };
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+        if !self.off_shelves(window, cx) {
+            from.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn focus_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(shelf) = self.shelves.get(self.current) {
             shelf.focus.focus(window, cx);
@@ -1487,25 +1530,70 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .on_action(cx.listener(|this, _: &SelectLeft, w, cx| this.step(-1, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectRight, w, cx| this.step(1, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectUp, w, cx| this.change_shelf(-1, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, w, cx| this.change_shelf(1, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectLeft, w, cx| {
+                if this.off_shelves(w, cx) {
+                    this.along_bar(false, w, cx);
+                    return;
+                }
+                this.step(-1, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, w, cx| {
+                if this.off_shelves(w, cx) {
+                    this.along_bar(true, w, cx);
+                    return;
+                }
+                this.step(1, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectUp, w, cx| {
+                if this.off_shelves(w, cx) {
+                    return;
+                }
+                this.change_shelf(-1, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, w, cx| {
+                // Down from the bar comes back to the shelves.
+                if this.off_shelves(w, cx) {
+                    this.focus_shelf(w, cx);
+                    cx.notify();
+                    return;
+                }
+                this.change_shelf(1, w, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &SelectFirst, w, cx| this.select(this.current, 0, w, cx)),
             )
             .on_action(cx.listener(|this, _: &SelectLast, w, cx| {
                 this.select(this.current, usize::MAX, w, cx)
             }))
-            .on_action(cx.listener(|this, _: &PlaySelected, w, cx| this.enter(w, cx)))
-            .on_action(cx.listener(|this, _: &FocusNext, w, cx| {
-                if this.shelves.is_empty() {
+            .on_action(cx.listener(|this, _: &PlaySelected, w, cx| {
+                // A focused tab or button in the bar takes Enter and Space
+                // itself.
+                if this.off_shelves(w, cx) {
+                    cx.propagate();
                     return;
                 }
-                let next = (this.current + 1) % this.shelves.len();
+                this.enter(w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FocusNext, w, cx| {
+                // From the bar, or past the last shelf, Tab goes on through
+                // the page's controls and round to the bar again.
+                if this.shelves.is_empty()
+                    || this.off_shelves(w, cx)
+                    || this.current + 1 == this.shelves.len()
+                {
+                    w.focus_next(cx);
+                    this.follow_focus(w, cx);
+                    return;
+                }
+                let next = this.current + 1;
                 this.select(next, this.shelves[next].selected, w, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusPrevious, w, cx| {
+                if this.off_shelves(w, cx) {
+                    w.focus_prev(cx);
+                    this.follow_focus(w, cx);
+                    return;
+                }
                 // Back from the welcome reaches the update offer above it.
                 let welcoming = this.welcome.as_ref().is_some_and(|p| p.focus.is_focused(w));
                 if welcoming && this.update_offer.is_some() {
@@ -1525,7 +1613,13 @@ impl Shell {
                     this.update_offer_focus.focus(w, cx);
                     return;
                 }
-                let next = (this.current + this.shelves.len() - 1) % this.shelves.len();
+                // Back from the first shelf reaches the bar above it.
+                if this.current == 0 {
+                    w.focus_prev(cx);
+                    this.follow_focus(w, cx);
+                    return;
+                }
+                let next = this.current - 1;
                 this.select(next, this.shelves[next].selected, w, cx)
             }))
             .on_action(cx.listener(|this, _: &ShowControls, w, cx| this.show_controls(w, cx)))

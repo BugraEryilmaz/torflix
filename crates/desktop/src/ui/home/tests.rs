@@ -180,6 +180,64 @@ fn tab_moves_between_shelves_and_keeps_each_selection(cx: &mut TestAppContext) {
     assert_eq!(focused(&shell, cx), Some(0));
 }
 
+/// Tab and Shift-Tab leave the shelves for the bar above them, where the
+/// arrows move between tabs, Enter opens one and Down comes back.
+#[gpui::test]
+fn tab_reaches_the_bar_from_home(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let press = |key: &'static str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    };
+    cx.simulate_keystrokes("right shift-tab");
+    assert_eq!(focused(&shell, cx), None, "Shift-Tab from the first shelf");
+    // Left stops at the first tab rather than drop into a shelf.
+    for _ in 0..12 {
+        press("left", cx);
+    }
+    assert_eq!(focused(&shell, cx), None);
+    press("enter", cx);
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home, "Home's own tab"));
+    assert_eq!(
+        focused(&shell, cx),
+        Some(0),
+        "Home's tab returns to the shelves"
+    );
+    // Down from the bar returns to the shelf and the card that was chosen.
+    press("shift-tab", cx);
+    assert_eq!(focused(&shell, cx), None);
+    press("down", cx);
+    assert_eq!(focused(&shell, cx), Some(0));
+    assert_eq!(selection(&shell, cx), (0, 1));
+    // Back up to the first tab, then Right to Discover and Enter opens it.
+    cx.simulate_keystrokes("shift-tab");
+    for _ in 0..12 {
+        press("left", cx);
+    }
+    press("right", cx);
+    press("enter", cx);
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
+}
+
+/// Tab from the last shelf goes on to the bar instead of round to the
+/// first shelf.
+#[gpui::test]
+fn tab_from_the_last_shelf_reaches_the_bar(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let shelves = shell.read_with(cx, |s, _| s.shelves.len());
+    for _ in 1..shelves {
+        cx.simulate_keystrokes("tab");
+    }
+    assert_eq!(focused(&shell, cx), Some(shelves - 1));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(&shell, cx), None);
+    cx.simulate_keystrokes("down");
+    assert_eq!(focused(&shell, cx), Some(shelves - 1), "Down returns to it");
+}
+
 #[gpui::test]
 fn the_selected_card_stays_in_view_at_any_width(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 2000);
