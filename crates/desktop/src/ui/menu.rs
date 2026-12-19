@@ -218,7 +218,7 @@ impl Shell {
     pub(crate) fn card(&self, card: u64) -> Option<Work> {
         self.find(card)
             .and_then(|(shelf, item)| self.shelves.get(shelf)?.works.get(item).cloned())
-            .or_else(|| self.suggested.iter().find(|w| w.id == card).cloned())
+            .or_else(|| self.all_suggested.iter().find(|w| w.id == card).cloned())
             // An episode folded into its series' card still plays by id.
             .or_else(|| {
                 self.shelves

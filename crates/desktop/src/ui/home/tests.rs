@@ -901,7 +901,7 @@ fn back_returns_to_the_page_a_title_was_opened_from(cx: &mut TestAppContext) {
     // Home.
     shell.update_in(cx, |s, window, cx| {
         s.show_discover(window, cx);
-        s.discover.hits = (0..40)
+        s.discover.all_hits = (0..40)
             .map(|i| torflix_providers::tmdb::Hit {
                 id: i,
                 kind: torflix_providers::Kind::Movie,
@@ -911,6 +911,7 @@ fn back_returns_to_the_page_a_title_was_opened_from(cx: &mut TestAppContext) {
                 poster: None,
             })
             .collect();
+        s.filter_results();
     });
     cx.simulate_accessibility_activation();
     let _ = a11y(cx);

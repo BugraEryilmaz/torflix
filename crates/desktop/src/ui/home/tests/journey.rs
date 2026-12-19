@@ -2234,3 +2234,85 @@ fn the_player_finds_another_source_while_it_plays(cx: &mut TestAppContext) {
         assert_eq!(switcher.status, "Wait until playback has started");
     });
 }
+
+/// Discover narrows to movies or series, and its suggestions to a genre.
+#[gpui::test]
+fn discover_filters_by_kind_and_genre(cx: &mut TestAppContext) {
+    let (store, _) = ada_store(false);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_keystrokes("d");
+    cx.run_until_parked();
+    let card = |id: u64, title: TitleRef| {
+        let kind = match title.kind {
+            TitleKind::Movie => "Movie",
+            TitleKind::Series => "Series",
+        };
+        crate::ui::library::Work::opening(
+            id,
+            &title.name.clone(),
+            kind.into(),
+            crate::ui::library::Open {
+                title,
+                catalog: None,
+                episode: None,
+            },
+        )
+    };
+    shell.update(cx, |s, cx| {
+        s.all_suggested = vec![
+            card(1, suggested(TitleKind::Movie, 1, "Harbour", &["Drama"])),
+            card(
+                2,
+                suggested(TitleKind::Series, 2, "Coastline", &["Drama", "Crime"]),
+            ),
+            card(3, suggested(TitleKind::Movie, 3, "Laughs", &["Comedy"])),
+        ];
+        s.filter_results();
+        cx.notify();
+    });
+    cx.simulate_accessibility_activation();
+    let shown = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            s.suggested
+                .iter()
+                .map(|w| w.title.to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(shown(cx).len(), 3);
+    let tree = a11y(cx);
+    assert!(tree.contains("\"label\": \"Drama\""), "{tree}");
+    let at = cx.debug_bounds("filter-series").expect("Series").center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    assert_eq!(shown(cx), vec!["Coastline"]);
+    let at = cx.debug_bounds("filter-all").expect("All").center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let at = cx
+        .debug_bounds("filter-genre-Drama")
+        .expect("Drama")
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    assert_eq!(shown(cx), vec!["Harbour", "Coastline"]);
+    // A second press shows every genre again.
+    cx.run_until_parked();
+    let at = cx
+        .debug_bounds("filter-genre-Drama")
+        .expect("Drama")
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    assert_eq!(shown(cx).len(), 3);
+    // From the keyboard: Tab from the search field reaches the filters,
+    // Space chooses one.
+    shell.update_in(cx, |s, window, cx| s.discover.query.focus.focus(window, cx));
+    cx.run_until_parked();
+    for key in ["tab", "tab", "space"] {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(shown(cx), vec!["Harbour", "Laughs"], "Movies");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
+}

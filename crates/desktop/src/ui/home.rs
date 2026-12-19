@@ -90,6 +90,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", TabPrevious, Some("Activity")),
         KeyBinding::new("tab", TabNext, Some("Downloads")),
         KeyBinding::new("shift-tab", TabPrevious, Some("Downloads")),
+        KeyBinding::new("tab", TabNext, Some("Discover")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Discover")),
         KeyBinding::new("tab", TabNext, Some("Player")),
         KeyBinding::new("shift-tab", TabPrevious, Some("Player")),
         KeyBinding::new("c", ShowControls, home),
@@ -405,7 +407,10 @@ pub struct Shell {
     /// Suggestions dismissed this session, last first out, for U.
     pub(crate) dismissed: Vec<torflix_store::TitleRef>,
     /// Home's suggestions, which Discover lists before a search.
+    /// The suggestions Discover shows: all, or those its filter keeps.
     pub(crate) suggested: Vec<Work>,
+    /// Every suggestion.
+    pub(crate) all_suggested: Vec<Work>,
     /// A new profile is choosing what it likes.
     pub(crate) welcome: Option<crate::ui::welcome::Welcome>,
     /// The next episode's countdown, or its offer.
@@ -523,6 +528,7 @@ impl Shell {
             favorites: Default::default(),
             dismissed: Vec::new(),
             suggested: Vec::new(),
+            all_suggested: Vec::new(),
             welcome: None,
             autoplay: None,
             help_focus: cx.focus_handle(),
@@ -833,7 +839,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.suggested = saved.recommended.clone();
+        self.all_suggested = saved.recommended.clone();
+        self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.
         match (saved.fresh && self.samples == 0, &self.welcome) {
             (true, None) => self.welcome = Some(crate::ui::welcome::Welcome::new(cx)),

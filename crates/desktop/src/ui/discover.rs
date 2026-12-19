@@ -277,7 +277,14 @@ pub struct DiscoverPage {
     pub query: Field,
     pub manual: Field,
     pub status: SharedString,
+    /// The results shown: all of them, or those the filter keeps.
     pub hits: Vec<Hit>,
+    /// Every result of the last search.
+    pub all_hits: Vec<Hit>,
+    /// Only movies or only series, when chosen.
+    pub kind: Option<TitleKind>,
+    /// Only suggestions of this genre, when chosen.
+    pub genre: Option<String>,
     /// The highlighted result, or suggestion before a search.
     pub selected: usize,
     pub searching: bool,
@@ -386,7 +393,8 @@ impl DiscoverPage {
 
     pub fn new(cx: &mut App) -> Self {
         Self {
-            focus: cx.focus_handle(),
+            // Tab comes back to the results from the field and the filters.
+            focus: cx.focus_handle().tab_stop(true),
             results_scroll: ScrollHandle::new(),
             title_scroll: ScrollHandle::new(),
             title_back: Vec::new(),
@@ -394,6 +402,9 @@ impl DiscoverPage {
             manual: Field::new(cx.focus_handle(), 8192, false),
             status: SharedString::default(),
             hits: Vec::new(),
+            all_hits: Vec::new(),
+            kind: None,
+            genre: None,
             selected: 0,
             searching: false,
             title: None,
@@ -674,7 +685,8 @@ impl Shell {
                 } else {
                     SharedString::default()
                 };
-                self.discover.hits = hits;
+                self.discover.all_hits = hits;
+                self.filter_results();
                 self.discover.searched = std::mem::take(&mut self.discover.asking);
                 // A menu for a result that is gone closes with it.
                 if self.menu.as_ref().is_some_and(|m| {
@@ -2464,6 +2476,12 @@ impl Shell {
             return;
         }
         if self.page != Page::Title {
+            // A focused filter or button takes Enter and Space itself.
+            let control = !self.discover.focus.is_focused(window)
+                && !self.discover.query.focus.is_focused(window);
+            if control && matches!(key, "enter" | "space") {
+                return;
+            }
             let count = self.results_count();
             let columns = self.discover.columns.get().max(1);
             let selected = self.discover.selected;
@@ -2812,7 +2830,7 @@ impl Shell {
 
     /// Which result is at `index` now: its card's ID.
     pub(crate) fn result_identity(&self, index: usize) -> Option<u64> {
-        if self.discover.hits.is_empty() {
+        if !self.showing_hits() {
             self.suggested.get(index).map(|card| card.id)
         } else {
             self.discover.hits.get(index).map(hit_identity)
@@ -2821,7 +2839,7 @@ impl Shell {
 
     /// Search results, or before a search the profile's suggestions.
     fn results_count(&self) -> usize {
-        if self.discover.hits.is_empty() {
+        if !self.showing_hits() {
             self.suggested.len()
         } else {
             self.discover.hits.len()
@@ -2854,7 +2872,7 @@ impl Shell {
         self.drop_opening();
         self.discover.choosing = choosing;
         self.discover.selected = index;
-        if !self.discover.hits.is_empty() {
+        if self.showing_hits() {
             self.open_hit(index, play, window, cx);
         } else if let Some(card) = self.suggested.get(index).cloned() {
             match card.open {
@@ -2880,7 +2898,7 @@ impl Shell {
         let Some(id) = self.result_identity(index) else {
             return;
         };
-        let (movie, tmdb) = if self.discover.hits.is_empty() {
+        let (movie, tmdb) = if !self.showing_hits() {
             let open = self.suggested.get(index).and_then(|c| c.open.as_ref());
             (
                 open.is_some_and(|o| o.title.kind == TitleKind::Movie),
@@ -2931,7 +2949,7 @@ impl Shell {
                 Command::OpenResult(index, id),
             ));
         }
-        if self.discover.hits.is_empty()
+        if !self.showing_hits()
             && let Some(card) = self.suggested.get(index)
         {
             if card.open.as_ref().is_some_and(|o| o.title.tmdb_id != 0) {
@@ -3067,6 +3085,8 @@ impl Shell {
             self.discover.generation += 1;
             self.discover.searching = false;
             self.discover.hits.clear();
+            self.discover.all_hits.clear();
+            self.filter_results();
             self.discover.searched.clear();
             self.discover.status = SharedString::default();
             return;
@@ -3097,8 +3117,63 @@ impl Shell {
 
     /// The cards Discover lists: search results, or before a search the
     /// profile's suggestions.
+    /// Search results are up, rather than suggestions, even if the filter
+    /// keeps none of them.
+    pub(crate) fn showing_hits(&self) -> bool {
+        !self.discover.all_hits.is_empty()
+    }
+
+    /// Show the results and suggestions the filter keeps.
+    pub(crate) fn filter_results(&mut self) {
+        let kind = self.discover.kind;
+        let genre = self.discover.genre.clone();
+        self.discover.hits = self
+            .discover
+            .all_hits
+            .iter()
+            .filter(|hit| {
+                kind.is_none_or(|kind| {
+                    matches!(
+                        (kind, hit.kind),
+                        (TitleKind::Movie, torflix_providers::Kind::Movie)
+                            | (TitleKind::Series, torflix_providers::Kind::Series)
+                    )
+                })
+            })
+            .cloned()
+            .collect();
+        self.suggested = self
+            .all_suggested
+            .iter()
+            .filter(|card| {
+                let title = card.open.as_ref().map(|o| &o.title);
+                kind.is_none_or(|kind| title.is_some_and(|t| t.kind == kind))
+                    && genre
+                        .as_ref()
+                        .is_none_or(|g| title.is_some_and(|t| t.genres.contains(g)))
+            })
+            .cloned()
+            .collect();
+    }
+
+    /// The genres suggestions come in, most common first.
+    fn suggested_genres(&self) -> Vec<String> {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for card in &self.all_suggested {
+            let Some(open) = &card.open else { continue };
+            for genre in &open.title.genres {
+                match counts.iter_mut().find(|(g, _)| g == genre) {
+                    Some((_, n)) => *n += 1,
+                    None => counts.push((genre.clone(), 1)),
+                }
+            }
+        }
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        counts.into_iter().take(8).map(|(g, _)| g).collect()
+    }
+
     fn result_cards(&self) -> Vec<crate::ui::library::Work> {
-        if self.discover.hits.is_empty() {
+        if !self.showing_hits() {
             return self.suggested.clone();
         }
         self.discover
@@ -3180,7 +3255,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, w, cx| this.search_titles(w, cx))),
             );
         let cards = self.result_cards();
-        let suggesting = self.discover.hits.is_empty();
+        let suggesting = !self.showing_hits();
         let count = cards.len();
         let focused = self.discover.focus.is_focused(window);
         let scale = window.scale_factor();
@@ -3246,8 +3321,60 @@ impl Shell {
                     )),
             );
         }
+        // Movies or series, and before a search a genre: chips that narrow
+        // what is shown.
+        let chip = |id: String, text: String, on: bool| {
+            crate::ui::style::tabbable(crate::ui::settings::plain_chip(
+                id,
+                text,
+                Role::RadioButton,
+                on,
+            ))
+        };
+        let mut filters = div()
+            .id("discover-filters")
+            .role(Role::Group)
+            .aria_label("Show")
+            .flex()
+            .flex_wrap()
+            .gap_2();
+        for (name, kind) in [
+            ("All", None),
+            ("Movies", Some(TitleKind::Movie)),
+            ("Series", Some(TitleKind::Series)),
+        ] {
+            filters = filters.child(
+                chip(
+                    format!("filter-{}", name.to_lowercase()),
+                    name.into(),
+                    self.discover.kind == kind,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.discover.kind = kind;
+                    this.discover.selected = 0;
+                    this.filter_results();
+                    cx.notify();
+                })),
+            );
+        }
+        if suggesting {
+            for genre in self.suggested_genres() {
+                let on = self.discover.genre.as_deref() == Some(genre.as_str());
+                let chosen = genre.clone();
+                filters = filters.child(chip(format!("filter-genre-{genre}"), genre, on).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        // A second press shows every genre again.
+                        this.discover.genre = (!on).then(|| chosen.clone());
+                        this.discover.selected = 0;
+                        this.filter_results();
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
         let mut parts = vec![
             search.into_any_element(),
+            filters.into_any_element(),
             div()
                 .id("results-heading")
                 .role(Role::Heading)
@@ -4855,6 +4982,28 @@ impl Shell {
             .role(Role::Main)
             .aria_label(heading)
             .track_focus(&self.discover.focus)
+            // Tab goes through the results, the field and the filters. A
+            // title page keeps Tab for its own lists.
+            .on_action(
+                cx.listener(|this, _: &crate::ui::home::TabNext, window, cx| {
+                    if this.page == Page::Title {
+                        cx.propagate();
+                    } else {
+                        window.focus_next(cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ui::home::TabPrevious, window, cx| {
+                    if this.page == Page::Title {
+                        cx.propagate();
+                    } else {
+                        window.focus_prev(cx);
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(Self::discover_key))
             .size_full()
             .flex()
