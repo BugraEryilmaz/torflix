@@ -730,10 +730,26 @@ fn the_player_goes_on_to_the_next_episode(cx: &mut TestAppContext) {
     let next = cx.debug_bounds("next-episode").expect("the Next button");
     cx.simulate_click(next.center(), gpui::Modifiers::default());
     assert_eq!(sent.try_iter().last(), Some(Action::Quit));
-    // The player stopped: the next episode plays, and the first is not
-    // marked watched for it.
-    end(&shell, cx, End::Stopped);
+    // The player stopped: until the next episode opens the player stays,
+    // saying so, rather than the page it was started from.
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
+    });
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert!(s.session.is_none() && s.handoff);
+    });
+    // Drawn before the next one is looked up.
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let tree = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap();
+    assert!(tree.contains("Opening the next episode"), "{tree}");
+    assert!(cx.debug_bounds("player-up-next").is_some());
+    // The next episode plays, and the first is not marked watched for it.
+    cx.run_until_parked();
     assert_eq!(playing(&shell, cx), Some(second));
+    assert!(cx.debug_bounds("player-up-next").is_none());
     shell.read_with(cx, |s, _| {
         assert_eq!(s.page, Page::Player);
         assert!(s.autoplay.is_none());
@@ -755,6 +771,25 @@ fn the_player_goes_on_to_the_next_episode(cx: &mut TestAppContext) {
     assert_eq!(sent.try_iter().last(), Some(Action::Quit));
     end(&shell, cx, End::Stopped);
     assert_eq!(playing(&shell, cx), Some(second));
+
+    // Escape while the next one is found stops there, back on the page
+    // playback started from, and the next one does not start after all.
+    end(&shell, cx, End::Stopped);
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    cx.simulate_keystrokes("n");
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("player-up-next").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), None);
+    shell.read_with(cx, |s, _| {
+        assert_ne!(s.page, Page::Player);
+        assert!(!s.handoff);
+    });
 }
 
 /// Play `work` through its credits after choosing to watch them, to its

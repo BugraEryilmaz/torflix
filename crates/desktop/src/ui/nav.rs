@@ -27,6 +27,11 @@ impl Shell {
         if page == self.page {
             return;
         }
+        // Gone elsewhere while the next episode was being found: it is
+        // not started behind the viewer's back.
+        if page != Page::Player {
+            self.handoff = false;
+        }
         // A title still opening belongs to the page it was asked on.
         self.discover.open_epoch += 1;
         if self.page == Page::Title && page != Page::Player {

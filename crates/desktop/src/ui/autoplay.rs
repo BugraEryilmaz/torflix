@@ -434,21 +434,53 @@ impl Shell {
                     log::warn!("Cannot find the next episode: {e:#}");
                     None
                 });
+                // Still waiting for it: not given up with Escape, nor left
+                // for another page or profile.
                 let here = shell.session.is_none()
+                    && shell.handoff
                     && shell.profile.as_ref().map(|p| p.id) == Some(profile);
                 match next.filter(|_| here) {
                     // One without a source yet opens its page, which finds
                     // one and plays it, on the screen the last one played on.
                     Some((card, _)) => {
                         shell.next_fullscreen = card.source.is_none() && window.is_fullscreen();
-                        shell.play_card(&card, window, cx)
+                        let playable = card.source.is_some();
+                        shell.play_card(&card, window, cx);
+                        // One without a source keeps saying so until its page
+                        // opens. One that could not start returns where it
+                        // was started from.
+                        if playable {
+                            shell.handoff = false;
+                            if shell.session.is_none() && shell.page == Page::Player {
+                                shell.page = shell.previous();
+                                shell.restore_focus(window, cx);
+                            }
+                        }
                     }
-                    None if window.is_fullscreen() => window.toggle_fullscreen(),
+                    None if here => shell.end_handoff(window, cx),
+                    // Given up on, or another page or profile took over.
                     None => {}
                 }
             });
         })
         .detach();
+    }
+
+    /// No next episode after all, or the viewer gave up waiting for it:
+    /// back to the page it was started from, out of fullscreen.
+    pub(crate) fn end_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.handoff {
+            return;
+        }
+        self.handoff = false;
+        if self.session.is_none() && self.page == Page::Player {
+            self.page = self.previous();
+            self.restore_focus(window, cx);
+        }
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        cx.notify();
     }
 
     /// Give fullscreen back once the next episode's page stops looking for

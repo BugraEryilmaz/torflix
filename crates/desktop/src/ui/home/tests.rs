@@ -4906,6 +4906,67 @@ fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppConte
     assert!(!tree.contains("plays from another source now"), "{tree}");
 }
 
+/// Cancel deletes what a download saved, so with something saved it asks
+/// first and says how much; Keep it keeps it. With nothing saved it cancels
+/// at once.
+#[gpui::test]
+fn cancelling_a_download_asks_before_deleting_what_it_saved(cx: &mut TestAppContext) {
+    use torflix_store::NewTorrent;
+    let root = tempfile::tempdir().unwrap();
+    let (store, ada, _, _) = two_profiles(None);
+    let path = root.path().to_owned();
+    let torrent = |hash: char, name: &str| NewTorrent {
+        info_hash: hash.to_string().repeat(40),
+        name: name.into(),
+        metainfo: vec![1; 64],
+        file: 0,
+        path: format!("{name}.mkv"),
+        size: 4 << 20,
+    };
+    let (first, second) = (torrent('c', "Harbour"), torrent('e', "Laughs"));
+    let (saved, empty) = store
+        .run_blocking(move |r| {
+            let a = r.add_torrent(&first, "Harbour", false)?.work().clone();
+            let b = r.add_torrent(&second, "Laughs", false)?.work().clone();
+            let (saved, _) = r.start_download(ada, a.id, &path)?;
+            let (empty, _) = r.start_download(ada, b.id, &path)?;
+            r.download_progress(saved.id, 1 << 20)?;
+            Ok((saved.id, empty.id))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1200.), px(1200.)));
+    cx.simulate_keystrokes("g");
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Cancel downloading Harbour, deleting the 1 MB saved so far"),
+        "{tree}"
+    );
+    click(cx, &*format!("download-{saved}-cancel").leak());
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Cancel it and delete the 1 MB downloaded so far?"),
+        "{tree}"
+    );
+    click(cx, &*format!("download-{saved}-keep").leak());
+    assert!(
+        cx.debug_bounds(format!("download-{saved}-confirm").leak())
+            .is_none()
+    );
+    assert_eq!(store.run_blocking(|r| r.downloads()).unwrap().len(), 2);
+    click(cx, &*format!("download-{saved}-cancel").leak());
+    click(cx, &*format!("download-{saved}-confirm").leak());
+    cx.run_until_parked();
+    let left = store.run_blocking(|r| r.downloads()).unwrap();
+    assert_eq!(left.iter().map(|d| d.id).collect::<Vec<_>>(), vec![empty]);
+    // Nothing saved: no question.
+    click(cx, &*format!("download-{empty}-cancel").leak());
+    cx.run_until_parked();
+    assert!(store.run_blocking(|r| r.downloads()).unwrap().is_empty());
+}
+
 /// The page's total is its rows' own numbers added up: while a download
 /// runs, the two never disagree. A running row says its rate and has its
 /// title's artwork beside it.
@@ -5048,7 +5109,22 @@ fn shared_downloads_delete_files_only_for_the_last_profile(cx: &mut TestAppConte
         tree.contains("Delete Harbour's files from this computer"),
         "{tree}"
     );
+    // The row asks first, saying how much goes; Escape keeps it.
     click(cx, &*format!("download-{id}-delete").leak());
+    assert!(download.video().is_file());
+    let tree = a11y(cx);
+    assert!(tree.contains("Delete Harbour's"), "{tree}");
+    assert!(tree.contains("from this computer?"), "{tree}");
+    shell.update_in(cx, |s, window, cx| s.downloads.focus.focus(window, cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(format!("download-{id}-confirm").leak())
+            .is_none()
+    );
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
+    click(cx, &*format!("download-{id}-delete").leak());
+    click(cx, &*format!("download-{id}-confirm").leak());
     assert!(!download.video().exists());
     assert!(!download.dir().exists());
     let left = store.run_blocking(|r| r.downloads()).unwrap();

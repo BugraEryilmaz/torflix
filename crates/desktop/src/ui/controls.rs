@@ -1430,9 +1430,64 @@ impl Shell {
             .children(more)
     }
 
+    /// Between one episode and the next: the player's black, saying what
+    /// is happening, until the next one opens. Escape stops here instead.
+    fn handoff_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.handoff {
+            return div().into_any_element();
+        }
+        div()
+            .id("player-handoff")
+            .track_focus(&self.player_focus)
+            .size_full()
+            .bg(rgb(0x000000))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if matches!(
+                    event.keystroke.key.as_str(),
+                    "escape" | "q" | "backspace" | "h"
+                ) {
+                    this.end_handoff(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .id("player-up-next")
+                    .debug_selector(|| "player-up-next".into())
+                    .role(Role::Status)
+                    .aria_label("Opening the next episode")
+                    .max_w(px(560.))
+                    .px_8()
+                    .py_6()
+                    .rounded_xl()
+                    .bg(rgba(0x100f1ce6))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(div().text_sm().text_color(rgb(MUTED)).child("Up next"))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_center()
+                            .child("Opening the next episode"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Esc to stop here"),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub fn player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(session) = &self.session else {
-            return div().into_any_element();
+            return self.handoff_view(cx);
         };
         let title = session.title.clone();
         let video = match &self.video {

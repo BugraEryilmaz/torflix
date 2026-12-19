@@ -142,6 +142,9 @@ pub struct DownloadsPage {
     job: Option<Job>,
     /// The library was read at least once.
     loaded: bool,
+    /// A download whose Cancel or Delete would delete what it saved: its
+    /// row asks first.
+    pub(crate) confirm: Option<i64>,
 }
 
 impl DownloadsPage {
@@ -154,6 +157,7 @@ impl DownloadsPage {
             replaced: HashSet::new(),
             job: None,
             loaded: false,
+            confirm: None,
         }
     }
 
@@ -494,6 +498,17 @@ impl Shell {
 
     /// Let this profile's copy go. Files are deleted only when `delete` is
     /// set and no other profile keeps it.
+    /// Cancel or Delete: at once when nothing saved would go, else the row
+    /// asks first.
+    fn ask_remove(&mut self, id: i64, loses: bool, cx: &mut Context<Self>) {
+        if loses {
+            self.downloads.confirm = Some(id);
+            cx.notify();
+        } else {
+            self.remove_download(id, true, cx);
+        }
+    }
+
     pub(crate) fn remove_download(&mut self, id: i64, delete: bool, cx: &mut Context<Self>) {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
@@ -616,6 +631,11 @@ impl Shell {
 
     fn downloads_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
+            // A question first: Escape keeps the download.
+            "escape" if self.downloads.confirm.is_some() => {
+                self.downloads.confirm = None;
+                cx.notify();
+            }
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
             _ => {}
@@ -668,6 +688,17 @@ impl Shell {
         };
         let title = d.title.clone();
         let mut actions = div().flex().flex_wrap().gap_2();
+        // Cancel and Delete delete what was saved unless another profile
+        // keeps it: with something saved, they ask first.
+        let loses = done > 0 && others == 0;
+        let cancel_said = if loses {
+            format!(
+                "Cancel downloading {title}, deleting the {} saved so far",
+                style::size(done)
+            )
+        } else {
+            format!("Cancel downloading {title}")
+        };
         // Until its job reports back, a running download offers no Resume.
         // A completed one keeps its own actions.
         let running =
@@ -680,11 +711,9 @@ impl Shell {
                             cx.listener(move |this, _, _, cx| this.pause_download(id, cx)),
                         ),
                     )
-                    .child(
-                        button("cancel", "Cancel", format!("Cancel downloading {title}")).on_click(
-                            cx.listener(move |this, _, _, cx| this.remove_download(id, true, cx)),
-                        ),
-                    );
+                    .child(button("cancel", "Cancel", cancel_said.clone()).on_click(
+                        cx.listener(move |this, _, _, cx| this.ask_remove(id, loses, cx)),
+                    ));
             }
             State::Paused | State::Failed => {
                 actions = actions
@@ -693,11 +722,9 @@ impl Shell {
                             cx.listener(move |this, _, _, cx| this.resume_download(id, cx)),
                         ),
                     )
-                    .child(
-                        button("cancel", "Cancel", format!("Cancel downloading {title}")).on_click(
-                            cx.listener(move |this, _, _, cx| this.remove_download(id, true, cx)),
-                        ),
-                    );
+                    .child(button("cancel", "Cancel", cancel_said.clone()).on_click(
+                        cx.listener(move |this, _, _, cx| this.ask_remove(id, loses, cx)),
+                    ));
             }
             State::Missing => {
                 actions = actions
@@ -760,7 +787,7 @@ impl Shell {
                             format!("Delete {title}'s files from this computer"),
                         )
                         .on_click(
-                            cx.listener(move |this, _, _, cx| this.remove_download(id, true, cx)),
+                            cx.listener(move |this, _, _, cx| this.ask_remove(id, loses, cx)),
                         ),
                     );
                 }
@@ -817,6 +844,50 @@ impl Shell {
                 button("switch", label, said)
                     .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
             );
+        }
+        // Asked to delete what was saved: the row says how much, and the
+        // question takes the place of its actions.
+        if self.downloads.confirm == Some(id) {
+            let complete = d.state == State::Complete;
+            status = if complete {
+                format!("Delete {title}'s {} from this computer?", style::size(done))
+            } else {
+                format!(
+                    "Cancel it and delete the {} downloaded so far? It cannot be resumed after.",
+                    style::size(done)
+                )
+            };
+            trouble = true;
+            let yes = if complete {
+                format!("Delete {}", style::size(done))
+            } else {
+                format!("Cancel and delete {}", style::size(done))
+            };
+            actions =
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button_style(false)
+                            .debug_selector(move || format!("download-{id}-confirm"))
+                            .id(SharedString::from(format!("download-{id}-confirm")))
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!("{yes} of {title}")))
+                            .text_sm()
+                            .text_color(rgb(style::CAUTION))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.downloads.confirm = None;
+                                this.remove_download(id, true, cx)
+                            }))
+                            .child(yes),
+                    )
+                    .child(button("keep", "Keep it", format!("Keep {title}")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.downloads.confirm = None;
+                            cx.notify();
+                        }),
+                    ));
         }
         let owners = match (d.owners.is_empty(), others) {
             (true, _) => "Kept by no profile. Delete its files when you no longer need them".into(),

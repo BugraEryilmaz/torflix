@@ -373,6 +373,10 @@ pub struct Shell {
     /// Fullscreen kept with no player while the next episode's page finds
     /// it a source. Given back when that ends without playing.
     pub(crate) next_fullscreen: bool,
+    /// An episode ended into the next one: the player stays on screen,
+    /// saying so, while the next is found, rather than the page it was
+    /// started from showing for a moment.
+    pub(crate) handoff: bool,
     pub(crate) started: Instant,
     bench: Option<Bench>,
     pub(crate) background: Option<Background>,
@@ -511,6 +515,7 @@ impl Shell {
             quitting: false,
             quit_after_play: false,
             next_fullscreen: false,
+            handoff: false,
             started: Instant::now(),
             bench: None,
             background,
@@ -1748,7 +1753,7 @@ impl Render for Shell {
         if window.rem_size() != rem {
             window.set_rem_size(rem);
         }
-        if self.page != Page::Player
+        if (self.page != Page::Player || self.session.is_none())
             && let Ok(host) = &self.video
         {
             host.hide();
@@ -1756,7 +1761,7 @@ impl Render for Shell {
         self.posters.finish_frame(window);
         self.bench_frame(rendered, window, cx);
         // The player leaves the window transparent so the video shows.
-        let backdrop = self.page != Page::Player;
+        let backdrop = self.page != Page::Player || self.session.is_none();
         let menu = self.menu_view(cx);
         div()
             .size_full()

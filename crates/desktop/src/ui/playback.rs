@@ -739,10 +739,16 @@ impl Shell {
                 // page tries the best release instead.
                 // The player reports a duration once the file is open.
                 let unplayed = session.state.duration.is_none();
+                // The next episode is found from this one's history.
+                let stopped_saving = session.saving.is_some();
                 // Settings or the profile picker stay open if the viewer is there.
                 // Otherwise playback returns to the page it started from.
                 let was_playing = self.page == Page::Player;
-                if was_playing {
+                // Going on to the next episode: the player stays, saying so,
+                // until it opens. Anything else returns to the page it was
+                // started from.
+                self.handoff = after == AfterStop::Next && stopped_saving;
+                if was_playing && !self.handoff {
                     self.page = self.previous();
                 }
                 // An episode finished from a page with no place for the next
