@@ -319,6 +319,24 @@ impl<'a> Tmdb<'a> {
         Ok(suggested(found, Some(kind)))
     }
 
+    /// Popular movies or series of one of Torflix's genres, from the whole
+    /// catalog, most popular first.
+    pub fn by_genre(&self, kind: Kind, genre: &str) -> Result<Vec<Suggested>> {
+        let ids = genre_ids(genre);
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = match kind {
+            Kind::Movie => "/discover/movie",
+            Kind::Series => "/discover/tv",
+        };
+        let found: Listed = self.get(
+            path,
+            &[("with_genres", &ids), ("sort_by", "popularity.desc")],
+        )?;
+        Ok(suggested(found, Some(kind)))
+    }
+
     /// Movies and series popular this week.
     pub fn trending(&self) -> Result<Vec<Suggested>> {
         let found: Listed = self.get("/trending/all/week", &[])?;
@@ -418,6 +436,18 @@ const GENRE_IDS: &[(u32, &str)] = &[
     (10765, "Sci-Fi & Fantasy"),
     (10768, "War & Politics"),
 ];
+
+/// TMDB's numbers for one of Torflix's genres, either of them matching:
+/// "1|2". A movie number on a series list matches nothing, and the other
+/// way round, so one list serves both.
+fn genre_ids(genre: &str) -> String {
+    GENRE_IDS
+        .iter()
+        .filter(|(_, name)| torflix_core::settings::genre_names(name).contains(&genre))
+        .map(|(number, _)| number.to_string())
+        .collect::<Vec<_>>()
+        .join("|")
+}
 
 fn genres(numbers: &[u32]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -611,6 +641,15 @@ fn convert(kind: Kind, d: Details) -> Title {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_genre_asks_for_every_tmdb_number_it_stands_for() {
+        // Series list science fiction under "Sci-Fi & Fantasy".
+        assert_eq!(genre_ids("Science Fiction"), "878|10765");
+        assert_eq!(genre_ids("Comedy"), "35");
+        assert_eq!(genre_ids("Action"), "28|10759");
+        assert_eq!(genre_ids("Nothing like it"), "");
+    }
 
     #[test]
     fn movie_fixture() {

@@ -430,6 +430,8 @@ pub struct Shell {
     pub(crate) check_token: crate::ui::settings::CheckToken,
     /// Searches the catalog for Discover.
     pub(crate) search_catalog: crate::ui::discover::SearchCatalog,
+    /// Lists a genre's popular titles for Discover.
+    pub(crate) browse_catalog: crate::ui::discover::BrowseCatalog,
     /// Reads what a season's episodes are about, for a series' page.
     pub(crate) season_notes: crate::ui::discover::SeasonNotes,
     /// Suggestions are being fetched.
@@ -563,6 +565,7 @@ impl Shell {
             media: None,
             check_token: crate::ui::settings::check_token,
             search_catalog: crate::ui::discover::search_catalog,
+            browse_catalog: crate::ui::discover::browse_catalog,
             season_notes: crate::ui::discover::season_notes,
             suggesting: false,
             suggest_again: false,

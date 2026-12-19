@@ -2908,6 +2908,73 @@ fn discover_filters_by_kind_and_genre(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
 }
 
+/// A genre browses the whole catalog, not only the suggestions of it: its
+/// popular movies and series from TMDB, under its own heading, and the
+/// chip pressed again goes back to the suggestions.
+#[gpui::test]
+fn a_genre_browses_the_whole_catalog(cx: &mut TestAppContext) {
+    let (store, _) = ada_store(false);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_keystrokes("d");
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.browse_catalog = |_, _, genre| {
+            assert_eq!(genre, "Comedy");
+            let hit = |id: u64, name: &str, kind| torflix_providers::tmdb::Hit {
+                id,
+                kind,
+                name: name.into(),
+                year: Some(2020),
+                overview: String::new(),
+                poster: None,
+            };
+            Ok(vec![
+                hit(10, "Big Laughs", torflix_providers::Kind::Movie),
+                hit(11, "Sitcom Street", torflix_providers::Kind::Series),
+            ])
+        };
+        s.all_suggested = vec![crate::ui::library::Work::opening(
+            3,
+            "Laughs",
+            "Movie".into(),
+            crate::ui::library::Open {
+                title: suggested(TitleKind::Movie, 3, "Laughs", &["Comedy"]),
+                catalog: None,
+                episode: None,
+            },
+        )];
+        s.filter_results();
+        cx.notify();
+    });
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let at = cx
+        .debug_bounds("filter-genre-Comedy")
+        .expect("Comedy")
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let names: Vec<_> = s.discover.hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["Big Laughs", "Sitcom Street"]);
+        assert_eq!(s.discover.browsing.as_deref(), Some("Comedy"));
+    });
+    let tree = a11y(cx);
+    assert!(tree.contains("Popular Comedy on TMDB"), "{tree}");
+    // Pressed again: the suggestions, all of them.
+    let at = cx
+        .debug_bounds("filter-genre-Comedy")
+        .expect("the chip stays while browsing")
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::default());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.discover.hits.is_empty() && s.discover.browsing.is_none());
+        assert_eq!(s.suggested.len(), 1);
+    });
+}
+
 /// A series' episodes say what they are about and how long they run before
 /// one is chosen, where TMDB has it.
 #[gpui::test]

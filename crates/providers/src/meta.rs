@@ -17,6 +17,26 @@ pub fn search(http: &Http, key: &str, query: &str) -> Result<Vec<Hit>> {
     Tmdb::new(http, key.to_owned()).search_titles(query)
 }
 
+/// Popular movies and series of one genre, from the whole catalog: the
+/// two lists taken in turn, at most 20.
+pub fn browse_genre(http: &Http, key: &str, genre: &str) -> Result<Vec<Hit>> {
+    let tmdb = Tmdb::new(http, key.to_owned());
+    let movies = tmdb.by_genre(Kind::Movie, genre)?;
+    let series = tmdb.by_genre(Kind::Series, genre)?;
+    let mut movies = movies.into_iter();
+    let mut series = series.into_iter();
+    let mut hits = Vec::new();
+    loop {
+        let (a, b) = (movies.next(), series.next());
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        hits.extend(a.into_iter().chain(b).map(|s| s.hit));
+    }
+    hits.truncate(20);
+    Ok(hits)
+}
+
 /// What each episode of a series' season is about, and its length.
 pub fn season_notes(
     http: &Http,

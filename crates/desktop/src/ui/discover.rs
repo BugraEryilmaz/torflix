@@ -290,6 +290,9 @@ pub struct DiscoverPage {
     pub kind: Option<TitleKind>,
     /// Only suggestions of this genre, when chosen.
     pub genre: Option<String>,
+    /// The genre whose popular titles across the catalog are shown, in
+    /// place of search results.
+    pub browsing: Option<String>,
     /// The highlighted result, or suggestion before a search.
     pub selected: usize,
     pub searching: bool,
@@ -418,6 +421,7 @@ impl DiscoverPage {
             notes_asked: Default::default(),
             kind: None,
             genre: None,
+            browsing: None,
             selected: 0,
             searching: false,
             title: None,
@@ -667,6 +671,7 @@ impl Shell {
         self.discover.generation += 1;
         let generation = self.discover.generation;
         self.discover.searching = true;
+        self.discover.browsing = None;
         self.discover.asking = query.clone();
         self.discover.status = "Searching TMDB".into();
         let http = self.http.clone();
@@ -680,6 +685,64 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    /// A genre chosen before a search: its popular movies and series from
+    /// the whole catalog, not only the suggestions of it. Chosen again, or
+    /// without a TMDB token, the suggestions show alone.
+    pub(crate) fn choose_genre(
+        &mut self,
+        genre: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.discover.genre = genre.clone();
+        self.discover.selected = 0;
+        self.discover.generation += 1;
+        self.discover.all_hits.clear();
+        self.discover.browsing = None;
+        self.discover.searched.clear();
+        self.discover.searching = false;
+        self.discover.status = SharedString::default();
+        self.filter_results();
+        cx.notify();
+        let Some(genre) = genre else {
+            return;
+        };
+        let Some(key) = self.credentials.get(TMDB) else {
+            return;
+        };
+        let generation = self.discover.generation;
+        self.discover.searching = true;
+        self.discover.status = format!("Finding popular {genre} titles on TMDB").into();
+        let http = self.http.clone();
+        let browse = self.browse_catalog;
+        let asked = genre.clone();
+        let asking = cx.background_spawn(async move { browse(&http, &key, &asked) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = asking.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.discover.generation != generation {
+                    return;
+                }
+                shell.discover.asking = String::new();
+                match found {
+                    // Nothing more of it: its suggestions stay, alone.
+                    Ok(hits) if hits.is_empty() => {
+                        shell.discover.searching = false;
+                        shell.discover.status = SharedString::default();
+                        cx.notify();
+                    }
+                    found => {
+                        shell.titles_found(generation, found.map_err(|e| e.to_string()), cx);
+                        if !shell.discover.all_hits.is_empty() {
+                            shell.discover.browsing = Some(genre);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// A TMDB search answered. An answer to an older search, or one that
@@ -3173,6 +3236,7 @@ impl Shell {
             self.discover.searching = false;
             self.discover.hits.clear();
             self.discover.all_hits.clear();
+            self.discover.browsing = None;
             self.filter_results();
             self.discover.searched.clear();
             self.discover.status = SharedString::default();
@@ -3362,6 +3426,8 @@ impl Shell {
         let (poster_w, poster_h) = crate::ui::card::poster_size(card_width, scale);
         let heading = if suggesting {
             "Suggested for you".to_owned()
+        } else if let Some(genre) = &self.discover.browsing {
+            format!("Popular {genre} on TMDB")
         } else {
             let searched = match self.discover.searched.as_str() {
                 "" => self.discover.query.text.trim(),
@@ -3453,17 +3519,14 @@ impl Shell {
                 })),
             );
         }
-        if suggesting {
+        if suggesting || self.discover.browsing.is_some() {
             for genre in self.suggested_genres() {
                 let on = self.discover.genre.as_deref() == Some(genre.as_str());
                 let chosen = genre.clone();
                 filters = filters.child(chip(format!("filter-genre-{genre}"), genre, on).on_click(
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         // A second press shows every genre again.
-                        this.discover.genre = (!on).then(|| chosen.clone());
-                        this.discover.selected = 0;
-                        this.filter_results();
-                        cx.notify();
+                        this.choose_genre((!on).then(|| chosen.clone()), window, cx);
                     }),
                 ));
             }
@@ -5199,6 +5262,29 @@ pub fn search_catalog(
 
 #[cfg(test)]
 pub fn search_catalog(
+    _: &torflix_providers::Http,
+    _: &str,
+    _: &str,
+) -> torflix_providers::Result<Vec<Hit>> {
+    Ok(Vec::new())
+}
+
+/// Lists a genre's popular titles from TMDB. Tests answer without the
+/// network.
+pub type BrowseCatalog =
+    fn(&torflix_providers::Http, &str, &str) -> torflix_providers::Result<Vec<Hit>>;
+
+#[cfg(not(test))]
+pub fn browse_catalog(
+    http: &torflix_providers::Http,
+    key: &str,
+    genre: &str,
+) -> torflix_providers::Result<Vec<Hit>> {
+    torflix_providers::meta::browse_genre(http, key, genre)
+}
+
+#[cfg(test)]
+pub fn browse_catalog(
     _: &torflix_providers::Http,
     _: &str,
     _: &str,
