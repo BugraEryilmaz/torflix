@@ -1588,30 +1588,39 @@ impl Shell {
             if page.os_saved {
                 parts.push("An OpenSubtitles login is saved.");
             }
-            if opensubtitles_app_key().is_none() {
+            if opensubtitles_app_key().is_none() && page.os_saved {
                 parts.push(
                     "This build has no OpenSubtitles application key, so only SubDL is searched.",
                 );
             }
             if parts.is_empty() {
-                "Subtitles are searched with SubDL and OpenSubtitles when you add an account."
-                    .into()
+                "Subtitles are searched online once you add an account.".into()
             } else {
                 parts.join(" ").into()
             }
         };
+        // A build without Torflix's OpenSubtitles key cannot use a login:
+        // none is asked for, though a saved one can still be removed.
+        let opensubtitles = opensubtitles_app_key().is_some();
         div()
             .flex()
             .flex_col()
             .gap_4()
             .child(note(
                 "subtitle-keys-note",
-                "Online subtitles: a free SubDL account gives an API key, and a free OpenSubtitles \
-                 account allows 20 downloads a day. Torflix sends providers the title's IMDb ID, \
-                 the episode, the wanted languages and the file name.",
+                if opensubtitles {
+                    "Online subtitles: a free SubDL account gives an API key, and a free \
+                     OpenSubtitles account allows 20 downloads a day. Torflix sends providers the \
+                     title's IMDb ID, the episode, the wanted languages and the file name."
+                } else {
+                    "Online subtitles: a free SubDL account gives an API key. Torflix sends SubDL \
+                     the title's IMDb ID, the episode, the wanted languages and the file name."
+                },
             ))
             .child(setting("SubDL key", subdl))
-            .child(setting("OpenSubtitles login", login))
+            .when(opensubtitles || page.os_saved, |section| {
+                section.child(setting("OpenSubtitles login", login))
+            })
             .child(
                 div()
                     .id("subtitle-key-status")

@@ -4772,10 +4772,14 @@ fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
         "Subtitle languages, best first",
         "Prefer subtitles for the deaf and hard of hearing (SDH)",
         "SubDL API key",
-        "OpenSubtitles user name",
     ] {
         assert!(tree.contains(name), "{name} missing");
     }
+    // A login is asked for only where this build can use one.
+    assert_eq!(
+        tree.contains("OpenSubtitles user name"),
+        crate::subtitles::opensubtitles_app_key().is_some()
+    );
     shell.update(cx, |s, cx| {
         s.choose_category(crate::ui::settings::Category::Playback, cx)
     });
