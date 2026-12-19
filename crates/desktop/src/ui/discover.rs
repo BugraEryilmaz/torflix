@@ -2428,6 +2428,10 @@ impl Shell {
     }
 
     fn discover_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A key a field left to the platform to make text of.
+        if self.deferred {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         if self.page == Page::Title && self.autoplay.is_some() {
             match key {
@@ -3062,7 +3066,16 @@ impl Shell {
         self.set_favorite(title, on, window, cx);
     }
 
-    fn query_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn query_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.discover.query.defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         if event.keystroke.key == "down" && self.results_count() > 0 {
             self.discover.focus.focus(window, cx);
@@ -3112,7 +3125,16 @@ impl Shell {
         .detach();
     }
 
-    fn manual_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn manual_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.discover.manual.defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.discover.manual.key(event, cx) {
             FieldOutcome::Submit => self.add_manual(window, cx),

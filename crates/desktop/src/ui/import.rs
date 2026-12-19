@@ -383,12 +383,24 @@ impl Shell {
     }
 
     fn import_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deferred {
+            return;
+        }
         if matches!(event.keystroke.key.as_str(), "escape" | "backspace") {
             self.close_import(window, cx);
         }
     }
 
-    fn link_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn link_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import.link.defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.import.link.key(event, cx) {
             Outcome::Submit => {
@@ -402,7 +414,16 @@ impl Shell {
         cx.notify();
     }
 
-    fn title_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn title_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import.title.defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.import.title.key(event, cx) {
             Outcome::Submit => match self.import.target {

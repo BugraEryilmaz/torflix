@@ -7660,6 +7660,7 @@ dependencies = [
  "torflix-torrent",
  "torflix-update",
  "tray-icon",
+ "unicode-segmentation",
  "windows 0.61.3",
 ]
 

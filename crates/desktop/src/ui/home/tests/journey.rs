@@ -1875,6 +1875,96 @@ fn discover_searches_as_the_viewer_types(cx: &mut TestAppContext) {
     });
 }
 
+/// Text a reader sees as one character is one: the caret and Backspace go
+/// over an accented letter or an emoji with its skin tone whole. An input
+/// method composes in place, underlined, and its commit is one edit; a dead
+/// key is left to the platform, which makes the letter with the next key.
+#[gpui::test]
+fn text_fields_take_accents_emoji_and_input_methods(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| s.show_discover(window, cx));
+    cx.run_until_parked();
+    let text =
+        |cx: &mut VisualTestContext| shell.read_with(cx, |s, _| s.discover.query.text.clone());
+    // From the platform, as Windows' WM_CHAR or macOS's insertText send it.
+    let commit = |t: &str, cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| {
+            s.replace_text_in_range(None, t, window, cx)
+        });
+        cx.run_until_parked();
+    };
+    commit("Ame\u{301}lie 👍🏽", cx);
+    assert_eq!(text(cx), "Ame\u{301}lie 👍🏽");
+    // Backspace takes the thumb and its skin tone together.
+    cx.simulate_keystrokes("backspace backspace");
+    assert_eq!(text(cx), "Ame\u{301}lie");
+    // Left over "lie" and the accented e is one step; Backspace takes both
+    // of its code points.
+    cx.simulate_keystrokes("left left left backspace");
+    assert_eq!(text(cx), "Amlie");
+    cx.simulate_keystrokes("ctrl-z end");
+    assert_eq!(text(cx), "Ame\u{301}lie");
+
+    // An input method composes: shown in the field, not yet an edit.
+    cx.simulate_keystrokes("space");
+    shell.update_in(cx, |s, window, cx| {
+        s.replace_and_mark_text_in_range(None, "か", None, window, cx);
+        s.replace_and_mark_text_in_range(None, "かん", None, window, cx);
+    });
+    assert_eq!(text(cx), "Ame\u{301}lie かん");
+    let marked = shell.update_in(cx, |s, window, cx| s.marked_text_range(window, cx));
+    assert_eq!(
+        marked,
+        Some(8..10),
+        "counted in UTF-16, as input methods count"
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    // A key while it composes goes to it, through the window's handler:
+    // here the commit.
+    commit("漢", cx);
+    assert_eq!(text(cx), "Ame\u{301}lie 漢");
+    let marked = shell.update_in(cx, |s, window, cx| s.marked_text_range(window, cx));
+    assert_eq!(marked, None);
+    // The commit is one edit, the composition no step of its own.
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(cx), "Ame\u{301}lie ");
+
+    // While composing, the field leaves typed keys to the input method:
+    // the window hands them over and they replace the composition.
+    shell.update_in(cx, |s, window, cx| {
+        s.replace_and_mark_text_in_range(None, "k", None, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("a");
+    assert_eq!(text(cx), "Ame\u{301}lie a");
+
+    // A dead key: left to the platform, as is the key after it, and not
+    // taken as a shortcut by the page around the field.
+    let dead = |key: &str, cx: &mut VisualTestContext| {
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: Default::default(),
+                key: key.into(),
+                key_char: Some(key.into()),
+            },
+            is_held: false,
+            prefer_character_input: true,
+        });
+    };
+    dead("´", cx);
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("e").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    assert_eq!(text(cx), "Ame\u{301}lie a", "neither key typed itself");
+    commit("é", cx);
+    assert_eq!(text(cx), "Ame\u{301}lie aé");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
+}
+
 /// Text fields edit as an OS text box does: the caret moves by character
 /// and word, Shift selects, and cut, copy and paste use the clipboard.
 #[gpui::test]

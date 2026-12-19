@@ -105,7 +105,7 @@ impl SyncPanel {
         self.invitation.text.clear();
     }
 
-    fn field(&mut self, which: SyncField) -> &mut Field {
+    pub(crate) fn field(&mut self, which: SyncField) -> &mut Field {
         match which {
             SyncField::Server => &mut self.server,
             SyncField::Invitation => &mut self.invitation,
@@ -115,7 +115,7 @@ impl SyncPanel {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SyncField {
+pub(crate) enum SyncField {
     Server,
     Invitation,
     Name,
@@ -633,13 +633,17 @@ impl Shell {
         .detach();
     }
 
-    fn sync_typed(
+    pub(crate) fn sync_typed(
         &mut self,
         which: SyncField,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_page.sync.field(which).defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.settings_page.sync.field(which).key(event, cx) {
             Outcome::Submit => match which {

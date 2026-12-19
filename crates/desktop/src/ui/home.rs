@@ -377,6 +377,11 @@ pub struct Shell {
     /// saying so, while the next is found, rather than the page it was
     /// started from showing for a moment.
     pub(crate) handoff: bool,
+    /// What an input method is composing in the focused field, in UTF-16.
+    pub(crate) composing: Option<(FocusHandle, std::ops::Range<usize>)>,
+    /// A field left this key to the platform to make text of: the pages
+    /// around it do not take it as a shortcut.
+    pub(crate) deferred: bool,
     pub(crate) started: Instant,
     bench: Option<Bench>,
     pub(crate) background: Option<Background>,
@@ -516,6 +521,8 @@ impl Shell {
             quit_after_play: false,
             next_fullscreen: false,
             handoff: false,
+            composing: None,
+            deferred: false,
             started: Instant::now(),
             bench: None,
             background,
@@ -1763,14 +1770,32 @@ impl Render for Shell {
         // The player leaves the window transparent so the video shows.
         let backdrop = self.page != Page::Player || self.session.is_none();
         let menu = self.menu_view(cx);
+        // The field with the keys takes text from input methods, dead keys
+        // and AltGr through the window.
+        let input = self.input_target(window).map(|(focus, at)| {
+            let shell = cx.entity();
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let area = at.get().unwrap_or(bounds);
+                    window.handle_input(&focus, gpui::ElementInputHandler::new(area, shell), cx);
+                },
+            )
+            .absolute()
+            .size_0()
+        });
         div()
             .size_full()
+            .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, _| {
+                this.deferred = false;
+            }))
             .when(backdrop, |root| root.bg(rgb(crate::ui::style::BG)))
             .text_color(rgb(0xf6f5ff))
             .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| this.show_shortcuts(w, cx)))
             .on_action(cx.listener(|this, _: &OpenMenu, w, cx| this.menu_for_selection(w, cx)))
             .child(page)
             .children(menu)
+            .children(input)
     }
 }
 

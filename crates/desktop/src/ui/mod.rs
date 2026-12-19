@@ -12,6 +12,7 @@ pub mod following;
 pub mod hero;
 pub mod home;
 pub mod icons;
+pub mod ime;
 pub mod import;
 pub mod library;
 pub mod media_keys;

@@ -5,16 +5,22 @@
 //! select, a double click selects a word and a triple click everything. A
 //! secret field shows dots and never copies or cuts. Ctrl+Z (Cmd+Z)
 //! undoes an edit and Ctrl+Y or Ctrl+Shift+Z (Cmd+Shift+Z) redoes it;
-//! typing a word is one edit. No IME composition yet.
+//! typing a word is one edit. The caret and Backspace move over what a
+//! reader sees as one character: an accented letter or an emoji with its
+//! skin tone. Dead keys and input methods compose through the platform:
+//! the text being composed shows underlined in place, and what it commits
+//! is one edit (see `ui/ime.rs`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, ClipboardItem, ElementId, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, Role, SharedString, StyledText, TextLayout, Window, div,
-    prelude::*, px, rgb, rgba,
+    App, Bounds, ClipboardItem, ElementId, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, Role, SharedString, StyledText, TextLayout, UTF16Selection,
+    Window, canvas, div, prelude::*, px, rgb, rgba,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ui::card::{ACCENT, MUTED};
 
@@ -41,6 +47,14 @@ pub struct Field {
     /// Shared with the pointer handlers of the field as drawn.
     cursor: Rc<RefCell<Cursor>>,
     history: History,
+    /// The text an input method is composing, in bytes: shown underlined,
+    /// replaced by what it commits.
+    marked: Option<Range<usize>>,
+    /// A dead key was left to the platform: the key after it is too, so
+    /// the two make one letter.
+    dead: bool,
+    /// Where the field was last drawn, for the input method's window.
+    pub(crate) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// What Undo and Redo go back and forth through: the text and caret
@@ -64,6 +78,23 @@ struct Cursor {
     caret: usize,
     anchor: Option<usize>,
     edited: String,
+}
+
+/// A byte offset in `text` as UTF-16 units, as input methods count.
+fn to16(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].encode_utf16().count()
+}
+
+/// The byte offset of UTF-16 unit `unit` in `text`, at a character's start.
+fn from16(text: &str, unit: usize) -> usize {
+    let mut count = 0;
+    for (i, c) in text.char_indices() {
+        if count >= unit {
+            return i;
+        }
+        count += c.len_utf16();
+    }
+    text.len()
 }
 
 /// Where a word starts, at or before `at`.
@@ -119,7 +150,103 @@ impl Field {
             max,
             cursor: Rc::default(),
             history: History::default(),
+            marked: None,
+            dead: false,
+            bounds: Rc::default(),
         }
+    }
+
+    /// A key the platform turns into text itself, which the field leaves
+    /// alone: a dead key (´ then e makes é) and the key after it, a key
+    /// AltGr or Option changes, and any key while an input method composes.
+    /// Its text arrives through the input handler instead.
+    pub fn defers(&mut self, event: &KeyDownEvent) -> bool {
+        let keystroke = &event.keystroke;
+        let shortcut = keystroke.modifiers.platform
+            || (keystroke.modifiers.control && !keystroke.modifiers.alt);
+        if self.marked.is_some() {
+            return true;
+        }
+        let text = keystroke.key_char.is_some() && !shortcut;
+        if std::mem::take(&mut self.dead) && text {
+            return true;
+        }
+        if event.prefer_character_input && text {
+            // A dead key has no modifier; AltGr and Option make a letter
+            // at once.
+            self.dead = !keystroke.modifiers.control && !keystroke.modifiers.alt;
+            return true;
+        }
+        false
+    }
+
+    /// The text in `range16`, counted in UTF-16 as input methods count,
+    /// and the range it covers.
+    pub fn ime_text(&self, range16: Range<usize>) -> (String, Range<usize>) {
+        let range = from16(&self.text, range16.start)..from16(&self.text, range16.end);
+        let range = range.start.min(range.end)..range.end;
+        (
+            self.text[range.clone()].to_owned(),
+            to16(&self.text, range.start)..to16(&self.text, range.end),
+        )
+    }
+
+    pub fn ime_selection(&self) -> UTF16Selection {
+        let (caret, anchor) = self.ends();
+        let anchor = anchor.unwrap_or(caret);
+        UTF16Selection {
+            range: to16(&self.text, caret.min(anchor))..to16(&self.text, caret.max(anchor)),
+            reversed: caret < anchor,
+        }
+    }
+
+    pub fn ime_marked(&self) -> Option<Range<usize>> {
+        let marked = self.marked.clone()?;
+        (marked.end <= self.text.len())
+            .then(|| to16(&self.text, marked.start)..to16(&self.text, marked.end))
+    }
+
+    pub fn unmark(&mut self) {
+        self.marked = None;
+    }
+
+    /// The input method shows `text` as composed so far, in place of what
+    /// it composed before or the selection. Not an edit until committed.
+    pub fn compose(
+        &mut self,
+        range16: Option<Range<usize>>,
+        text: &str,
+        selected16: Option<Range<usize>>,
+    ) {
+        let range = match (&self.marked, range16) {
+            (Some(marked), _) => marked.clone(),
+            (None, Some(r)) => from16(&self.text, r.start)..from16(&self.text, r.end),
+            (None, None) => {
+                let (caret, _) = self.ends();
+                self.selection().unwrap_or(caret..caret)
+            }
+        };
+        let range = range.start.min(self.text.len())..range.end.min(self.text.len());
+        self.text.replace_range(range.clone(), text);
+        self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
+        let caret = selected16.map_or(text.len(), |s| from16(text, s.end));
+        self.settle(range.start + caret, None);
+    }
+
+    /// Before committed text arrives through the key path: what it
+    /// composed goes, as if never typed, and the committed text replaces
+    /// `range16` or the selection.
+    pub fn commit_target(&mut self, range16: Option<Range<usize>>) {
+        let range = if let Some(marked) = self.marked.take() {
+            let marked = marked.start.min(self.text.len())..marked.end.min(self.text.len());
+            self.text.replace_range(marked.clone(), "");
+            marked.start..marked.start
+        } else if let Some(r) = range16 {
+            from16(&self.text, r.start)..from16(&self.text, r.end)
+        } else {
+            return;
+        };
+        self.settle(range.end, Some(range.start));
     }
 
     /// Keep the value out of the accessibility tree, which says only how
@@ -202,11 +329,17 @@ impl Field {
         let (caret, _) = self.ends();
         let range = self.selection().unwrap_or(caret..caret);
         let kept = self.text.chars().count() - self.text[range.clone()].chars().count();
-        let room = self.max.saturating_sub(kept);
+        let mut room = self.max.saturating_sub(kept);
+        // What fits, never half an accented letter or emoji.
         let typed: String = typed
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(room)
+            .graphemes(true)
+            .filter(|g| !g.chars().any(char::is_control))
+            .take_while(|g| {
+                let n = g.chars().count();
+                let fits = n <= room;
+                room = room.saturating_sub(n);
+                fits
+            })
             .collect();
         if typed.is_empty() && range.is_empty() {
             return false;
@@ -237,7 +370,9 @@ impl Field {
             return word_start(&self.text, at);
         }
         let head = &self.text[..at];
-        head.char_indices().last().map_or(0, |(i, _)| i)
+        head.grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(i, _)| i)
     }
 
     fn after(&self, at: usize, word: bool) -> usize {
@@ -245,7 +380,7 @@ impl Field {
             return word_end(&self.text, at);
         }
         let tail = &self.text[at..];
-        tail.chars().next().map_or(at, |c| at + c.len_utf8())
+        tail.graphemes(true).next().map_or(at, |g| at + g.len())
     }
 
     /// Move the caret to `to`, extending the selection when `extend`.
@@ -412,7 +547,28 @@ impl Field {
                 .child(piece)
         };
         let mut line = div().flex().items_center().min_w_0().overflow_hidden();
-        if empty {
+        let marked = self
+            .marked
+            .clone()
+            .filter(|m| focused && !self.secret && m.end <= shown.len());
+        if let Some(m) = marked {
+            // What an input method is composing: underlined, the caret
+            // after it.
+            let head = before(piece(0, &shown[..m.start]));
+            let composing = piece(m.start, &shown[m.clone()]);
+            let tail = after(piece(m.end, &shown[m.end..]));
+            line = line
+                .child(head)
+                .child(
+                    div()
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(rgb(ACCENT))
+                        .child(composing),
+                )
+                .child(caret())
+                .child(tail);
+        } else if empty {
             line = line
                 .when(focused, |line| line.child(caret()))
                 .child(div().text_color(rgb(MUTED)).child(placeholder.to_owned()));
@@ -500,8 +656,10 @@ impl Field {
             }
         };
         let selector = format!("field-{label}");
+        let bounds = self.bounds.clone();
         div()
             .id(id)
+            .relative()
             .debug_selector(move || selector)
             .track_focus(&self.focus)
             .role(Role::TextInput)
@@ -528,5 +686,13 @@ impl Field {
             .on_mouse_down(MouseButton::Left, press)
             .on_mouse_move(drag)
             .child(line)
+            // Where it is, for the input method's candidate window.
+            .child(
+                canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
     }
 }

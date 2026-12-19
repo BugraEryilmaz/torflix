@@ -122,6 +122,9 @@ impl Shell {
     }
 
     fn picker_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deferred {
+            return;
+        }
         let count = self.profiles.len() + 1;
         match event.keystroke.key.as_str() {
             "left" => self.picker.selected = self.picker.selected.saturating_sub(1),
@@ -135,10 +138,19 @@ impl Shell {
         cx.notify();
     }
 
-    fn name_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn name_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(field) = &mut self.picker.name else {
             return;
         };
+        if field.defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match field.key(event, cx) {
             Outcome::Submit => self.create_profile(window, cx),

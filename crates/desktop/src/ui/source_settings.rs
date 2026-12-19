@@ -78,7 +78,7 @@ impl SourceFields {
         }
     }
 
-    fn field(&mut self, input: Input) -> &mut Field {
+    pub(crate) fn field(&mut self, input: Input) -> &mut Field {
         match input {
             Input::PeerTube => &mut self.peertube,
             Input::TorznabLabel => &mut self.torznab_label,
@@ -328,13 +328,17 @@ impl Shell {
         cx.notify();
     }
 
-    fn source_input_key(
+    pub(crate) fn source_input_key(
         &mut self,
         input: Input,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_page.sources.field(input).defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.settings_page.sources.field(input).key(event, cx) {
             Outcome::Submit => match input {

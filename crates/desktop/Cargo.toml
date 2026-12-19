@@ -33,6 +33,8 @@ serde_json = "1"
 tray-icon = "0.28"
 # OS notifications: toasts on Windows, the notification center on macOS.
 notify-rust = "4.19"
+# Moves and deletes in text fields by what a reader sees as one character.
+unicode-segmentation = "1.14"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }

@@ -185,7 +185,7 @@ impl SettingsPage {
         }
     }
 
-    fn field(&mut self, which: KeyField) -> &mut Field {
+    pub(crate) fn field(&mut self, which: KeyField) -> &mut Field {
         match which {
             KeyField::Tmdb => &mut self.tmdb,
             KeyField::Subdl => &mut self.subdl,
@@ -197,7 +197,7 @@ impl SettingsPage {
 
 /// The text fields on the keys section.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyField {
+pub(crate) enum KeyField {
     Tmdb,
     Subdl,
     OsUser,
@@ -628,6 +628,10 @@ impl Shell {
     }
 
     fn settings_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A key a field left to the platform to make text of.
+        if self.deferred {
+            return;
+        }
         match event.keystroke.key.as_str() {
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
@@ -640,13 +644,17 @@ impl Shell {
         self.typed(KeyField::Tmdb, event, window, cx);
     }
 
-    fn typed(
+    pub(crate) fn typed(
         &mut self,
         which: KeyField,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_page.field(which).defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.settings_page.field(which).key(event, cx) {
             Outcome::Submit => match which {
