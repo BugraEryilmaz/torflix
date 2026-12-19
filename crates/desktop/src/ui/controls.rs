@@ -1161,6 +1161,8 @@ impl Shell {
                         crate::ui::style::tabbable(
                             div().id("Pause").border_2().border_color(rgba(0)),
                         )
+                        // A white ring would vanish on the white button.
+                        .focus_visible(|s| s.border_color(rgb(crate::ui::card::ACCENT)))
                         .debug_selector(|| "Pause".into())
                         .role(Role::Button)
                         .aria_label(if paused {
