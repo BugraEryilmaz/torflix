@@ -1028,6 +1028,9 @@ impl Shell {
         let seek = self.seek_bar(progress, cx);
         // Names beside the icons while there is room for them.
         let roomy = window.viewport_size().width >= window.rem_size() * 68.;
+        // Short of that, the icons that are hardest to read keep their
+        // names while they fit: Audio, Sources and Details.
+        let named = window.viewport_size().width >= window.rem_size() * 56.;
         // The narrowest windows keep every control by standing them closer,
         // and the volume by its speaker alone.
         let tight = window.viewport_size().width < px(600.);
@@ -1083,7 +1086,9 @@ impl Shell {
         ]
         .map(|(panel, id, description, key, text, glyph)| {
             let open = self.panel == Some(panel);
-            bar_button(id, glyph, roomy.then_some(text), open)
+            let shown = roomy || (named && panel != Panel::Subtitles);
+            bar_button(id, glyph, shown.then_some(text), open)
+                .debug_selector(move || format!("bar-{id}"))
                 .px(inset)
                 .aria_label(description)
                 .aria_keyshortcuts(key)

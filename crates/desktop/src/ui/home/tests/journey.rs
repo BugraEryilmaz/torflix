@@ -1297,6 +1297,21 @@ fn the_players_icons_say_what_they_do_on_hover(cx: &mut TestAppContext) {
         tip.bottom() <= px(640.) && tip.right() <= px(900.),
         "{tip:?}"
     );
+    // The icons hardest to read keep their names at this width, and the
+    // bar still fits: the volume ends before the first panel button.
+    let audio = cx.debug_bounds("bar-audio").expect("Audio");
+    let subtitles = cx.debug_bounds("bar-subtitles").expect("Subtitles");
+    assert!(
+        audio.size.width > subtitles.size.width + px(30.),
+        "{audio:?}"
+    );
+    let volume = cx.debug_bounds("volume").expect("the volume");
+    assert!(
+        volume.right() < subtitles.left(),
+        "{volume:?} {subtitles:?}"
+    );
+    let stop = cx.debug_bounds("Quit").expect("Stop");
+    assert!(stop.right() <= px(900.), "{stop:?}");
 }
 
 #[gpui::test]
