@@ -2147,3 +2147,88 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
     }
     assert_eq!(playing(&shell, cx), Some(second));
 }
+
+/// A source that stalls is not a dead end in the player: its Sources panel
+/// finds another on the title's page while this one plays on, and the one
+/// chosen there takes over in the player at the same moment.
+#[gpui::test]
+fn the_player_finds_another_source_while_it_plays(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    play_work(&shell, cx, first);
+    shell.update(cx, |s, _| {
+        let session = s.session.as_mut().unwrap();
+        session.switcher.origin = Some(crate::sources::Origin::Torrent {
+            info_hash: "a".repeat(40),
+            metainfo: std::sync::Arc::new(vec![b'a'; 32]),
+            file: 0,
+        });
+        session.state.time = Some(600.);
+        session.state.duration = Some(1500.);
+    });
+    cx.simulate_keystrokes("o");
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("Find another source on its page while this one plays"));
+    let find = cx
+        .debug_bounds("find-sources")
+        .expect("Find another source");
+    cx.simulate_click(find.center(), gpui::Modifiers::default());
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+    assert_eq!(playing(&shell, cx), Some(first), "it plays on");
+    shell.update_in(cx, |s, window, cx| {
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "torznab:Home".into(),
+                candidates: vec![candidate(
+                    "Coastline.S01E01.1080p.WEB.x264",
+                    'c',
+                    "torznab",
+                    40,
+                    Confidence::High,
+                )],
+                elapsed: Duration::from_millis(500),
+            },
+            window,
+            cx,
+        );
+        s.apply_search(SearchEvent::Done, window, cx);
+    });
+    let index = shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        search
+            .candidates
+            .iter()
+            .position(|c| c.name.contains("1080p"))
+            .expect("the found source")
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.checked(index, pack('c'), 0, window, cx)
+    });
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        let switcher = &s.session.as_ref().expect("still playing").switcher;
+        assert!(switcher.want.is_none(), "the switch was asked for");
+        assert!(
+            switcher
+                .sources
+                .iter()
+                .any(|source| source.info_hash == "c".repeat(40)),
+            "the new source is listed"
+        );
+        assert!(
+            switcher.pending.is_some() || switcher.confirm.is_some(),
+            "{}",
+            switcher.status
+        );
+    });
+}

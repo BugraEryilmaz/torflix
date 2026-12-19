@@ -2278,6 +2278,7 @@ impl Shell {
             episode: None,
         };
         let (hash, index) = (source.torrent.info_hash.clone(), source.torrent.file);
+        let wanted = (hash.clone(), index);
         self.rerank(capability);
         let reply = self.store.run(move |r| {
             let imported = r.add_catalog_torrent(&link, &title, &source)?;
@@ -2349,7 +2350,17 @@ impl Shell {
                     return;
                 };
                 let card = imported.work().id.0 as u64;
-                if play && current && kept.is_none() {
+                let playing = shell.session.as_ref().is_some_and(|s| s.card == card);
+                if play && current && playing {
+                    // Chosen for the title playing: it takes over there, at
+                    // the same moment.
+                    if let Some(session) = shell.session.as_mut() {
+                        session.switcher.want = Some(wanted.clone());
+                    }
+                    shell.show_controls(window, cx);
+                    shell.panel = Some(crate::ui::controls::Panel::Sources);
+                    shell.load_sources(window, cx);
+                } else if play && current && kept.is_none() {
                     shell.play_saved(card, window, cx);
                 } else {
                     shell.refresh(Some(card), window, cx);
