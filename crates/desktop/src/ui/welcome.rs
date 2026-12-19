@@ -60,6 +60,12 @@ impl Welcome {
     }
 }
 
+/// What a new profile can play from, and where more is added.
+const SOURCES_NOTE: &str = "To play a title, Torflix looks for a source. The Internet Archive's \
+                            free films are searched from the start; torrent indexers, feeds and \
+                            PeerTube sites are added in Sources, and files you have play from \
+                            Add.";
+
 impl Shell {
     pub(crate) fn focus_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(welcome) = &self.welcome {
@@ -208,9 +214,21 @@ impl Shell {
                         .child(format!("Choose a few genres you like. {hint}")),
                 )
                 .child(genres)
+                // Where playing comes from: what works at once, and where
+                // more is added.
+                .child(
+                    div()
+                        .id("welcome-sources-note")
+                        .role(Role::Paragraph)
+                        .aria_label(SOURCES_NOTE)
+                        .text_color(rgb(MUTED))
+                        .max_w(px(720.))
+                        .child(SOURCES_NOTE),
+                )
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             button_style(true)
@@ -235,6 +253,17 @@ impl Shell {
                                     .child("Connect TMDB…"),
                             )
                         })
+                        .child(
+                            crate::ui::style::button("welcome-sources", "Set up sources…", false)
+                                .aria_label("Set up sources in Settings")
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.show_settings_at(
+                                        crate::ui::settings::Category::Sources,
+                                        w,
+                                        cx,
+                                    )
+                                })),
+                        )
                         .child(
                             button_style(false)
                                 .id("welcome-skip")

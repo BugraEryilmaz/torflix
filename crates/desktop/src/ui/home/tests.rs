@@ -5552,6 +5552,18 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
     assert!(on_offer(&shell, cx));
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(&shell, cx), Some(0));
+    // It says where playing comes from, and leads to Sources.
+    cx.simulate_accessibility_activation();
+    assert!(a11y(cx).contains("Internet Archive's free films"));
+    click(cx, "welcome-sources");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Settings);
+        assert_eq!(
+            s.settings_page.category,
+            crate::ui::settings::Category::Sources
+        );
+        assert!(s.welcome.is_some(), "still there to finish on Home");
+    });
 }
 
 /// The library work of the open title page.
