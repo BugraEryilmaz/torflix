@@ -41,13 +41,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(paused) = self.session.as_ref().map(|s| s.state.paused) else {
+        if self.session.is_none() {
             return;
-        };
+        }
         match button {
-            Button::Play if paused => self.perform(Action::Pause, window, cx),
-            Button::Pause if !paused => self.perform(Action::Pause, window, cx),
-            Button::Play | Button::Pause => {}
+            // Said outright, not toggled: two presses before the player's
+            // next sample still leave it paused, or playing.
+            Button::Play => self.perform(Action::Paused(false), window, cx),
+            Button::Pause => self.perform(Action::Paused(true), window, cx),
             Button::Toggle => self.perform(Action::Pause, window, cx),
             Button::Next => self.play_next(window, cx),
             Button::Previous => self.perform(Action::SeekTo(0), window, cx),

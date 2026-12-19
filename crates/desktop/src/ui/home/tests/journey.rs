@@ -811,7 +811,7 @@ fn play_to_the_end_after_the_credits(
 }
 
 /// Media keys and the system overlay's buttons act on the title playing:
-/// play and pause follow its state, next goes on to the next episode, and
+/// play and pause set its state, next goes on to the next episode, and
 /// the overlay names the show and episode.
 #[gpui::test]
 fn media_keys_act_on_the_title_playing(cx: &mut TestAppContext) {
@@ -833,13 +833,25 @@ fn media_keys_act_on_the_title_playing(cx: &mut TestAppContext) {
     assert_eq!(now.title, "Coastline");
     assert!(now.subtitle.starts_with("S1 E1"), "{now:?}");
     assert!(now.next && !now.paused);
-    // Play while playing changes nothing; Pause pauses.
+    // Play and Pause say what they want, not a toggle: Pause pressed twice
+    // before the player's next sample still leaves it paused, and the
+    // overlay shows it paused at once.
     shell.update_in(cx, |s, window, cx| s.media_button(Button::Play, window, cx));
-    assert!(sent.try_recv().is_err());
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        vec![Action::Paused(false)]
+    );
     shell.update_in(cx, |s, window, cx| {
-        s.media_button(Button::Pause, window, cx)
+        s.media_button(Button::Pause, window, cx);
+        s.media_button(Button::Pause, window, cx);
     });
-    assert_eq!(sent.try_iter().collect::<Vec<_>>(), vec![Action::Pause]);
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        vec![Action::Paused(true), Action::Paused(true)]
+    );
+    assert!(shell.read_with(cx, |s, _| s.now_playing().unwrap().paused));
+    shell.update_in(cx, |s, window, cx| s.media_button(Button::Play, window, cx));
+    let _ = sent.try_iter().count();
     shell.update_in(cx, |s, window, cx| {
         s.media_button(Button::Forward, window, cx)
     });

@@ -277,6 +277,7 @@ impl Shell {
                             session.state.muted = false;
                         }
                         Action::Mute => session.state.muted = !session.state.muted,
+                        Action::Paused(on) => session.state.paused = on,
                         _ => {}
                     }
                 }

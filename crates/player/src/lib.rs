@@ -398,6 +398,7 @@ fn apply_framing(mpv: &Mpv, framing: &Framing, width: u32, height: u32) -> Resul
 fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), String> {
     match action {
         Action::Pause => mpv.command(&["cycle", "pause"]),
+        Action::Paused(on) => mpv.command(&["set", "pause", if on { "yes" } else { "no" }]),
         Action::Seek(s) => mpv.command(&["seek", &s.to_string(), "relative+exact"]),
         Action::SeekTo(ms) => mpv.command(&[
             "seek",
