@@ -489,6 +489,21 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Play from anywhere but its page: the player's opening card
+        // answers at once and holds the screen while the page finds a
+        // source under it.
+        if play
+            && self.session.is_none()
+            && !matches!(
+                self.page,
+                crate::ui::home::Page::Title | crate::ui::home::Page::Player
+            )
+        {
+            self.navigate(crate::ui::home::Page::Player);
+            self.handoff = true;
+            self.holding = Some(open.title.name.clone().into());
+            self.player_focus.focus(window, cx);
+        }
         let title = open.title.clone();
         let wanted = open.catalog;
         let reply = self.store.run(move |r| {
@@ -563,6 +578,7 @@ impl Shell {
                 }
                 Err(e) => {
                     let message = format!("Cannot open it: {e:#}");
+                    shell.end_handoff(window, cx);
                     shell.discover.choosing = false;
                     shell.discover.status = message.clone().into();
                     shell.report(message, cx)
@@ -581,6 +597,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.credentials.get(TMDB).is_none() {
+            self.end_handoff(window, cx);
             self.report(
                 format!(
                     "“{}” is not saved on this computer yet. Add a TMDB token in Settings (S) \

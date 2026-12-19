@@ -659,6 +659,28 @@ impl Repo<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// How many of the profile's notifications it has not seen.
+    pub fn unread_notifications(&self, profile: ProfileId) -> Result<usize> {
+        let count: i64 = self.tx.query_row(
+            "SELECT COUNT(*) FROM notifications WHERE profile_id = ?1 AND read = 0",
+            [profile.0],
+            |r| r.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    /// Mark the notifications `ids` of `profile` read: the ones a page has
+    /// put in front of the viewer, and no others.
+    pub fn read_listed_notifications(&self, profile: ProfileId, ids: &[i64]) -> Result<()> {
+        let mut update = self
+            .tx
+            .prepare("UPDATE notifications SET read = 1 WHERE profile_id = ?1 AND id = ?2")?;
+        for id in ids {
+            update.execute(rusqlite::params![profile.0, id])?;
+        }
+        Ok(())
+    }
+
     pub fn read_notifications(&self, profile: ProfileId) -> Result<()> {
         self.tx.execute(
             "UPDATE notifications SET read = 1 WHERE profile_id = ?1",

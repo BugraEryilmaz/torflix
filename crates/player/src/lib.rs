@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ffi::{END_EOF, Mpv, Update};
 pub use framing::{Action, Edge, Framing};
 use stream::Input;
-pub use stream::{ReadSeek, Source};
+pub use stream::{Progress, ReadSeek, Source};
 use torflix_core::policy::switch::{self, Compat, Handoff};
 pub use torflix_core::policy::tracks::{Track, TrackKind};
 pub use torflix_core::policy::watch::End;
@@ -205,6 +205,10 @@ pub struct Snapshot {
     pub time: Option<f64>,
     pub duration: Option<f64>,
     pub transfer: String,
+    /// What the viewer waits on, in plain words: see [`Progress::summary`].
+    pub summary: String,
+    /// Playback waits for data: opening, after a seek, or buffering.
+    pub starving: bool,
     pub paused: bool,
     pub framing: Framing,
     pub notice: String,
@@ -342,6 +346,8 @@ fn sample(
             }
             line
         },
+        summary: String::new(),
+        starving,
         paused: get("pause") == "yes",
         framing,
         notice: notice.into(),
@@ -392,6 +398,7 @@ fn apply_framing(mpv: &Mpv, framing: &Framing, width: u32, height: u32) -> Resul
 fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), String> {
     match action {
         Action::Pause => mpv.command(&["cycle", "pause"]),
+        Action::Paused(on) => mpv.command(&["set", "pause", if on { "yes" } else { "no" }]),
         Action::Seek(s) => mpv.command(&["seek", &s.to_string(), "relative+exact"]),
         Action::SeekTo(ms) => mpv.command(&[
             "seek",
@@ -445,18 +452,44 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
     }
 }
 
+/// Video files Torflix plays, by extension, and the demuxer each opens
+/// with: the format is named rather than probed, since a stream that is
+/// still arriving cannot be probed reliably.
+pub const VIDEO_FORMATS: &[(&str, &str)] = &[
+    ("mkv", "matroska"),
+    ("webm", "matroska"),
+    ("mp4", "mov"),
+    ("m4v", "mov"),
+    ("mov", "mov"),
+    ("avi", "avi"),
+    ("mpg", "mpeg"),
+    ("mpeg", "mpeg"),
+    ("ts", "mpegts"),
+    ("m2ts", "mpegts"),
+    ("ogv", "ogg"),
+    ("wmv", "asf"),
+];
+
+/// What is said when a file is not one of [`VIDEO_FORMATS`].
+pub const NOT_VIDEO: &str =
+    "Choose a video file: .mkv, .mp4, .webm, .mov, .avi, .m4v, .mpg, .ts, .ogv or .wmv";
+
 /// The demuxer for a file name.
 fn format_of(name: &str) -> Result<&'static str, String> {
-    match Path::new(name)
+    let extension = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("mkv") => Ok("matroska"),
-        Some("mp4") => Ok("mov"),
-        _ => Err("Choose an .mkv or .mp4 file".into()),
-    }
+        .map(str::to_ascii_lowercase);
+    VIDEO_FORMATS
+        .iter()
+        .find(|(e, _)| Some(*e) == extension.as_deref())
+        .map(|(_, format)| *format)
+        .ok_or_else(|| NOT_VIDEO.into())
+}
+
+/// A file name Torflix can play, by its extension.
+pub fn plays(name: &str) -> bool {
+    format_of(name).is_ok()
 }
 
 /// Add a subtitle file. The video's forced demuxer format would apply to
@@ -478,7 +511,7 @@ fn add_subtitle(mpv: &Mpv, add: &AddSubtitle) -> Result<(), String> {
     added
 }
 
-type Status = Box<dyn Fn(bool) -> String + Send>;
+type Status = Box<dyn Fn(bool) -> Progress + Send>;
 type Rollback = Box<dyn FnOnce() -> Result<Source, String> + Send>;
 
 /// Open `source` as the next load, paused at `start` seconds. Returns its
@@ -926,15 +959,16 @@ pub unsafe fn play(
             let starving = mpv.get("paused-for-cache") == "yes"
                 || (mpv.get("core-idle") == "yes" && mpv.get("pause") != "yes")
                 || mpv.get("time-pos").parse::<f64>().is_err();
-            let transfer = status(starving);
+            let progress = status(starving);
             last = sample(
                 &mpv,
                 began.elapsed().as_secs_f64(),
                 framing,
                 &notice,
-                transfer,
+                progress.detail,
                 starving,
             );
+            last.summary = progress.summary;
             last.generation = generation;
             last.loaded = loaded;
             last.switch = switch_status.clone();
@@ -959,6 +993,22 @@ pub unsafe fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_video_files_open_with_their_demuxer() {
+        for (name, format) in [
+            ("Film.MKV", "matroska"),
+            ("clip.webm", "matroska"),
+            ("Recording.mov", "mov"),
+            ("old.avi", "avi"),
+            ("broadcast.ts", "mpegts"),
+            ("show.m4v", "mov"),
+        ] {
+            assert_eq!(format_of(name), Ok(format), "{name}");
+        }
+        assert!(!plays("notes.txt"));
+        assert!(!plays("Film"));
+    }
 
     #[test]
     fn clock_shows_hours_and_minutes_only_when_needed() {

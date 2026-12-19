@@ -18,6 +18,9 @@ use crate::ui::style;
 const FROM: [&str; 2] = ["Continue Watching", "Up Next"];
 /// Narrower than this, in rems, the lead drops its poster.
 const COMPACT_REMS: f32 = 44.;
+/// Shorter than this, in rems, the lead keeps to its title, episode,
+/// progress and buttons, so the shelf under it shows its names too.
+const SHORT_REMS: f32 = 50.;
 const ART_WIDTH: f32 = 140.;
 const ART_HEIGHT: f32 = 210.;
 
@@ -77,12 +80,27 @@ impl Shell {
         let (index, solo) = self.lead()?;
         let shelf = &self.shelves[index];
         let shelf_title = shelf.title;
-        let work = shelf.works[0].clone();
+        let mut work = shelf.works[0].clone();
+        // It just failed to play: its pill says so, not that it is ready.
+        let failed = self
+            .failure
+            .as_ref()
+            .filter(|f| f.notice == self.notice)
+            .is_some_and(
+                |f| matches!(f.retry, crate::ui::home::Retry::Play(card) if card == work.id),
+            );
+        if failed {
+            work.badge = Some(crate::ui::library::Badge::new(
+                "Did not play",
+                crate::ui::style::Tone::Caution,
+            ));
+        }
         let focused = solo && shelf.focus.is_focused(window);
         let focus = shelf.focus.clone();
         let scale = window.scale_factor();
         let viewport = window.viewport_size();
-        let compact = viewport.width / window.rem_size() < COMPACT_REMS;
+        let short = viewport.height / window.rem_size() < SHORT_REMS;
+        let compact = short || viewport.width / window.rem_size() < COMPACT_REMS;
         let poster = self.posters.get(
             work.id,
             work.artwork.as_deref(),
@@ -137,7 +155,7 @@ impl Shell {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(if short { 4. } else { 8. }))
             .child(
                 div()
                     .flex()
@@ -156,13 +174,44 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_3xl()
+                    .when(short, |title| title.text_2xl().line_clamp(1))
+                    .when(!short, |title| title.text_3xl().line_clamp(2))
                     .font_weight(FontWeight::BOLD)
-                    .line_clamp(2)
                     .text_ellipsis()
                     .child(title),
             );
-        if !fact.is_empty() {
+        // Short of room, the episode and what is left of it share a line.
+        if short {
+            let mut line = div().flex().items_center().gap_3().min_w_0();
+            if !fact.is_empty() {
+                line = line.child(
+                    div()
+                        .min_w_0()
+                        .text_base()
+                        .text_color(rgb(0xd2d1e4))
+                        .truncate()
+                        .child(fact.clone()),
+                );
+            }
+            if let (Some(progress), Some(left)) = (progress, left.clone()) {
+                line = line
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(160.))
+                            .child(style::progress(progress, ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(left),
+                    );
+            }
+            words = words.child(line);
+        }
+        if !fact.is_empty() && !short {
             words = words.child(
                 div()
                     .text_lg()
@@ -192,7 +241,7 @@ impl Shell {
                     .child(SharedString::from(about)),
             );
         }
-        if let (Some(progress), Some(left)) = (progress, left.clone()) {
+        if let (Some(progress), Some(left), false) = (progress, left.clone(), short) {
             words = words.child(
                 div()
                     .mt_1()
@@ -209,7 +258,7 @@ impl Shell {
             );
         }
         let mut actions = div()
-            .mt_3()
+            .mt(px(if short { 4. } else { 12. }))
             .flex()
             .flex_wrap()
             .items_center()
@@ -222,9 +271,9 @@ impl Shell {
                         work.title
                     )))
                     .px_5()
-                    .py(px(10.))
+                    .py(px(if short { 8. } else { 10. }))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(move |this, _, w, cx| this.activate(index, 0, w, cx))),
+                    .on_click(cx.listener(move |this, _, w, cx| this.play_at(index, 0, w, cx))),
             );
         if let Some(open) = work.open.clone() {
             actions = actions.child(
@@ -234,7 +283,7 @@ impl Shell {
                         work.title
                     )))
                     .px_4()
-                    .py(px(10.))
+                    .py(px(if short { 8. } else { 10. }))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.select(index, 0, w, cx);
                         this.open_card(open.clone(), false, w, cx)
@@ -259,7 +308,7 @@ impl Shell {
             .items_center()
             .gap_6()
             .px(px(if compact { 20. } else { 32. }))
-            .py_6()
+            .py(px(if short { 16. } else { 24. }))
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {

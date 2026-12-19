@@ -61,6 +61,9 @@ pub struct Switcher {
     pub status: SharedString,
     /// Stops opening or warming a target.
     pub cancel: Cancel,
+    /// A source just found for this title, by info hash and file: the
+    /// player switches to it once the sources are read again.
+    pub want: Option<(String, usize)>,
 }
 
 impl Switcher {
@@ -76,6 +79,7 @@ impl Switcher {
             recorded: false,
             status: SharedString::default(),
             cancel: Cancel::new(),
+            want: None,
         }
     }
 }
@@ -155,12 +159,23 @@ impl Shell {
         let reply = self.store.run(move |r| r.sources(work));
         cx.spawn_in(window, async move |this, cx| {
             let found = reply.await;
-            let _ = this.update_in(cx, |shell, _, cx| {
+            let _ = this.update_in(cx, |shell, window, cx| {
                 let Some(session) = shell.session.as_mut().filter(|s| s.id == id) else {
                     return;
                 };
                 match found {
-                    Ok(sources) => session.switcher.sources = sources,
+                    Ok(sources) => {
+                        session.switcher.sources = sources;
+                        // A source found for it from its page: switch now.
+                        let wanted = session.switcher.want.take().and_then(|(hash, file)| {
+                            session.switcher.sources.iter().position(|s| {
+                                s.info_hash.eq_ignore_ascii_case(&hash) && s.file == file
+                            })
+                        });
+                        if let Some(index) = wanted {
+                            shell.switch_to(index, false, window, cx);
+                        }
+                    }
                     Err(e) => {
                         session.switcher.status = format!("Cannot read the sources: {e:#}").into()
                     }
@@ -442,7 +457,7 @@ impl Shell {
             let text = describe(source);
             let on = source.current;
             list = list.child(
-                button_style(on)
+                crate::ui::style::chip_style(on)
                     .id(("source-option", index))
                     .role(Role::RadioButton)
                     .aria_label(SharedString::from(format!(
@@ -463,17 +478,44 @@ impl Shell {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(if on { 0x100e17 } else { MUTED }))
+                            .text_color(rgb(if on {
+                                crate::ui::style::CHOSEN_TEXT
+                            } else {
+                                MUTED
+                            }))
                             .truncate()
                             .child(source.path.clone()),
                     ),
             );
         }
         if switcher.sources.is_empty() {
-            list =
-                list.child(div().text_color(rgb(MUTED)).child(
-                    "This title has one source. Discover (D on Home) finds and adds others.",
-                ));
+            list = list.child(
+                div()
+                    .text_color(rgb(MUTED))
+                    .child("This title has one source so far."),
+            );
+        }
+        // Its page looks for more while this one plays on; one chosen
+        // there takes over here at the same moment.
+        let findable = self.card(session.card).and_then(|card| card.open).is_some();
+        if findable {
+            list = list.child(
+                crate::ui::style::tab_button("find-sources", "Find another source…", false)
+                    .debug_selector(|| "find-sources".into())
+                    .aria_label("Find another source on its page while this one plays")
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let open = this
+                            .session
+                            .as_ref()
+                            .and_then(|s| this.card(s.card))
+                            .and_then(|card| card.open);
+                        if let Some(open) = open {
+                            this.panel = None;
+                            this.choose_card_source(open, window, cx);
+                        }
+                    })),
+            );
         }
         let confirm = switcher.confirm.clone().map(|(index, why)| {
             div()

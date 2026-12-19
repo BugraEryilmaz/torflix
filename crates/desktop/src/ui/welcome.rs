@@ -10,7 +10,7 @@ use torflix_core::settings::GENRES;
 
 use crate::ui::card::MUTED;
 use crate::ui::home::{Shell, button_style};
-use crate::ui::settings::{TMDB, chip, choices};
+use crate::ui::settings::{TMDB, choices, plain_chip as chip};
 
 actions!(
     welcome,
@@ -59,6 +59,12 @@ impl Welcome {
         }
     }
 }
+
+/// What a new profile can play from, and where more is added.
+const SOURCES_NOTE: &str = "To play a title, Torflix looks for a source. The Internet Archive's \
+                            free films are searched from the start; torrent indexers, feeds and \
+                            PeerTube sites are added in Sources, and files you have play from \
+                            Add.";
 
 impl Shell {
     pub(crate) fn focus_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -161,8 +167,8 @@ impl Shell {
             "Recommended will show popular titles in them, then learn from what you finish, \
              follow and mark with F as a favorite."
         } else {
-            "Suggestions come from TMDB: add a token in Settings (S) to see them. The library, \
-             files, torrents and downloads work without one."
+            "Search and suggestions come from TMDB: Connect TMDB takes a free token. The \
+             library, files, torrents and downloads work without one."
         };
         Some(
             div()
@@ -208,9 +214,21 @@ impl Shell {
                         .child(format!("Choose a few genres you like. {hint}")),
                 )
                 .child(genres)
+                // Where playing comes from: what works at once, and where
+                // more is added.
+                .child(
+                    div()
+                        .id("welcome-sources-note")
+                        .role(Role::Paragraph)
+                        .aria_label(SOURCES_NOTE)
+                        .text_color(rgb(MUTED))
+                        .max_w(px(720.))
+                        .child(SOURCES_NOTE),
+                )
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             button_style(true)
@@ -222,6 +240,29 @@ impl Shell {
                                     cx.listener(|this, _, w, cx| this.finish_welcome(false, w, cx)),
                                 )
                                 .child("Done"),
+                        )
+                        .when(!tmdb, |row| {
+                            row.child(
+                                button_style(false)
+                                    .id("welcome-connect")
+                                    .role(Role::Button)
+                                    .aria_label("Connect TMDB for search and suggestions")
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.connect_catalog(w, cx)),
+                                    )
+                                    .child("Connect TMDB…"),
+                            )
+                        })
+                        .child(
+                            crate::ui::style::button("welcome-sources", "Set up sources…", false)
+                                .aria_label("Set up sources in Settings")
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.show_settings_at(
+                                        crate::ui::settings::Category::Sources,
+                                        w,
+                                        cx,
+                                    )
+                                })),
                         )
                         .child(
                             button_style(false)

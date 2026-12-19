@@ -15,11 +15,12 @@ use torflix_torrent::Cache;
 use crate::background::Command as BackgroundCommand;
 use crate::background::readiness::{Show, shows};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{Page, Shell};
 use crate::ui::library::Open;
 use crate::ui::poster::Poster;
 use crate::ui::status::{ago, of};
 use crate::ui::style;
+use crate::ui::style::tab_button_style as button_style;
 
 /// One queued background job, described for the page.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,9 +55,30 @@ pub struct Usage {
     pub downloads: u64,
 }
 
+/// The episode a notification is about, "12:1:3", when it is about one.
+fn about(key: &str) -> Option<String> {
+    let mut parts = key.split(':');
+    match parts.next()? {
+        "release" | "ready" => {
+            let (catalog, season, number) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(format!("{catalog}:{season}:{number}"))
+        }
+        _ => None,
+    }
+}
+
+/// What a notification's Play starts.
+#[derive(Clone, Debug)]
+enum Act {
+    /// A library title that plays as it is.
+    Work(torflix_core::WorkId),
+    /// An episode found through its series' page.
+    Open(Open),
+}
+
 pub struct ActivityPage {
     pub focus: FocusHandle,
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
     pub shows: Vec<Show>,
     pub plans: Vec<PlanRow>,
     pub queue: Vec<QueueRow>,
@@ -67,8 +89,15 @@ pub struct ActivityPage {
     pub loaded: bool,
     /// Notifications the viewer has not seen: the dot on the Activity tab.
     pub unread: usize,
+    /// Notifications that were new when the page opened, or arrived while
+    /// it was open: they stay listed, first and marked new, until it closes.
+    pub fresh: std::collections::HashSet<i64>,
     /// The background queue is unfolded.
     pub show_tasks: bool,
+    /// Clear was pressed: it asks before discarding the cache.
+    pub confirm_clear: bool,
+    /// The question's safe answer, which takes the keys when it is asked.
+    keep_focus: FocusHandle,
 }
 
 impl ActivityPage {
@@ -84,7 +113,10 @@ impl ActivityPage {
             live: None,
             loaded: false,
             unread: 0,
+            fresh: std::collections::HashSet::new(),
             show_tasks: false,
+            confirm_clear: false,
+            keep_focus: cx.focus_handle(),
         }
     }
 
@@ -126,9 +158,25 @@ impl Shell {
         if self.profile.is_none() {
             return;
         }
+        // Asked for again while open: back to its top, the batch it opened
+        // with still listed as new until the page is left.
+        if self.page == Page::Activity {
+            self.activity.scroll.set_offset(gpui::Point::default());
+            self.activity.focus.focus(window, cx);
+            self.reload_activity(false, cx);
+            cx.notify();
+            return;
+        }
+        // It opens at its top, where what is new is listed: whatever it
+        // marks read is in view.
+        if self.page != Page::Activity {
+            self.activity.scroll.set_offset(gpui::Point::default());
+            self.activity.confirm_clear = false;
+        }
         self.navigate(Page::Activity);
         self.activity.focus.focus(window, cx);
         self.activity.unread = 0;
+        self.activity.fresh.clear();
         self.reload_activity(true, cx);
     }
 
@@ -137,12 +185,7 @@ impl Shell {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
-        let reply = self.store.run(move |r| {
-            Ok(r.notifications(profile, 50)?
-                .iter()
-                .filter(|n| !n.read)
-                .count())
-        });
+        let reply = self.store.run(move |r| r.unread_notifications(profile));
         cx.spawn(async move |this, cx| {
             let Ok(unread) = reply.await else {
                 return;
@@ -177,11 +220,14 @@ impl Shell {
         };
         let device = self.device.clone();
         let allowed = device.torrents_allowed || !self.config.peers.is_empty();
+        // Read while the page is open: what it lists is in front of the
+        // viewer. The batch it opened with stays listed.
+        let here = opened || self.page == Page::Activity;
+        let kept = self.activity.fresh.len();
         let reply = self.store.run(move |r| {
-            let notifications = r.notifications(profile, 20)?;
-            if opened {
-                r.read_notifications(profile)?;
-            }
+            // Every notification marked read is one the page lists.
+            let unread = r.unread_notifications(profile)?;
+            let notifications = r.notifications(profile, (unread + kept).max(20))?;
             let mut plans = Vec::new();
             let mut prepared = 0;
             for plan in r.plans()? {
@@ -250,6 +296,11 @@ impl Shell {
             });
             let _ = this.update(cx, |shell, cx| match read {
                 Ok(read) if shell.profile.as_ref().map(|p| p.id) == Some(profile) => {
+                    // Left before the rows came: nothing was read, and the
+                    // tab counts it again.
+                    if here && shell.page != Page::Activity {
+                        shell.count_unread(cx);
+                    }
                     let page = &mut shell.activity;
                     page.shows = read.shows;
                     page.plans = read.plans;
@@ -257,7 +308,41 @@ impl Shell {
                         page.live = None;
                     }
                     page.queue = read.queue;
-                    page.notifications = read.notifications;
+                    let mut notifications = read.notifications;
+                    // Marked read once they are on the page in front of the
+                    // viewer: left before, they stay unread.
+                    let shown = here && shell.page == Page::Activity;
+                    let mut listed_unread = Vec::new();
+                    for n in &mut notifications {
+                        if !n.read && shown {
+                            page.fresh.insert(n.id);
+                            listed_unread.push(n.id);
+                        }
+                        n.read = !page.fresh.contains(&n.id) && n.read;
+                    }
+                    if !listed_unread.is_empty() {
+                        let marked = shell
+                            .store
+                            .run(move |r| r.read_listed_notifications(profile, &listed_unread));
+                        cx.background_executor()
+                            .spawn(async move {
+                                if let Err(e) = marked.await {
+                                    log::warn!("Cannot mark notifications read: {e:#}");
+                                }
+                            })
+                            .detach();
+                    }
+                    // A read that overlapped an earlier one may have asked
+                    // for fewer rows than that one marked read: what the
+                    // page marked read stays listed until it is left.
+                    let listed: std::collections::HashSet<i64> =
+                        notifications.iter().map(|n| n.id).collect();
+                    let kept = std::mem::take(&mut page.notifications)
+                        .into_iter()
+                        .filter(|n| page.fresh.contains(&n.id) && !listed.contains(&n.id));
+                    notifications.extend(kept);
+                    notifications.sort_by_key(|n| std::cmp::Reverse((n.created_ms, n.id)));
+                    page.notifications = notifications;
                     page.usage = Usage {
                         idle,
                         active,
@@ -315,8 +400,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.find(work.0 as u64) {
-            Some((shelf, item)) => self.play(shelf, item, window, cx),
+        match self.card(work.0 as u64) {
+            Some(card) => self.play_card(&card, window, cx),
             None => {
                 self.notice = "That episode is not in the library yet".into();
                 cx.notify();
@@ -324,8 +409,55 @@ impl Shell {
         }
     }
 
+    /// What a notification's Play does: the episode it announced, or the
+    /// download that finished. None when it is about something gone.
+    fn notification_act(&self, n: &Notification) -> Option<Act> {
+        let mut parts = n.key.split(':');
+        match (parts.next()?, parts.next()?) {
+            ("release" | "ready", catalog) => {
+                let catalog: i64 = catalog.parse().ok()?;
+                let season: u32 = parts.next()?.parse().ok()?;
+                let number: u32 = parts.next()?.parse().ok()?;
+                let show = self
+                    .activity
+                    .shows
+                    .iter()
+                    .find(|s| s.follow.catalog == catalog)?;
+                let saved = show
+                    .work
+                    .filter(|_| show.next == Some((season, number)) && show.readiness.playable());
+                Some(match saved {
+                    Some(work) => Act::Work(work),
+                    None => Act::Open(Open {
+                        title: show.title.clone()?,
+                        catalog: Some(show.follow.catalog),
+                        episode: Some((season, number)),
+                    }),
+                })
+            }
+            ("download", id) => {
+                let id: i64 = id.parse().ok()?;
+                let work = self.downloads.list.iter().find(|d| d.id == id)?.work?;
+                self.card(work.0 as u64).map(|_| Act::Work(work))
+            }
+            _ => None,
+        }
+    }
+
+    fn act_on(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            Act::Work(work) => self.play_show(work, window, cx),
+            Act::Open(open) => self.open_card(open, true, window, cx),
+        }
+    }
+
     fn activity_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
+            "escape" if self.activity.confirm_clear => {
+                self.activity.confirm_clear = false;
+                self.activity.focus.focus(window, cx);
+                cx.notify();
+            }
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
             _ => {}
@@ -507,7 +639,7 @@ impl Shell {
             })
             .when(startable, |row| {
                 row.child(
-                    style::button(("activity-play", index), play, true)
+                    style::tab_button(("activity-play", index), play, true)
                         .aria_label(SharedString::from(format!("{verb} {heading}")))
                         .text_sm()
                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -522,7 +654,7 @@ impl Shell {
             })
             .when(tryable, |row| {
                 row.child(
-                    style::button(("activity-try", index), "Try now", false)
+                    style::tab_button(("activity-try", index), "Try now", false)
                         .aria_label(SharedString::from(format!(
                             "Try now: look for a source of {heading} and play it"
                         )))
@@ -580,6 +712,14 @@ impl Shell {
                 None => show.follow.name.clone(),
             }
         };
+        // The episodes unread news is about.
+        let unread: std::collections::HashSet<String> = self
+            .activity
+            .notifications
+            .iter()
+            .filter(|n| !n.read)
+            .filter_map(|n| about(&n.key))
+            .collect();
         let mut order: Vec<usize> = (0..shows.len()).collect();
         order.sort_by_key(|i| {
             let at = match shows[*i].readiness {
@@ -632,15 +772,24 @@ impl Shell {
                 done.push(named(show));
                 continue;
             }
+            let fetched = running
+                .as_ref()
+                .and_then(|q| q.work)
+                .is_some_and(|work| show.work == Some(work));
+            // An episode the unread news above already offers to play is
+            // not offered again here, unless something is arriving for it
+            // now; once read, it is listed here as before.
+            let told = show.next.is_some_and(|(season, number)| {
+                unread.contains(&format!("{}:{season}:{number}", show.follow.catalog))
+            });
+            if told && !fetched {
+                continue;
+            }
             if last != Some(part) {
                 last = Some(part);
                 let (id, title) = headed(part);
                 followed = followed.child(section(id, title).mb_1());
             }
-            let fetched = running
-                .as_ref()
-                .and_then(|q| q.work)
-                .is_some_and(|work| show.work == Some(work));
             let live = match (fetched, part) {
                 // Another episode has the turn: which one, when one has.
                 (false, Group::Preparing) if ahead.is_some() => ahead
@@ -741,13 +890,60 @@ impl Shell {
         let mut notifications = div()
             .id("activity-notifications")
             .role(Role::List)
-            .aria_label("Notifications")
+            .aria_label("New notifications")
             .flex()
             .flex_col()
             .gap_2();
+        // What was read before stays, under a heading of its own.
+        let mut older = div()
+            .id("activity-notifications-earlier")
+            .role(Role::List)
+            .aria_label("Earlier notifications")
+            .flex()
+            .flex_col()
+            .gap_2();
+        // One row an episode: the newest news of it, with what came before
+        // ("New episode", then "Ready to play") on a line under it.
+        let mut rows: Vec<(usize, Notification, Vec<Notification>)> = Vec::new();
+        let mut episodes: std::collections::HashMap<String, usize> = Default::default();
         for (i, n) in page.notifications.iter().enumerate() {
-            let text = format!("{} · {} · {}", when(n.created_ms, false), n.title, n.body);
-            notifications = notifications.child(
+            match about(&n.key) {
+                Some(episode) => match episodes.get(&episode) {
+                    Some(&at) => rows[at].2.push(n.clone()),
+                    None => {
+                        episodes.insert(episode, rows.len());
+                        rows.push((i, n.clone(), Vec::new()));
+                    }
+                },
+                None => rows.push((i, n.clone(), Vec::new())),
+            }
+        }
+        for (i, n, earlier) in rows {
+            let n = &n;
+            let read = n.read && earlier.iter().all(|e| e.read);
+            let before = earlier
+                .iter()
+                .map(|e| {
+                    let what = e.title.split(": ").next().unwrap_or(&e.title);
+                    format!("{what}, {}", ago(e.created_ms, clock))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let before = (!before.is_empty()).then(|| format!("Earlier: {before}"));
+            let act = self.notification_act(n);
+            let new = if read { "" } else { "New · " };
+            let text = format!(
+                "{new}{} · {} · {}{}",
+                when(n.created_ms, false),
+                n.title,
+                n.body,
+                before
+                    .as_ref()
+                    .map(|b| format!(". {b}"))
+                    .unwrap_or_default()
+            );
+            let row = (
+                read,
                 div()
                     .id(("notification", i))
                     .role(Role::ListItem)
@@ -765,7 +961,7 @@ impl Shell {
                             .flex_none()
                             .size(px(7.))
                             .rounded_full()
-                            .when(!n.read, |dot| dot.bg(rgb(ACCENT))),
+                            .when(!read, |dot| dot.bg(rgb(ACCENT))),
                     )
                     .child(
                         div()
@@ -776,10 +972,15 @@ impl Shell {
                             .child(
                                 div()
                                     .text_sm()
-                                    .when(!n.read, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .when(!read, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .child(n.title.clone()),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(n.body.clone())),
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(n.body.clone()))
+                            .when_some(before, |words, before| {
+                                words.child(
+                                    div().text_xs().text_color(rgb(style::FAINT)).child(before),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -787,8 +988,25 @@ impl Shell {
                             .text_xs()
                             .text_color(rgb(style::FAINT))
                             .child(ago(n.created_ms, clock)),
-                    ),
+                    )
+                    .when_some(act, |row, act| {
+                        let said = format!("Play {}", n.title);
+                        row.child(
+                            style::tab_button(("notification-play", i), "▶ Play", false)
+                                .debug_selector(move || format!("notification-play-{i}"))
+                                .aria_label(SharedString::from(said))
+                                .text_sm()
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.act_on(act.clone(), w, cx);
+                                })),
+                        )
+                    }),
             );
+            match row {
+                (true, row) => older = older.child(row),
+                (false, row) => notifications = notifications.child(row),
+            }
         }
         if page.notifications.is_empty() && page.loaded {
             notifications = notifications.child(muted(
@@ -796,6 +1014,22 @@ impl Shell {
                 "Nothing new yet. New episodes of the series you follow show up here.".into(),
             ));
         }
+
+        let fresh = page.notifications.iter().any(|n| !n.read);
+        let earlier = page.notifications.iter().any(|n| n.read);
+        // Nothing at all: the empty line sits where the news would.
+        let (notifications_first, notifications_later) = if fresh {
+            (notifications, earlier.then_some(older))
+        } else if earlier {
+            (div().id("activity-notifications-none"), Some(older))
+        } else {
+            (div().id("activity-notifications-none"), Some(notifications))
+        };
+        let later_heading = if earlier {
+            "Earlier notifications"
+        } else {
+            "New for you"
+        };
 
         let usage = page.usage;
         let target = self.config.limit.unwrap_or(self.device.cache_limit_mib) << 20;
@@ -850,6 +1084,94 @@ impl Shell {
                 .aria_label(label)
                 .text_sm()
                 .child(text)
+        };
+        // Clearing discards what is saved ahead: it says how much, and
+        // what that costs, before it is done.
+        let idle = usage.idle;
+        let prepared = usage.prepared.min(idle);
+        let clear = if page.confirm_clear {
+            let said = match prepared {
+                0 => format!(
+                    "Delete {} of cached video? Titles still play; they load from their sources again.",
+                    style::size(idle)
+                ),
+                _ => format!(
+                    "Delete {} of cached video, {} of it saved starts? Episodes that started at once \
+                     take a few seconds to start until their starts are saved again.",
+                    style::size(idle),
+                    style::size(prepared)
+                ),
+            };
+            // The question wraps in the column; the answers sit under it.
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .id("activity-clear-question")
+                        .debug_selector(|| "activity-clear-question".into())
+                        .role(Role::Alert)
+                        .aria_label(SharedString::from(said.clone()))
+                        .w_full()
+                        .text_sm()
+                        .child(said),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button_style(false)
+                                .id("activity-clear-confirm")
+                                .debug_selector(|| "activity-clear-confirm".into())
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(format!(
+                                    "Delete {} of cached video",
+                                    style::size(idle)
+                                )))
+                                .text_sm()
+                                .text_color(rgb(style::CAUTION))
+                                .child(format!("Delete {}", style::size(idle)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.activity.confirm_clear = false;
+                                    this.clear_cache(cx);
+                                })),
+                        )
+                        .child(
+                            button("activity-clear-keep", "Keep the cache", "Keep it")
+                                .track_focus(&page.keep_focus)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.activity.confirm_clear = false;
+                                    this.activity.focus.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        } else if idle == 0 {
+            // Nothing saved ahead: there is no question to ask.
+            div().flex().child(
+                style::unavailable(
+                    "activity-clear",
+                    "Nothing to clear",
+                    "The media cache holds no video now",
+                )
+                .debug_selector(|| "activity-clear-empty".into()),
+            )
+        } else {
+            div().flex().child(
+                button(
+                    "activity-clear",
+                    "Clear the media cache, saved starts included",
+                    "Clear media cache",
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.activity.confirm_clear = true;
+                    this.activity.keep_focus.focus(window, cx);
+                    cx.notify();
+                })),
+            )
         };
         let pause = if paused {
             "Resume background work"
@@ -931,6 +1253,16 @@ impl Shell {
         div()
             .id("activity")
             .key_context("Activity")
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label("Activity")
             .track_focus(&self.activity.focus)
@@ -961,22 +1293,25 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap_3()
+                            // Unread notifications, which the badge
+                            // counted, come first.
+                            .when(fresh, |list| {
+                                list.child(section("activity-notifications-heading", "New for you"))
+                                    .child(notifications_first)
+                            })
                             .children(now)
                             .child(followed)
-                            .child(section("activity-notifications-heading", "New for you"))
-                            .child(notifications)
+                            .children(notifications_later.map(|n| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(section("activity-earlier-heading", later_heading))
+                                    .child(n)
+                            }))
                             .child(section("activity-space", "Storage"))
                             .child(space)
-                            .child(
-                                div().flex().child(
-                                    button(
-                                        "activity-clear",
-                                        "Clear the media cache, saved starts included",
-                                        "Clear media cache",
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| this.clear_cache(cx))),
-                                ),
-                            )
+                            .child(clear)
                             .child(tasks),
                     ),
             )

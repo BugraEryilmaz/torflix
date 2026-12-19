@@ -131,7 +131,7 @@ fn linking_reviews_the_first_merge_then_keeps_devices_in_step(cx: &mut TestAppCo
     let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(services, start, window, cx));
     cx.simulate_accessibility_activation();
     shell.update_in(cx, |s, window, cx| {
-        s.show_settings(window, cx);
+        s.show_settings_at(crate::ui::settings::Category::Sync, window, cx);
         let panel = &mut s.settings_page.sync;
         panel.server.text = server.url();
         panel.invitation.text = code;

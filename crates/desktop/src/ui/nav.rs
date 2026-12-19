@@ -27,6 +27,15 @@ impl Shell {
         if page == self.page {
             return;
         }
+        // Gone elsewhere while the next episode was being found: it is
+        // not started behind the viewer's back. Its own page, opening
+        // under the player's Up next to find a source, is not elsewhere.
+        let finding = self.page == Page::Player && page == Page::Title && self.session.is_none();
+        if page != Page::Player && !finding {
+            self.handoff = false;
+            self.holding = None;
+            self.hold_here = false;
+        }
         // A title still opening belongs to the page it was asked on.
         self.discover.open_epoch += 1;
         if self.page == Page::Title && page != Page::Player {
@@ -117,6 +126,13 @@ impl Shell {
             self.discover.search_generation += 1;
             // Nothing comes back to it once left this way.
             self.discover.title = None;
+            // Opened from another title's page: back to that one.
+            if self.discover.title_back() {
+                self.discover.focus.focus(window, cx);
+                self.load_following(cx);
+                cx.notify();
+                return;
+            }
         }
         match self.previous() {
             Page::Home => self.show_home(window, cx),
@@ -171,6 +187,11 @@ impl Shell {
                 .px(px(if compact { 8. } else { 12. }))
                 .py(px(6.))
                 .rounded_md()
+                // Tab reaches every tab; Enter or Space opens it.
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .tab_index(0)
+                .focus_visible(|s| s.border_color(rgb(style::FOCUS)))
                 .cursor_pointer()
                 .text_sm()
                 .font_weight(if active {
@@ -210,7 +231,24 @@ impl Shell {
             .is_some_and(|i| matches!(i.command, Command::AddFiles));
         // A long notice gets a line of its own under the bar, where it can
         // wrap, rather than an ellipsis before its remedy.
-        let long = self.notice.chars().count() > NOTICE_INLINE || compact;
+        // A failed play: Try again beside it, the engine's words behind
+        // Details.
+        let failure = self
+            .failure
+            .as_ref()
+            .filter(|f| f.notice == self.notice)
+            .map(|f| {
+                let shown = self.notice.to_lowercase();
+                let more = !shown.contains(
+                    f.detail
+                        .trim()
+                        .trim_end_matches('.')
+                        .to_lowercase()
+                        .as_str(),
+                );
+                (f.retry.clone(), more.then(|| f.detail.clone()), f.open)
+            });
+        let long = self.notice.chars().count() > NOTICE_INLINE || compact || failure.is_some();
         let notice = self.notice.clone();
         let bar = div()
             .id("top-bar")
@@ -418,9 +456,177 @@ impl Shell {
                         .bg(rgb(style::ROW))
                         .text_sm()
                         .text_color(rgb(style::WARNING))
-                        .child(notice),
+                        .when(failure.is_none(), |line| line.child(notice.clone()))
+                        .when_some(failure, |line, (retry, detail, open)| {
+                            use crate::ui::home::Retry;
+                            // A saved torrent that failed can be swapped for
+                            // another source of the same title.
+                            let swap = match &retry {
+                                Retry::Play(card) => self.card(*card).filter(|w| {
+                                    w.open.is_some()
+                                        && matches!(
+                                            w.source,
+                                            Some(crate::ui::library::Source::Torrent { .. })
+                                        )
+                                }),
+                                _ => None,
+                            }
+                            .map(|w| (w.id, detail.clone().unwrap_or_default()));
+                            // A local file that failed can be pointed at
+                            // where it is now.
+                            let locate = match &retry {
+                                Retry::Play(card) => self
+                                    .card(*card)
+                                    .filter(|w| {
+                                        matches!(
+                                            w.source,
+                                            Some(crate::ui::library::Source::File(_))
+                                        )
+                                    })
+                                    .and_then(|w| w.work),
+                                _ => None,
+                            };
+                            let action = match &retry {
+                                Retry::Play(_) => Some(("Try again", "Try playing it again")),
+                                Retry::Search => Some(("Try again", "Search again")),
+                                Retry::Import(_) => Some(("Try again", "Open the torrent again")),
+                                Retry::Accounts => {
+                                    Some(("Open Settings", "Open the TMDB token in Settings"))
+                                }
+                                Retry::Nothing => None,
+                            };
+                            line.flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(div().flex_1().min_w(px(200.)).child(notice.clone()))
+                                        .when_some(action, |row, (label, said)| {
+                                            row.child(
+                                                style::tab_button("failure-retry", label, true)
+                                                    .debug_selector(|| "failure-retry".into())
+                                                    .aria_label(said)
+                                                    .text_sm()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, w, cx| {
+                                                            this.retry(retry.clone(), w, cx)
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when_some(locate, |row, work| {
+                                            row.child(
+                                                style::tab_button(
+                                                    "failure-locate",
+                                                    "Locate the file…",
+                                                    false,
+                                                )
+                                                .debug_selector(|| "failure-locate".into())
+                                                .aria_label("Locate the file where it is now")
+                                                .aria_keyshortcuts("E")
+                                                .text_sm()
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.locate_work(work, w, cx)
+                                                })),
+                                            )
+                                        })
+                                        .when_some(swap, |row, (card, error)| {
+                                            row.child(
+                                                style::tab_button(
+                                                    "failure-swap",
+                                                    "Find another source",
+                                                    false,
+                                                )
+                                                .debug_selector(|| "failure-swap".into())
+                                                .aria_label("Find another source for it")
+                                                .aria_keyshortcuts("E")
+                                                .text_sm()
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.failure = None;
+                                                    this.notice = SharedString::default();
+                                                    this.replace_source(card, &error, w, cx)
+                                                })),
+                                            )
+                                        })
+                                        .when(detail.is_some(), |row| {
+                                            row.child(
+                                                style::tab_button(
+                                                    "failure-details",
+                                                    if open { "Hide details" } else { "Details" },
+                                                    false,
+                                                )
+                                                .debug_selector(|| "failure-details".into())
+                                                .aria_expanded(open)
+                                                .text_sm()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(f) = this.failure.as_mut() {
+                                                        f.open = !f.open;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        }),
+                                )
+                                .when_some(detail.filter(|_| open), |line, detail| {
+                                    line.child(
+                                        div()
+                                            .id("failure-detail")
+                                            .role(Role::Paragraph)
+                                            .aria_label(SharedString::from(detail.clone()))
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(detail),
+                                    )
+                                })
+                        }),
                 )
             })
+    }
+
+    /// The action beside a failure.
+    pub(crate) fn retry(
+        &mut self,
+        retry: crate::ui::home::Retry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::home::Retry;
+        self.failure = None;
+        self.notice = SharedString::default();
+        match retry {
+            Retry::Play(card) => match self.card(card) {
+                Some(found) => self.play_card(&found, window, cx),
+                None => self.report("That title is no longer in the library".into(), cx),
+            },
+            Retry::Search => self.search_titles(window, cx),
+            Retry::Import(input) => self.resolve_input(input, window, cx),
+            Retry::Accounts => self.connect_catalog(window, cx),
+            Retry::Nothing => {}
+        }
+        cx.notify();
+    }
+
+    /// Say what went wrong in a plain sentence, with `retry` beside it and
+    /// what the engine said behind Details.
+    pub(crate) fn fail(
+        &mut self,
+        said: String,
+        retry: crate::ui::home::Retry,
+        detail: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = said.into();
+        self.failure = Some(crate::ui::home::Failure {
+            notice: self.notice.clone(),
+            retry,
+            detail,
+            open: false,
+        });
+        cx.notify();
     }
 
     pub(crate) fn add_menu(

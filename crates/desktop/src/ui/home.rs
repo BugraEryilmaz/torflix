@@ -43,7 +43,10 @@ actions!(
         SelectFirst,
         SelectLast,
         PlaySelected,
+        PlayNow,
         FocusNext,
+        TabNext,
+        TabPrevious,
         FocusPrevious,
         ShowControls,
         OpenFile,
@@ -78,9 +81,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", SelectFirst, home),
         KeyBinding::new("end", SelectLast, home),
         KeyBinding::new("enter", PlaySelected, home),
-        KeyBinding::new("space", PlaySelected, home),
+        KeyBinding::new("space", PlayNow, home),
         KeyBinding::new("tab", FocusNext, home),
         KeyBinding::new("shift-tab", FocusPrevious, home),
+        // Pages of controls: Tab goes through them in order.
+        KeyBinding::new("tab", TabNext, Some("Settings")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Settings")),
+        KeyBinding::new("tab", TabNext, Some("Activity")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Activity")),
+        KeyBinding::new("tab", TabNext, Some("Downloads")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Downloads")),
+        KeyBinding::new("tab", TabNext, Some("Discover")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Discover")),
+        KeyBinding::new("tab", TabNext, Some("Profiles")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Profiles")),
+        KeyBinding::new("tab", TabNext, Some("Import")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Import")),
+        KeyBinding::new("tab", TabNext, Some("Player")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Player")),
         KeyBinding::new("c", ShowControls, home),
         KeyBinding::new("o", OpenFile, home),
         KeyBinding::new("p", ShowProfiles, home),
@@ -112,6 +130,8 @@ const CONTINUING: usize = 40;
 pub struct Shelf {
     pub(crate) title: &'static str,
     pub(crate) works: Vec<Work>,
+    /// What the shelf holds without showing: see `ShelfData::folded`.
+    pub(crate) folded: Vec<Work>,
     pub(crate) selected: usize,
     scroll: ScrollHandle,
     pub(crate) focus: FocusHandle,
@@ -292,6 +312,32 @@ pub(crate) enum AfterStop {
     Next,
 }
 
+/// Something that did not work, told in a plain sentence with the one
+/// action that mends it beside it, and what the engine said on request.
+pub(crate) struct Failure {
+    /// The notice it belongs to: another notice replaces it.
+    pub notice: SharedString,
+    pub retry: Retry,
+    /// What the engine said, shown on request.
+    pub detail: String,
+    pub open: bool,
+}
+
+/// The action beside a failure.
+#[derive(Clone)]
+pub(crate) enum Retry {
+    /// Play this card again.
+    Play(u64),
+    /// Search the catalog again.
+    Search,
+    /// Open this magnet link or torrent file again.
+    Import(String),
+    /// The TMDB token, in Settings.
+    Accounts,
+    /// Nothing to try again: what went wrong, and its details.
+    Nothing,
+}
+
 pub struct Shell {
     pub(crate) shelves: Vec<Shelf>,
     pub(crate) current: usize,
@@ -299,7 +345,15 @@ pub struct Shell {
     pub(crate) session: Option<Session>,
     pub(crate) posters: Posters,
     pub(crate) notice: SharedString,
+    /// A failed play, while its notice is up: what Try again plays and
+    /// the engine's own words, behind Details.
+    pub(crate) failure: Option<Failure>,
     pub(crate) player_focus: FocusHandle,
+    /// The bar's first and last controls, where Tab and Shift+Tab land when
+    /// the bar was hidden.
+    pub(crate) bar_ends: (FocusHandle, FocusHandle),
+    /// The volume slider, which takes the keys from Tab like a button.
+    pub(crate) volume_focus: FocusHandle,
     /// The native surface libmpv presents into, or why there is none.
     pub(crate) video: Result<Rc<video::Host>, String>,
     /// The side panel open on the player page.
@@ -338,6 +392,27 @@ pub struct Shell {
     pub(crate) quitting: bool,
     /// Quit when this session ends: the probe's timed runs use it.
     pub(crate) quit_after_play: bool,
+    /// Fullscreen kept with no player while the next episode's page finds
+    /// it a source. Given back when that ends without playing.
+    pub(crate) next_fullscreen: bool,
+    /// An episode ended into the next one: the player stays on screen,
+    /// saying so, while the next is found, rather than the page it was
+    /// started from showing for a moment.
+    pub(crate) handoff: bool,
+    /// The Up next card's seconds are being counted.
+    handoff_ticking: bool,
+    /// Play was pressed on a title whose source its page must find first:
+    /// the player's opening card holds the screen, named so, until it plays
+    /// or the page shows why it cannot. None for the next episode's handoff.
+    pub(crate) holding: Option<SharedString>,
+    /// The hold began on the title page's own Play: stopping it stays on
+    /// that page.
+    pub(crate) hold_here: bool,
+    /// What an input method is composing in the focused field, in UTF-16.
+    pub(crate) composing: Option<(FocusHandle, std::ops::Range<usize>)>,
+    /// A field left this key to the platform to make text of: the pages
+    /// around it do not take it as a shortcut.
+    pub(crate) deferred: bool,
     pub(crate) started: Instant,
     bench: Option<Bench>,
     pub(crate) background: Option<Background>,
@@ -357,6 +432,16 @@ pub struct Shell {
     pub(crate) activity: crate::ui::activity::ActivityPage,
     /// The tray icon, whose menu shows whether background work is paused.
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
+    /// The system's media session: media keys and the now-playing overlay.
+    pub media: Option<crate::platform::media::Media>,
+    /// Asks TMDB whether a token works before Settings keeps it.
+    pub(crate) check_token: crate::ui::settings::CheckToken,
+    /// Searches the catalog for Discover.
+    pub(crate) search_catalog: crate::ui::discover::SearchCatalog,
+    /// Lists a genre's popular titles for Discover.
+    pub(crate) browse_catalog: crate::ui::discover::BrowseCatalog,
+    /// Reads what a season's episodes are about, for a series' page.
+    pub(crate) season_notes: crate::ui::discover::SeasonNotes,
     /// Suggestions are being fetched.
     pub(crate) suggesting: bool,
     /// Seeds changed while suggestions were being fetched.
@@ -366,7 +451,10 @@ pub struct Shell {
     /// Suggestions dismissed this session, last first out, for U.
     pub(crate) dismissed: Vec<torflix_store::TitleRef>,
     /// Home's suggestions, which Discover lists before a search.
+    /// The suggestions Discover shows: all, or those its filter keeps.
     pub(crate) suggested: Vec<Work>,
+    /// Every suggestion.
+    pub(crate) all_suggested: Vec<Work>,
     /// A new profile is choosing what it likes.
     pub(crate) welcome: Option<crate::ui::welcome::Welcome>,
     /// The next episode's countdown, or its offer.
@@ -417,15 +505,22 @@ impl Shell {
             page: Page::Profiles,
             session: None,
             posters: {
-                let mut posters =
-                    Posters::new(artwork_delay).with_artwork(paths.cache.join("artwork"));
+                let mut posters = Posters::new(artwork_delay)
+                    .with_artwork(paths.cache.join("artwork"))
+                    .painting(samples > 0);
                 if credentials.get(crate::ui::settings::TMDB).is_some() {
                     posters.set_fetch(Some(http.clone()));
                 }
                 posters
             },
             notice: SharedString::default(),
+            failure: None,
             player_focus: cx.focus_handle(),
+            bar_ends: (
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ),
+            volume_focus: cx.focus_handle().tab_stop(true),
             video,
             panel: None,
             bar_until: None,
@@ -458,6 +553,13 @@ impl Shell {
             after_stop: AfterStop::Return,
             quitting: false,
             quit_after_play: false,
+            next_fullscreen: false,
+            handoff: false,
+            handoff_ticking: false,
+            holding: None,
+            hold_here: false,
+            composing: None,
+            deferred: false,
             started: Instant::now(),
             bench: None,
             background,
@@ -470,11 +572,17 @@ impl Shell {
             update_offer_focus: cx.focus_handle().tab_stop(true).tab_index(-2),
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
+            media: None,
+            check_token: crate::ui::settings::check_token,
+            search_catalog: crate::ui::discover::search_catalog,
+            browse_catalog: crate::ui::discover::browse_catalog,
+            season_notes: crate::ui::discover::season_notes,
             suggesting: false,
             suggest_again: false,
             favorites: Default::default(),
             dismissed: Vec::new(),
             suggested: Vec::new(),
+            all_suggested: Vec::new(),
             welcome: None,
             autoplay: None,
             help_focus: cx.focus_handle(),
@@ -660,8 +768,8 @@ impl Shell {
     /// probes did. Exits with status 1 if there is no such card.
     pub fn play_work(&mut self, work: WorkId, window: &mut Window, cx: &mut Context<Self>) {
         self.quit_after_play = true;
-        match self.find(work.0 as u64) {
-            Some((shelf, item)) => self.play(shelf, item, window, cx),
+        match self.card(work.0 as u64) {
+            Some(card) => self.play_card(&card, window, cx),
             None => {
                 log::error!("--play: no card plays work {}", work.0);
                 std::process::exit(1);
@@ -692,6 +800,7 @@ impl Shell {
             .map(|(i, data)| Shelf {
                 title: data.title,
                 works: data.works,
+                folded: data.folded,
                 selected: 0,
                 scroll: ScrollHandle::new(),
                 focus: cx.focus_handle().tab_stop(true).tab_index(i as isize),
@@ -726,6 +835,49 @@ impl Shell {
     pub(crate) fn card_mut(&mut self, card: u64) -> Option<&mut Work> {
         let (shelf, item) = self.find(card)?;
         Some(&mut self.shelves[shelf].works[item])
+    }
+
+    /// Something on Home other than a shelf has the keys: a tab or button
+    /// in the bar, or one of the page's own controls.
+    fn off_shelves(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return false;
+        };
+        let welcome = self.welcome.as_ref().map(|w| &w.focus);
+        !self.shelves.iter().any(|s| s.focus == focused)
+            && focused != self.update_offer_focus
+            && welcome != Some(&focused)
+    }
+
+    /// Tab can land on a shelf without choosing it: the arrows then move
+    /// in the shelf that shows the ring.
+    fn follow_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let focused = window.focused(cx);
+        if let Some(i) = self
+            .shelves
+            .iter()
+            .position(|s| Some(&s.focus) == focused.as_ref())
+        {
+            self.current = i;
+        }
+        cx.notify();
+    }
+
+    /// Left and Right among the tabs and buttons above the shelves; they
+    /// stop at either end rather than drop into a shelf.
+    fn along_bar(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = window.focused(cx) else {
+            return;
+        };
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+        if !self.off_shelves(window, cx) {
+            from.focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn focus_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -784,7 +936,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.suggested = saved.recommended.clone();
+        self.all_suggested = saved.recommended.clone();
+        self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.
         match (saved.fresh && self.samples == 0, &self.welcome) {
             (true, None) => self.welcome = Some(crate::ui::welcome::Welcome::new(cx)),
@@ -840,8 +993,21 @@ impl Shell {
 
     pub(crate) fn report(&mut self, message: String, cx: &mut Context<Self>) {
         log::warn!("{message}");
-        self.notice = message.into();
-        cx.notify();
+        // What went wrong in a plain sentence; what the engine said behind
+        // Details.
+        match message.split_once(": ") {
+            Some((said, detail)) => self.fail(
+                format!("{}.", said.trim_end_matches('.')),
+                Retry::Nothing,
+                detail.to_owned(),
+                cx,
+            ),
+            None => {
+                self.failure = None;
+                self.notice = message.into();
+                cx.notify();
+            }
+        }
     }
 
     /// Switch to another profile. A running session stops and saves first.
@@ -960,7 +1126,38 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.select(shelf, item, window, cx);
+        if self.plays_at_once(shelf, item) {
+            self.play(shelf, item, window, cx);
+        } else {
+            self.details_selected(window, cx);
+        }
+    }
+
+    /// The lead's Play, and Space on a card: play it, whichever shelf.
+    pub(crate) fn play_at(
+        &mut self,
+        shelf: usize,
+        item: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(shelf, item, window, cx);
         self.play(shelf, item, window, cx);
+    }
+
+    /// What a click or Enter on a Home card does. A card about what to
+    /// watch next plays, as Netflix's Continue Watching does; a card about
+    /// a title opens its page, as a poster does everywhere else. A card
+    /// with no page plays.
+    pub(crate) fn plays_at_once(&self, shelf: usize, item: usize) -> bool {
+        let Some(shelf) = self.shelves.get(shelf) else {
+            return false;
+        };
+        let watching = matches!(
+            shelf.title,
+            "Continue Watching" | "Up Next" | "Newly Available"
+        );
+        watching || shelf.works.get(item).is_none_or(|w| w.open.is_none())
     }
 
     /// Enter on Home: play the card, or open its title page.
@@ -971,7 +1168,7 @@ impl Shell {
         }
         if let Some(shelf) = self.shelves.get(self.current) {
             let item = shelf.selected;
-            self.play(self.current, item, window, cx)
+            self.activate(self.current, item, window, cx)
         }
     }
 
@@ -1103,11 +1300,15 @@ impl Shell {
     ) {
         let reply = self.store.run(move |r| {
             let mut added = Vec::new();
-            let mut skipped = 0;
+            let mut skipped = Vec::new();
             for path in paths {
                 match crate::local_media(&path) {
                     Ok((path, size)) => added.push(r.add_local_file(&path, size)?.id),
-                    Err(_) => skipped += 1,
+                    Err(_) => skipped.push(
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                    ),
                 }
             }
             Ok((added, skipped))
@@ -1116,11 +1317,7 @@ impl Shell {
             let added = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match added {
                 Ok((added, skipped)) => {
-                    shell.notice = match (added.len(), skipped) {
-                        (_, 0) => SharedString::default(),
-                        (0, _) => "Choose .mkv or .mp4 files".into(),
-                        (_, n) => format!("Skipped {n} files that are not .mkv or .mp4").into(),
-                    };
+                    shell.notice = skipped_notice(added.len(), &skipped).into();
                     let card = added.first().map(|w| w.0 as u64);
                     shell.refresh(card, window, cx);
                 }
@@ -1277,6 +1474,7 @@ impl Shell {
                 .posters
                 .get(work.id, work.artwork.as_deref(), poster_w, poster_h, cx);
             let selected = self.shelves[index].selected == item;
+            let plays = self.plays_at_once(index, item);
             cards.push(
                 div()
                     .absolute()
@@ -1284,6 +1482,7 @@ impl Shell {
                     .left(px(item as f32 * STRIDE))
                     .child(
                         PosterCard::new(("card", work.id as usize), work.clone(), poster)
+                            .plays(plays)
                             .selected(selected, focused)
                             .position(item, count)
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1335,7 +1534,7 @@ impl Shell {
                 .border_color(rgb(SURFACE))
                 .text_color(rgb(MUTED))
                 .child(
-                    "No titles yet. Add files (O) adds a .mkv or .mp4 file. Add torrent (I) takes a magnet link or .torrent file.",
+                    "No titles yet. Add files (O) adds video files (.mkv, .mp4, .mov, .avi, .webm and more). Add torrent (I) takes a magnet link or .torrent file.",
                 )
         });
         div()
@@ -1427,25 +1626,84 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .on_action(cx.listener(|this, _: &SelectLeft, w, cx| this.step(-1, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectRight, w, cx| this.step(1, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectUp, w, cx| this.change_shelf(-1, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, w, cx| this.change_shelf(1, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectLeft, w, cx| {
+                if this.off_shelves(w, cx) {
+                    this.along_bar(false, w, cx);
+                    return;
+                }
+                this.step(-1, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, w, cx| {
+                if this.off_shelves(w, cx) {
+                    this.along_bar(true, w, cx);
+                    return;
+                }
+                this.step(1, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectUp, w, cx| {
+                if this.off_shelves(w, cx) {
+                    return;
+                }
+                this.change_shelf(-1, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, w, cx| {
+                // Down from the bar comes back to the shelves.
+                if this.off_shelves(w, cx) {
+                    this.focus_shelf(w, cx);
+                    cx.notify();
+                    return;
+                }
+                this.change_shelf(1, w, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &SelectFirst, w, cx| this.select(this.current, 0, w, cx)),
             )
             .on_action(cx.listener(|this, _: &SelectLast, w, cx| {
                 this.select(this.current, usize::MAX, w, cx)
             }))
-            .on_action(cx.listener(|this, _: &PlaySelected, w, cx| this.enter(w, cx)))
-            .on_action(cx.listener(|this, _: &FocusNext, w, cx| {
-                if this.shelves.is_empty() {
+            .on_action(cx.listener(|this, _: &PlayNow, w, cx| {
+                if this.off_shelves(w, cx) {
+                    cx.propagate();
                     return;
                 }
-                let next = (this.current + 1) % this.shelves.len();
+                if this.autoplay.is_some() {
+                    this.autoplay_now(w, cx);
+                    return;
+                }
+                if let Some(shelf) = this.shelves.get(this.current) {
+                    let item = shelf.selected;
+                    this.play_at(this.current, item, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PlaySelected, w, cx| {
+                // A focused tab or button in the bar takes Enter and Space
+                // itself.
+                if this.off_shelves(w, cx) {
+                    cx.propagate();
+                    return;
+                }
+                this.enter(w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FocusNext, w, cx| {
+                // From the bar, or past the last shelf, Tab goes on through
+                // the page's controls and round to the bar again.
+                if this.shelves.is_empty()
+                    || this.off_shelves(w, cx)
+                    || this.current + 1 == this.shelves.len()
+                {
+                    w.focus_next(cx);
+                    this.follow_focus(w, cx);
+                    return;
+                }
+                let next = this.current + 1;
                 this.select(next, this.shelves[next].selected, w, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusPrevious, w, cx| {
+                if this.off_shelves(w, cx) {
+                    w.focus_prev(cx);
+                    this.follow_focus(w, cx);
+                    return;
+                }
                 // Back from the welcome reaches the update offer above it.
                 let welcoming = this.welcome.as_ref().is_some_and(|p| p.focus.is_focused(w));
                 if welcoming && this.update_offer.is_some() {
@@ -1465,7 +1723,13 @@ impl Shell {
                     this.update_offer_focus.focus(w, cx);
                     return;
                 }
-                let next = (this.current + this.shelves.len() - 1) % this.shelves.len();
+                // Back from the first shelf reaches the bar above it.
+                if this.current == 0 {
+                    w.focus_prev(cx);
+                    this.follow_focus(w, cx);
+                    return;
+                }
+                let next = this.current - 1;
                 this.select(next, this.shelves[next].selected, w, cx)
             }))
             .on_action(cx.listener(|this, _: &ShowControls, w, cx| this.show_controls(w, cx)))
@@ -1578,7 +1842,49 @@ impl Render for Shell {
         if !self.countdown_belongs_here() && self.autoplay.take().is_some() {
             self.notice = SharedString::default();
         }
+        self.release_fullscreen(window);
+        // The next episode started, or its page stopped finding a source
+        // (none found): the handoff is over, and that page shows why.
+        if self.handoff
+            && (self.session.is_some() || (self.page == Page::Title && !self.finding_next()))
+        {
+            self.handoff = false;
+            self.holding = None;
+            self.hold_here = false;
+            // Not played: the page that says why has the keys.
+            if self.session.is_none() && self.player_focus.is_focused(window) {
+                self.restore_focus(window, cx);
+            }
+        }
+        let finding_next = self.finding_next();
+        if finding_next && !self.player_focus.contains_focused(window, cx) {
+            self.player_focus.focus(window, cx);
+        }
+        // The card says how long finding the source has taken so far.
+        if finding_next && !self.handoff_ticking {
+            self.handoff_ticking = true;
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let going = this.update(cx, |shell, cx| {
+                        let going = shell.finding_next();
+                        match going {
+                            true => cx.notify(),
+                            false => shell.handoff_ticking = false,
+                        }
+                        going
+                    });
+                    if !matches!(going, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let page = match self.page {
+            Page::Title if finding_next => self.handoff_view(cx),
             Page::Home => self.home(window, cx).into_any_element(),
             Page::Player => self.player(window, cx),
             Page::Profiles => self.profiles_page(window, cx),
@@ -1593,7 +1899,7 @@ impl Render for Shell {
         if window.rem_size() != rem {
             window.set_rem_size(rem);
         }
-        if self.page != Page::Player
+        if (self.page != Page::Player || self.session.is_none())
             && let Ok(host) = &self.video
         {
             host.hide();
@@ -1601,16 +1907,34 @@ impl Render for Shell {
         self.posters.finish_frame(window);
         self.bench_frame(rendered, window, cx);
         // The player leaves the window transparent so the video shows.
-        let backdrop = self.page != Page::Player;
+        let backdrop = self.page != Page::Player || self.session.is_none();
         let menu = self.menu_view(cx);
+        // The field with the keys takes text from input methods, dead keys
+        // and AltGr through the window.
+        let input = self.input_target(window).map(|(focus, at)| {
+            let shell = cx.entity();
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let area = at.get().unwrap_or(bounds);
+                    window.handle_input(&focus, gpui::ElementInputHandler::new(area, shell), cx);
+                },
+            )
+            .absolute()
+            .size_0()
+        });
         div()
             .size_full()
+            .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, _| {
+                this.deferred = false;
+            }))
             .when(backdrop, |root| root.bg(rgb(crate::ui::style::BG)))
             .text_color(rgb(0xf6f5ff))
             .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| this.show_shortcuts(w, cx)))
             .on_action(cx.listener(|this, _: &OpenMenu, w, cx| this.menu_for_selection(w, cx)))
             .child(page)
             .children(menu)
+            .children(input)
     }
 }
 
@@ -1641,7 +1965,43 @@ pub fn button_style(active: bool) -> gpui::Div {
         .border_1()
         .border_color(rgb(SURFACE))
         .hover(move |s| s.bg(rgb(if active { ACCENT_HOVER } else { HOVER })))
+        // Once it has an id, Tab reaches it and Enter or Space presses it,
+        // ringed while it has the keys.
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(crate::ui::style::FOCUS)))
 }
 
 #[cfg(test)]
 mod tests;
+
+/// What Add files says about the files it left out, by name: nothing when
+/// it took them all.
+pub(crate) fn skipped_notice(added: usize, skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    const NAMED: usize = 3;
+    let mut names = skipped
+        .iter()
+        .take(NAMED)
+        .map(|n| format!("“{n}”"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if skipped.len() > NAMED {
+        names.push_str(&format!(" and {} more", skipped.len() - NAMED));
+    }
+    let added = match added {
+        0 => String::new(),
+        1 => "Added 1 video. ".to_owned(),
+        n => format!("Added {n} videos. "),
+    };
+    let them = if skipped.len() == 1 {
+        "it is not a video"
+    } else {
+        "they are not videos"
+    };
+    format!(
+        "{added}Skipped {names}: {them}. {}.",
+        torflix_player::NOT_VIDEO
+    )
+}

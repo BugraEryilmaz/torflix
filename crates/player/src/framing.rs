@@ -10,6 +10,9 @@ pub enum Edge {
 pub enum Action {
     /// Toggle pause.
     Pause,
+    /// Pause (true) or play (false), whatever it does now: a media key's
+    /// discrete Play or Pause, which pressing twice does not undo.
+    Paused(bool),
     Seek(i32),
     /// Jump to this many milliseconds from the start.
     SeekTo(u64),

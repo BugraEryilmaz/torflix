@@ -9,6 +9,50 @@ use gpui::{
 use crate::ui::home::button_style;
 use crate::ui::icons::{Icon, icon};
 
+/// A control Tab reaches and Enter or Space presses, ringed while it has
+/// the keys. For pages whose own keys leave Enter and Space to their
+/// controls.
+pub fn tabbable<E: InteractiveElement + Styled>(element: E) -> E {
+    element
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(FOCUS)))
+}
+
+/// A choice among others: chosen ones are outlined in the accent on a
+/// dark tint, so they never pass for the page's main action, which is
+/// filled with it, nor for the keyboard's white ring.
+pub fn chip_style(on: bool) -> gpui::Div {
+    div()
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .cursor_pointer()
+        .border_1()
+        .bg(rgb(if on { CHOSEN } else { RAISED }))
+        .text_color(rgb(if on { CHOSEN_TEXT } else { 0xf4f3ff }))
+        .border_color(rgb(if on {
+            crate::ui::card::ACCENT
+        } else {
+            crate::ui::card::SURFACE
+        }))
+        .hover(move |s| s.bg(rgb(if on { CHOSEN_HOVER } else { HOVER })))
+}
+
+/// A chosen value's fill, text and fill under the pointer.
+pub const CHOSEN: u32 = 0x3a2320;
+pub const CHOSEN_TEXT: u32 = 0xffb497;
+pub const CHOSEN_HOVER: u32 = 0x4a2c26;
+
+/// [`button_style`], reachable with Tab.
+pub fn tab_button_style(active: bool) -> gpui::Div {
+    tabbable(button_style(active))
+}
+
+/// [`button`], reachable with Tab.
+pub fn tab_button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<gpui::Div> {
+    tabbable(button(id, text, primary))
+}
+
 /// The page behind everything.
 pub const BG: u32 = 0x100f1c;
 /// Buttons, chips and selected tabs.
@@ -43,7 +87,10 @@ pub const OVERLAY: u32 = 0x16152a;
 /// A labelled button. `primary` is the page's main action. With no `text`
 /// the caller draws its face (an icon, or an icon and a word) and names it.
 pub fn button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<gpui::Div> {
+    let id = id.into();
+    let name = id.to_string();
     button_style(primary)
+        .debug_selector(move || name)
         .id(id)
         .role(Role::Button)
         .aria_label(SharedString::from(text.to_owned()))
@@ -55,10 +102,12 @@ pub fn button(id: impl Into<ElementId>, text: &str, primary: bool) -> Stateful<g
 /// stay out of the way of the page's main one. With no `text` the caller
 /// draws its face.
 pub fn quiet(id: impl Into<ElementId>, text: &str) -> Stateful<gpui::Div> {
-    div()
-        .id(id)
+    // Reached with Tab like any button, ringed while it has the keys.
+    tabbable(div().id(id))
         .role(Role::Button)
         .aria_label(SharedString::from(text.to_owned()))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .rounded_md()
         .px_3()
         .py_2()
@@ -277,6 +326,34 @@ pub fn record(laid: &Laid, key: u64) -> impl IntoElement + use<> {
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// A control's name and key, shown when the pointer rests on it: what an
+/// icon alone does not say.
+pub struct Tip(SharedString);
+
+impl gpui::Render for Tip {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .debug_selector(|| "tip".into())
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(ROW_HOVER))
+            .text_xs()
+            .text_color(rgb(0xffffff))
+            .child(self.0.clone())
+    }
+}
+
+/// What `.tooltip` takes to show `text` as a [`Tip`].
+pub fn tip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
 
 #[cfg(test)]

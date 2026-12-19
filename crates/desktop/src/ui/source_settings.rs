@@ -13,9 +13,10 @@ use crate::platform::credentials::Storage;
 use crate::sources::{self, Saved, SavedEndpoint, SavedFeed};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
-use crate::ui::home::{Shell, button_style};
+use crate::ui::home::Shell;
 use crate::ui::settings::{chip, choices, label, note, section, setting};
 use crate::ui::style;
+use crate::ui::style::tab_button_style as button_style;
 
 /// Regions offered for release dates. Others can be added later.
 const REGIONS: &[(&str, &str)] = &[
@@ -77,7 +78,7 @@ impl SourceFields {
         }
     }
 
-    fn field(&mut self, input: Input) -> &mut Field {
+    pub(crate) fn field(&mut self, input: Input) -> &mut Field {
         match input {
             Input::PeerTube => &mut self.peertube,
             Input::TorznabLabel => &mut self.torznab_label,
@@ -166,13 +167,18 @@ impl Shell {
 
     /// Give the keys to the most trusted Torznab row.
     pub(crate) fn focus_indexer_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page.reveal_providers();
+        // Sources makes the rows' handles as it shows them: one may not
+        // have been shown yet.
+        let count = self.settings_page.sources.saved.torznab.len();
+        while self.settings_page.sources.order.len() < count {
+            self.settings_page.sources.order.push(cx.focus_handle());
+        }
         if let Some(handle) = self.settings_page.sources.order.first() {
             handle.clone().focus(window, cx);
-            self.settings_page.reveal_providers();
-            let noted = self.settings_page.sources.saved.torznab.len() > 1;
-            self.settings_page.reveal_order(0, noted);
-            cx.notify();
+            self.settings_page.reveal_order(0, count > 1);
         }
+        cx.notify();
     }
 
     /// Move Torznab endpoint `index` up (`-1`) or down (`1`) the trust
@@ -322,13 +328,17 @@ impl Shell {
         cx.notify();
     }
 
-    fn source_input_key(
+    pub(crate) fn source_input_key(
         &mut self,
         input: Input,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_page.sources.field(input).defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.settings_page.sources.field(input).key(event, cx) {
             Outcome::Submit => match input {
@@ -684,7 +694,16 @@ impl Shell {
         health.sort_by(|a, b| a.provider.cmp(&b.provider));
         let mut status = div().flex().flex_col().gap_1().text_sm();
         for h in &health {
-            let line = format!("{}: {}", h.provider, h.describe(now));
+            let kind = match h.provider.split_once(':') {
+                Some(("peertube", _)) => " (PeerTube)",
+                Some(("feed", _)) => " (feed)",
+                _ => "",
+            };
+            let line = format!(
+                "{}{kind}: {}",
+                crate::ui::discover::provider_name(&h.provider),
+                h.describe(now)
+            );
             status = status.child(
                 div()
                     .id(SharedString::from(format!("health-{}", h.provider)))

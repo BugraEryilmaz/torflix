@@ -100,6 +100,8 @@ pub struct Session {
     /// "Coastline · S1 E3 · The Pier". None for a film, the last episode
     /// and one that has not aired.
     pub next: Option<String>,
+    /// The next episode's card over the end credits.
+    pub credits: crate::ui::autoplay::Credits,
 }
 
 impl Session {
@@ -122,6 +124,7 @@ impl Session {
             switcher: Switcher::new(mpsc::channel().0),
             captions,
             next: None,
+            credits: Default::default(),
         }
     }
 }
@@ -324,7 +327,7 @@ impl Shell {
                         .map(|source| (source, origin))
                 }
                 Source::Torrent { info_hash, file } => {
-                    notice("Opening the torrent and checking cached pieces");
+                    notice("Connecting to people who share it, and checking what is saved");
                     let hash = info_hash.clone();
                     store
                         .run_blocking(move |r| r.metainfo(&hash))
@@ -438,6 +441,7 @@ impl Shell {
             switcher,
             captions: Captions::new(&self.settings),
             next: None,
+            credits: Default::default(),
         });
         if let Some(updater) = &self.updater {
             updater.set_playing(true);
@@ -667,12 +671,22 @@ impl Shell {
                 {
                     task.detach();
                 }
+                self.follow_credits(cx);
+                self.sync_media();
             }
             Event::Ended(result) => {
+                // Stopped during the credits to go on: this one was seen.
+                let moved_on = self.session.as_ref().is_some_and(|s| s.credits.moved_on);
+                let result = match result {
+                    Ok(End::Stopped) if moved_on => Ok(End::Natural),
+                    other => other,
+                };
                 let end = match &result {
                     Ok(end) => *end,
                     Err(_) => End::Stopped,
                 };
+                // An episode that ran out under its credits card goes on.
+                let goes_on = end == End::Natural && self.continues_after_end();
                 let last = self
                     .session
                     .as_mut()
@@ -681,6 +695,7 @@ impl Shell {
                 let Some(session) = self.session.take() else {
                     return;
                 };
+                self.sync_media();
                 if let Some(updater) = &self.updater {
                     updater.set_playing(false);
                 }
@@ -694,17 +709,6 @@ impl Shell {
                     }
                     // A file is found again, a torrent replaced, both from
                     // Correct (E).
-                    let local = matches!(
-                        self.card(session.card).and_then(|c| c.source),
-                        Some(crate::ui::library::Source::File(_))
-                    );
-                    let remedy = if local {
-                        "If the file moved, E locates it again"
-                    } else {
-                        "E replaces the source"
-                    };
-                    self.notice =
-                        format!("Playback failed: {error}. Enter retries; {remedy}.").into();
                 }
                 let after = if self.quitting || self.quit_after_play {
                     AfterStop::Quit
@@ -714,6 +718,8 @@ impl Shell {
                 // A failure is told where it happened, not skipped past.
                 let after = if after == AfterStop::Next && result.is_err() {
                     AfterStop::Return
+                } else if after == AfterStop::Return && goes_on && result.is_ok() {
+                    AfterStop::Next
                 } else {
                     after
                 };
@@ -733,11 +739,58 @@ impl Shell {
                 // page tries the best release instead.
                 // The player reports a duration once the file is open.
                 let unplayed = session.state.duration.is_none();
+                // The next episode is found from this one's history.
+                let stopped_saving = session.saving.is_some();
                 // Settings or the profile picker stay open if the viewer is there.
                 // Otherwise playback returns to the page it started from.
                 let was_playing = self.page == Page::Player;
-                if was_playing {
+                // Going on to the next episode: the player stays, saying so,
+                // until it opens. Anything else returns to the page it was
+                // started from.
+                self.handoff = after == AfterStop::Next && stopped_saving;
+                self.holding = None;
+                if was_playing && !self.handoff {
                     self.page = self.previous();
+                }
+                // An episode finished from a page with no place for the next
+                // one's offer (Activity, Downloads, search) returns Home,
+                // where it is offered.
+                if was_playing
+                    && after == AfterStop::Return
+                    && matches!(result, Ok(End::Natural))
+                    && session.next.is_some()
+                    && !matches!(self.page, Page::Home | Page::Title)
+                {
+                    self.navigate(Page::Home);
+                }
+                if let Err(error) = &result {
+                    // Told in the words of the page it lands on: Enter and E
+                    // act on Home's selected card, Play and the sources on a
+                    // title's page.
+                    let local = matches!(
+                        self.card(session.card).and_then(|c| c.source),
+                        Some(crate::ui::library::Source::File(_))
+                    );
+                    // Try again, and another source or the file's new place,
+                    // sit beside it as buttons; a title's page lists sources.
+                    let remedy = match (self.page, local) {
+                        (Page::Title, false) => " Or pick another source on this page.",
+                        _ => "",
+                    };
+                    // Its first clause names what failed; the rest is for Details.
+                    let plain = sources::plain(error);
+                    let said = plain
+                        .split(": ")
+                        .next()
+                        .unwrap_or(&plain)
+                        .trim_end_matches('.');
+                    self.notice = format!("Playback failed: {said}.{remedy}").into();
+                    self.failure = Some(crate::ui::home::Failure {
+                        notice: self.notice.clone(),
+                        retry: crate::ui::home::Retry::Play(session.card),
+                        detail: error.to_string(),
+                        open: false,
+                    });
                 }
                 if after == AfterStop::Return
                     && was_playing
@@ -770,6 +823,9 @@ impl Shell {
                     _ => None,
                 };
                 let stopped = session.saving.as_ref().map(|s| (s.profile, s.work));
+                // The viewer chose to watch the credits: the next episode
+                // is offered at the end, not counted down to.
+                let stayed = session.credits.dismissed;
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(saved) = last {
                         saved.await;
@@ -783,6 +839,10 @@ impl Shell {
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
                         AfterStop::Next => {
                             shell.refresh(Some(card), window, cx);
+                            if finished.is_some() {
+                                // A finished title seeds suggestions.
+                                shell.refresh_suggestions(window, cx);
+                            }
                             match stopped {
                                 Some((profile, work)) => {
                                     shell.play_following(profile, work, window, cx)
@@ -798,7 +858,7 @@ impl Shell {
                                 shell.load_following(cx);
                             }
                             if let Some(work) = finished {
-                                shell.offer_next(work, window, cx);
+                                shell.offer_next(work, stayed, window, cx);
                                 // A finished title seeds suggestions.
                                 shell.refresh_suggestions(window, cx);
                             }

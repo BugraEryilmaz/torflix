@@ -16,10 +16,11 @@ use torflix_torrent::{Cancel, Downloaded};
 
 use crate::downloads::{self, Stopped};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{Page, Shell};
 use crate::ui::poster::Poster;
 use crate::ui::settings::size;
 use crate::ui::style;
+use crate::ui::style::tab_button_style as button_style;
 
 /// The poster cache's ID space for this page's thumbnails.
 const THUMB: u64 = 1 << 58;
@@ -141,6 +142,11 @@ pub struct DownloadsPage {
     job: Option<Job>,
     /// The library was read at least once.
     loaded: bool,
+    /// A download whose Cancel or Delete would delete what it saved: its
+    /// row asks first.
+    pub(crate) confirm: Option<i64>,
+    /// The question's safe answer, which takes the keys when it is asked.
+    keep_focus: FocusHandle,
 }
 
 impl DownloadsPage {
@@ -153,6 +159,8 @@ impl DownloadsPage {
             replaced: HashSet::new(),
             job: None,
             loaded: false,
+            confirm: None,
+            keep_focus: cx.focus_handle(),
         }
     }
 
@@ -256,7 +264,16 @@ impl Shell {
                         format!("“{title}” is already downloaded, and now kept for you too").into()
                     }
                     Ok(_) => format!("“{title}” is already downloading").into(),
-                    Err(e) => format!("Cannot download: {e:#}").into(),
+                    Err(e) => {
+                        shell.reload_downloads(cx);
+                        let detail = format!("{e:#}");
+                        let said = match plain_error(&detail) {
+                            Some(plain) => format!("“{title}” could not be downloaded. {plain}"),
+                            None => format!("“{title}” could not be downloaded."),
+                        };
+                        shell.fail(said, crate::ui::home::Retry::Nothing, detail, cx);
+                        return;
+                    }
                 };
                 shell.reload_downloads(cx);
                 cx.notify();
@@ -493,6 +510,20 @@ impl Shell {
 
     /// Let this profile's copy go. Files are deleted only when `delete` is
     /// set and no other profile keeps it.
+    /// Cancel or Delete: at once when nothing saved would go, else the row
+    /// asks first.
+    fn ask_remove(&mut self, id: i64, loses: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if loses {
+            self.downloads.confirm = Some(id);
+            // The pressed button gives way to the question: its safe
+            // answer takes the keys.
+            self.downloads.keep_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.remove_download(id, true, cx);
+        }
+    }
+
     pub(crate) fn remove_download(&mut self, id: i64, delete: bool, cx: &mut Context<Self>) {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
@@ -615,6 +646,12 @@ impl Shell {
 
     fn downloads_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
+            // A question first: Escape keeps the download.
+            "escape" if self.downloads.confirm.is_some() => {
+                self.downloads.confirm = None;
+                self.downloads.focus.focus(window, cx);
+                cx.notify();
+            }
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
             _ => {}
@@ -667,6 +704,17 @@ impl Shell {
         };
         let title = d.title.clone();
         let mut actions = div().flex().flex_wrap().gap_2();
+        // Cancel and Delete delete what was saved unless another profile
+        // keeps it: with something saved, they ask first.
+        let loses = done > 0 && others == 0;
+        let cancel_said = if loses {
+            format!(
+                "Cancel downloading {title}, deleting the {} saved so far",
+                style::size(done)
+            )
+        } else {
+            format!("Cancel downloading {title}")
+        };
         // Until its job reports back, a running download offers no Resume.
         // A completed one keeps its own actions.
         let running =
@@ -679,11 +727,9 @@ impl Shell {
                             cx.listener(move |this, _, _, cx| this.pause_download(id, cx)),
                         ),
                     )
-                    .child(
-                        button("cancel", "Cancel", format!("Cancel downloading {title}")).on_click(
-                            cx.listener(move |this, _, _, cx| this.remove_download(id, true, cx)),
-                        ),
-                    );
+                    .child(button("cancel", "Cancel", cancel_said.clone()).on_click(
+                        cx.listener(move |this, _, w, cx| this.ask_remove(id, loses, w, cx)),
+                    ));
             }
             State::Paused | State::Failed => {
                 actions = actions
@@ -692,11 +738,9 @@ impl Shell {
                             cx.listener(move |this, _, _, cx| this.resume_download(id, cx)),
                         ),
                     )
-                    .child(
-                        button("cancel", "Cancel", format!("Cancel downloading {title}")).on_click(
-                            cx.listener(move |this, _, _, cx| this.remove_download(id, true, cx)),
-                        ),
-                    );
+                    .child(button("cancel", "Cancel", cancel_said.clone()).on_click(
+                        cx.listener(move |this, _, w, cx| this.ask_remove(id, loses, w, cx)),
+                    ));
             }
             State::Missing => {
                 actions = actions
@@ -723,6 +767,24 @@ impl Shell {
                     );
             }
             State::Complete => {
+                // Its card plays it from disk, where Home would.
+                if let Some(work) = d.work.filter(|w| self.card(w.0 as u64).is_some()) {
+                    actions = actions.child(
+                        button_style(true)
+                            .debug_selector(move || format!("download-{id}-play"))
+                            .id(SharedString::from(format!("download-{id}-play")))
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!("Play {title}")))
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if let Some(card) = this.card(work.0 as u64) {
+                                    this.play_card(&card, w, cx);
+                                }
+                            }))
+                            .child("▶ Play"),
+                    );
+                }
                 actions = actions.child(
                     button(
                         "remove",
@@ -741,7 +803,7 @@ impl Shell {
                             format!("Delete {title}'s files from this computer"),
                         )
                         .on_click(
-                            cx.listener(move |this, _, _, cx| this.remove_download(id, true, cx)),
+                            cx.listener(move |this, _, w, cx| this.ask_remove(id, loses, w, cx)),
                         ),
                     );
                 }
@@ -753,7 +815,10 @@ impl Shell {
                 doing(p.rate, d.size.saturating_sub(done), p.peers, &p.status)
             }
             (State::Running, None) => ("Starting".into(), false),
-            (State::Failed | State::Missing, _) => (d.error.clone().unwrap_or_default(), true),
+            (State::Failed | State::Missing, _) => {
+                let error = d.error.clone().unwrap_or_default();
+                (plain_error(&error).unwrap_or(error), true)
+            }
             _ => (String::new(), false),
         };
         // Its source was given up for another since: one press moves the
@@ -765,18 +830,85 @@ impl Shell {
             state => state.label(),
         };
         if self.downloads.replaced.contains(&id) && !flowing {
-            status = "This title plays from another source now: the one this download uses \
-                      was given up."
-                .into();
+            // Moving starts over: what came so far is deleted, and it says so.
+            let lost = if done > 0 {
+                format!(
+                    " Moving there starts over and deletes the {} saved so far.",
+                    style::size(done)
+                )
+            } else {
+                String::new()
+            };
+            status = format!(
+                "This title plays from another source now: the one this download uses was given \
+                 up.{lost}"
+            );
             trouble = true;
-            actions = actions.child(
-                button(
-                    "switch",
+            let (label, said) = if done > 0 {
+                (
+                    "Start over from the new source",
+                    format!(
+                        "Start {title} over from the source it plays from now, deleting the {} \
+                         saved so far",
+                        style::size(done)
+                    ),
+                )
+            } else {
+                (
                     "Download from the new source",
                     format!("Download {title} from the source it plays from now"),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
+            };
+            actions = actions.child(
+                button("switch", label, said)
+                    .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
             );
+        }
+        // Asked to delete what was saved: the row says how much, and the
+        // question takes the place of its actions.
+        if self.downloads.confirm == Some(id) {
+            let complete = d.state == State::Complete;
+            status = if complete {
+                format!("Delete {title}'s {} from this computer?", style::size(done))
+            } else {
+                format!(
+                    "Cancel it and delete the {} downloaded so far? It cannot be resumed after.",
+                    style::size(done)
+                )
+            };
+            trouble = true;
+            let yes = if complete {
+                format!("Delete {}", style::size(done))
+            } else {
+                format!("Cancel and delete {}", style::size(done))
+            };
+            actions = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    button_style(false)
+                        .debug_selector(move || format!("download-{id}-confirm"))
+                        .id(SharedString::from(format!("download-{id}-confirm")))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!("{yes} of {title}")))
+                        .text_sm()
+                        .text_color(rgb(style::CAUTION))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.downloads.confirm = None;
+                            this.remove_download(id, true, cx)
+                        }))
+                        .child(yes),
+                )
+                .child(
+                    button("keep", "Keep it", format!("Keep {title}"))
+                        .track_focus(&self.downloads.keep_focus)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.downloads.confirm = None;
+                            this.downloads.focus.focus(window, cx);
+                            cx.notify();
+                        })),
+                );
         }
         let owners = match (d.owners.is_empty(), others) {
             (true, _) => "Kept by no profile. Delete its files when you no longer need them".into(),
@@ -912,8 +1044,8 @@ impl Shell {
             // Its title's poster, from the card the library has for it.
             let artwork = d
                 .work
-                .and_then(|work| self.find(work.0 as u64))
-                .and_then(|(shelf, item)| self.shelves[shelf].works[item].artwork.clone());
+                .and_then(|work| self.card(work.0 as u64))
+                .and_then(|card| card.artwork);
             let art = self.posters.get(
                 THUMB | d.work.map_or(d.id as u64, |work| work.0 as u64),
                 artwork.as_deref(),
@@ -954,6 +1086,16 @@ impl Shell {
         div()
             .id("downloads")
             .key_context("Downloads")
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label("Downloads")
             .track_focus(&self.downloads.focus)
@@ -993,6 +1135,36 @@ impl Shell {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// What a download error means for the viewer, in plain words, when it is
+/// one they can fix: a full disk, or a folder Torflix may not write to.
+pub(crate) fn plain_error(error: &str) -> Option<String> {
+    let lower = error.to_lowercase();
+    let full = [
+        "not enough space",
+        "no space left",
+        "disk full",
+        "os error 112",
+        "os error 28",
+    ];
+    let denied = [
+        "permission denied",
+        "access is denied",
+        "os error 5)",
+        "os error 13)",
+    ];
+    if full.iter().any(|w| lower.contains(w)) {
+        Some("The disk is full: free up space, then press Resume in Downloads.".into())
+    } else if denied.iter().any(|w| lower.contains(w)) {
+        Some(
+            "Torflix may not write to the download folder: choose another in Settings, then \
+             press Resume in Downloads."
+                .into(),
+        )
+    } else {
+        None
     }
 }
 
