@@ -224,7 +224,7 @@ impl Shell {
                     .px_5()
                     .py(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(move |this, _, w, cx| this.activate(index, 0, w, cx))),
+                    .on_click(cx.listener(move |this, _, w, cx| this.play_at(index, 0, w, cx))),
             );
         if let Some(open) = work.open.clone() {
             actions = actions.child(

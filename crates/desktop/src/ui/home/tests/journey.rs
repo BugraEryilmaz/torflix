@@ -1778,11 +1778,27 @@ fn every_play_is_answered_within_100_ms(cx: &mut TestAppContext) {
         shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
         cx.run_until_parked();
     };
-    // Enter on Home's chosen card.
+    // Space on Home's chosen card.
     shell.update_in(cx, |s, window, cx| s.focus_shelf(window, cx));
     let pressed = std::time::Instant::now();
+    key_frame(cx, "space");
+    opened("Space on a card", pressed, cx);
+    stop(cx);
+
+    // Enter on the card Continue Watching holds.
+    shell.update_in(cx, |s, window, cx| {
+        let shelf = s
+            .shelves
+            .iter()
+            .position(|s| s.title == "Continue Watching")
+            .expect("Continue Watching");
+        s.select(shelf, 0, window, cx);
+        s.focus_shelf(window, cx);
+    });
+    cx.run_until_parked();
+    let pressed = std::time::Instant::now();
     key_frame(cx, "enter");
-    opened("Enter on a card", pressed, cx);
+    opened("Enter on a Continue Watching card", pressed, cx);
     stop(cx);
 
     // The lead's Play.
@@ -1937,6 +1953,49 @@ fn plays_that_must_find_a_source_are_answered_within_100_ms(cx: &mut TestAppCont
         assert_eq!(s.page, Page::Activity, "back where Play was pressed");
         assert!(!s.handoff);
     });
+}
+
+/// A Home card does what its shelf is for: one under Continue Watching
+/// plays, one in the Library opens its page as a poster does in Discover,
+/// and Space plays any of them. Each says which.
+#[gpui::test]
+fn home_cards_play_what_is_being_watched_and_open_the_rest(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.focus_shelf(window, cx));
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("opens its page"));
+    // A Library card: its page.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+    assert_eq!(playing(&shell, cx), None);
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.run_until_parked();
+    // Space plays it.
+    shell.update_in(cx, |s, window, cx| s.focus_shelf(window, cx));
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), Some(first));
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 0., 100.);
+    end(&shell, cx, End::Stopped);
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.run_until_parked();
+    // Under Continue Watching, a click plays.
+    let (shelf, item) = shell.read_with(cx, |s, _| {
+        let shelf = s
+            .shelves
+            .iter()
+            .position(|s| s.title == "Continue Watching")
+            .expect("Continue Watching");
+        (shelf, 0)
+    });
+    shell.update_in(cx, |s, window, cx| s.activate(shelf, item, window, cx));
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), Some(first));
 }
 
 /// Press at `at` with nothing else run, then draw one frame: what the

@@ -18,7 +18,11 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Arrows", "Move between cards and shelves"),
             ("Home, End", "First or last card of the shelf"),
             ("Tab, Shift+Tab", "Next or previous shelf"),
-            ("Enter or Space", "Play the card, or open its page"),
+            (
+                "Enter or click",
+                "Play a card under Continue Watching, Up Next or Newly Available; open the page of any other",
+            ),
+            ("Space", "Play the card"),
             ("T", "The card's title page"),
             ("F", "Add to Favorites, or remove"),
             ("X", "Dismiss a suggestion"),

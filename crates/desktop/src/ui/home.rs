@@ -43,6 +43,7 @@ actions!(
         SelectFirst,
         SelectLast,
         PlaySelected,
+        PlayNow,
         FocusNext,
         TabNext,
         TabPrevious,
@@ -80,7 +81,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", SelectFirst, home),
         KeyBinding::new("end", SelectLast, home),
         KeyBinding::new("enter", PlaySelected, home),
-        KeyBinding::new("space", PlaySelected, home),
+        KeyBinding::new("space", PlayNow, home),
         KeyBinding::new("tab", FocusNext, home),
         KeyBinding::new("shift-tab", FocusPrevious, home),
         // Pages of controls: Tab goes through them in order.
@@ -1110,7 +1111,38 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.select(shelf, item, window, cx);
+        if self.plays_at_once(shelf, item) {
+            self.play(shelf, item, window, cx);
+        } else {
+            self.details_selected(window, cx);
+        }
+    }
+
+    /// The lead's Play, and Space on a card: play it, whichever shelf.
+    pub(crate) fn play_at(
+        &mut self,
+        shelf: usize,
+        item: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(shelf, item, window, cx);
         self.play(shelf, item, window, cx);
+    }
+
+    /// What a click or Enter on a Home card does. A card about what to
+    /// watch next plays, as Netflix's Continue Watching does; a card about
+    /// a title opens its page, as a poster does everywhere else. A card
+    /// with no page plays.
+    pub(crate) fn plays_at_once(&self, shelf: usize, item: usize) -> bool {
+        let Some(shelf) = self.shelves.get(shelf) else {
+            return false;
+        };
+        let watching = matches!(
+            shelf.title,
+            "Continue Watching" | "Up Next" | "Newly Available"
+        );
+        watching || shelf.works.get(item).is_none_or(|w| w.open.is_none())
     }
 
     /// Enter on Home: play the card, or open its title page.
@@ -1121,7 +1153,7 @@ impl Shell {
         }
         if let Some(shelf) = self.shelves.get(self.current) {
             let item = shelf.selected;
-            self.play(self.current, item, window, cx)
+            self.activate(self.current, item, window, cx)
         }
     }
 
@@ -1427,6 +1459,7 @@ impl Shell {
                 .posters
                 .get(work.id, work.artwork.as_deref(), poster_w, poster_h, cx);
             let selected = self.shelves[index].selected == item;
+            let plays = self.plays_at_once(index, item);
             cards.push(
                 div()
                     .absolute()
@@ -1434,6 +1467,7 @@ impl Shell {
                     .left(px(item as f32 * STRIDE))
                     .child(
                         PosterCard::new(("card", work.id as usize), work.clone(), poster)
+                            .plays(plays)
                             .selected(selected, focused)
                             .position(item, count)
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1611,6 +1645,20 @@ impl Shell {
             )
             .on_action(cx.listener(|this, _: &SelectLast, w, cx| {
                 this.select(this.current, usize::MAX, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PlayNow, w, cx| {
+                if this.off_shelves(w, cx) {
+                    cx.propagate();
+                    return;
+                }
+                if this.autoplay.is_some() {
+                    this.autoplay_now(w, cx);
+                    return;
+                }
+                if let Some(shelf) = this.shelves.get(this.current) {
+                    let item = shelf.selected;
+                    this.play_at(this.current, item, w, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &PlaySelected, w, cx| {
                 // A focused tab or button in the bar takes Enter and Space

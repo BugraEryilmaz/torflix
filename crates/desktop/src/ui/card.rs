@@ -60,6 +60,9 @@ pub struct PosterCard {
     /// Its width in a grid that fills its row. A shelf's card keeps
     /// [`CARD_WIDTH`].
     width: f32,
+    /// What a click does: play (a ▶ shows over the poster under the
+    /// pointer or the selection), or open the title's page.
+    plays: bool,
 }
 
 impl PosterCard {
@@ -76,7 +79,14 @@ impl PosterCard {
             on_menu: None,
             extra: Vec::new(),
             width: CARD_WIDTH,
+            plays: false,
         }
+    }
+
+    /// A click plays it rather than opening its page.
+    pub fn plays(mut self, plays: bool) -> Self {
+        self.plays = plays;
+        self
     }
 
     /// As wide as this, with its poster in proportion.
@@ -216,7 +226,11 @@ impl RenderOnce for PosterCard {
         let mut card = div()
             .id(self.id)
             .role(Role::ListBoxOption)
-            .aria_label(self.work.label())
+            .aria_label(if self.plays || self.work.source.is_none() {
+                self.work.label()
+            } else {
+                format!("{}, opens its page", self.work.label()).into()
+            })
             .aria_selected(self.selected)
             .aria_position_in_set(self.position + 1)
             .aria_size_of_set(self.count)
@@ -246,6 +260,33 @@ impl RenderOnce for PosterCard {
                     // Pressed: the poster dims under the pointer.
                     .group_active(group.clone(), |s| s.opacity(0.8))
                     .child(art)
+                    // A card that plays says so where the pointer is.
+                    .when(self.plays, |frame| {
+                        frame.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(if selected { 1. } else { 0. })
+                                .group_hover(group.clone(), |s| s.opacity(1.))
+                                .child(
+                                    div()
+                                        .size(px(44.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(gpui::rgba(0x100f1cb3))
+                                        .child(crate::ui::icons::icon(
+                                            crate::ui::icons::Icon::Play,
+                                            20.,
+                                            0xffffff,
+                                        )),
+                                ),
+                        )
+                    })
                     .when_some(badge, |frame, badge| {
                         frame.child(
                             div()
