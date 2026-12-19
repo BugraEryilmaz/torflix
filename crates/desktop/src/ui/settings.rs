@@ -132,6 +132,11 @@ pub struct SettingsPage {
     pub tmdb: Field,
     pub tmdb_saved: bool,
     pub key_status: SharedString,
+    /// The page that sent the viewer here to connect TMDB, to go back to
+    /// once it is connected.
+    pub connect_from: Option<crate::ui::home::Page>,
+    /// TMDB was connected on this visit: the way back leads the section.
+    pub connected: bool,
     pub subdl: Field,
     pub subdl_saved: bool,
     pub os_user: Field,
@@ -174,6 +179,8 @@ impl SettingsPage {
             tmdb: Field::new(cx.focus_handle(), 1024, true),
             tmdb_saved: credentials.get(TMDB).is_some(),
             key_status: SharedString::default(),
+            connect_from: None,
+            connected: false,
             subdl: Field::new(cx.focus_handle(), 256, true),
             subdl_saved: credentials.get(SUBDL).is_some(),
             os_user: Field::new(cx.focus_handle(), 128, false),
@@ -557,6 +564,15 @@ impl Shell {
             cx.notify();
             return;
         }
+        // The same TMDB page shows a short API Key above the token: the
+        // one pasted most by mistake.
+        if key.len() == 32 && key.chars().all(|c| c.is_ascii_hexdigit()) {
+            self.settings_page.key_status = "That is the short API Key. Copy the API Read Access \
+                 Token from the same page instead: the long one, starting with eyJ."
+                .into();
+            cx.notify();
+            return;
+        }
         self.settings_page.key_status = "Checking the token with TMDB…".into();
         let http = self.http.clone();
         let check = self.check_token;
@@ -602,6 +618,7 @@ impl Shell {
         .into();
         self.settings_page.tmdb.text.clear();
         self.settings_page.tmdb_saved = true;
+        self.settings_page.connected = true;
         self.posters.set_fetch(Some(self.http.clone()));
         self.providers_changed();
         cx.notify();
@@ -609,6 +626,9 @@ impl Shell {
 
     /// Settings where the TMDB token goes, with the field ready for it.
     pub(crate) fn connect_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Settings {
+            self.settings_page.connect_from = Some(self.page);
+        }
         self.show_settings_at(Category::Accounts, window, cx);
         self.settings_page.tmdb.focus.focus(window, cx);
         cx.notify();
@@ -620,6 +640,7 @@ impl Shell {
             Err(e) => format!("Cannot remove the key: {e}").into(),
         };
         self.settings_page.tmdb_saved = self.credentials.get(TMDB).is_some();
+        self.settings_page.connected = false;
         if !self.settings_page.tmdb_saved {
             self.posters.set_fetch(None);
         }
@@ -1429,6 +1450,58 @@ impl Shell {
             }));
         let subtitles = self.subtitle_keys(window, cx);
         let page = &self.settings_page;
+        // Connected on this visit: back to what needed it, leading.
+        let back = page.connected.then(|| {
+            let (label, to) = match page.connect_from {
+                Some(Page::Home) => ("Back to Home", Page::Home),
+                Some(Page::Discover) => ("Back to Discover", Page::Discover),
+                _ => ("Open Discover", Page::Discover),
+            };
+            button_style(true)
+                .id("tmdb-done")
+                .debug_selector(|| "tmdb-done".into())
+                .role(Role::Button)
+                .aria_label(label)
+                .tab_index(0)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.settings_page.connected = false;
+                    this.settings_page.connect_from = None;
+                    match to {
+                        Page::Home => this.show_home(window, cx),
+                        _ => this.show_discover(window, cx),
+                    }
+                }))
+                .child(label)
+        });
+        // Not connected yet: the steps, in order.
+        let steps = (!page.tmdb_saved).then(|| {
+            div()
+                .id("tmdb-steps")
+                .role(Role::List)
+                .aria_label("How to connect TMDB")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .children(
+                    [
+                        "1. Get a free token: sign in to TMDB (or make a free account) and open its API page.",
+                        "2. Copy the API Read Access Token: the long one, starting with eyJ.",
+                        "3. Paste it in the field above and press Save or Enter. Torflix checks it with TMDB.",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, step)| {
+                        div()
+                            .id(("tmdb-step", i))
+                            .role(Role::ListItem)
+                            .aria_label(step)
+                            .child(step)
+                    }),
+                )
+        });
+        let saving_leads = !page.connected;
         section("Provider keys")
             .child(note("storage-note", storage))
             .child(setting(
@@ -1440,7 +1513,7 @@ impl Shell {
                     .gap_2()
                     .child(field)
                     .child(
-                        button_style(true)
+                        button_style(saving_leads)
                             .id("save-key")
                             .role(Role::Button)
                             .aria_label("Save TMDB token")
@@ -1482,15 +1555,16 @@ impl Shell {
                             )
                         } else {
                             SharedString::from(
-                                "Not set. Discover's search and Home's suggestions need it. \
-                                 A free TMDB account gives one: copy its API Read Access Token \
-                                 and paste it here.",
+                                "Not set. Discover's search and Home's suggestions need it, \
+                                 and a free TMDB account gives one:",
                             )
                         }
                     } else {
                         page.key_status.clone()
                     }),
             )
+            .children(back.map(|b| div().flex().child(b)))
+            .children(steps)
             .child(subtitles)
     }
 

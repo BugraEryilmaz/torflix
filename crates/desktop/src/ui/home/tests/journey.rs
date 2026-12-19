@@ -3038,3 +3038,54 @@ fn clearing_the_cache_asks_first(cx: &mut TestAppContext) {
         assert!(s.notice.starts_with("Cleared"), "{}", s.notice);
     });
 }
+
+/// Connecting TMDB is guided: the steps are listed, the short API Key
+/// pasted by mistake is caught before it is sent, and once connected the
+/// way back to the page that needed it leads.
+#[gpui::test]
+fn connecting_tmdb_leads_back_to_discover(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.check_token = |_, _| Ok(());
+        s.credentials.delete(crate::ui::settings::TMDB).ok();
+        s.settings_page.tmdb_saved = false;
+        s.show_discover(window, cx);
+        s.connect_catalog(window, cx);
+    });
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("2. Copy the API Read Access Token"), "{tree}");
+    // The short key from the same TMDB page: caught, not saved.
+    shell.update_in(cx, |s, window, cx| {
+        use gpui::EntityInputHandler;
+        s.replace_text_in_range(None, "0123456789abcdef0123456789abcdef", window, cx)
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(!s.settings_page.tmdb_saved);
+        assert!(
+            s.settings_page
+                .key_status
+                .starts_with("That is the short API Key"),
+            "{}",
+            s.settings_page.key_status
+        );
+    });
+    // The read access token: checked, kept, and the way back leads.
+    cx.simulate_keystrokes("ctrl-a");
+    shell.update_in(cx, |s, window, cx| {
+        use gpui::EntityInputHandler;
+        s.replace_text_in_range(None, "eyJhbGciOiJIUzI1NiJ9.token", window, cx)
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert!(s.settings_page.tmdb_saved));
+    let back = cx.debug_bounds("tmdb-done").expect("the way back");
+    assert!(a11y(cx).contains("Back to Discover"));
+    cx.simulate_click(back.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
+}
