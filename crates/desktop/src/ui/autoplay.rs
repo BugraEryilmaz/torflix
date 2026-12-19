@@ -29,6 +29,9 @@ pub struct Credits {
     pub shown_at: Option<f64>,
     /// The viewer chose to watch the credits.
     pub dismissed: bool,
+    /// Left during the credits for the next episode: this one counts as
+    /// finished, however short it was.
+    pub moved_on: bool,
 }
 
 /// What the credits card shows.
@@ -405,6 +408,11 @@ impl Shell {
             self.activity(window, cx);
             return;
         }
+        if let Some(session) = self.session.as_mut()
+            && session.credits.shown_at.is_some()
+        {
+            session.credits.moved_on = true;
+        }
         self.after_stop = AfterStop::Next;
         self.send(Action::Quit);
         cx.notify();
@@ -433,14 +441,9 @@ impl Shell {
                 let here = shell.session.is_none()
                     && shell.profile.as_ref().map(|p| p.id) == Some(profile);
                 match next.filter(|_| here) {
-                    Some((card, _)) => {
-                        // Its page finds a source in the window, not over
-                        // the whole screen.
-                        if card.source.is_none() && window.is_fullscreen() {
-                            window.toggle_fullscreen();
-                        }
-                        shell.play_card(&card, window, cx);
-                    }
+                    // One without a source yet opens its page, which finds
+                    // one and plays it, on the screen the last one played on.
+                    Some((card, _)) => shell.play_card(&card, window, cx),
                     None if window.is_fullscreen() => window.toggle_fullscreen(),
                     None => {}
                 }

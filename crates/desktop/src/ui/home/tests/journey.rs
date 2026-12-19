@@ -845,10 +845,22 @@ fn the_next_episode_plays_over_the_credits_in_place(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(a11y(cx).contains("Next episode in 8 s"));
     assert!(sent.try_iter().all(|a| a != Action::Quit));
-    // When it ends, the player goes on to the next episode on its page.
+    // A panel opened over the credits leaves the card in sight.
+    shell.update(cx, |s, cx| {
+        s.panel = Some(crate::ui::controls::Panel::Audio);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("credits-card").is_some());
+    shell.update(cx, |s, cx| {
+        s.panel = None;
+        cx.notify();
+    });
+    // When it ends, the player stops this one, as the player reports a
+    // stop it was asked for, and goes on to the next episode.
     play_through(&shell, cx, &mut clock, 562.5, 571.);
     assert!(sent.try_iter().any(|a| a == Action::Quit));
-    end(&shell, cx, End::Natural);
+    end(&shell, cx, End::Stopped);
     assert_eq!(playing(&shell, cx), Some(second));
     shell.read_with(cx, |s, _| {
         assert_eq!(s.page, Page::Player);
@@ -1333,4 +1345,33 @@ fn activity_lists_every_notification_it_marks_read(cx: &mut TestAppContext) {
         .run_blocking(|r| r.unread_notifications(r.profiles()?[0].id))
         .unwrap();
     assert_eq!(unread, 0);
+}
+
+/// A short episode left for the next one over its credits counts as
+/// watched, though its countdown stopped it well before 95 %.
+#[gpui::test]
+fn an_episode_left_over_its_credits_counts_as_watched(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    let mut time = 0.;
+    while time <= 175. {
+        snapshot(&shell, cx, clock, time, 200.);
+        time += 0.5;
+        clock += 0.5;
+    }
+    cx.run_until_parked();
+    assert!(sent.try_iter().any(|a| a == Action::Quit));
+    end(&shell, cx, End::Stopped);
+    assert_eq!(playing(&shell, cx), Some(second));
+    store.run_blocking(|_| Ok(())).unwrap();
+    let watched = store
+        .run_blocking(move |r| {
+            let ada = r.profiles()?[0].id;
+            Ok(r.progress(ada, first)?.watched)
+        })
+        .unwrap();
+    assert!(watched, "the episode left at 84 % for the next is watched");
 }

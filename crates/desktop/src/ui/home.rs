@@ -359,6 +359,8 @@ pub struct Shell {
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
     /// The system's media session: media keys and the now-playing overlay.
     pub media: Option<crate::platform::media::Media>,
+    /// Asks TMDB whether a token works before Settings keeps it.
+    pub(crate) check_token: crate::ui::settings::CheckToken,
     /// Suggestions are being fetched.
     pub(crate) suggesting: bool,
     /// Seeds changed while suggestions were being fetched.
@@ -473,6 +475,7 @@ impl Shell {
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
             media: None,
+            check_token: crate::ui::settings::check_token,
             suggesting: false,
             suggest_again: false,
             favorites: Default::default(),

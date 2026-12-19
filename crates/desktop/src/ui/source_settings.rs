@@ -166,13 +166,18 @@ impl Shell {
 
     /// Give the keys to the most trusted Torznab row.
     pub(crate) fn focus_indexer_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page.reveal_providers();
+        // Sources makes the rows' handles as it shows them: one may not
+        // have been shown yet.
+        let count = self.settings_page.sources.saved.torznab.len();
+        while self.settings_page.sources.order.len() < count {
+            self.settings_page.sources.order.push(cx.focus_handle());
+        }
         if let Some(handle) = self.settings_page.sources.order.first() {
             handle.clone().focus(window, cx);
-            self.settings_page.reveal_providers();
-            let noted = self.settings_page.sources.saved.torznab.len() > 1;
-            self.settings_page.reveal_order(0, noted);
-            cx.notify();
+            self.settings_page.reveal_order(0, count > 1);
         }
+        cx.notify();
     }
 
     /// Move Torznab endpoint `index` up (`-1`) or down (`1`) the trust
@@ -684,7 +689,16 @@ impl Shell {
         health.sort_by(|a, b| a.provider.cmp(&b.provider));
         let mut status = div().flex().flex_col().gap_1().text_sm();
         for h in &health {
-            let line = format!("{}: {}", h.provider, h.describe(now));
+            let kind = match h.provider.split_once(':') {
+                Some(("peertube", _)) => " (PeerTube)",
+                Some(("feed", _)) => " (feed)",
+                _ => "",
+            };
+            let line = format!(
+                "{}{kind}: {}",
+                crate::ui::discover::provider_name(&h.provider),
+                h.describe(now)
+            );
             status = status.child(
                 div()
                     .id(SharedString::from(format!("health-{}", h.provider)))

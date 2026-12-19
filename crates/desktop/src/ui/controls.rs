@@ -1383,6 +1383,7 @@ impl Shell {
         };
         let bar = self.bar_visible(window, cx).then(|| self.bar(window, cx));
         let zone = bar_zone(window);
+        let panel_open = self.panel.is_some();
         let panel = match self.panel {
             Some(Panel::Details) => Some(self.details_panel(cx).into_any_element()),
             Some(Panel::Audio) => Some(self.tracks_panel(TrackKind::Audio, cx).into_any_element()),
@@ -1498,20 +1499,19 @@ impl Shell {
                         ),
                 )
             })
-            // The next episode, over the end credits. A panel open on the
-            // same side keeps it out of the way.
-            .when(self.panel.is_none(), |page| {
-                page.children(self.credits_view(cx).map(|card| {
-                    div()
-                        .absolute()
-                        .right(px(24.))
-                        .bottom(zone + px(12.))
-                        .left(px(24.))
-                        .flex()
-                        .justify_end()
-                        .child(card)
-                }))
-            })
+            // The next episode, over the end credits: at the right, or at
+            // the left while a panel takes the right.
+            .children(self.credits_view(cx).map(|card| {
+                div()
+                    .absolute()
+                    .right(px(24.))
+                    .bottom(zone + px(12.))
+                    .left(px(24.))
+                    .flex()
+                    .when(panel_open, |row| row.justify_start())
+                    .when(!panel_open, |row| row.justify_end())
+                    .child(card)
+            }))
             .children(panel.map(|panel| {
                 div()
                     .id("panel-layer")

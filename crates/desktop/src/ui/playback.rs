@@ -675,6 +675,12 @@ impl Shell {
                 self.sync_media();
             }
             Event::Ended(result) => {
+                // Stopped during the credits to go on: this one was seen.
+                let moved_on = self.session.as_ref().is_some_and(|s| s.credits.moved_on);
+                let result = match result {
+                    Ok(End::Stopped) if moved_on => Ok(End::Natural),
+                    other => other,
+                };
                 let end = match &result {
                     Ok(end) => *end,
                     Err(_) => End::Stopped,

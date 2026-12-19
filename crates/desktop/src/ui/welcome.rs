@@ -161,8 +161,8 @@ impl Shell {
             "Recommended will show popular titles in them, then learn from what you finish, \
              follow and mark with F as a favorite."
         } else {
-            "Suggestions come from TMDB: add a token in Settings (S) to see them. The library, \
-             files, torrents and downloads work without one."
+            "Search and suggestions come from TMDB: Connect TMDB takes a free token. The \
+             library, files, torrents and downloads work without one."
         };
         Some(
             div()
@@ -223,6 +223,18 @@ impl Shell {
                                 )
                                 .child("Done"),
                         )
+                        .when(!tmdb, |row| {
+                            row.child(
+                                button_style(false)
+                                    .id("welcome-connect")
+                                    .role(Role::Button)
+                                    .aria_label("Connect TMDB for search and suggestions")
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.connect_catalog(w, cx)),
+                                    )
+                                    .child("Connect TMDB…"),
+                            )
+                        })
                         .child(
                             button_style(false)
                                 .id("welcome-skip")

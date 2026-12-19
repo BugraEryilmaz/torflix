@@ -3176,7 +3176,35 @@ impl Shell {
                 .child(heading)
                 .into_any_element(),
         ];
-        if count == 0 && !self.discover.searching {
+        let connected = self
+            .credentials
+            .get(crate::ui::settings::TMDB)
+            .is_some_and(|k| !k.trim().is_empty());
+        if !connected {
+            parts.push(
+                div()
+                    .id("connect-tmdb")
+                    .role(Role::Group)
+                    .aria_label("Search needs TMDB")
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(style::PANEL))
+                    .child(div().flex_1().min_w(px(240.)).child(
+                        "Search and suggestions come from TMDB. Connect it once with a free \
+                         token; the library, files and torrents work without it.",
+                    ))
+                    .child(
+                        style::button("connect-tmdb-button", "Connect TMDB…", true)
+                            .aria_label("Connect TMDB")
+                            .on_click(cx.listener(|this, _, w, cx| this.connect_catalog(w, cx))),
+                    )
+                    .into_any_element(),
+            );
+        } else if count == 0 && !self.discover.searching {
             parts.push(
                 div()
                     .id("results-empty")

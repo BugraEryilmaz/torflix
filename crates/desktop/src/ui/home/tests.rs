@@ -1132,7 +1132,7 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Settings));
-    let tree = a11y(cx);
+    let tree = every_settings_tree(&shell, cx);
     for name in [
         "Spoken languages",
         "Languages I understand",
@@ -1174,6 +1174,9 @@ fn a_key_pasted_into_settings_stays_out_of_the_tree(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Accounts, cx)
+    });
     shell.update_in(cx, |s, window, cx| {
         s.settings_page.tmdb.focus.focus(window, cx)
     });
@@ -4155,6 +4158,9 @@ fn torznab_addresses_and_keys_stay_out_of_the_tree(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Sources, cx)
+    });
     shell.update_in(cx, |s, window, cx| {
         let fields = &mut s.settings_page.sources;
         fields.torznab_label.text = "Home".into();
@@ -4189,6 +4195,9 @@ fn indexers_are_ordered_by_trust_in_settings(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Sources, cx)
+    });
     for label in ["torrentgalaxyclone", "1337x", "piratebay"] {
         shell.update_in(cx, |s, window, cx| {
             let fields = &mut s.settings_page.sources;
@@ -4394,6 +4403,9 @@ fn sources_out_of_reach_in_a_locked_store_are_not_replaced(cx: &mut TestAppConte
         s.credentials = Credentials::with(Box::new(backend))
     });
     cx.simulate_keystrokes("s");
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Sources, cx)
+    });
     shell.update_in(cx, |s, window, cx| {
         let fields = &mut s.settings_page.sources;
         fields.feed_label.text = "Mine".into();
@@ -4693,7 +4705,7 @@ fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
-    let tree = a11y(cx);
+    let tree = every_settings_tree(&shell, cx);
     for name in [
         "Spoken languages, best first",
         "Add Japanese",
@@ -4705,6 +4717,9 @@ fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
     ] {
         assert!(tree.contains(name), "{name} missing");
     }
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Playback, cx)
+    });
     cx.simulate_resize(size(px(1600.), px(3000.)));
     cx.run_until_parked();
     click(cx, "audio-add-ja");
@@ -5059,11 +5074,25 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
 
 mod journey;
 
+/// The accessibility tree of every part of Settings, one after another.
+fn every_settings_tree(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+    let mut tree = String::new();
+    for category in crate::ui::settings::Category::ALL {
+        shell.update(cx, |s, cx| s.choose_category(category, cx));
+        cx.run_until_parked();
+        tree.push_str(&a11y(cx));
+    }
+    tree
+}
+
 #[gpui::test]
 fn settings_show_what_the_updater_is_doing(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     cx.simulate_accessibility_activation();
     shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Device, cx)
+    });
     cx.run_until_parked();
     let tree = a11y(cx);
     let version = format!("Torflix {}", crate::updates::VERSION);
