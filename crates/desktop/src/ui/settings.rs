@@ -17,11 +17,33 @@ use crate::platform::credentials::{Credentials, Storage};
 use crate::subtitles::{OPENSUBTITLES_LOGIN, SUBDL, opensubtitles_app_key};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{Page, Shell};
 use crate::ui::source_settings::SourceFields;
+use crate::ui::style::tab_button_style as button_style;
 
 /// The credential name of the TMDB API read access token.
 pub const TMDB: &str = "tmdb";
+
+/// Whether TMDB accepts a token. Tests answer without the network.
+pub type CheckToken = fn(&torflix_providers::Http, &str) -> torflix_providers::Result<()>;
+
+#[cfg(not(test))]
+pub fn check_token(http: &torflix_providers::Http, key: &str) -> torflix_providers::Result<()> {
+    torflix_providers::meta::popular(http, key).map(|_| ())
+}
+
+#[cfg(test)]
+pub fn check_token(_: &torflix_providers::Http, _: &str) -> torflix_providers::Result<()> {
+    Ok(())
+}
+
+/// TMDB said no to the token itself, rather than not answering.
+fn refused(error: &torflix_providers::Error) -> bool {
+    matches!(error.failure, torflix_providers::Failure::Unauthorized)
+}
+
+/// Where TMDB hands out tokens.
+pub const TMDB_TOKENS: &str = "https://www.themoviedb.org/settings/api";
 
 /// MiB, as the setting is kept: 500 MB, then 1, 2, 4, 8 and 16 GB.
 const CACHE_SIZES: &[u64] = &[477, 954, 1907, 3815, 7629, 15259];
@@ -35,7 +57,74 @@ const BACKGROUND_RATES: &[u32] = &[0, 5, 10, 20, 50];
 /// MiB of free space kept on the cache's volume: 1, 2, 5, 10 and 20 GB.
 const FLOORS: &[u64] = &[954, 1907, 4768, 9537, 19073];
 
+/// Settings come in a few named parts, one shown at a time and each
+/// reached in one click from the list beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Category {
+    #[default]
+    Playback,
+    Home,
+    Sources,
+    Accounts,
+    Following,
+    Sync,
+    Device,
+}
+
+impl Category {
+    pub const ALL: [Category; 7] = [
+        Category::Playback,
+        Category::Home,
+        Category::Sources,
+        Category::Accounts,
+        Category::Following,
+        Category::Sync,
+        Category::Device,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Playback => "Playback",
+            Category::Home => "Home and display",
+            Category::Sources => "Sources",
+            Category::Accounts => "Accounts and keys",
+            Category::Following => "Following",
+            Category::Sync => "Sync",
+            Category::Device => "This device",
+        }
+    }
+
+    /// What the part holds, under its name in the list.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Category::Playback => "Languages, subtitles, volume",
+            Category::Home => "Genres, next episode, text size",
+            Category::Sources => "Providers, quality, torrents",
+            Category::Accounts => "TMDB, subtitle sites",
+            Category::Following => "New episodes, saving ahead",
+            Category::Sync => "Watch progress across devices",
+            Category::Device => "Cache, downloads, updates",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Category::Playback => "settings-tab-playback",
+            Category::Home => "settings-tab-home",
+            Category::Sources => "settings-tab-sources",
+            Category::Accounts => "settings-tab-accounts",
+            Category::Following => "settings-tab-following",
+            Category::Sync => "settings-tab-sync",
+            Category::Device => "settings-tab-device",
+        }
+    }
+}
+
 pub struct SettingsPage {
+    /// The part shown.
+    pub category: Category,
+    /// The list of parts, for the keyboard.
+    pub tabs: FocusHandle,
     pub focus: FocusHandle,
     pub(crate) scroll: ScrollHandle,
     /// The Torznab rows, to keep the focused one in view.
@@ -43,6 +132,11 @@ pub struct SettingsPage {
     pub tmdb: Field,
     pub tmdb_saved: bool,
     pub key_status: SharedString,
+    /// The page that sent the viewer here to connect TMDB, to go back to
+    /// once it is connected.
+    pub connect_from: Option<crate::ui::home::Page>,
+    /// TMDB was connected on this visit: the way back leads the section.
+    pub connected: bool,
     pub subdl: Field,
     pub subdl_saved: bool,
     pub os_user: Field,
@@ -51,14 +145,83 @@ pub struct SettingsPage {
     pub subtitle_status: SharedString,
     pub sources: SourceFields,
     pub sync: crate::ui::sync_settings::SyncPanel,
+    /// The limit being typed in, beside its presets.
+    pub(crate) custom: Option<Custom>,
+    pub(crate) custom_field: Field,
+    pub(crate) custom_status: SharedString,
+}
+
+/// A limit that takes a typed value as well as its presets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Custom {
+    Cache,
+    Download,
+    Upload,
+}
+
+impl Custom {
+    fn id(self) -> &'static str {
+        match self {
+            Custom::Cache => "cache",
+            Custom::Download => "download",
+            Custom::Upload => "upload",
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Custom::Cache => "GB",
+            Custom::Download | Custom::Upload => "Mbit/s",
+        }
+    }
+
+    /// The value now, in the unit it is typed in.
+    fn shown(self, d: &DeviceSettings) -> String {
+        match self {
+            Custom::Cache => {
+                let gb = format!("{:.1}", d.cache_limit_mib as f64 * 1_048_576. / 1e9);
+                gb.trim_end_matches(".0").to_owned()
+            }
+            Custom::Download => d.download_limit_mbps.to_string(),
+            Custom::Upload => d.upload_limit_mbps.to_string(),
+        }
+    }
+
+    /// Read `text` into the settings, or say what it takes.
+    pub(crate) fn read(self, text: &str, d: &mut DeviceSettings) -> Result<(), &'static str> {
+        let text = text.trim().replace(',', ".");
+        match self {
+            Custom::Cache => {
+                let gb = text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|gb| (0.5..=4000.).contains(gb))
+                    .ok_or("Type a size in GB, from 0.5 to 4000.")?;
+                d.cache_limit_mib = (gb * 1e9 / 1_048_576.).round() as u64;
+            }
+            Custom::Download | Custom::Upload => {
+                let mbps = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|mbps| *mbps <= 10_000)
+                    .ok_or("Type a whole number of Mbit/s up to 10000, or 0 for no limit.")?;
+                match self {
+                    Custom::Download => d.download_limit_mbps = mbps,
+                    _ => d.upload_limit_mbps = mbps,
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SettingsPage {
-    /// Scroll to the providers section.
-    pub fn reveal_providers(&self) {
-        // Sections in order: playback, Home, device, quality, torrents,
-        // following, providers.
-        self.scroll.scroll_to_item(6);
+    /// Show Sources, where the providers are.
+    pub fn reveal_providers(&mut self) {
+        if self.category != Category::Sources {
+            self.category = Category::Sources;
+            self.scroll_to_top();
+        }
     }
 
     /// Keep Torznab row `index` in view; `noted` when the order's note
@@ -76,12 +239,16 @@ impl SettingsPage {
 
     pub fn new(credentials: &Credentials, cx: &mut App) -> Self {
         Self {
+            category: Category::default(),
+            tabs: cx.focus_handle().tab_stop(true).tab_index(0),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             order_rows: Default::default(),
             tmdb: Field::new(cx.focus_handle(), 1024, true),
             tmdb_saved: credentials.get(TMDB).is_some(),
             key_status: SharedString::default(),
+            connect_from: None,
+            connected: false,
             subdl: Field::new(cx.focus_handle(), 256, true),
             subdl_saved: credentials.get(SUBDL).is_some(),
             os_user: Field::new(cx.focus_handle(), 128, false),
@@ -90,10 +257,13 @@ impl SettingsPage {
             subtitle_status: SharedString::default(),
             sources: SourceFields::new(cx),
             sync: crate::ui::sync_settings::SyncPanel::new(cx),
+            custom: None,
+            custom_field: Field::new(cx.focus_handle(), 8, false),
+            custom_status: SharedString::default(),
         }
     }
 
-    fn field(&mut self, which: KeyField) -> &mut Field {
+    pub(crate) fn field(&mut self, which: KeyField) -> &mut Field {
         match which {
             KeyField::Tmdb => &mut self.tmdb,
             KeyField::Subdl => &mut self.subdl,
@@ -105,7 +275,7 @@ impl SettingsPage {
 
 /// The text fields on the keys section.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyField {
+pub(crate) enum KeyField {
     Tmdb,
     Subdl,
     OsUser,
@@ -192,10 +362,21 @@ pub(crate) fn choices() -> gpui::Div {
     div().flex().flex_wrap().gap_2()
 }
 
-/// A radio or check button. `id` must be unique on the page.
+/// A radio or check button that Tab reaches. `id` must be unique on the page.
 pub(crate) fn chip(id: String, text: String, role: Role, on: bool) -> gpui::Stateful<gpui::Div> {
+    crate::ui::style::tabbable(plain_chip(id, text, role, on))
+}
+
+/// A radio or check button, for pages that move between them with their
+/// own keys. `id` must be unique on the page.
+pub(crate) fn plain_chip(
+    id: String,
+    text: String,
+    role: Role,
+    on: bool,
+) -> gpui::Stateful<gpui::Div> {
     let selector = id.clone();
-    button_style(on)
+    crate::ui::style::chip_style(on)
         .debug_selector(move || selector)
         .id(SharedString::from(id))
         .role(role)
@@ -229,6 +410,112 @@ impl Shell {
         self.reload_sync(window, cx);
         self.settings_page.focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Open Settings at `category`.
+    pub(crate) fn show_settings_at(
+        &mut self,
+        category: Category,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_settings(window, cx);
+        self.choose_category(category, cx);
+    }
+
+    /// Show `category`, from its top.
+    pub(crate) fn choose_category(&mut self, category: Category, cx: &mut Context<Self>) {
+        if self.settings_page.category != category {
+            self.settings_page.category = category;
+            self.settings_page.scroll_to_top();
+        }
+        cx.notify();
+    }
+
+    /// Up and Down move through the list of parts, and show each.
+    fn tabs_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let at = Category::ALL
+            .iter()
+            .position(|c| *c == self.settings_page.category)
+            .unwrap_or(0);
+        let to = match event.keystroke.key.as_str() {
+            "up" | "left" => at.checked_sub(1),
+            "down" | "right" => Some(at + 1).filter(|i| *i < Category::ALL.len()),
+            "home" => Some(0),
+            "end" => Some(Category::ALL.len() - 1),
+            "enter" | "space" => {
+                // Into the part shown.
+                self.settings_page.focus.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        if let Some(to) = to {
+            self.choose_category(Category::ALL[to], cx);
+        }
+    }
+
+    fn category_list(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        use crate::ui::style::{FOCUS, HOVER, SELECTED};
+        let shown = self.settings_page.category;
+        let focused = self.settings_page.tabs.is_focused(window);
+        let mut list = div()
+            .id("settings-tabs")
+            .debug_selector(|| "settings-tabs".into())
+            .role(Role::TabList)
+            .aria_label("Settings")
+            .track_focus(&self.settings_page.tabs)
+            .on_key_down(cx.listener(Self::tabs_key))
+            .flex_none()
+            .w(gpui::rems(15.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pl_6()
+            .pr_2()
+            .py_2();
+        for category in Category::ALL {
+            let on = category == shown;
+            list = list.child(
+                div()
+                    .id(category.id())
+                    .debug_selector(move || category.id().into())
+                    .role(Role::Tab)
+                    .aria_label(category.name())
+                    .aria_selected(on)
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if on && focused { FOCUS } else { 0x100f1c }))
+                    .when(on, |tab| tab.bg(rgb(SELECTED)))
+                    .hover(|tab| tab.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_category(category, cx);
+                        this.settings_page.tabs.focus(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .when(on, |name| name.font_weight(FontWeight::SEMIBOLD))
+                            .child(category.name()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(category.hint()),
+                    ),
+            );
+        }
+        list
     }
 
     /// Change the active profile's settings and save them.
@@ -338,24 +625,83 @@ impl Shell {
         cx.notify();
     }
 
+    /// Check the pasted token with TMDB, then keep it. A token TMDB
+    /// refuses stays in the field to be corrected; one that cannot be
+    /// checked now is kept, and said so.
     fn save_key(&mut self, cx: &mut Context<Self>) {
         let key = self.settings_page.tmdb.text.trim().to_owned();
         if key.is_empty() {
-            self.settings_page.key_status = "Paste a key first".into();
+            self.settings_page.key_status = "Paste a token first".into();
             cx.notify();
             return;
         }
-        self.settings_page.key_status = match self.credentials.set(TMDB, &key) {
-            Storage::Os => "Saved in the system credential store".into(),
+        // The same TMDB page shows a short API Key above the token: the
+        // one pasted most by mistake.
+        if key.len() == 32 && key.chars().all(|c| c.is_ascii_hexdigit()) {
+            self.settings_page.key_status = "That is the short API Key. Copy the API Read Access \
+                 Token from the same page instead: the long one, starting with eyJ."
+                .into();
+            cx.notify();
+            return;
+        }
+        self.settings_page.key_status = "Checking the token with TMDB…".into();
+        let http = self.http.clone();
+        let check = self.check_token;
+        let asked = key.clone();
+        let checking = cx.background_spawn(async move { check(&http, &asked) });
+        cx.spawn(async move |this, cx| {
+            let checked = checking.await;
+            let _ = this.update(cx, |shell, cx| shell.key_checked(key, checked, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn key_checked(
+        &mut self,
+        key: String,
+        checked: torflix_providers::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_page.tmdb.text.trim() != key {
+            // Changed while it was checked: the new text is saved afresh.
+            return;
+        }
+        if let Err(e) = &checked
+            && refused(e)
+        {
+            self.settings_page.key_status = "TMDB refused this token. Copy the API Read Access \
+                 Token (the long one) from your TMDB account's API page."
+                .into();
+            cx.notify();
+            return;
+        }
+        let kept = match self.credentials.set(TMDB, &key) {
+            Storage::Os => String::new(),
             Storage::Session { reason } => {
-                format!("Kept until Torflix quits. The credential store refused it: {reason}")
-                    .into()
+                format!(" Kept until Torflix quits: the credential store refused it ({reason}).")
             }
         };
+        self.settings_page.key_status = match checked {
+            Ok(()) => format!("Connected. Discover and Home's suggestions use TMDB now.{kept}"),
+            Err(e) => format!("Saved, but TMDB could not be reached to check it ({e}).{kept}"),
+        }
+        .into();
         self.settings_page.tmdb.text.clear();
         self.settings_page.tmdb_saved = true;
+        self.settings_page.connected = true;
         self.posters.set_fetch(Some(self.http.clone()));
         self.providers_changed();
+        cx.notify();
+    }
+
+    /// Settings where the TMDB token goes, with the field ready for it.
+    pub(crate) fn connect_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Settings {
+            self.settings_page.connect_from = Some(self.page);
+        }
+        self.show_settings_at(Category::Accounts, window, cx);
+        self.settings_page.tmdb.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -365,6 +711,7 @@ impl Shell {
             Err(e) => format!("Cannot remove the key: {e}").into(),
         };
         self.settings_page.tmdb_saved = self.credentials.get(TMDB).is_some();
+        self.settings_page.connected = false;
         if !self.settings_page.tmdb_saved {
             self.posters.set_fetch(None);
         }
@@ -373,6 +720,10 @@ impl Shell {
     }
 
     fn settings_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A key a field left to the platform to make text of.
+        if self.deferred {
+            return;
+        }
         match event.keystroke.key.as_str() {
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
@@ -381,17 +732,156 @@ impl Shell {
         }
     }
 
+    /// Type `which` in: its field opens with the value now, selected.
+    fn open_custom(&mut self, which: Custom, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = which.shown(&self.device);
+        let page = &mut self.settings_page;
+        page.custom = Some(which);
+        page.custom_status = SharedString::default();
+        page.custom_field.text = shown;
+        page.custom_field.select_all();
+        page.custom_field.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page.custom = None;
+        self.settings_page.custom_status = SharedString::default();
+        self.settings_page.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn save_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(which) = self.settings_page.custom else {
+            return;
+        };
+        let mut device = self.device.clone();
+        match which.read(&self.settings_page.custom_field.text, &mut device) {
+            Ok(()) => {
+                self.change_device(|d| *d = device, window, cx);
+                self.close_custom(window, cx);
+            }
+            Err(why) => {
+                self.settings_page.custom_status = why.into();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn custom_typed(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_page.custom_field.defers(event) {
+            self.deferred = true;
+            return;
+        }
+        cx.stop_propagation();
+        match self.settings_page.custom_field.key(event, cx) {
+            Outcome::Submit => self.save_custom(window, cx),
+            Outcome::Cancel => self.close_custom(window, cx),
+            Outcome::Changed => self.settings_page.custom_status = SharedString::default(),
+            Outcome::Ignored => {}
+        }
+        cx.notify();
+    }
+
+    /// The Custom choice beside `which`'s presets, and its field while it
+    /// is open. `preset` is whether the value now is one of them.
+    fn custom_choice(
+        &mut self,
+        which: Custom,
+        preset: bool,
+        now: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let text = if preset {
+            "Custom…".to_owned()
+        } else {
+            format!("Custom: {now}")
+        };
+        let mut parts = vec![
+            chip(
+                format!("{}-custom", which.id()),
+                text,
+                Role::RadioButton,
+                !preset,
+            )
+            .on_click(cx.listener(move |this, _, w, cx| this.open_custom(which, w, cx)))
+            .into_any_element(),
+        ];
+        if self.settings_page.custom != Some(which) {
+            return parts;
+        }
+        let page = &self.settings_page;
+        let field = page
+            .custom_field
+            .render(
+                SharedString::from(format!("{}-custom-field", which.id())),
+                &format!("Custom value in {}", which.unit()),
+                "",
+                window,
+            )
+            // A number's width, not a sentence's.
+            .min_w(px(0.))
+            .w_full()
+            .on_key_down(cx.listener(Self::custom_typed))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.settings_page.custom_field.focus.focus(window, cx);
+                cx.notify();
+            }));
+        let status = page.custom_status.clone();
+        parts.push(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().w(gpui::rems(7.)).child(field))
+                .child(label(which.unit()))
+                .child(
+                    crate::ui::style::button("custom-save", "Save", true)
+                        .on_click(cx.listener(|this, _, w, cx| this.save_custom(w, cx))),
+                )
+                .child(
+                    crate::ui::style::button("custom-cancel", "Cancel", false)
+                        .on_click(cx.listener(|this, _, w, cx| this.close_custom(w, cx))),
+                )
+                .when(!status.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .id("custom-status")
+                            .debug_selector(|| "custom-status".into())
+                            .role(Role::Alert)
+                            .aria_label(status.clone())
+                            .text_sm()
+                            .text_color(rgb(crate::ui::style::WARNING))
+                            .child(status),
+                    )
+                })
+                .into_any_element(),
+        );
+        parts
+    }
+
     fn key_field(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.typed(KeyField::Tmdb, event, window, cx);
     }
 
-    fn typed(
+    pub(crate) fn typed(
         &mut self,
         which: KeyField,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_page.field(which).defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.settings_page.field(which).key(event, cx) {
             Outcome::Submit => match which {
@@ -840,8 +1330,9 @@ impl Shell {
             .child(setting("Next episode", autoplay))
             .child(note(
                 "autoplay-note",
-                "When an episode plays to its end and the next one is in the library, a \
-                 countdown starts it. Escape cancels.",
+                "Over an episode's last 40 seconds (a short one's last quarter) the player offers the next one. With this on, \
+                 it plays as soon as this one ends; Play now skips the rest. After Watch \
+                 credits, Home counts down the time chosen here before playing it.",
             ))
             .child(setting("Text size", text))
             .child(note(
@@ -852,7 +1343,11 @@ impl Shell {
             ))
     }
 
-    fn device_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn device_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = self.device.clone();
         let mut cache = choices();
         for mib in CACHE_SIZES {
@@ -868,9 +1363,13 @@ impl Shell {
                 })),
             );
         }
-        if !CACHE_SIZES.contains(&d.cache_limit_mib) {
-            cache = cache.child(label(size(d.cache_limit_mib)));
-        }
+        cache = cache.children(self.custom_choice(
+            Custom::Cache,
+            CACHE_SIZES.contains(&d.cache_limit_mib),
+            size(d.cache_limit_mib),
+            window,
+            cx,
+        ));
         let tray = chip(
             "close-to-tray".into(),
             "Hide to the tray".into(),
@@ -1052,7 +1551,11 @@ impl Shell {
             ))
     }
 
-    fn torrents_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn torrents_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let d = self.device.clone();
         let rate = |mbps: u32| {
             if mbps == 0 {
@@ -1087,12 +1590,20 @@ impl Shell {
                 })),
             );
         }
-        if !RATES.contains(&d.download_limit_mbps) {
-            download = download.child(label(rate(d.download_limit_mbps)));
-        }
-        if !RATES.contains(&d.upload_limit_mbps) {
-            upload = upload.child(label(rate(d.upload_limit_mbps)));
-        }
+        download = download.children(self.custom_choice(
+            Custom::Download,
+            RATES.contains(&d.download_limit_mbps),
+            rate(d.download_limit_mbps),
+            window,
+            cx,
+        ));
+        upload = upload.children(self.custom_choice(
+            Custom::Upload,
+            RATES.contains(&d.upload_limit_mbps),
+            rate(d.upload_limit_mbps),
+            window,
+            cx,
+        ));
         let mut floor = choices();
         for mib in FLOORS {
             floor = floor.child(
@@ -1165,6 +1676,58 @@ impl Shell {
             }));
         let subtitles = self.subtitle_keys(window, cx);
         let page = &self.settings_page;
+        // Connected on this visit: back to what needed it, leading.
+        let back = page.connected.then(|| {
+            let (label, to) = match page.connect_from {
+                Some(Page::Home) => ("Back to Home", Page::Home),
+                Some(Page::Discover) => ("Back to Discover", Page::Discover),
+                _ => ("Open Discover", Page::Discover),
+            };
+            button_style(true)
+                .id("tmdb-done")
+                .debug_selector(|| "tmdb-done".into())
+                .role(Role::Button)
+                .aria_label(label)
+                .tab_index(0)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.settings_page.connected = false;
+                    this.settings_page.connect_from = None;
+                    match to {
+                        Page::Home => this.show_home(window, cx),
+                        _ => this.show_discover(window, cx),
+                    }
+                }))
+                .child(label)
+        });
+        // Not connected yet: the steps, in order.
+        let steps = (!page.tmdb_saved).then(|| {
+            div()
+                .id("tmdb-steps")
+                .role(Role::List)
+                .aria_label("How to connect TMDB")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .children(
+                    [
+                        "1. Get a free token: sign in to TMDB (or make a free account) and open its API page.",
+                        "2. Copy the API Read Access Token: the long one, starting with eyJ.",
+                        "3. Paste it in the field above and press Save or Enter. Torflix checks it with TMDB.",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, step)| {
+                        div()
+                            .id(("tmdb-step", i))
+                            .role(Role::ListItem)
+                            .aria_label(step)
+                            .child(step)
+                    }),
+                )
+        });
+        let saving_leads = !page.connected;
         section("Provider keys")
             .child(note("storage-note", storage))
             .child(setting(
@@ -1176,13 +1739,23 @@ impl Shell {
                     .gap_2()
                     .child(field)
                     .child(
-                        button_style(true)
+                        button_style(saving_leads)
                             .id("save-key")
                             .role(Role::Button)
                             .aria_label("Save TMDB token")
                             .on_click(cx.listener(|this, _, _, cx| this.save_key(cx)))
                             .child("Save"),
                     )
+                    .when(!page.tmdb_saved, |row| {
+                        row.child(
+                            button_style(false)
+                                .id("get-key")
+                                .role(Role::Link)
+                                .aria_label("Get a free TMDB token (opens the browser)")
+                                .on_click(cx.listener(|_, _, _, cx| cx.open_url(TMDB_TOKENS)))
+                                .child("Get a free token ↗"),
+                        )
+                    })
                     .when(page.tmdb_saved, |row| {
                         row.child(
                             button_style(false)
@@ -1208,13 +1781,16 @@ impl Shell {
                             )
                         } else {
                             SharedString::from(
-                                "Not set. Discover needs it to search movies and series.",
+                                "Not set. Discover's search and Home's suggestions need it, \
+                                 and a free TMDB account gives one:",
                             )
                         }
                     } else {
                         page.key_status.clone()
                     }),
             )
+            .children(back.map(|b| div().flex().child(b)))
+            .children(steps)
             .child(subtitles)
     }
 
@@ -1312,30 +1888,39 @@ impl Shell {
             if page.os_saved {
                 parts.push("An OpenSubtitles login is saved.");
             }
-            if opensubtitles_app_key().is_none() {
+            if opensubtitles_app_key().is_none() && page.os_saved {
                 parts.push(
                     "This build has no OpenSubtitles application key, so only SubDL is searched.",
                 );
             }
             if parts.is_empty() {
-                "Subtitles are searched with SubDL and OpenSubtitles when you add an account."
-                    .into()
+                "Subtitles are searched online once you add an account.".into()
             } else {
                 parts.join(" ").into()
             }
         };
+        // A build without Torflix's OpenSubtitles key cannot use a login:
+        // none is asked for, though a saved one can still be removed.
+        let opensubtitles = opensubtitles_app_key().is_some();
         div()
             .flex()
             .flex_col()
             .gap_4()
             .child(note(
                 "subtitle-keys-note",
-                "Online subtitles: a free SubDL account gives an API key, and a free OpenSubtitles \
-                 account allows 20 downloads a day. Torflix sends providers the title's IMDb ID, \
-                 the episode, the wanted languages and the file name.",
+                if opensubtitles {
+                    "Online subtitles: a free SubDL account gives an API key, and a free \
+                     OpenSubtitles account allows 20 downloads a day. Torflix sends providers the \
+                     title's IMDb ID, the episode, the wanted languages and the file name."
+                } else {
+                    "Online subtitles: a free SubDL account gives an API key. Torflix sends SubDL \
+                     the title's IMDb ID, the episode, the wanted languages and the file name."
+                },
             ))
             .child(setting("SubDL key", subdl))
-            .child(setting("OpenSubtitles login", login))
+            .when(opensubtitles || page.os_saved, |section| {
+                section.child(setting("OpenSubtitles login", login))
+            })
             .child(
                 div()
                     .id("subtitle-key-status")
@@ -1387,23 +1972,40 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let playback = self.playback_section(cx);
-        let home = self.home_section(cx);
-        let device = self.device_section(cx);
-        let torrents = self.torrents_section(cx);
-        let following = self.following_section(cx);
-        let quality = self.quality_section(cx);
-        let providers = self.providers_section(window, cx);
-        let keys = self.keys_section(window, cx);
-        let sync = self.sync_section(window, cx);
-        let updates = self.updates_section(cx);
-        let storage = self.storage_section();
+        let sections: Vec<AnyElement> = match self.settings_page.category {
+            Category::Playback => vec![self.playback_section(cx).into_any_element()],
+            Category::Home => vec![self.home_section(cx).into_any_element()],
+            // Where titles come from first: what Set up sources opens to.
+            Category::Sources => vec![
+                self.providers_section(window, cx).into_any_element(),
+                self.quality_section(cx).into_any_element(),
+                self.torrents_section(window, cx).into_any_element(),
+            ],
+            Category::Accounts => vec![self.keys_section(window, cx).into_any_element()],
+            Category::Following => vec![self.following_section(cx).into_any_element()],
+            Category::Sync => vec![self.sync_section(window, cx).into_any_element()],
+            Category::Device => vec![
+                self.device_section(window, cx).into_any_element(),
+                self.updates_section(cx).into_any_element(),
+                self.storage_section().into_any_element(),
+            ],
+        };
+        let tabs = self.category_list(window, cx);
         div()
             .id("settings")
             .key_context("Settings")
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label("Settings")
-            .track_focus(&self.settings_page.focus)
             .on_key_down(cx.listener(Self::settings_key))
             .size_full()
             .flex()
@@ -1411,26 +2013,32 @@ impl Shell {
             .child(self.nav_bar(window, cx))
             .child(self.page_header("settings", "Settings".into(), SharedString::default(), cx))
             .child(
-                div()
-                    .id("settings-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.settings_page.scroll)
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .child(playback)
-                    .child(home)
-                    .child(device)
-                    .child(quality)
-                    .child(torrents)
-                    .child(following)
-                    .child(providers)
-                    .child(keys)
-                    .child(sync)
-                    .child(updates)
-                    .child(storage),
+                div().flex_1().min_h_0().flex().child(tabs).child(
+                    div()
+                        .id("settings-scroll")
+                        .role(Role::TabPanel)
+                        .aria_label(self.settings_page.category.name())
+                        .track_focus(&self.settings_page.focus)
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.settings_page.scroll)
+                        .pl_2()
+                        .pr_6()
+                        .pt_2()
+                        .pb_6()
+                        .child(
+                            // A readable measure: short forms do not stretch
+                            // across a wide window.
+                            div()
+                                .w_full()
+                                .max_w(gpui::rems(56.))
+                                .flex()
+                                .flex_col()
+                                .gap_6()
+                                .children(sections),
+                        ),
+                ),
             )
             .into_any_element()
     }

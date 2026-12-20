@@ -3893,7 +3893,7 @@ mod tests {
                 *woken.0.lock().unwrap() = true;
                 woken.1.notify_all();
             }),
-            status: Box::new(|_| String::new()),
+            status: Box::new(|_| torflix_player::Progress::default()),
         };
         let started = Instant::now();
         let warmed = warm_within(

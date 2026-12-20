@@ -60,6 +60,9 @@ pub struct PosterCard {
     /// Its width in a grid that fills its row. A shelf's card keeps
     /// [`CARD_WIDTH`].
     width: f32,
+    /// What a click does: play (a ▶ shows over the poster under the
+    /// pointer or the selection), or open the title's page.
+    plays: bool,
 }
 
 impl PosterCard {
@@ -76,7 +79,14 @@ impl PosterCard {
             on_menu: None,
             extra: Vec::new(),
             width: CARD_WIDTH,
+            plays: false,
         }
+    }
+
+    /// A click plays it rather than opening its page.
+    pub fn plays(mut self, plays: bool) -> Self {
+        self.plays = plays;
+        self
     }
 
     /// As wide as this, with its poster in proportion.
@@ -159,8 +169,9 @@ pub fn fit(
     text
 }
 
+/// A poster with no artwork: the title's name on a quiet ground, as a
+/// title card reads, rather than a picture that says nothing of it.
 fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
-    let initial: String = title.chars().next().into_iter().collect();
     div()
         .size_full()
         .flex()
@@ -168,12 +179,20 @@ fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
         .items_center()
         .justify_center()
         .gap_2()
+        .p_3()
+        .bg(gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(rgb(0x24223a), 0.),
+            gpui::linear_color_stop(rgb(0x16152a), 1.),
+        ))
         .child(
             div()
-                .text_3xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0x4a4860))
-                .child(initial),
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_center()
+                .line_clamp(4)
+                .text_color(rgb(0xc9c7e0))
+                .child(title.clone()),
         )
         .child(div().text_xs().text_color(rgb(0x6d6b85)).child(note))
 }
@@ -183,10 +202,14 @@ impl RenderOnce for PosterCard {
         let rem = window.rem_size();
         let ring = match (self.selected, self.focused) {
             (true, true) => rgb(ACCENT),
-            (true, false) => rgb(0x8a88a6),
+            // Remembered on a shelf the keys are not on: a quiet edge, so
+            // the only strong outline is where the keys are.
+            (true, false) => rgb(0x45435c),
             _ => rgb(SURFACE),
         };
         let selected = self.selected;
+        // The large play mark is for the card the keys are on.
+        let lit = self.selected && self.focused;
         let group = SharedString::from(format!("card-{:?}", self.id));
         let progress = self.work.progress();
         let (title, caption) = self.work.lines();
@@ -207,7 +230,11 @@ impl RenderOnce for PosterCard {
         let mut card = div()
             .id(self.id)
             .role(Role::ListBoxOption)
-            .aria_label(self.work.label())
+            .aria_label(if self.plays || self.work.source.is_none() {
+                self.work.label()
+            } else {
+                format!("{}, opens its page", self.work.label()).into()
+            })
             .aria_selected(self.selected)
             .aria_position_in_set(self.position + 1)
             .aria_size_of_set(self.count)
@@ -237,6 +264,54 @@ impl RenderOnce for PosterCard {
                     // Pressed: the poster dims under the pointer.
                     .group_active(group.clone(), |s| s.opacity(0.8))
                     .child(art)
+                    // A card that plays says so on every card of its shelf,
+                    // small in a corner, and large where the pointer is.
+                    .when(self.plays, |frame| {
+                        frame
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_2()
+                                    .right_2()
+                                    .size(px(26.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(gpui::rgba(0x100f1cc7))
+                                    .opacity(if lit { 0. } else { 1. })
+                                    .group_hover(group.clone(), |s| s.opacity(0.))
+                                    .child(crate::ui::icons::icon(
+                                        crate::ui::icons::Icon::Play,
+                                        12.,
+                                        0xffffff,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(if lit { 1. } else { 0. })
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
+                                    .child(
+                                        div()
+                                            .size(px(44.))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(gpui::rgba(0x100f1cb3))
+                                            .child(crate::ui::icons::icon(
+                                                crate::ui::icons::Icon::Play,
+                                                20.,
+                                                0xffffff,
+                                            )),
+                                    ),
+                            )
+                    })
                     .when_some(badge, |frame, badge| {
                         frame.child(
                             div()

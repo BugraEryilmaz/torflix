@@ -237,6 +237,20 @@ struct Ep {
     #[serde(default)]
     name: String,
     air_date: Option<String>,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    runtime: Option<u32>,
+}
+
+/// What an episode is about and how long it runs, as TMDB says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeNote {
+    pub season: u32,
+    pub number: u32,
+    pub overview: String,
+    /// Minutes.
+    pub runtime: Option<u32>,
 }
 
 impl<'a> Tmdb<'a> {
@@ -295,6 +309,19 @@ impl<'a> Tmdb<'a> {
         Ok(hits(found))
     }
 
+    /// Movies, or series, matching `query`, in TMDB's order, at most 20.
+    pub fn search_kind(&self, kind: Kind, query: &str) -> Result<Vec<Hit>> {
+        let path = match kind {
+            Kind::Movie => "/search/movie",
+            Kind::Series => "/search/tv",
+        };
+        let found: Listed = self.get(path, &[("query", query)])?;
+        Ok(suggested(found, Some(kind))
+            .into_iter()
+            .map(|s| s.hit)
+            .collect())
+    }
+
     /// Titles TMDB lists as related to a movie or series, best first.
     pub fn recommendations(&self, kind: Kind, id: u64) -> Result<Vec<Suggested>> {
         let path = match kind {
@@ -302,6 +329,24 @@ impl<'a> Tmdb<'a> {
             Kind::Series => format!("/tv/{id}/recommendations"),
         };
         let found: Listed = self.get(&path, &[])?;
+        Ok(suggested(found, Some(kind)))
+    }
+
+    /// Popular movies or series of one of Torflix's genres, from the whole
+    /// catalog, most popular first.
+    pub fn by_genre(&self, kind: Kind, genre: &str) -> Result<Vec<Suggested>> {
+        let ids = genre_ids(genre);
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = match kind {
+            Kind::Movie => "/discover/movie",
+            Kind::Series => "/discover/tv",
+        };
+        let found: Listed = self.get(
+            path,
+            &[("with_genres", &ids), ("sort_by", "popularity.desc")],
+        )?;
         Ok(suggested(found, Some(kind)))
     }
 
@@ -315,6 +360,20 @@ impl<'a> Tmdb<'a> {
     pub fn season_episodes(&self, id: u64, season: u32) -> Result<Vec<ProviderEpisode>> {
         let s: Season = self.get(&format!("/tv/{id}/season/{season}"), &[])?;
         Ok(provider_episodes(s))
+    }
+
+    /// What each episode of a season is about, and its length.
+    pub fn season_notes(&self, id: u64, season: u32) -> Result<Vec<EpisodeNote>> {
+        let s: Season = self.get(&format!("/tv/{id}/season/{season}"), &[])?;
+        Ok(s.episodes
+            .into_iter()
+            .map(|e| EpisodeNote {
+                season: e.season_number,
+                number: e.episode_number,
+                overview: e.overview.unwrap_or_default().trim().to_owned(),
+                runtime: e.runtime.filter(|m| *m > 0),
+            })
+            .collect())
     }
 
     /// Episodes of one season. Season 0 holds specials.
@@ -390,6 +449,18 @@ const GENRE_IDS: &[(u32, &str)] = &[
     (10765, "Sci-Fi & Fantasy"),
     (10768, "War & Politics"),
 ];
+
+/// TMDB's numbers for one of Torflix's genres, either of them matching:
+/// "1|2". A movie number on a series list matches nothing, and the other
+/// way round, so one list serves both.
+fn genre_ids(genre: &str) -> String {
+    GENRE_IDS
+        .iter()
+        .filter(|(_, name)| torflix_core::settings::genre_names(name).contains(&genre))
+        .map(|(number, _)| number.to_string())
+        .collect::<Vec<_>>()
+        .join("|")
+}
 
 fn genres(numbers: &[u32]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -583,6 +654,15 @@ fn convert(kind: Kind, d: Details) -> Title {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_genre_asks_for_every_tmdb_number_it_stands_for() {
+        // Series list science fiction under "Sci-Fi & Fantasy".
+        assert_eq!(genre_ids("Science Fiction"), "878|10765");
+        assert_eq!(genre_ids("Comedy"), "35");
+        assert_eq!(genre_ids("Action"), "28|10759");
+        assert_eq!(genre_ids("Nothing like it"), "");
+    }
 
     #[test]
     fn movie_fixture() {

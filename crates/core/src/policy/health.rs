@@ -94,7 +94,8 @@ impl Health {
                     .filter(|s| *s > 0);
                 match wait {
                     Some(s) => format!("{failure}. Trying again in {} s.", s),
-                    None => format!("{failure}. Tried {n} times."),
+                    None if n == 1 => format!("{failure}. Failed once."),
+                    None => format!("{failure}. Failed {n} times in a row."),
                 }
             }
             _ if self.ok_ms.is_some() => "Working".into(),

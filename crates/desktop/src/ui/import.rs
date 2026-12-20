@@ -19,7 +19,7 @@ use crate::torrents;
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Shell, button_style};
-use crate::ui::settings::{chip, choices, note, section, setting};
+use crate::ui::settings::{choices, note, plain_chip as chip, section, setting};
 
 /// What the page is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +59,8 @@ pub struct ImportPage {
     pub status: SharedString,
     /// Ends the resolution in progress.
     pub cancel: Option<Cancel>,
+    /// The link or file last opened, for Try again.
+    pub asked: String,
 }
 
 impl ImportPage {
@@ -72,6 +74,7 @@ impl ImportPage {
             target: Target::New,
             stage: Stage::Idle,
             status: SharedString::default(),
+            asked: String::new(),
             cancel: None,
         }
     }
@@ -86,6 +89,7 @@ impl ImportPage {
             Target::New => String::new(),
             Target::Correct { title, .. } => title.clone(),
         };
+        self.title.select_all();
         self.title_edited = false;
         self.target = target;
         self.stage = Stage::Idle;
@@ -168,6 +172,7 @@ impl Shell {
         }
         let cancel = Cancel::new();
         self.import.cancel = Some(cancel.clone());
+        self.import.asked = input.clone();
         self.import.stage = Stage::Resolving;
         self.import.status =
             "Finding the torrent's file list. A magnet link can take up to a minute.".into();
@@ -229,7 +234,32 @@ impl Shell {
             }
             Err(error) => {
                 self.import.stage = Stage::Idle;
-                self.import.status = format!("Cannot open the torrent: {error}").into();
+                self.import.status = SharedString::default();
+                let lower = error.to_lowercase();
+                let said = if lower.contains("timed out") || lower.contains("no peers") {
+                    "Nobody answered for this torrent, so it is probably not shared any more. \
+                     Try again later, or choose a .torrent file."
+                } else if lower.contains("parse")
+                    || lower.contains("invalid")
+                    || lower.contains("bencode")
+                {
+                    "Torflix cannot read this torrent. Check that the whole magnet link was \
+                     pasted, or choose another file."
+                } else if lower.contains("dns")
+                    || lower.contains("connect")
+                    || lower.contains("network")
+                {
+                    "The torrent could not be reached. Check the connection and try again."
+                } else {
+                    "The torrent could not be opened. Try again, or choose a .torrent file."
+                };
+                let asked = self.import.asked.clone();
+                self.fail(
+                    said.into(),
+                    crate::ui::home::Retry::Import(asked),
+                    error,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -247,6 +277,7 @@ impl Shell {
         *chosen = file;
         if page.target == Target::New && !page.title_edited {
             page.title.text = torrents::suggested_title(metainfo, file);
+            page.title.select_all();
         }
         cx.notify();
     }
@@ -381,12 +412,24 @@ impl Shell {
     }
 
     fn import_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deferred {
+            return;
+        }
         if matches!(event.keystroke.key.as_str(), "escape" | "backspace") {
             self.close_import(window, cx);
         }
     }
 
-    fn link_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn link_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import.link.defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.import.link.key(event, cx) {
             Outcome::Submit => {
@@ -400,7 +443,16 @@ impl Shell {
         cx.notify();
     }
 
-    fn title_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn title_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import.title.defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match self.import.title.key(event, cx) {
             Outcome::Submit => match self.import.target {
@@ -717,6 +769,17 @@ impl Shell {
         div()
             .id("import")
             .key_context("Import")
+            // Tab goes through the page's fields and buttons.
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label(heading.clone())
             .track_focus(&self.import.focus)

@@ -180,6 +180,64 @@ fn tab_moves_between_shelves_and_keeps_each_selection(cx: &mut TestAppContext) {
     assert_eq!(focused(&shell, cx), Some(0));
 }
 
+/// Tab and Shift-Tab leave the shelves for the bar above them, where the
+/// arrows move between tabs, Enter opens one and Down comes back.
+#[gpui::test]
+fn tab_reaches_the_bar_from_home(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let press = |key: &'static str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    };
+    cx.simulate_keystrokes("right shift-tab");
+    assert_eq!(focused(&shell, cx), None, "Shift-Tab from the first shelf");
+    // Left stops at the first tab rather than drop into a shelf.
+    for _ in 0..12 {
+        press("left", cx);
+    }
+    assert_eq!(focused(&shell, cx), None);
+    press("enter", cx);
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home, "Home's own tab"));
+    assert_eq!(
+        focused(&shell, cx),
+        Some(0),
+        "Home's tab returns to the shelves"
+    );
+    // Down from the bar returns to the shelf and the card that was chosen.
+    press("shift-tab", cx);
+    assert_eq!(focused(&shell, cx), None);
+    press("down", cx);
+    assert_eq!(focused(&shell, cx), Some(0));
+    assert_eq!(selection(&shell, cx), (0, 1));
+    // Back up to the first tab, then Right to Discover and Enter opens it.
+    cx.simulate_keystrokes("shift-tab");
+    for _ in 0..12 {
+        press("left", cx);
+    }
+    press("right", cx);
+    press("enter", cx);
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
+}
+
+/// Tab from the last shelf goes on to the bar instead of round to the
+/// first shelf.
+#[gpui::test]
+fn tab_from_the_last_shelf_reaches_the_bar(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let shelves = shell.read_with(cx, |s, _| s.shelves.len());
+    for _ in 1..shelves {
+        cx.simulate_keystrokes("tab");
+    }
+    assert_eq!(focused(&shell, cx), Some(shelves - 1));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(&shell, cx), None);
+    cx.simulate_keystrokes("down");
+    assert_eq!(focused(&shell, cx), Some(shelves - 1), "Down returns to it");
+}
+
 #[gpui::test]
 fn the_selected_card_stays_in_view_at_any_width(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 2000);
@@ -199,6 +257,73 @@ fn the_selected_card_stays_in_view_at_any_width(cx: &mut TestAppContext) {
             assert!(left <= card && card + CARD_WIDTH <= left + viewport + 0.5);
         });
     }
+}
+
+/// In a short window the lead keeps to its title, episode and buttons,
+/// so the first shelf under it shows its cards' names without a scroll.
+#[gpui::test]
+fn a_short_window_shows_the_first_shelf_under_the_lead(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    for (width, height) in [(900., 640.), (1280., 720.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let under = shell.read_with(cx, |s, _| {
+            // The lead's own shelf, or the next when the lead stands in for it.
+            let (lead, solo) = s.lead().expect("a lead");
+            s.shelves[lead + usize::from(solo)].works[0].id
+        });
+        shell.read_with(cx, |s, _| {
+            let laid = s.card_bounds.borrow();
+            let card = laid.get(&under).expect("the first card under the lead");
+            assert!(card.bottom() <= px(height), "at {width}x{height}: {card:?}");
+        });
+    }
+}
+
+/// Search results start high enough in a short window that the first
+/// row's names show: the kind chips sit beside the search.
+#[gpui::test]
+fn a_short_window_shows_the_first_results_with_their_names(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    shell.update_in(cx, |s, window, cx| {
+        s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.show_discover(window, cx);
+        s.discover.all_hits = (0..8)
+            .map(|i| torflix_providers::tmdb::Hit {
+                id: i,
+                kind: torflix_providers::Kind::Movie,
+                name: format!("Film {i}"),
+                year: None,
+                overview: String::new(),
+                poster: None,
+            })
+            .collect();
+        s.filter_results();
+    });
+    cx.simulate_resize(size(px(900.), px(640.)));
+    cx.run_until_parked();
+    let first = shell.read_with(cx, |s, _| {
+        s.card_bounds.borrow()[&crate::ui::menu::result_key(0)]
+    });
+    assert!(first.bottom() <= px(640.), "{first:?}");
+    let field = cx.debug_bounds("discover-search").expect("the search");
+    let all = cx.debug_bounds("filter-all").expect("the kind chips");
+    assert!(
+        all.top() < field.bottom(),
+        "beside the search: {field:?} {all:?}"
+    );
+    // A genre browsed, with its row of genres: the names still show.
+    shell.update_in(cx, |s, _, cx| {
+        s.discover.genre = Some("Drama".into());
+        s.discover.browsing = Some("Drama".into());
+        s.filter_results();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let first = shell.read_with(cx, |s, _| {
+        s.card_bounds.borrow()[&crate::ui::menu::result_key(0)]
+    });
+    assert!(first.bottom() <= px(640.), "{first:?}");
 }
 
 #[gpui::test]
@@ -901,7 +1026,7 @@ fn back_returns_to_the_page_a_title_was_opened_from(cx: &mut TestAppContext) {
     // Home.
     shell.update_in(cx, |s, window, cx| {
         s.show_discover(window, cx);
-        s.discover.hits = (0..40)
+        s.discover.all_hits = (0..40)
             .map(|i| torflix_providers::tmdb::Hit {
                 id: i,
                 kind: torflix_providers::Kind::Movie,
@@ -911,6 +1036,7 @@ fn back_returns_to_the_page_a_title_was_opened_from(cx: &mut TestAppContext) {
                 poster: None,
             })
             .collect();
+        s.filter_results();
     });
     cx.simulate_accessibility_activation();
     let _ = a11y(cx);
@@ -1132,7 +1258,7 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Settings));
-    let tree = a11y(cx);
+    let tree = every_settings_tree(&shell, cx);
     for name in [
         "Spoken languages",
         "Languages I understand",
@@ -1169,11 +1295,68 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
 }
 
+/// A limit takes a value of the viewer's own beside its presets: typed in
+/// its unit, refused with what it takes, Escape leaving it as it was.
+#[gpui::test]
+fn a_limit_takes_a_value_of_ones_own(cx: &mut TestAppContext) {
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Sources, window, cx)
+    });
+    cx.simulate_resize(size(px(1280.), px(2400.)));
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("Custom…"));
+    click(cx, "download-custom");
+    // Opened with the value now, selected, so typing replaces it.
+    cx.simulate_input("12x");
+    cx.simulate_keystrokes("enter");
+    let tree = a11y(cx);
+    assert!(tree.contains("Type a whole number of Mbit/s"), "{tree}");
+    // The field is a number's width: Save stands beside it, not over it.
+    let field = cx
+        .debug_bounds("field-Custom value in Mbit/s")
+        .expect("the field");
+    let save = cx.debug_bounds("custom-save").expect("Save");
+    assert!(field.right() <= save.left(), "{field:?} {save:?}");
+    cx.simulate_keystrokes("backspace enter");
+    cx.run_until_parked();
+    let device = store.run_blocking(|r| r.device_settings()).unwrap();
+    assert_eq!(device.download_limit_mbps, 12);
+    let tree = a11y(cx);
+    assert!(tree.contains("Custom: 12 Mbit/s"), "{tree}");
+    assert!(
+        cx.debug_bounds("custom-save").is_none(),
+        "closed once saved"
+    );
+    // The cache in GB; Escape keeps what was there.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Device, window, cx)
+    });
+    click(cx, "cache-custom");
+    cx.simulate_input("2.5");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let device = store.run_blocking(|r| r.device_settings()).unwrap();
+    assert_ne!(device.cache_limit_mib, 2384);
+    click(cx, "cache-custom");
+    cx.simulate_input("2.5");
+    click(cx, "custom-save");
+    cx.run_until_parked();
+    let device = store.run_blocking(|r| r.device_settings()).unwrap();
+    assert_eq!(device.cache_limit_mib, 2384);
+    assert!(a11y(cx).contains("Custom: 2.5 GB"));
+}
+
 #[gpui::test]
 fn a_key_pasted_into_settings_stays_out_of_the_tree(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Accounts, cx)
+    });
     shell.update_in(cx, |s, window, cx| {
         s.settings_page.tmdb.focus.focus(window, cx)
     });
@@ -1686,7 +1869,11 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
 
     // No provider is enabled, so the search says so and asks nothing.
     shell.update_in(cx, |s, window, cx| s.find_sources(window, cx));
-    assert!(a11y(cx).contains("No source providers are enabled"));
+    assert!(a11y(cx).contains("No source providers are turned on"));
+    assert!(
+        cx.debug_bounds("sources-settings").is_some(),
+        "with Settings beside it"
+    );
 
     // Answers arrive per provider. The same torrent from two providers is
     // one row that names both.
@@ -1861,8 +2048,18 @@ fn direct_play_with_no_providers_says_so_and_stops(cx: &mut TestAppContext) {
         assert!(s.session.is_none());
     });
     let tree = a11y(cx);
-    assert!(tree.contains("No source providers are enabled"), "{tree}");
+    assert!(tree.contains("No source providers are turned on"), "{tree}");
     assert!(!tree.contains("Finding the best source"), "{tree}");
+    // Its one way on: Settings, at Sources.
+    assert!(!tree.contains("Try again"), "{tree}");
+    click(cx, "trouble-settings");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Settings);
+        assert_eq!(
+            s.settings_page.category,
+            crate::ui::settings::Category::Sources
+        );
+    });
 }
 
 #[gpui::test]
@@ -2947,9 +3144,10 @@ fn film_in_library(
 #[gpui::test]
 fn a_library_play_left_behind_does_not_start(cx: &mut TestAppContext) {
     let (shell, cx, _sent) = film_in_library(cx);
-    // Play asks the library for the saved source; Home is opened before
-    // it answers.
+    // Play asks the library for the saved source (its card is not on a
+    // shelf yet); Home is opened before it answers.
     shell.update_in(cx, |s, window, cx| {
+        s.shelves.clear();
         s.play_title(window, cx);
         s.show_home(window, cx);
     });
@@ -2990,6 +3188,42 @@ fn a_saved_source_that_fails_to_open_falls_back_to_the_best_release(cx: &mut Tes
     });
     shell.read_with(cx, |s, _| {
         assert!(s.notice.contains("Playback failed"), "{}", s.notice)
+    });
+}
+
+/// A saved source given up as it starts, with no other source known yet:
+/// the player's opening card stays on screen while another is found,
+/// rather than the title page, and Escape stops there.
+#[gpui::test]
+fn a_saved_source_given_up_keeps_the_opening_card_while_another_is_found(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_in_library(cx);
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| s.play_title(window, cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.session.is_some(), "the saved source opens first");
+        // No other source is known, and the one indexer never answers.
+        s.discover.title.as_mut().unwrap().search = None;
+        let (answer, events) = async_channel::unbounded();
+        std::mem::forget(answer);
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events));
+        let error = "no data in 15 s: nobody seems to be sharing it now";
+        s.handle(Event::Ended(Err(error.into())), window, cx)
+    });
+    shell.read_with(cx, |s, _| {
+        assert!(s.starting(), "it goes on to another source");
+        assert!(s.finding_next(), "the opening card holds the screen");
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("player-opening").is_some());
+    assert!(cx.debug_bounds("title-play").is_none(), "not the page");
+    let tree = a11y(cx);
+    assert!(tree.contains("did not play"), "{tree}");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(!s.starting() && !s.handoff);
     });
 }
 
@@ -3402,7 +3636,7 @@ fn a_missing_local_file_says_how_to_fix_it(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
-        assert!(s.notice.contains(".mkv or .mp4"), "{}", s.notice);
+        assert!(s.notice.starts_with("Choose a video file"), "{}", s.notice);
         assert!(s.discover.title.as_ref().unwrap().missing_file);
     });
     shell.update_in(cx, |s, window, cx| {
@@ -3478,8 +3712,8 @@ fn right_clicking_another_result_drops_the_one_opening(cx: &mut TestAppContext) 
     let second = shell.read_with(cx, |s, _| {
         s.card_bounds.borrow()[&crate::ui::menu::result_key(1)].center()
     });
-    // Play the first, then right-click the second before the first opens.
-    shell.update_in(cx, |s, window, cx| s.activate_result(0, true, window, cx));
+    // Open the first, then right-click the second before the first opens.
+    shell.update_in(cx, |s, window, cx| s.activate_result(0, false, window, cx));
     assert!(shell.read_with(cx, |s, _| s.result_opening()));
     cx.simulate_event(MouseDownEvent {
         button: MouseButton::Right,
@@ -3898,7 +4132,36 @@ fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
     );
     // The choices stay folded away until they are asked for.
     assert!(!tree.contains("Profile default (off)"), "{tree}");
-    click(cx, "follow-options");
+    // From the keyboard: Tab from Following reaches its options, and
+    // Enter unfolds them.
+    let press = |key: &'static str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        cx.run_until_parked();
+    };
+    shell.update_in(cx, |_, window, cx| {
+        window.focus_next(cx);
+    });
+    let focused_options = |cx: &mut VisualTestContext| {
+        let tree = a11y(cx);
+        let json: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let key = json["gpui_focus"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        json["nodes"][key.as_str()]["aria"]["label"].as_str()
+            == Some("Options for following this series")
+    };
+    for _ in 0..40 {
+        if focused_options(cx) {
+            break;
+        }
+        press("tab", cx);
+    }
+    assert!(focused_options(cx), "Tab reaches the follow options");
+    press("enter", cx);
     assert!(a11y(cx).contains("Profile default (off)"));
 
     // Watched up to the second episode: the next one has no date yet.
@@ -4155,6 +4418,9 @@ fn torznab_addresses_and_keys_stay_out_of_the_tree(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Sources, cx)
+    });
     shell.update_in(cx, |s, window, cx| {
         let fields = &mut s.settings_page.sources;
         fields.torznab_label.text = "Home".into();
@@ -4189,6 +4455,9 @@ fn indexers_are_ordered_by_trust_in_settings(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Sources, cx)
+    });
     for label in ["torrentgalaxyclone", "1337x", "piratebay"] {
         shell.update_in(cx, |s, window, cx| {
             let fields = &mut s.settings_page.sources;
@@ -4394,6 +4663,9 @@ fn sources_out_of_reach_in_a_locked_store_are_not_replaced(cx: &mut TestAppConte
         s.credentials = Credentials::with(Box::new(backend))
     });
     cx.simulate_keystrokes("s");
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Sources, cx)
+    });
     shell.update_in(cx, |s, window, cx| {
         let fields = &mut s.settings_page.sources;
         fields.feed_label.text = "Mine".into();
@@ -4693,7 +4965,7 @@ fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
-    let tree = a11y(cx);
+    let tree = every_settings_tree(&shell, cx);
     for name in [
         "Spoken languages, best first",
         "Add Japanese",
@@ -4701,10 +4973,17 @@ fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
         "Subtitle languages, best first",
         "Prefer subtitles for the deaf and hard of hearing (SDH)",
         "SubDL API key",
-        "OpenSubtitles user name",
     ] {
         assert!(tree.contains(name), "{name} missing");
     }
+    // A login is asked for only where this build can use one.
+    assert_eq!(
+        tree.contains("OpenSubtitles user name"),
+        crate::subtitles::opensubtitles_app_key().is_some()
+    );
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Playback, cx)
+    });
     cx.simulate_resize(size(px(1600.), px(3000.)));
     cx.run_until_parked();
     click(cx, "audio-add-ja");
@@ -4809,6 +5088,18 @@ fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppConte
         "{tree}"
     );
     assert!(tree.contains("plays from another source now"), "{tree}");
+    // With part of it saved, the button says that moving deletes it.
+    store
+        .run_blocking(move |r| r.download_progress(old, 1 << 20))
+        .unwrap();
+    shell.update_in(cx, |s, _, cx| s.reload_downloads(cx));
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Start Harbour over from the source it plays from now, deleting the"),
+        "{tree}"
+    );
+    assert!(tree.contains("starts over and deletes the"), "{tree}");
 
     click(cx, &*format!("download-{old}-switch").leak());
     cx.run_until_parked();
@@ -4818,6 +5109,78 @@ fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppConte
     assert_ne!(left[0].id, old);
     let tree = a11y(cx);
     assert!(!tree.contains("plays from another source now"), "{tree}");
+}
+
+/// Cancel deletes what a download saved, so with something saved it asks
+/// first and says how much; Keep it keeps it. With nothing saved it cancels
+/// at once.
+#[gpui::test]
+fn cancelling_a_download_asks_before_deleting_what_it_saved(cx: &mut TestAppContext) {
+    use torflix_store::NewTorrent;
+    let root = tempfile::tempdir().unwrap();
+    let (store, ada, _, _) = two_profiles(None);
+    let path = root.path().to_owned();
+    let torrent = |hash: char, name: &str| NewTorrent {
+        info_hash: hash.to_string().repeat(40),
+        name: name.into(),
+        metainfo: vec![1; 64],
+        file: 0,
+        path: format!("{name}.mkv"),
+        size: 4 << 20,
+    };
+    let (first, second) = (torrent('c', "Harbour"), torrent('e', "Laughs"));
+    let (saved, empty) = store
+        .run_blocking(move |r| {
+            let a = r.add_torrent(&first, "Harbour", false)?.work().clone();
+            let b = r.add_torrent(&second, "Laughs", false)?.work().clone();
+            let (saved, _) = r.start_download(ada, a.id, &path)?;
+            let (empty, _) = r.start_download(ada, b.id, &path)?;
+            r.download_progress(saved.id, 1 << 20)?;
+            Ok((saved.id, empty.id))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1200.), px(1200.)));
+    cx.simulate_keystrokes("g");
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Cancel downloading Harbour, deleting the 1 MB saved so far"),
+        "{tree}"
+    );
+    click(cx, &*format!("download-{saved}-cancel").leak());
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Cancel it and delete the 1 MB downloaded so far?"),
+        "{tree}"
+    );
+    click(cx, &*format!("download-{saved}-keep").leak());
+    assert!(
+        cx.debug_bounds(format!("download-{saved}-confirm").leak())
+            .is_none()
+    );
+    assert_eq!(store.run_blocking(|r| r.downloads()).unwrap().len(), 2);
+    // From the keyboard: the question takes the keys on Keep it, and
+    // Escape closes it, staying on Downloads.
+    click(cx, &*format!("download-{saved}-cancel").leak());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(format!("download-{saved}-confirm").leak())
+            .is_none()
+    );
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
+    assert_eq!(store.run_blocking(|r| r.downloads()).unwrap().len(), 2);
+    click(cx, &*format!("download-{saved}-cancel").leak());
+    click(cx, &*format!("download-{saved}-confirm").leak());
+    cx.run_until_parked();
+    let left = store.run_blocking(|r| r.downloads()).unwrap();
+    assert_eq!(left.iter().map(|d| d.id).collect::<Vec<_>>(), vec![empty]);
+    // Nothing saved: no question.
+    click(cx, &*format!("download-{empty}-cancel").leak());
+    cx.run_until_parked();
+    assert!(store.run_blocking(|r| r.downloads()).unwrap().is_empty());
 }
 
 /// The page's total is its rows' own numbers added up: while a download
@@ -4962,7 +5325,22 @@ fn shared_downloads_delete_files_only_for_the_last_profile(cx: &mut TestAppConte
         tree.contains("Delete Harbour's files from this computer"),
         "{tree}"
     );
+    // The row asks first, saying how much goes; Escape keeps it.
     click(cx, &*format!("download-{id}-delete").leak());
+    assert!(download.video().is_file());
+    let tree = a11y(cx);
+    assert!(tree.contains("Delete Harbour's"), "{tree}");
+    assert!(tree.contains("from this computer?"), "{tree}");
+    shell.update_in(cx, |s, window, cx| s.downloads.focus.focus(window, cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(format!("download-{id}-confirm").leak())
+            .is_none()
+    );
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
+    click(cx, &*format!("download-{id}-delete").leak());
+    click(cx, &*format!("download-{id}-confirm").leak());
     assert!(!download.video().exists());
     assert!(!download.dir().exists());
     let left = store.run_blocking(|r| r.downloads()).unwrap();
@@ -5059,11 +5437,25 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
 
 mod journey;
 
+/// The accessibility tree of every part of Settings, one after another.
+fn every_settings_tree(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+    let mut tree = String::new();
+    for category in crate::ui::settings::Category::ALL {
+        shell.update(cx, |s, cx| s.choose_category(category, cx));
+        cx.run_until_parked();
+        tree.push_str(&a11y(cx));
+    }
+    tree
+}
+
 #[gpui::test]
 fn settings_show_what_the_updater_is_doing(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     cx.simulate_accessibility_activation();
     shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
+    shell.update(cx, |s, cx| {
+        s.choose_category(crate::ui::settings::Category::Device, cx)
+    });
     cx.run_until_parked();
     let tree = a11y(cx);
     let version = format!("Torflix {}", crate::updates::VERSION);
@@ -5214,6 +5606,18 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
     assert!(on_offer(&shell, cx));
     cx.simulate_keystrokes("tab");
     assert_eq!(focused(&shell, cx), Some(0));
+    // It says where playing comes from, and leads to Sources.
+    cx.simulate_accessibility_activation();
+    assert!(a11y(cx).contains("Internet Archive's free films"));
+    click(cx, "welcome-sources");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Settings);
+        assert_eq!(
+            s.settings_page.category,
+            crate::ui::settings::Category::Sources
+        );
+        assert!(s.welcome.is_some(), "still there to finish on Home");
+    });
 }
 
 /// The library work of the open title page.
@@ -5392,10 +5796,17 @@ fn a_missing_file_played_from_home_is_found_again_from_correct(cx: &mut TestAppC
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
         assert_eq!(s.page, Page::Home);
-        assert!(s.notice.contains("E locates it again"), "{}", s.notice);
+        // Buttons sit beside the notice, so it promises no keys.
+        assert!(!s.notice.contains("Enter"), "{}", s.notice);
         assert!(!s.notice.contains("replaces"), "{}", s.notice);
     });
-    // E, as the notice says: the Correct page offers to locate the file.
+    // Beside Try again, a button to point at where the file is now.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("failure-retry").is_some());
+    assert!(cx.debug_bounds("failure-locate").is_some());
+    assert!(cx.debug_bounds("failure-swap").is_none());
+    // E on the card: the Correct page offers to locate the file.
     shell.update_in(cx, |s, window, cx| s.select(shelf, item, window, cx));
     cx.simulate_keystrokes("e");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Import));
@@ -5451,12 +5862,17 @@ fn a_card_still_opening_is_dropped_when_another_is_selected(cx: &mut TestAppCont
     };
     let (shelf, a) = place(works[0].0 as u64, &shell, cx);
     let (_, b) = place(works[1].0 as u64, &shell, cx);
-    // A recommendation is asked to play from the first card, and the
-    // viewer moves on to the second before it opens.
+    // A recommendation is asked to play from the first card: the player's
+    // opening card holds the screen at once. The viewer gives up with
+    // Escape and moves on to the second card before the title opens.
     shell.update_in(cx, |s, window, cx| {
         s.select(shelf, a, window, cx);
         s.open_card(open.clone(), true, window, cx);
         assert!(s.notice.starts_with("Opening"), "{}", s.notice);
+        assert_eq!(s.page, Page::Player, "held on the player");
+        assert!(s.handoff && s.holding.is_some());
+        s.end_handoff(window, cx);
+        assert_eq!(s.page, Page::Home);
         s.select(shelf, b, window, cx);
     });
     cx.run_until_parked();
@@ -5505,4 +5921,143 @@ fn a_letter_shown_in_a_menu_chooses_its_item(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.read_with(cx, |s, _| assert!(s.menu.is_none(), "the menu closed"));
     assert!(watched(&shell, cx), "M in the menu marked it watched");
+}
+
+/// Play on a title whose source its page must find: the player's opening
+/// card answers at once and holds the screen, saying what it is doing,
+/// while the page looks up the title and finds a source under it. When no
+/// source turns up, the page shows why, with its sources to choose from.
+#[gpui::test]
+fn a_cold_play_holds_the_player_until_it_plays_or_says_why(cx: &mut TestAppContext) {
+    let (store, saved) = catalog_store(film(), Vec::new(), None);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let open = crate::ui::library::Open {
+        title: torflix_store::TitleRef::of_catalog(&saved.title).unwrap(),
+        catalog: Some(saved.id),
+        episode: None,
+    };
+    // One indexer, which has not answered yet.
+    let (answer, events) = async_channel::unbounded();
+    shell.update(cx, |s, _| {
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events))
+    });
+    shell.update_in(cx, |s, window, cx| s.open_card(open, true, window, cx));
+    // In the same frame: the player, and its opening card naming the title.
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("player-opening").is_some());
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
+    cx.run_until_parked();
+    // The page opened under it and is finding a source: still the card.
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(s.finding_next());
+    });
+    assert!(cx.debug_bounds("player-opening").is_some());
+    assert!(cx.debug_bounds("title-play").is_none(), "not the page");
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Opening: Sprite Fright. Finding a source"),
+        "{tree}"
+    );
+    // Nothing found: the page says why, and the hold is over.
+    answer
+        .send_blocking(torflix_providers::search::Event::Done)
+        .unwrap();
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(!s.handoff && s.holding.is_none());
+        assert!(s.session.is_none());
+    });
+    assert!(cx.debug_bounds("player-opening").is_none());
+}
+
+#[gpui::test]
+fn an_error_reads_as_a_sentence_with_the_engine_behind_details(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 5);
+    shell.update(cx, |s, cx| {
+        s.report(
+            "“Night Train” could not be downloaded: os error 112: disk full".into(),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice.as_ref(), "“Night Train” could not be downloaded.");
+        let failure = s.failure.as_ref().expect("details kept");
+        assert_eq!(failure.detail, "os error 112: disk full");
+    });
+    // Nothing to try again, so no Try again; Details holds the rest.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("failure-retry").is_none());
+    assert!(cx.debug_bounds("failure-details").is_some());
+    // A message with nothing behind it stays as it is.
+    shell.update(cx, |s, cx| s.report("Saved".into(), cx));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice.as_ref(), "Saved");
+        assert!(s.failure.is_none());
+    });
+}
+
+#[test]
+fn add_files_names_what_it_skipped() {
+    use crate::ui::home::skipped_notice;
+    assert_eq!(skipped_notice(2, &[]), "");
+    let one = skipped_notice(0, &["notes.txt".into()]);
+    assert!(
+        one.starts_with("Skipped “notes.txt”: it is not a video. Choose a video file"),
+        "{one}"
+    );
+    let many: Vec<String> = ["a.txt", "b.pdf", "c.zip", "d.doc"]
+        .map(String::from)
+        .into();
+    let said = skipped_notice(1, &many);
+    assert!(
+        said.starts_with(
+            "Added 1 video. Skipped “a.txt”, “b.pdf”, “c.zip” and 1 more: they are not videos."
+        ),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_full_disk_says_what_to_do() {
+    use crate::ui::downloads::plain_error;
+    let said =
+        plain_error("Cannot write piece: There is not enough space on the disk. (os error 112)")
+            .expect("a full disk");
+    assert!(said.starts_with("The disk is full"), "{said}");
+    assert!(said.contains("Resume"), "{said}");
+    assert!(plain_error("Access is denied. (os error 5)").is_some());
+    assert!(plain_error("tracker said no").is_none());
+}
+
+/// Enter on a title page's focused button presses that button, not the
+/// page's Play.
+#[gpui::test]
+fn enter_on_a_focused_title_button_is_that_buttons(cx: &mut TestAppContext) {
+    let (shell, cx, _sent) = film_in_library(cx);
+    shell.update_in(cx, |s, window, cx| s.discover.focus.focus(window, cx));
+    // Shift+Tab from the page reaches the tabs at the top first.
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    let focused_page = shell.update_in(cx, |s, window, _| s.discover.focus.is_focused(window));
+    assert!(!focused_page, "a button has the keys");
+    // Only the key going down: a button acts on the key's release, so a
+    // page Enter on key down would be the only thing to start playback.
+    shell.update_in(cx, |s, window, cx| {
+        let event = gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        s.discover_key(&event, window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.is_none(), "nothing started");
+    });
 }

@@ -14,7 +14,7 @@ use crate::background::readiness::{Show, shows};
 use crate::ui::card::MUTED;
 use crate::ui::home::Shell;
 use crate::ui::icons::{Icon, icon};
-use crate::ui::settings::{chip, choices, note, setting};
+use crate::ui::settings::{choices, note, plain_chip as chip, setting};
 use crate::ui::status::of;
 use crate::ui::style;
 

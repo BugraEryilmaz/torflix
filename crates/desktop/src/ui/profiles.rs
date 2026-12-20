@@ -122,12 +122,17 @@ impl Shell {
     }
 
     fn picker_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deferred {
+            return;
+        }
         let count = self.profiles.len() + 1;
         match event.keystroke.key.as_str() {
             "left" => self.picker.selected = self.picker.selected.saturating_sub(1),
             "right" => self.picker.selected = (self.picker.selected + 1).min(count - 1),
             "home" => self.picker.selected = 0,
             "end" => self.picker.selected = count - 1,
+            // A focused button presses itself.
+            "enter" | "space" if !self.picker.focus.is_focused(window) => return,
             "enter" | "space" => self.choose(self.picker.selected, window, cx),
             "escape" if self.profile.is_some() => self.go_back(window, cx),
             _ => return,
@@ -135,10 +140,19 @@ impl Shell {
         cx.notify();
     }
 
-    fn name_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn name_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(field) = &mut self.picker.name else {
             return;
         };
+        if field.defers(event) {
+            self.deferred = true;
+            return;
+        }
         cx.stop_propagation();
         match field.key(event, cx) {
             Outcome::Submit => self.create_profile(window, cx),
@@ -165,6 +179,9 @@ impl Shell {
                 .id(("profile", id))
                 .role(Role::ListBoxOption)
                 .aria_selected(selected)
+                // The list keeps the keys; the chosen tile is what a screen
+                // reader names, as on Home's shelves.
+                .when(selected, |tile| tile.aria_active_descendant())
                 .aria_position_in_set(id + 1)
                 .aria_size_of_set(count)
                 .w(px(150.))
@@ -288,6 +305,17 @@ impl Shell {
         div()
             .id("profiles")
             .key_context("Profiles")
+            // Tab goes through the name field and its buttons.
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .role(Role::Main)
             .aria_label("Profiles")
             .track_focus(&self.picker.focus)

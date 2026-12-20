@@ -141,6 +141,8 @@ impl Work {
         let mut label = self.title.to_string();
         if !self.detail.is_empty() {
             label += &format!(", {}", self.detail);
+        } else if let Some(caption) = &self.caption {
+            label += &format!(", {caption}");
         }
         if let Some(badge) = &self.badge {
             label += &format!(", {}", badge.text);
@@ -217,6 +219,9 @@ impl Work {
 pub struct ShelfData {
     pub title: &'static str,
     pub works: Vec<Work>,
+    /// Cards the shelf stands for without showing: the episodes a series'
+    /// card holds. They still play from Activity, Downloads and title pages.
+    pub folded: Vec<Work>,
 }
 
 /// The active profile's saved works and what Home suggests.
@@ -271,6 +276,56 @@ fn sample(id: u64, title: &str, detail: String) -> Work {
     }
 }
 
+/// The library with each series once: its card is the episode to watch
+/// next (the first not watched, else the last saved), and says how many of
+/// its episodes are saved. The series' page lists them all.
+fn one_per_series(cards: Vec<Work>) -> (Vec<Work>, Vec<Work>) {
+    use std::collections::HashMap;
+    let series = |card: &Work| {
+        let open = card.open.as_ref()?;
+        Some((open.catalog?, open.episode?))
+    };
+    let mut groups: HashMap<CatalogId, Vec<Work>> = HashMap::new();
+    let mut order: Vec<Result<CatalogId, Work>> = Vec::new();
+    for card in cards {
+        match series(&card) {
+            Some((catalog, _)) => {
+                let group = groups.entry(catalog).or_default();
+                if group.is_empty() {
+                    order.push(Ok(catalog));
+                }
+                group.push(card);
+            }
+            None => order.push(Err(card)),
+        }
+    }
+    let mut folded = Vec::new();
+    let shown = order
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Err(card) => Some(card),
+            Ok(catalog) => {
+                let mut group = groups.remove(&catalog)?;
+                group.sort_by_key(|card| series(card).map(|(_, number)| number));
+                let count = group.len();
+                let at = group
+                    .iter()
+                    .position(|card| !card.watched)
+                    .unwrap_or(count - 1);
+                let mut card = group.swap_remove(at);
+                if count > 1
+                    && let Some((_, (season, number))) = series(&card)
+                {
+                    card.caption = Some(format!("S{season} E{number} · {count} episodes").into());
+                }
+                folded.extend(group);
+                Some(card)
+            }
+        })
+        .collect();
+    (shown, folded)
+}
+
 /// Home's shelves.
 pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
     let mut id = TRANSIENT;
@@ -292,7 +347,21 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
         card
     };
     let mut continuing: Vec<Work> = saved.continuing.iter().map(card).collect();
-    let library: Vec<Work> = saved.library.iter().map(card).collect();
+    // One card per series: the episode watched last (the list comes most
+    // recent first), as Netflix keeps one row per show.
+    let mut series = std::collections::HashSet::new();
+    continuing.retain(|work| {
+        match work
+            .open
+            .as_ref()
+            .filter(|open| open.episode.is_some())
+            .and_then(|open| open.catalog)
+        {
+            Some(catalog) => series.insert(catalog),
+            None => true,
+        }
+    });
+    let (library, folded) = one_per_series(saved.library.iter().map(card).collect());
     let mut shelves = Vec::new();
     if samples == 0 {
         for (title, works) in [
@@ -304,12 +373,17 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
             ("Favorites", saved.favorites.clone()),
         ] {
             if !works.is_empty() {
-                shelves.push(ShelfData { title, works });
+                shelves.push(ShelfData {
+                    title,
+                    works,
+                    folded: Vec::new(),
+                });
             }
         }
         shelves.push(ShelfData {
             title: "Library",
             works: library,
+            folded,
         });
         return shelves;
     }
@@ -353,29 +427,35 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
     shelves.push(ShelfData {
         title: "Continue Watching",
         works: continuing,
+        folded: Vec::new(),
     });
     shelves.push(ShelfData {
         title: "Up Next",
         works: up_next,
+        folded: Vec::new(),
     });
     shelves.push(ShelfData {
         title: "Newly Available",
         works: newly,
+        folded: Vec::new(),
     });
     shelves.push(ShelfData {
         title: "Coming Soon",
         works: coming,
+        folded: Vec::new(),
     });
     if !library.is_empty() {
         shelves.push(ShelfData {
             title: "Library",
             works: library,
+            folded: Vec::new(),
         });
     }
     // The bench and tests scroll the last, largest shelf.
     shelves.push(ShelfData {
         title: "Recommended",
         works: recommended,
+        folded: Vec::new(),
     });
     shelves
 }
