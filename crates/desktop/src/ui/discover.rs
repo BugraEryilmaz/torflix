@@ -233,6 +233,9 @@ pub struct TitleView {
     pub related_at: Option<usize>,
     /// How many of them the row shows at this width.
     pub related_shown: usize,
+    /// All of them are listed, and how many stand in a row.
+    pub related_all: bool,
+    pub related_columns: usize,
 }
 
 /// The poster cache's ID space for title page backdrops.
@@ -243,6 +246,9 @@ const PAGE_PAD: f32 = 24.;
 const SHORT_REMS: f32 = 50.;
 /// A title page lists at most this many titles like it.
 const RELATED: usize = 12;
+
+/// Sources the player's own panel lists; a title's page has them all.
+const FOUND: usize = 6;
 
 impl TitleView {
     pub fn link(&self) -> CatalogLink {
@@ -316,8 +322,12 @@ pub struct DiscoverPage {
     result_rows: Rows,
     episode_rows: Rows,
     source_rows: Rows,
+    related_rows: Rows,
     /// The title being opened was asked for to choose its source.
     pub choosing: bool,
+    /// The library title playing, while other sources for it are looked
+    /// for in the player: its page loads here without being shown.
+    pub in_player: Option<u64>,
     /// Bumped whenever a play request is dropped: a library lookup that
     /// was asked for before then does not play.
     pub play_epoch: u64,
@@ -435,7 +445,9 @@ impl DiscoverPage {
             result_rows: Rows::default(),
             episode_rows: Rows::default(),
             source_rows: Rows::default(),
+            related_rows: Rows::default(),
             choosing: false,
+            in_player: None,
             play_epoch: 0,
             open_epoch: 0,
             asking: String::new(),
@@ -982,6 +994,7 @@ impl Shell {
                     self.discover.title_back.remove(0);
                 }
             }
+            None if self.finding_in_player() => {}
             None if self.page != Page::Title => self.discover.title_back.clear(),
             None => {}
         }
@@ -1016,15 +1029,20 @@ impl Shell {
             related_own: false,
             related_at: None,
             related_shown: 0,
+            related_all: false,
+            related_columns: 1,
         });
         if self.notice.starts_with("Opening") {
             self.notice = SharedString::default();
         }
-        self.navigate(Page::Title);
+        // Looked up for the player's Sources: the picture stays.
+        if !self.finding_in_player() {
+            self.navigate(Page::Title);
+            self.discover.focus.focus(window, cx);
+        }
         self.discover
             .title_scroll
             .set_offset(gpui::Point::default());
-        self.discover.focus.focus(window, cx);
         self.load_work(window, cx);
         self.load_following(cx);
         self.load_related(cx);
@@ -1130,17 +1148,22 @@ impl Shell {
         let room = f32::from(window.viewport_size().width) - 2. * PAGE_PAD;
         let (per_row, width) = crate::ui::card::fill(room);
         let (poster_w, poster_h) = crate::ui::card::poster_size(width, window.scale_factor());
-        let cards: Vec<_> = view.related.iter().take(per_row).cloned().collect();
+        let (all, total) = (view.related_all, view.related.len());
+        let shown = if all { total } else { per_row };
+        let cards: Vec<_> = view.related.iter().take(shown).cloned().collect();
         let count = cards.len();
         let at = view.related_at.map(|at| at.min(count.saturating_sub(1)));
         if let Some(view) = self.discover.title.as_mut() {
             view.related_shown = count;
+            view.related_columns = per_row.max(1);
         }
         let mut row = div()
+            .on_children_prepainted(self.discover.related_rows.record())
             .id("related")
             .role(Role::ListBox)
             .aria_label(heading)
             .flex()
+            .when(all, |row| row.flex_wrap())
             .gap(px(crate::ui::card::GAP))
             .w_full()
             .overflow_hidden();
@@ -1173,14 +1196,39 @@ impl Shell {
                 .gap_3()
                 .child(
                     div()
-                        .id("related-heading")
-                        .role(Role::Heading)
-                        .aria_level(2)
-                        .aria_label(heading)
                         .pt_2()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(heading),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .id("related-heading")
+                                .role(Role::Heading)
+                                .aria_level(2)
+                                .aria_label(heading)
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(heading),
+                        )
+                        .when(total > per_row, |line| {
+                            let label = match all {
+                                true => "Show fewer".to_owned(),
+                                false => format!("Show all {total}"),
+                            };
+                            line.child(
+                                style::quiet("related-all", &label)
+                                    .debug_selector(|| "related-all".into())
+                                    .aria_expanded(all)
+                                    .text_sm()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(view) = this.discover.title.as_mut() {
+                                            view.related_all = !view.related_all;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
                 .child(row)
                 .into_any_element(),
@@ -1442,6 +1490,25 @@ impl Shell {
     }
 
     fn rerank(&mut self, capability: Capability) {
+        let first = self
+            .session
+            .as_ref()
+            .map_or(0, |s| s.switcher.sources.len());
+        let keyed = self
+            .chrome
+            .panel_cursor
+            .and_then(|at| at.checked_sub(first))
+            .and_then(|at| self.found_in_player().get(at).copied());
+        self.rank_again(capability);
+        // The row the keys are on keeps them as rows move.
+        if let Some(index) = keyed
+            && let Some(at) = self.found_in_player().iter().position(|i| *i == index)
+        {
+            self.chrome.panel_cursor = Some(first + at);
+        }
+    }
+
+    fn rank_again(&mut self, capability: Capability) {
         let mut prefs = sources::preferences(&self.settings);
         let Some(view) = self.discover.title.as_mut() else {
             return;
@@ -2783,7 +2850,11 @@ impl Shell {
             return true;
         };
         let last = shown.saturating_sub(1);
+        let columns = view.related_columns.max(1);
         match key {
+            // All of them: rows above and below as in any grid.
+            "down" if shown > columns => view.related_at = Some((at + columns).min(last)),
+            "up" if at >= columns => view.related_at = Some(at - columns),
             "right" => view.related_at = Some((at + 1).min(last)),
             "left" => view.related_at = Some(at.saturating_sub(1)),
             "home" => view.related_at = Some(0),
@@ -2796,6 +2867,14 @@ impl Shell {
             }
             // Every other key keeps its meaning on the page.
             _ => return false,
+        }
+        let view = self.discover.title.as_ref();
+        if shown > columns
+            && let Some(at) = view.and_then(|v| v.related_at)
+        {
+            self.discover
+                .related_rows
+                .show(&self.discover.title_scroll, at);
         }
         true
     }
@@ -3840,6 +3919,304 @@ impl Shell {
     ) {
         self.discover.choosing = true;
         self.open_card(open, false, window, cx);
+    }
+
+    /// Whether the title being looked up is for the player's Sources panel,
+    /// over the picture, rather than for its page.
+    pub(crate) fn finding_in_player(&self) -> bool {
+        self.page == Page::Player
+            && self.session.is_some()
+            && self.discover.in_player == self.session.as_ref().map(|s| s.card)
+    }
+
+    /// Look for other sources of the title playing, in the player's
+    /// Sources panel: the picture stays, and one chosen takes over at the
+    /// same moment.
+    pub(crate) fn find_in_player(
+        &mut self,
+        open: crate::ui::library::Open,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(card) = self.session.as_ref().map(|s| s.card) else {
+            return;
+        };
+        self.discover.in_player = Some(card);
+        self.panel = Some(crate::ui::controls::Panel::Sources);
+        self.chrome.panel_cursor = None;
+        // Its page may be open under the player already, sources and all.
+        let ready = self.discover.title.as_ref().is_some_and(|view| {
+            Some(view.catalog.id) == open.catalog
+                && view.selected_episode().map(|e| (e.season, e.number))
+                    == open.episode.map(|(season, number)| (season, Some(number)))
+        });
+        if ready {
+            self.choose_source(window, cx);
+        } else {
+            self.choose_card_source(open, window, cx);
+        }
+        self.load_sources(window, cx);
+        self.activity(window, cx);
+    }
+
+    /// The sources found for the title playing, best first, that can play
+    /// and are not saved with it already.
+    pub(crate) fn found_in_player(&self) -> Vec<usize> {
+        if !self.finding_in_player() {
+            return Vec::new();
+        }
+        let Some(search) = self.discover.title.as_ref().and_then(|t| t.search.as_ref()) else {
+            return Vec::new();
+        };
+        let saved = self.session.iter().flat_map(|s| &s.switcher.sources);
+        let saved: Vec<&str> = saved.map(|s| s.info_hash.as_str()).collect();
+        search
+            .ranked
+            .iter()
+            .filter(|r| !matches!(r.tier, Tier::Rejected(_)))
+            .filter(|r| {
+                let hash = search.candidates[r.index].info_hash.as_deref();
+                !hash.is_some_and(|h| saved.iter().any(|s| s.eq_ignore_ascii_case(h)))
+            })
+            .take(FOUND)
+            .map(|r| r.index)
+            .collect()
+    }
+
+    /// Check found source `index` and, once it answers, switch to it.
+    pub(crate) fn take_found(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let switching = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.switcher.pending.is_some());
+        let Some(view) = self.discover.title.as_mut() else {
+            return;
+        };
+        if switching || view.search.as_ref().is_some_and(|s| s.adding.is_some()) {
+            return;
+        }
+        view.autoplay = false;
+        self.add_candidate(index, true, window, cx);
+    }
+
+    /// What was found for the title playing, for the Sources panel: how
+    /// the search goes, the best of it, and the way to all of it. None
+    /// until the viewer asked. `first` is the first row's place in the
+    /// panel's keys.
+    pub(crate) fn found_view(
+        &self,
+        first: usize,
+        cursor: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.finding_in_player() {
+            return None;
+        }
+        let search = self.discover.title.as_ref().and_then(|t| t.search.as_ref());
+        let found = self.found_in_player();
+        let adding = search.and_then(|s| s.adding.as_ref());
+        let looking = search.is_none_or(|s| !s.done);
+        let status: SharedString = match (search, looking) {
+            (Some(s), _) if adding.is_some() || (s.done && !s.status.is_empty()) => {
+                s.status.clone()
+            }
+            (Some(s), true) => {
+                let asked = s.providers.len();
+                let waiting = s
+                    .providers
+                    .iter()
+                    .filter(|(_, state)| matches!(state, ProviderState::Searching))
+                    .count();
+                format!(
+                    "Looking for sources · {} of {asked} answered",
+                    asked - waiting
+                )
+                .into()
+            }
+            (None, _) => "Looking for sources".into(),
+            (Some(_), false) if found.is_empty() => {
+                "Nothing else was found. This one plays on.".into()
+            }
+            (Some(_), false) => "Best first. One you choose takes over at this moment.".into(),
+        };
+        let busy = adding.is_some()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.switcher.pending.is_some());
+        let mut rows = div()
+            .id("found-list")
+            .role(Role::List)
+            .aria_label("Sources found")
+            .flex()
+            .flex_col()
+            .gap_2();
+        if let (
+            Some(search),
+            Some((
+                _,
+                _,
+                Adding::ChoosingFile {
+                    metainfo, videos, ..
+                },
+                _,
+            )),
+        ) = (search, adding)
+        {
+            let _ = search;
+            for &index in videos {
+                let file = &metainfo.files[index];
+                rows = rows.child(
+                    chip(
+                        format!("found-file-{index}"),
+                        format!("{} · {}", file.path, megabytes(file.size)),
+                        Role::Button,
+                        false,
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.choose_candidate_file(index, w, cx)),
+                    ),
+                );
+            }
+        } else if let Some(search) = search {
+            for (place, &index) in found.iter().enumerate() {
+                let candidate = &search.candidates[index];
+                let (headline, made) = plain_quality(candidate);
+                let size = candidate.size.map_or("Size unknown".into(), megabytes);
+                let taking = adding.is_some_and(|(a, ..)| a.same_release(candidate));
+                let note = match &candidate.verified {
+                    Some(Verified::Failed(why)) => failed_mark(why).to_owned(),
+                    Some(Verified::Slow { .. }) => "Too slow".into(),
+                    Some(Verified::Unanswered) => "No answer".into(),
+                    _ => health_word(candidate).to_owned(),
+                };
+                let facts = [size, note, made, candidate.providers()]
+                    .into_iter()
+                    .filter(|fact| !fact.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let keyed = cursor == Some(first + place);
+                rows = rows.child(
+                    style::chip_style(false)
+                        .id(("found-source", index))
+                        .debug_selector(move || format!("found-source-{place}"))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "Switch to {headline}, {facts}. {}",
+                            candidate.name
+                        )))
+                        .aria_selected(keyed)
+                        .when(keyed, |b| b.border_color(rgb(style::FOCUS)))
+                        .when(busy && !taking, |b| b.opacity(0.55))
+                        .when(!busy, |b| {
+                            b.on_click(
+                                cx.listener(move |this, _, w, cx| this.take_found(index, w, cx)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
+                                .when(taking, |line| {
+                                    line.child(style::pill_busy(
+                                        ("found-ring", index),
+                                        "Checking…",
+                                        style::Tone::Accent,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .truncate()
+                                .child(facts),
+                        ),
+                );
+            }
+        }
+        let open = self
+            .session
+            .as_ref()
+            .and_then(|s| self.card(s.card))
+            .and_then(|card| card.open);
+        let nowhere = search.is_some_and(|s| s.providers.is_empty());
+        Some(
+            div()
+                .id("found-sources")
+                .debug_selector(|| "found-sources".into())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().h_px().bg(rgb(0x333142)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(looking || adding.is_some(), |line| {
+                            line.child(crate::ui::motion::spinner("found-ring", 14., 0xffffff))
+                        })
+                        .child(
+                            div()
+                                .id("found-status")
+                                .debug_selector(|| "found-status".into())
+                                .role(Role::Status)
+                                .aria_label(status.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .child(status),
+                        ),
+                )
+                .child(rows)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .when(adding.is_some(), |line| {
+                            line.child(
+                                style::tab_button("found-stop", "Stop checking", false)
+                                    .debug_selector(|| "found-stop".into())
+                                    .text_sm()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.discover.cancel_adding();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(nowhere, |line| {
+                            line.child(
+                                style::tab_button("found-settings", "Open Sources settings", false)
+                                    .text_sm()
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.show_settings_at(
+                                            crate::ui::settings::Category::Sources,
+                                            w,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        })
+                        .when_some(open.filter(|_| !nowhere), |line, open| {
+                            line.child(
+                                style::tab_button("found-page", "All sources on its page", false)
+                                    .debug_selector(|| "found-page".into())
+                                    .aria_label("All its sources, on its page")
+                                    .text_sm()
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.discover.in_player = None;
+                                        this.panel = None;
+                                        this.choose_card_source(open.clone(), w, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Open result `index` to choose one of its sources.
@@ -5909,14 +6286,28 @@ fn source_row(
             .min_w(px(200.))
             .flex()
             .flex_col()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
+            .gap_0p5()
+            // Quality, size and health first, as the columns have them;
+            // how it was made and where it is from after.
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap_x_3()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
+                    .child(div().text_sm().child(size))
+                    .when(!health.is_empty(), |line| {
+                        line.child(div().text_sm().child(health))
+                    }),
+            )
             .child(
                 div()
                     .debug_selector(move || format!("source-from-{index}"))
-                    .text_sm()
+                    .text_xs()
                     .text_color(rgb(MUTED))
                     .child(
-                        [size, health, made, from]
+                        [made, from]
                             .into_iter()
                             .filter(|fact| !fact.is_empty())
                             .collect::<Vec<_>>()

@@ -72,16 +72,9 @@ impl Shell {
         Some((index, self.shelves[index].works.len() == 1))
     }
 
-    pub(crate) fn lead_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let (index, solo) = self.lead()?;
-        let shelf = &self.shelves[index];
-        let shelf_title = shelf.title;
-        let mut work = shelf.works[0].clone();
-        // It just failed to play: its pill says so, not that it is ready.
+    /// A title that just failed to play says so on every card it has, not
+    /// that it is ready.
+    pub(crate) fn mark_failed(&self, work: &mut crate::ui::library::Work) {
         let failed = self
             .failure
             .as_ref()
@@ -95,6 +88,18 @@ impl Shell {
                 crate::ui::style::Tone::Caution,
             ));
         }
+    }
+
+    pub(crate) fn lead_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (index, solo) = self.lead()?;
+        let shelf = &self.shelves[index];
+        let shelf_title = shelf.title;
+        let mut work = shelf.works[0].clone();
+        self.mark_failed(&mut work);
         let focused = solo && shelf.focus.is_focused(window);
         let focus = shelf.focus.clone();
         let scale = window.scale_factor();

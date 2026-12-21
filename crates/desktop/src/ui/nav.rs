@@ -504,6 +504,7 @@ impl Shell {
                                 Retry::Accounts => {
                                     Some(("Open Settings", "Open the TMDB token in Settings"))
                                 }
+                                Retry::Downloads => Some(("Open Downloads", "Open Downloads")),
                                 Retry::Nothing => None,
                             };
                             line.flex()
@@ -616,6 +617,7 @@ impl Shell {
             Retry::Search => self.search_titles(window, cx),
             Retry::Import(input) => self.resolve_input(input, window, cx),
             Retry::Accounts => self.connect_catalog(window, cx),
+            Retry::Downloads => self.show_downloads(window, cx),
             Retry::Nothing => {}
         }
         cx.notify();

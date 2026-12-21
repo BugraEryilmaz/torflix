@@ -335,6 +335,8 @@ pub(crate) enum AfterStop {
     Quit,
     /// Play the episode after the one that stopped.
     Next,
+    /// Open the same title again, from the source it was given.
+    Again,
 }
 
 /// Something that did not work, told in a plain sentence with the one
@@ -359,6 +361,8 @@ pub(crate) enum Retry {
     Import(String),
     /// The TMDB token, in Settings.
     Accounts,
+    /// The Downloads page: what holds the download up is told there.
+    Downloads,
     /// Nothing to try again: what went wrong, and its details.
     Nothing,
 }
@@ -1548,7 +1552,8 @@ impl Shell {
         );
         let mut cards = Vec::with_capacity(last.saturating_sub(first));
         for item in first..last {
-            let work = self.shelves[index].works[item].clone();
+            let mut work = self.shelves[index].works[item].clone();
+            self.mark_failed(&mut work);
             let poster = self
                 .posters
                 .get(work.id, work.artwork.as_deref(), poster_w, poster_h, cx);
@@ -1950,6 +1955,10 @@ impl Render for Shell {
             if self.session.is_none() && self.player_focus.is_focused(window) {
                 self.restore_focus(window, cx);
             }
+        }
+        // Between titles nothing else tells the system's overlay.
+        if self.session.is_none() {
+            self.sync_media();
         }
         let finding_next = self.finding_next();
         if finding_next && !self.player_focus.contains_focused(window, cx) {

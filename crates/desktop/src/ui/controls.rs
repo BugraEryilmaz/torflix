@@ -88,6 +88,8 @@ pub struct Chrome {
 enum PanelOption {
     Track(Action),
     Source(usize),
+    /// A source just found for the title playing, by candidate.
+    Found(usize),
 }
 
 fn row() -> gpui::Div {
@@ -101,11 +103,11 @@ fn stepper(name: &str, value: &str, less: impl IntoElement, more: impl IntoEleme
         .flex_none()
         .items_center()
         .gap_1()
-        .child(label(name).w(gpui::rems(4.)))
+        .child(label(name).w(gpui::rems(4.25)))
         .child(less)
         .child(
             div()
-                .w(gpui::rems(3.5))
+                .w(gpui::rems(3.))
                 .flex()
                 .justify_center()
                 .child(value.to_owned()),
@@ -138,6 +140,7 @@ pub(crate) fn panel_frame(
         .flex()
         .flex_col()
         .gap_3()
+        .rounded_lg()
         .bg(rgba(style::PANEL_GLASS))
 }
 
@@ -523,6 +526,11 @@ impl Shell {
                 .iter()
                 .enumerate()
                 .map(|(i, s)| (PanelOption::Source(i), s.current))
+                .chain(
+                    self.found_in_player()
+                        .into_iter()
+                        .map(|i| (PanelOption::Found(i), false)),
+                )
                 .collect(),
             _ => Vec::new(),
         }
@@ -582,6 +590,7 @@ impl Shell {
                 self.chrome.panel_cursor = Some(at);
                 match options[at] {
                     (PanelOption::Track(action), _) => self.choose_track(action, window, cx),
+                    (PanelOption::Found(index), _) => self.take_found(index, window, cx),
                     (PanelOption::Source(_), true) => {}
                     (PanelOption::Source(index), false) => {
                         let busy = self
@@ -619,8 +628,9 @@ impl Shell {
                 // has no press of its own, so Space still pauses there.
                 "enter" | "space" if !self.slider_focused(window) => return,
                 // Back to the picture's own keys, and the credits card, the
-                // topmost thing, closes with it.
-                "escape" => {
+                // topmost thing, closes with it. While it opens Escape gives
+                // up, whatever has the keys.
+                "escape" if !self.opening() || self.panel.is_some() => {
                     if self.credits_card().is_some() {
                         self.watch_credits(cx);
                     }
@@ -1415,7 +1425,7 @@ impl Shell {
             ))
             .child(stepper(
                 "Subtitles",
-                &format!("{}% up", f.subtitle_lift),
+                &format!("{}%", f.subtitle_lift),
                 button("−", "Lower subtitles", Action::Subtitle(-5)),
                 button("+", "Raise subtitles", Action::Subtitle(5)),
             ));
@@ -1428,33 +1438,45 @@ impl Shell {
         panel_frame(
             "details-panel",
             "Framing and diagnostics",
-            430.,
+            460.,
             &self.chrome.panel_scroll,
         )
-            .child(
-                row()
-                    .justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Framing"))
-                    .child(label("Crop in source pixels").text_xs()),
-            )
-            .child(whole)
-            .child(edges)
-            .child(pan)
-            .child(div().h_px().bg(rgb(0x333142)))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Output"))
-            .child(s.transfer.clone())
-            .child(row().child(label("Source")).child(s.source.clone()))
-            .child(row().child(label("Renderer")).child(s.renderer.clone()))
-            .child(s.timing.clone())
-            .child(s.mapping)
-            .child(label(&s.display))
-            .child(div().text_color(rgb(0xff956b)).child(s.notice.clone()))
-            .child(label(
-                "Space pause · ←/→ seek · ↑/↓ volume · M sound off · N next episode · F fullscreen · \
-                 Esc leave fullscreen · 1/2 Fit/Fill · B bars · R reset · =/− zoom · WASD pan · \
-                 Shift+↑/↓ subtitles · Z/X subtitle delay · L audio · V subtitle tracks · O sources · \
-                 I details · H Home · Q stop",
-            ))
+        .child(
+            row()
+                .justify_between()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Framing"))
+                .child(label("Crop in source pixels").text_xs()),
+        )
+        .child(whole)
+        .child(edges)
+        .child(pan)
+        .child(div().h_px().bg(rgb(0x333142)))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child("Output"))
+        .child(
+            div().flex().flex_col().gap_1().text_xs().children(
+                [
+                    ("Transfer", s.transfer.as_str()),
+                    ("Source", &s.source),
+                    ("Renderer", &s.renderer),
+                    ("Timing", &s.timing),
+                    ("Color", s.mapping),
+                    ("Display", &s.display),
+                ]
+                .into_iter()
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(name, value)| {
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(label(name).w(gpui::rems(4.25)).flex_none())
+                        .child(div().flex_1().min_w_0().child(value.to_owned()))
+                }),
+            ),
+        )
+        .when(!s.notice.is_empty(), |panel| {
+            panel.child(div().text_color(rgb(0xff956b)).child(s.notice.clone()))
+        })
+        .child(label("F1 lists every key of the player.").text_xs())
     }
 
     fn tracks_panel(
@@ -1692,7 +1714,7 @@ impl Shell {
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(saved, |button| button.aria_keyshortcuts("O"))
                 .on_click(cx.listener(move |this, _, window, cx| match open.clone() {
-                    Some(open) if !saved => this.choose_card_source(open, window, cx),
+                    Some(open) if !saved => this.find_in_player(open, window, cx),
                     _ => this.toggle_panel(Panel::Sources, window, cx),
                 })),
         )
@@ -1818,7 +1840,9 @@ impl Shell {
             // (Shift+Tab at its last), then goes through it.
             .on_action(
                 cx.listener(|this, _: &crate::ui::home::TabNext, window, cx| {
-                    if this.bar_visible(window, cx) {
+                    // While it opens there is no bar: Stop, then what else
+                    // the card offers.
+                    if this.opening() || this.bar_visible(window, cx) {
                         window.focus_next(cx);
                     } else {
                         this.bar_ends.0.focus(window, cx);
@@ -1829,7 +1853,7 @@ impl Shell {
             )
             .on_action(
                 cx.listener(|this, _: &crate::ui::home::TabPrevious, window, cx| {
-                    if this.bar_visible(window, cx) {
+                    if this.opening() || this.bar_visible(window, cx) {
                         window.focus_prev(cx);
                     } else {
                         this.bar_ends.1.focus(window, cx);
@@ -2102,14 +2126,15 @@ fn opening_card(
                 .text_color(rgb(MUTED))
                 .child(stage),
         )
+        .child(stop)
+        // Its room is kept while there is none, so Stop never moves from
+        // under the pointer.
         .child(
             div()
+                .h(gpui::rems(2.25))
                 .flex()
-                .flex_wrap()
-                .justify_center()
-                .gap_2()
-                .children(way_on)
-                .child(stop),
+                .items_center()
+                .children(way_on),
         )
 }
 

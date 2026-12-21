@@ -145,6 +145,8 @@ pub struct DownloadsPage {
     /// A download whose Cancel or Delete would delete what it saved: its
     /// row asks first.
     pub(crate) confirm: Option<i64>,
+    /// The question is whether to start over from another source.
+    pub(crate) starts_over: bool,
     /// The download whose error is shown in full.
     detail: Option<i64>,
     /// The question's safe answer, which takes the keys when it is asked.
@@ -162,6 +164,7 @@ impl DownloadsPage {
             job: None,
             loaded: false,
             confirm: None,
+            starts_over: false,
             detail: None,
             keep_focus: cx.focus_handle(),
         }
@@ -274,7 +277,7 @@ impl Shell {
                             Some(plain) => format!("“{title}” could not be downloaded. {plain}"),
                             None => format!("“{title}” could not be downloaded."),
                         };
-                        shell.fail(said, crate::ui::home::Retry::Nothing, detail, cx);
+                        shell.fail(said, crate::ui::home::Retry::Downloads, detail, cx);
                         return;
                     }
                 };
@@ -518,6 +521,7 @@ impl Shell {
     fn ask_remove(&mut self, id: i64, loses: bool, window: &mut Window, cx: &mut Context<Self>) {
         if loses {
             self.downloads.confirm = Some(id);
+            self.downloads.starts_over = false;
             // The pressed button gives way to the question: its safe
             // answer takes the keys.
             self.downloads.keep_focus.focus(window, cx);
@@ -876,17 +880,33 @@ impl Shell {
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(
-                    button("switch", label, said)
-                        .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
-                )
+                .child(button("switch", label, said).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if done == 0 {
+                            this.switch_download(id, cx);
+                            return;
+                        }
+                        // It deletes what was saved: asked first, as
+                        // Cancel is.
+                        this.downloads.confirm = Some(id);
+                        this.downloads.starts_over = true;
+                        this.downloads.keep_focus.focus(window, cx);
+                        cx.notify();
+                    },
+                )))
                 .child(actions);
         }
         // Asked to delete what was saved: the row says how much, and the
         // question takes the place of its actions.
         if self.downloads.confirm == Some(id) {
             let complete = d.state == State::Complete;
-            status = if complete {
+            let over = self.downloads.starts_over;
+            status = if over {
+                format!(
+                    "Start over from the new source and delete the {} downloaded so far?",
+                    style::size(done)
+                )
+            } else if complete {
                 format!("Delete {title}'s {} from this computer?", style::size(done))
             } else {
                 format!(
@@ -895,7 +915,9 @@ impl Shell {
                 )
             };
             trouble = true;
-            let yes = if complete {
+            let yes = if over {
+                format!("Start over and delete {}", style::size(done))
+            } else if complete {
                 format!("Delete {}", style::size(done))
             } else {
                 format!("Cancel and delete {}", style::size(done))
@@ -914,7 +936,10 @@ impl Shell {
                         .text_color(rgb(style::CAUTION))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.downloads.confirm = None;
-                            this.remove_download(id, true, cx)
+                            match over {
+                                true => this.switch_download(id, cx),
+                                false => this.remove_download(id, true, cx),
+                            }
                         }))
                         .child(yes),
                 )

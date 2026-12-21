@@ -25,8 +25,20 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ui::card::{ACCENT, MUTED};
 
-fn caret() -> gpui::Div {
-    div().flex_none().w(px(2.)).h(px(18.)).bg(rgb(ACCENT))
+/// The caret, which notes where it was drawn for the input method's window.
+fn caret(at: &Rc<Cell<Option<Bounds<Pixels>>>>) -> gpui::Div {
+    let at = at.clone();
+    div()
+        .flex_none()
+        .relative()
+        .w(px(2.))
+        .h(px(18.))
+        .bg(rgb(ACCENT))
+        .child(
+            canvas(move |bounds, _, _| at.set(Some(bounds)), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
 }
 
 pub enum Outcome {
@@ -56,6 +68,8 @@ pub struct Field {
     dead: bool,
     /// Where the field was last drawn, for the input method's window.
     pub(crate) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where its caret was last drawn: candidates are listed there.
+    pub(crate) caret_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// What Undo and Redo go back and forth through: the text and caret
@@ -150,6 +164,7 @@ impl Field {
             marked: None,
             dead: false,
             bounds: Rc::default(),
+            caret_drawn: Rc::default(),
         }
     }
 
@@ -530,6 +545,7 @@ impl Field {
         window: &Window,
     ) -> gpui::Stateful<gpui::Div> {
         let focused = self.focus.is_focused(window);
+        let caret = || caret(&self.caret_drawn);
         // What is shown, and where the caret and selection fall in it.
         let shown: String = if self.secret {
             "•".repeat(self.text.chars().count())

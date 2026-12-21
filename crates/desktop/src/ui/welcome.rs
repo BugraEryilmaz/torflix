@@ -151,7 +151,9 @@ impl Shell {
                     on,
                 )
                 .when(highlighted, |c| {
-                    c.border_color(rgb(0xffffff)).aria_selected(true)
+                    c.border_color(rgb(0xffffff))
+                        .aria_selected(true)
+                        .aria_active_descendant()
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_genre(i, cx))),
             );

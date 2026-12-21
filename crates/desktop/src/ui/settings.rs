@@ -7,8 +7,8 @@ use gpui::{
     SharedString, Toggled, Window, div, prelude::*, px, rgb,
 };
 use torflix_core::settings::{
-    AUTOPLAY_SECONDS, GENRES, LANGUAGES, ORIGINAL, SUBTITLE_LIFT_MAX, SUBTITLE_LIFT_STEP,
-    SUBTITLE_SIZES, TEXT_SIZES, language_name,
+    GENRES, LANGUAGES, ORIGINAL, SUBTITLE_LIFT_MAX, SUBTITLE_LIFT_STEP, SUBTITLE_SIZES, TEXT_SIZES,
+    language_name,
 };
 use torflix_core::{DeviceSettings, Framing, ProfileSettings, SubtitleMode};
 
@@ -1329,7 +1329,7 @@ impl Shell {
                 })),
             );
         }
-        let mut autoplay = choices().child(
+        let autoplay = choices().child(
             chip(
                 "autoplay".into(),
                 "Play the next episode on its own".into(),
@@ -1340,19 +1340,6 @@ impl Shell {
                 this.change_profile(|s| s.autoplay = !s.autoplay, w, cx)
             })),
         );
-        for seconds in AUTOPLAY_SECONDS {
-            autoplay = autoplay.child(
-                chip(
-                    format!("autoplay-{seconds}"),
-                    format!("after {seconds} s"),
-                    Role::RadioButton,
-                    s.autoplay_seconds == *seconds,
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.change_profile(|s| s.autoplay_seconds = *seconds, w, cx)
-                })),
-            );
-        }
         let mut text = choices();
         for size in TEXT_SIZES {
             text = text.child(
@@ -1380,8 +1367,7 @@ impl Shell {
                 "autoplay-note",
                 "Over an episode's last 40 seconds (a short one's last quarter) the player offers the next one. With this on, \
                  it plays as soon as this one ends; Play now skips the rest, and Watch credits \
-                 plays them to the end and stops there. When you leave an episode at its end, \
-                 Home offers the next one and starts it after the time chosen here.",
+                 plays them to the end and stops there. With it off, the next one waits for you.",
             ))
             .child(setting("Text size", text))
             .child(note(

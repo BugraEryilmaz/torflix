@@ -42,6 +42,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.session.is_none() {
+            // The next one is still opening: Stop gives up on it, as on
+            // its card. The others have nothing to act on yet.
+            if button == Button::Stop {
+                self.end_handoff(window, cx);
+                self.sync_media();
+            }
             return;
         }
         match button {
@@ -61,7 +67,16 @@ impl Shell {
 
     /// What the system's overlay should show now.
     pub(crate) fn now_playing(&self) -> Option<NowPlaying> {
-        let session = self.session.as_ref()?;
+        // Between two titles the overlay stays, with the one being opened.
+        let Some(session) = self.session.as_ref() else {
+            return self.handoff.then(|| NowPlaying {
+                title: match &self.holding {
+                    Some(name) => name.to_string(),
+                    None => "Opening the next episode".into(),
+                },
+                ..Default::default()
+            });
+        };
         let (title, subtitle) = split_title(&session.title);
         Some(NowPlaying {
             title,

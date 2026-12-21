@@ -729,7 +729,7 @@ impl Shell {
                 "Searches ask these directly from this computer. Torznab addresses, keys and feed \
                  addresses are kept in the system credential store and never written to logs.",
             ))
-            .child(setting("Internet Archive", archive))
+            .child(setting("Internet Archive", choices().child(archive)))
             .child(setting(
                 "PeerTube",
                 div().flex().flex_col().gap_2().child(hosts).child(

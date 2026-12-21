@@ -723,7 +723,6 @@ impl Shell {
                 let Some(session) = self.session.take() else {
                     return;
                 };
-                self.sync_media();
                 if let Some(updater) = &self.updater {
                     updater.set_playing(false);
                 }
@@ -744,6 +743,7 @@ impl Shell {
                     std::mem::replace(&mut self.after_stop, AfterStop::Return)
                 };
                 // A failure is told where it happened, not skipped past.
+                let onward = |after: AfterStop| matches!(after, AfterStop::Next | AfterStop::Again);
                 let after = if after == AfterStop::Next && result.is_err() {
                     AfterStop::Return
                 } else if after == AfterStop::Return && goes_on && result.is_ok() {
@@ -753,7 +753,7 @@ impl Shell {
                 };
                 // Leave fullscreen and hand focus back to the card. The next
                 // episode keeps the screen this one was watched on.
-                if window.is_fullscreen() && after != AfterStop::Next {
+                if window.is_fullscreen() && !onward(after) {
                     window.toggle_fullscreen();
                 }
                 // Where the viewer left the volume is where the next title
@@ -775,8 +775,10 @@ impl Shell {
                 // Going on to the next episode: the player stays, saying so,
                 // until it opens. Anything else returns to the page it was
                 // started from.
-                self.handoff = after == AfterStop::Next && stopped_saving;
-                self.holding = None;
+                self.handoff = onward(after) && stopped_saving;
+                self.holding = (after == AfterStop::Again).then(|| session.title.clone());
+                self.discover.in_player = None;
+                self.sync_media();
                 if was_playing && !self.handoff {
                     self.page = self.previous();
                 }
@@ -879,6 +881,7 @@ impl Shell {
                                 None => {}
                             }
                         }
+                        AfterStop::Again => shell.play_again(card, window, cx),
                         AfterStop::Return => {
                             shell.refresh(Some(card), window, cx);
                             // A title page shows the episodes just watched.

@@ -629,6 +629,29 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| {
         assert_eq!(s.page, Page::Title, "still on the page")
     });
+    // More of them than a row holds: all are a press away, and the keys
+    // go through them as through any grid.
+    shell.update_in(cx, |s, _, cx| {
+        let view = s.discover.title.as_mut().unwrap();
+        let two = view.related.clone();
+        view.related = two.iter().cycle().take(12).cloned().collect();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let shown = shell.read_with(cx, |s, _| s.discover.title.as_ref().unwrap().related_shown);
+    assert!(shown < 12, "one row: {shown}");
+    shell.update_in(cx, |s, _, _| s.discover.title_scroll.scroll_to_bottom());
+    cx.run_until_parked();
+    let all = cx.debug_bounds("related-all").expect("Show all");
+    cx.simulate_click(all.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("related-11").is_some());
+    cx.simulate_keystrokes("r down");
+    cx.run_until_parked();
+    assert_eq!(at(&shell, cx), Some(shown), "the card below");
+    cx.simulate_keystrokes("up up");
+    cx.run_until_parked();
+    assert_eq!(at(&shell, cx), None, "up from the first row leaves");
     cx.simulate_keystrokes("r enter");
     for _ in 0..2 {
         store.run_blocking(|_| Ok(())).unwrap();
@@ -1560,6 +1583,15 @@ fn a_failed_play_on_home_offers_another_source(cx: &mut TestAppContext) {
     let tree = a11y(cx);
     assert!(tree.contains("Did not play"), "{tree}");
     assert!(!tree.contains("\"label\": \"Ready to play\""), "{tree}");
+    // On every card it has, not only the one that leads.
+    shell.read_with(cx, |s, _| {
+        for mut work in s.shelves.iter().flat_map(|shelf| shelf.works.clone()) {
+            if work.work == Some(first) {
+                s.mark_failed(&mut work);
+                assert_eq!(work.badge.expect("a badge").text.as_ref(), "Did not play");
+            }
+        }
+    });
     let swap = cx
         .debug_bounds("failure-swap")
         .expect("Find another source");
@@ -2702,6 +2734,15 @@ fn text_fields_take_accents_emoji_and_input_methods(cx: &mut TestAppContext) {
         "counted in UTF-16, as input methods count"
     );
     cx.update(|window, cx| window.draw(cx).clear(cx));
+    // Candidates are listed at the caret, not at the field's start.
+    shell.update_in(cx, |s, window, cx| {
+        let field = s.discover.query.bounds.get().expect("drawn");
+        let at = s
+            .bounds_for_range(8..10, field, window, cx)
+            .expect("a place");
+        assert!(at.left() > field.left() + px(60.), "{at:?} in {field:?}");
+        assert!(at.size.width < px(10.) && field.contains(&at.center()));
+    });
     // A key while it composes goes to it, through the window's handler:
     // here the commit.
     commit("漢", cx);
@@ -3224,8 +3265,8 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
 }
 
 /// A source that stalls is not a dead end in the player: its Sources panel
-/// finds another on the title's page while this one plays on, and the one
-/// chosen there takes over in the player at the same moment.
+/// finds another over the picture while this one plays on, and the one
+/// chosen there takes over at the same moment.
 #[gpui::test]
 fn the_player_finds_another_source_while_it_plays(cx: &mut TestAppContext) {
     let (store, first, _second) = two_episodes();
@@ -3245,7 +3286,7 @@ fn the_player_finds_another_source_while_it_plays(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("o");
     cx.run_until_parked();
-    assert!(a11y(cx).contains("Find another source on its page while this one plays"));
+    assert!(a11y(cx).contains("Find another source while this one plays"));
     let find = cx
         .debug_bounds("find-sources")
         .expect("Find another source");
@@ -3254,7 +3295,12 @@ fn the_player_finds_another_source_while_it_plays(cx: &mut TestAppContext) {
         store.run_blocking(|_| Ok(())).unwrap();
         cx.run_until_parked();
     }
-    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+    // The picture stays: the search is told in the panel.
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert_eq!(s.panel, Some(crate::ui::controls::Panel::Sources));
+    });
+    assert!(cx.debug_bounds("found-status").is_some());
     assert_eq!(playing(&shell, cx), Some(first), "it plays on");
     shell.update_in(cx, |s, window, cx| {
         s.apply_search(
@@ -3281,6 +3327,16 @@ fn the_player_finds_another_source_while_it_plays(cx: &mut TestAppContext) {
             .iter()
             .position(|c| c.name.contains("1080p"))
             .expect("the found source")
+    });
+    // Listed in the panel, best first, and within reach of its keys.
+    let tree = a11y(cx);
+    assert!(tree.contains("Switch to 1080p, "), "{tree}");
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.found_in_player(), [index]);
+        let saved = s.session.as_ref().unwrap().switcher.sources.len();
+        assert_eq!(s.chrome.panel_cursor, Some(saved), "past the saved ones");
     });
     // The switch stops short of opening the target on a worker, which a
     // deterministic test cannot run: as if playback had not opened yet.

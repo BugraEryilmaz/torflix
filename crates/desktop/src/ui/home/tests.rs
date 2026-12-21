@@ -5104,7 +5104,21 @@ fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppConte
     );
     assert!(tree.contains("starts over and deletes the"), "{tree}");
 
+    // So it asks first, as Cancel does, with how much goes; Keep it keeps it.
     click(cx, &*format!("download-{old}-switch").leak());
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Start over and delete 1 MB of Harbour"),
+        "{tree}"
+    );
+    click(cx, &*format!("download-{old}-keep").leak());
+    cx.run_until_parked();
+    let left = store.run_blocking(|r| r.downloads()).unwrap();
+    assert_eq!((left.len(), left[0].id), (1, old), "kept");
+    click(cx, &*format!("download-{old}-switch").leak());
+    cx.run_until_parked();
+    click(cx, &*format!("download-{old}-confirm").leak());
     cx.run_until_parked();
     let left = store.run_blocking(|r| r.downloads()).unwrap();
     assert_eq!(left.len(), 1, "{left:?}");

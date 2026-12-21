@@ -201,11 +201,16 @@ impl EntityInputHandler for Shell {
         &mut self,
         _: Range<usize>,
         bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // The candidate window opens under the field.
-        Some(bounds)
+        // Candidates are listed at the caret, or under the field until it
+        // was drawn there.
+        let caret = self
+            .typing(window)
+            .and_then(|(_, field)| field.caret_drawn.get())
+            .filter(|caret| bounds.contains(&caret.center()));
+        Some(caret.unwrap_or(bounds))
     }
 
     fn character_index_for_point(

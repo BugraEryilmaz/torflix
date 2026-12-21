@@ -210,6 +210,12 @@ impl Shell {
             cx.notify();
             return;
         }
+        // Nothing plays yet, so there is no moment to carry over: the title
+        // opens again from the other source.
+        if !target.current && session.state.time.is_none() {
+            self.open_from(target, window, cx);
+            return;
+        }
         let Some(current_origin) = switcher.origin.clone() else {
             switcher.status = "Wait until playback has started".into();
             cx.notify();
@@ -335,6 +341,39 @@ impl Shell {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The title still opening opens from `target` instead: this source is
+    /// given up, and the player stays, saying so.
+    fn open_from(&mut self, target: SavedSource, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(work), Some(id)) = (self.session_work(), self.session.as_ref().map(|s| s.id))
+        else {
+            return;
+        };
+        if let Some(session) = self.session.as_mut() {
+            session.switcher.status = format!("Opening {}", describe(&target)).into();
+        }
+        let reply = self
+            .store
+            .run(move |r| r.use_source(work, &target.info_hash, target.file));
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.session.as_ref().map(|s| s.id) != Some(id) {
+                    return;
+                }
+                match saved {
+                    Ok(_) => {
+                        shell.panel = None;
+                        shell.after_stop = crate::ui::home::AfterStop::Again;
+                        shell.perform(torflix_player::Action::Quit, window, cx);
+                    }
+                    Err(e) => shell.report(format!("Cannot save the new source: {e:#}"), cx),
+                }
             });
         })
         .detach();
@@ -495,28 +534,27 @@ impl Shell {
                     .child("This title has one source so far."),
             );
         }
-        // Its page looks for more while this one plays on; one chosen
-        // there takes over here at the same moment.
-        let findable = self.card(session.card).and_then(|card| card.open).is_some();
-        if findable {
-            list = list.child(
+        // More are looked for here, over the picture, while this one plays
+        // on; one chosen takes over at the same moment.
+        let first = switcher.sources.len();
+        let open = self.card(session.card).and_then(|card| card.open);
+        let more = match self.found_view(first, cursor, cx) {
+            Some(found) => Some(found),
+            None => open.map(|open| {
                 crate::ui::style::tab_button("find-sources", "Find another source…", false)
                     .debug_selector(|| "find-sources".into())
-                    .aria_label("Find another source on its page while this one plays")
+                    .aria_label("Find another source while this one plays")
                     .text_sm()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let open = this
-                            .session
-                            .as_ref()
-                            .and_then(|s| this.card(s.card))
-                            .and_then(|card| card.open);
-                        if let Some(open) = open {
-                            this.panel = None;
-                            this.choose_card_source(open, window, cx);
-                        }
-                    })),
-            );
-        }
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.find_in_player(open.clone(), window, cx)
+                    }))
+                    .into_any_element()
+            }),
+        };
+        let finding = self.finding_in_player();
+        let session = self.session.as_ref().expect("a session");
+        let switcher = &session.switcher;
+        let options = !switcher.sources.is_empty() || !self.found_in_player().is_empty();
         let confirm = switcher.confirm.clone().map(|(index, why)| {
             div()
                 .id("confirm-cut")
@@ -573,11 +611,17 @@ impl Shell {
             &self.chrome.panel_scroll,
         )
         .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
-        .child(div().text_color(rgb(MUTED)).child(
-            "Another encode of the same cut continues at this moment, paused or playing as now.",
-        ))
+        // What a switch does, until sources are looked for here: their own
+        // line says it then.
+        .when(!finding, |panel| {
+            panel.child(div().text_color(rgb(MUTED)).child(
+                "Another encode of the same cut continues at this moment, paused or playing as \
+                 now.",
+            ))
+        })
         .child(list)
-        .when(!switcher.sources.is_empty(), |panel| {
+        .children(more)
+        .when(options, |panel| {
             panel.child(
                 div()
                     .text_xs()
@@ -586,14 +630,16 @@ impl Shell {
             )
         })
         .children(confirm)
-        .child(
-            div()
-                .id("switch-status")
-                .role(Role::Status)
-                .aria_label(switcher.status.clone())
-                .text_color(rgb(0xff956b))
-                .child(switcher.status.clone()),
-        )
+        .when(!switcher.status.is_empty(), |panel| {
+            panel.child(
+                div()
+                    .id("switch-status")
+                    .role(Role::Status)
+                    .aria_label(switcher.status.clone())
+                    .text_color(rgb(0xff956b))
+                    .child(switcher.status.clone()),
+            )
+        })
     }
 }
 

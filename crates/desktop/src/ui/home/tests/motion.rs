@@ -151,7 +151,11 @@ fn a_stall_that_lasts_offers_a_way_on(cx: &mut TestAppContext) {
     let find = cx.debug_bounds("stall-source").expect("a way on").center();
     cx.simulate_click(find, gpui::Modifiers::default());
     cx.run_until_parked();
-    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Title));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player, "over the picture");
+        assert!(s.finding_in_player());
+    });
+    assert!(cx.debug_bounds("found-status").is_some());
 }
 
 /// A resume that gets no data has the same way on from its opening card.
@@ -179,7 +183,121 @@ fn an_opening_that_gets_nothing_offers_a_way_on(cx: &mut TestAppContext) {
     opening(12., cx);
     assert!(cx.debug_bounds("stall-source").is_some());
     let after = cx.debug_bounds("opening-stop").expect("Stop");
-    assert_eq!(stop.top(), after.top(), "Stop keeps its line");
+    assert_eq!(stop, after, "Stop stays where it was");
+
+    // Tab goes to Stop first, then to the other way on; Escape gives up at
+    // once wherever the keys are.
+    let sent = shell.update(cx, |s, _| s.session.as_ref().map(|s| s.id));
+    assert!(sent.is_some());
+    shell.update_in(cx, |s, window, cx| s.player_focus.focus(window, cx));
+    press(cx, "tab");
+    press(cx, "tab");
+    shell.update_in(cx, |s, window, cx| assert!(s.control_focused(window, cx)));
+}
+
+/// Escape while a title opens gives up in one press, wherever Tab went.
+#[gpui::test]
+fn escape_gives_up_an_opening_from_any_of_its_controls(cx: &mut TestAppContext) {
+    for tabs in [0, 1, 2] {
+        let (store, first, _second) = two_episodes();
+        let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+        let sent = fake_player(&shell, cx);
+        play_work(&shell, cx, first);
+        shell.update_in(cx, |s, window, cx| {
+            let state = Snapshot {
+                clock: 12.,
+                starving: true,
+                ..Default::default()
+            };
+            s.handle(Event::Snapshot(Box::new(state)), window, cx)
+        });
+        cx.run_until_parked();
+        let _ = sent.try_iter().count();
+        for _ in 0..tabs {
+            press(cx, "tab");
+        }
+        press(cx, "escape");
+        let actions: Vec<Action> = sent.try_iter().collect();
+        assert!(actions.contains(&Action::Quit), "after {tabs}: {actions:?}");
+    }
+}
+
+/// Another source chosen while nothing has played yet: the title opens
+/// again from it, and the player stays.
+#[gpui::test]
+fn a_title_still_opening_opens_again_from_another_source(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    store
+        .run_blocking(move |r| {
+            let found = candidate(
+                "Coastline.S01E01.1080p.WEB",
+                'e',
+                "torznab",
+                10,
+                torflix_core::policy::release::Confidence::High,
+            );
+            let source = crate::sources::new_source(&found, &pack('e'), 0).unwrap();
+            r.add_source(first, &source)?;
+            Ok(())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    play_work(&shell, cx, first);
+    press(cx, "o");
+    let settle = |cx: &mut VisualTestContext| {
+        for _ in 0..3 {
+            store.run_blocking(|_| Ok(())).unwrap();
+            cx.run_until_parked();
+        }
+    };
+    settle(cx);
+    let id = shell.update_in(cx, |s, window, cx| {
+        let session = s.session.as_mut().unwrap();
+        session.state.time = None;
+        let other = session.switcher.sources.iter().position(|s| !s.current);
+        let id = session.id;
+        s.switch_to(other.expect("the other source"), false, window, cx);
+        id
+    });
+    settle(cx);
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert!(actions.contains(&Action::Quit), "{actions:?}");
+    end(&shell, cx, End::Stopped);
+    settle(cx);
+    assert_eq!(playing(&shell, cx), Some(first), "it opens again");
+    shell.read_with(cx, |s, _| {
+        assert_ne!(s.session.as_ref().unwrap().id, id);
+        assert_eq!(s.page, Page::Player);
+    });
+    let hash = store
+        .run_blocking(move |r| Ok(r.sources(first)?.into_iter().find(|s| s.current)))
+        .unwrap()
+        .expect("a current source")
+        .info_hash;
+    assert_eq!(hash, "e".repeat(40));
+}
+
+/// Stop on a headset or keyboard gives up on the next episode while it is
+/// being looked for, and the system's overlay names what opens meanwhile.
+#[gpui::test]
+fn media_stop_gives_up_what_is_opening(cx: &mut TestAppContext) {
+    use crate::platform::media::Button;
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.holding = Some("Coastline S01E01".into());
+        s.handoff = true;
+        s.page = Page::Player;
+        s.player_focus.focus(window, cx);
+        cx.notify();
+        assert_eq!(s.now_playing().expect("shown").title, "Coastline S01E01");
+        s.media_button(Button::Play, window, cx);
+        assert!(s.handoff, "nothing to play yet");
+        s.media_button(Button::Stop, window, cx);
+        assert!(!s.handoff);
+        assert!(s.now_playing().is_none());
+    });
 }
 
 /// A stream that reports no length is playing once its picture moves.

@@ -498,6 +498,39 @@ impl Shell {
         .detach();
     }
 
+    /// Open library title `card` again, from the source it was just given.
+    pub(crate) fn play_again(&mut self, card: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let reply = self
+            .store
+            .run(move |r| crate::ui::home::load_saved(r, profile));
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                match saved {
+                    Ok(saved) => {
+                        let data = crate::ui::library::shelves(&saved, shell.samples);
+                        shell.set_shelves(data, Some(card), window, cx);
+                    }
+                    Err(e) => shell.report(format!("Cannot load the library: {e:#}"), cx),
+                }
+                // Given up with Escape, or left, meanwhile.
+                if !shell.handoff || shell.session.is_some() {
+                    return;
+                }
+                if let Some(found) = shell.card(card).filter(|c| c.source.is_some()) {
+                    shell.play_card(&found, window, cx);
+                }
+                if shell.session.is_none() {
+                    shell.end_handoff(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The next episode's page is finding its source under the player's
     /// Up next card: the viewer sees the player, not the page.
     pub(crate) fn finding_next(&self) -> bool {
