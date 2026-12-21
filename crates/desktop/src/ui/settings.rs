@@ -157,6 +157,8 @@ pub struct SettingsPage {
     pub(crate) update_detail: bool,
     /// How each source provider has answered is unfolded.
     pub(crate) health_open: bool,
+    /// Long lists of choices and forms that are unfolded, by name.
+    pub(crate) unfolded: std::collections::BTreeSet<&'static str>,
 }
 
 /// A limit that takes a typed value as well as its presets.
@@ -272,6 +274,7 @@ impl SettingsPage {
             custom_status: SharedString::default(),
             update_detail: false,
             health_open: false,
+            unfolded: Default::default(),
         }
     }
 
@@ -1010,6 +1013,35 @@ impl Shell {
 
     /// An ordered list of languages: each with a button to move it up and
     /// one to remove it, then the languages that can be added.
+    /// The chip that shows the rest of a long list of choices, or folds it
+    /// away again: what is chosen stays in sight either way.
+    pub(crate) fn fold(
+        &self,
+        id: &'static str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let open = self.settings_page.unfolded.contains(id);
+        plain_chip(
+            format!("fold-{id}"),
+            match open {
+                true => "Show less ▴".to_owned(),
+                false => format!("{text} ▾"),
+            },
+            Role::Button,
+            false,
+        )
+        .aria_label(SharedString::from(text.to_owned()))
+        .aria_expanded(open)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let unfolded = &mut this.settings_page.unfolded;
+            if !unfolded.remove(id) {
+                unfolded.insert(id);
+            }
+            cx.notify();
+        }))
+    }
+
     fn language_list(&mut self, list: List, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let mut settings = self.settings.clone();
         let current = list.get(&mut settings).clone();
@@ -1081,7 +1113,13 @@ impl Shell {
         if current.is_empty() {
             chosen = chosen.child(label("None: the file's default"));
         }
-        let mut add = choices().items_center().child(label("Add"));
+        let fold = match list {
+            List::Audio => "audio-languages",
+            List::Subtitles => "subtitle-languages",
+        };
+        let open = self.settings_page.unfolded.contains(fold);
+        chosen = chosen.child(self.fold(fold, "Add a language", cx));
+        let mut add = choices().items_center();
         let mut addable: Vec<&str> = Vec::new();
         if list == List::Audio {
             addable.push(ORIGINAL);
@@ -1116,7 +1154,7 @@ impl Shell {
             .flex_col()
             .gap_2()
             .child(chosen)
-            .child(add)
+            .when(open, |list| list.child(add))
     }
 
     fn playback_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1125,7 +1163,11 @@ impl Shell {
         let spoken = self.language_list(List::Audio, cx);
         let subtitle_language = self.language_list(List::Subtitles, cx);
         let mut understood = choices();
-        for (code, _, name) in LANGUAGES {
+        let all = self.settings_page.unfolded.contains("understood");
+        for (code, _, name) in LANGUAGES
+            .iter()
+            .filter(|(code, _, _)| all || s.understood.iter().any(|l| l == code))
+        {
             understood = understood.child(
                 chip(
                     format!("understood-{code}"),
@@ -1148,6 +1190,7 @@ impl Shell {
                 })),
             );
         }
+        understood = understood.child(self.fold("understood", "Other languages", cx));
         let toggle = |id: &'static str, text: &'static str, on: bool| {
             chip(id.into(), text.into(), Role::CheckBox, on)
         };
@@ -1592,7 +1635,9 @@ impl Shell {
             ))
     }
 
-    fn torrents_section(
+    /// How much torrents may take of the connection and the drive: one line
+    /// until the viewer wants to change it.
+    fn limits_section(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1662,32 +1707,46 @@ impl Shell {
         if !FLOORS.contains(&d.free_space_floor_mib) {
             floor = floor.child(label(size(d.free_space_floor_mib)));
         }
-        let allow = chip(
-            "torrents-allowed".into(),
-            "Allow torrent transfers".into(),
-            Role::CheckBox,
-            d.torrents_allowed,
-        )
-        .on_click(cx.listener(|this, _, w, cx| {
-            this.change_device(|d| d.torrents_allowed = !d.torrents_allowed, w, cx)
-        }));
-        section("Torrents")
-            .child(note(
-                "torrents-note",
-                "Torrent playback connects to other people's computers. They and the trackers see \
-                 this computer's IP address and what it plays, and it uploads the pieces it has \
-                 while a title plays. Nothing connects until you allow it, and transfers stop \
-                 when playback stops and when Torflix quits.",
-            ))
-            .child(setting("Peers", choices().child(allow)))
-            .child(setting("Download limit", download))
-            .child(setting("Upload limit", upload))
-            .child(setting("Keep free on the cache drive", floor))
-            .child(note(
-                "floor-note",
-                "Torrent playback will not start, and stops, saving its position, when the cache \
-                 drive has less free space than this.",
-            ))
+        let open = self.settings_page.unfolded.contains("limits");
+        let now = format!(
+            "Download {} · Upload {} · Keep {} free",
+            rate(d.download_limit_mbps)
+                .to_lowercase()
+                .replace("mbit", "Mbit"),
+            rate(d.upload_limit_mbps)
+                .to_lowercase()
+                .replace("mbit", "Mbit"),
+            size(d.free_space_floor_mib)
+        );
+        section("Transfer limits")
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("limits-now")
+                            .role(Role::Status)
+                            .aria_label(SharedString::from(now.clone()))
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(now),
+                    )
+                    .child(self.fold("limits", "Change", cx)),
+            )
+            .when(open, |section| {
+                section
+                    .child(setting("Download limit", download))
+                    .child(setting("Upload limit", upload))
+                    .child(setting("Keep free on the cache drive", floor))
+                    .child(note(
+                        "floor-note",
+                        "Torrent playback will not start, and stops, saving its position, when \
+                         the cache drive has less free space than this.",
+                    ))
+            })
     }
 
     fn keys_section(
@@ -2061,10 +2120,12 @@ impl Shell {
             Category::Playback => vec![self.playback_section(cx).into_any_element()],
             Category::Home => vec![self.home_section(cx).into_any_element()],
             // Where titles come from first: what Set up sources opens to.
+            // Then what a first title needs, then what few change.
             Category::Sources => vec![
                 self.providers_section(window, cx).into_any_element(),
                 self.quality_section(cx).into_any_element(),
-                self.torrents_section(window, cx).into_any_element(),
+                self.own_sources_section(window, cx).into_any_element(),
+                self.limits_section(window, cx).into_any_element(),
             ],
             Category::Accounts => vec![self.keys_section(window, cx).into_any_element()],
             Category::Following => vec![self.following_section(cx).into_any_element()],

@@ -2437,8 +2437,14 @@ fn play_is_answered_at_once_and_the_opening_says_where_it_is(cx: &mut TestAppCon
     shell.update_in(cx, |s, window, cx| {
         s.handle(state("", "12 peers · 4.2 Mbit/s", 6.), window, cx)
     });
+    // Counted from the press, whatever the player's own clock says.
+    cx.executor().advance_clock(Duration::from_secs(6));
     cx.run_until_parked();
-    assert!(a11y(cx).contains("Buffering · 12 peers · 4.2 Mbit/s · 6 s"));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Buffering · 12 peers · 4.2 Mbit/s · 6 s"),
+        "{tree}"
+    );
     // A length is known but nothing plays yet: still opening.
     shell.update_in(cx, |s, window, cx| {
         s.handle(
@@ -2753,8 +2759,37 @@ fn text_fields_take_accents_emoji_and_input_methods(cx: &mut TestAppContext) {
             .bounds_for_range(8..10, field, window, cx)
             .expect("a place");
         assert!(at.left() > field.left() + px(60.), "{at:?} in {field:?}");
-        assert!(at.size.width < px(10.) && field.contains(&at.center()));
+        assert!(at.size.width > px(10.) && field.contains(&at.center()));
+        // The caret alone, and what stands under a point: the same place.
+        let caret = s.bounds_for_range(9..9, field, window, cx).unwrap();
+        assert!(caret.left() > at.left() && caret.left() < at.right());
+        assert!(caret.size.width < px(10.));
+        let under = |x| gpui::point(x, field.center().y);
+        let index = s.character_index_for_point(under(at.left() + px(1.)), window, cx);
+        assert_eq!(index, Some(8), "the first composed character");
+        let index = s.character_index_for_point(under(caret.left() + px(1.)), window, cx);
+        assert_eq!(index, Some(9), "the second");
+        let off = gpui::point(field.left() - px(20.), field.center().y);
+        assert_eq!(s.character_index_for_point(off, window, cx), None);
     });
+    // A composition longer than the field: the clause being chosen stays in
+    // sight at its start, middle and end.
+    let long = "かんじ".repeat(40);
+    for chosen in [0..3, 60..63, 117..120] {
+        shell.update_in(cx, |s, window, cx| {
+            s.replace_and_mark_text_in_range(None, &long, Some(chosen.clone()), window, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        shell.update_in(cx, |s, window, cx| {
+            let field = s.discover.query.bounds.get().expect("drawn");
+            let range = 8 + chosen.start..8 + chosen.end;
+            let at = s.bounds_for_range(range, field, window, cx).unwrap();
+            assert!(
+                at.size.width > px(20.) && at.left() >= field.left() && at.right() <= field.right(),
+                "{chosen:?} at {at:?} in {field:?}"
+            );
+        });
+    }
     // A key while it composes goes to it, through the window's handler:
     // here the commit.
     commit("漢", cx);

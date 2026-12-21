@@ -857,6 +857,8 @@ impl Shell {
             );
         }
         let mut online = div().flex().flex_col().gap_2();
+        // What went wrong and its way out come first, in sight.
+        let mut trouble = None;
         if let Some(problem) = &captions.problem {
             // Others to choose from are named only when they are listed.
             let others = matches!(&captions.online, Online::Found(c) if c.len() > 1);
@@ -901,7 +903,7 @@ impl Shell {
                     })),
                 );
             }
-            online = online.child(
+            trouble = Some(
                 div()
                     .flex()
                     .flex_col()
@@ -1017,6 +1019,7 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(div().h_px().bg(rgb(0x333142)))
+            .children(trouble)
             .child(sized)
             .child(delay)
             .child(

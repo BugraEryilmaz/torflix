@@ -433,7 +433,11 @@ impl Shell {
                 cx.listener(|this, _, w, cx| this.change_profile(|s| s.region = None, w, cx)),
             ),
         );
-        for (code, name) in REGIONS {
+        let all = self.settings_page.unfolded.contains("regions");
+        for (code, name) in REGIONS
+            .iter()
+            .filter(|(code, _)| all || s.region.as_deref() == Some(*code))
+        {
             region = region.child(
                 chip(
                     format!("region-{code}"),
@@ -446,7 +450,8 @@ impl Shell {
                 })),
             );
         }
-        section("Sources and quality")
+        region = region.child(self.fold("regions", "Other countries", cx));
+        section("Quality")
             .child(note(
                 "quality-note",
                 "Automatic picks the best this display shows. Without “Only this quality”, a \
@@ -457,9 +462,11 @@ impl Shell {
             .child(setting("Release dates for", region))
     }
 
+    /// Where titles play from, as far as most need: the free films, torrents
+    /// and how what is searched answers.
     pub(crate) fn providers_section(
         &mut self,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let d = self.device.clone();
@@ -472,6 +479,120 @@ impl Shell {
         .on_click(cx.listener(|this, _, w, cx| {
             this.change_device(|d| d.archive_search = !d.archive_search, w, cx)
         }));
+        let allow = chip(
+            "torrents-allowed".into(),
+            "Allow torrent transfers".into(),
+            Role::CheckBox,
+            d.torrents_allowed,
+        )
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.change_device(|d| d.torrents_allowed = !d.torrents_allowed, w, cx)
+        }));
+        let now = torflix_store::now_ms();
+        let mut health: Vec<_> = self.health.values().cloned().collect();
+        // Those with something wrong first.
+        health.sort_by(|a, b| (a.failures == 0, &a.provider).cmp(&(b.failures == 0, &b.provider)));
+        let mut status = div().flex().flex_col().gap_1().text_sm();
+        let failing = health.iter().filter(|h| h.failures > 0).count();
+        let summary: SharedString = match (health.len(), failing) {
+            (0, _) => "No searches yet".into(),
+            (1, 0) => "The one asked is answering".into(),
+            (all, 0) => format!("All {all} are answering").into(),
+            (all, failing) => format!("{} of {all} are answering", all - failing).into(),
+        };
+        let unfolded = self.settings_page.health_open;
+        for h in &health {
+            let kind = match h.provider.split_once(':') {
+                Some(("peertube", _)) => " (PeerTube)",
+                Some(("feed", _)) => " (feed)",
+                _ => "",
+            };
+            let line = format!(
+                "{}{kind}: {}",
+                crate::ui::discover::provider_name(&h.provider),
+                h.describe(now)
+            );
+            status = status.child(
+                div()
+                    .id(SharedString::from(format!("health-{}", h.provider)))
+                    .role(Role::Paragraph)
+                    .aria_label(SharedString::from(line.clone()))
+                    .text_color(rgb(if h.failures > 0 { 0xff956b } else { MUTED }))
+                    .child(line),
+            );
+        }
+        let health = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("health-summary")
+                            .debug_selector(|| "health-summary".into())
+                            .role(Role::Status)
+                            .aria_label(summary.clone())
+                            .text_sm()
+                            .text_color(rgb(if failing > 0 { style::CAUTION } else { MUTED }))
+                            .child(summary),
+                    )
+                    .when(!health.is_empty(), |row| {
+                        row.child(
+                            button_style(false)
+                                .id("health-details")
+                                .debug_selector(|| "health-details".into())
+                                .role(Role::Button)
+                                .aria_label("How each provider has answered")
+                                .aria_expanded(unfolded)
+                                .text_sm()
+                                .child(if unfolded { "Hide details" } else { "Details" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_page.health_open =
+                                        !this.settings_page.health_open;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(unfolded, |part| part.child(status));
+        section("Where titles play from")
+            .child(note(
+                "providers-note",
+                "The free films work as they are. Most other titles come as torrents, from the \
+                 sources you add below.",
+            ))
+            .child(setting("Free films", choices().child(archive)))
+            .child(setting(
+                "Torrents",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(choices().child(allow))
+                    .child(note(
+                        "torrents-note",
+                        "Other people's computers and the trackers see this computer's IP address \
+                         and what it plays, and it uploads the pieces it has while a title plays. \
+                         Nothing connects until you allow it, and transfers stop when playback \
+                         stops and when Torflix quits.",
+                    )),
+            ))
+            .child(setting("Working now", health))
+    }
+
+    /// The viewer's own sources: what is added in sight, and each form for
+    /// another behind its button.
+    pub(crate) fn own_sources_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let d = self.device.clone();
         let mut hosts = choices();
         for host in &d.peertube_hosts {
             let gone = host.clone();
@@ -689,78 +810,6 @@ impl Shell {
             window,
             cx,
         );
-        let now = torflix_store::now_ms();
-        let mut health: Vec<_> = self.health.values().cloned().collect();
-        // Those with something wrong first.
-        health.sort_by(|a, b| (a.failures == 0, &a.provider).cmp(&(b.failures == 0, &b.provider)));
-        let mut status = div().flex().flex_col().gap_1().text_sm();
-        let failing = health.iter().filter(|h| h.failures > 0).count();
-        let summary: SharedString = match (health.len(), failing) {
-            (0, _) => "No searches yet".into(),
-            (1, 0) => "The one asked is answering".into(),
-            (all, 0) => format!("All {all} are answering").into(),
-            (all, failing) => format!("{} of {all} are answering", all - failing).into(),
-        };
-        let unfolded = self.settings_page.health_open;
-        for h in &health {
-            let kind = match h.provider.split_once(':') {
-                Some(("peertube", _)) => " (PeerTube)",
-                Some(("feed", _)) => " (feed)",
-                _ => "",
-            };
-            let line = format!(
-                "{}{kind}: {}",
-                crate::ui::discover::provider_name(&h.provider),
-                h.describe(now)
-            );
-            status = status.child(
-                div()
-                    .id(SharedString::from(format!("health-{}", h.provider)))
-                    .role(Role::Paragraph)
-                    .aria_label(SharedString::from(line.clone()))
-                    .text_color(rgb(if h.failures > 0 { 0xff956b } else { MUTED }))
-                    .child(line),
-            );
-        }
-        let health = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .id("health-summary")
-                            .debug_selector(|| "health-summary".into())
-                            .role(Role::Status)
-                            .aria_label(summary.clone())
-                            .text_sm()
-                            .text_color(rgb(if failing > 0 { style::CAUTION } else { MUTED }))
-                            .child(summary),
-                    )
-                    .when(!health.is_empty(), |row| {
-                        row.child(
-                            button_style(false)
-                                .id("health-details")
-                                .debug_selector(|| "health-details".into())
-                                .role(Role::Button)
-                                .aria_label("How each provider has answered")
-                                .aria_expanded(unfolded)
-                                .text_sm()
-                                .child(if unfolded { "Hide details" } else { "Details" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_page.health_open =
-                                        !this.settings_page.health_open;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .when(unfolded, |part| part.child(status));
         let add = |id: &'static str, text: &'static str| {
             button_style(false)
                 .id(id)
@@ -768,21 +817,14 @@ impl Shell {
                 .aria_label(text)
                 .child("Add")
         };
-        section("Source providers")
+        let open = |id: &str| self.settings_page.unfolded.contains(id);
+        let (host_open, indexer_open, feed_open) =
+            (open("add-site"), open("add-indexer"), open("add-rss"));
+        section("Your own sources")
             .child(note(
-                "providers-note",
-                "Where Torflix looks for something to play. The free films work as they are; add \
-                 your own indexers or feeds for more.",
-            ))
-            .child(setting("Free films", choices().child(archive)))
-            .child(setting(
-                "PeerTube",
-                div().flex().flex_col().gap_2().child(hosts).child(
-                    div().flex().flex_wrap().gap_2().child(add_host).child(
-                        add("add-peertube", "Add PeerTube instance")
-                            .on_click(cx.listener(|this, _, w, cx| this.add_peertube(w, cx))),
-                    ),
-                ),
+                "own-sources-note",
+                "An indexer is a Torznab address, as Prowlarr and Jackett give. Searches go \
+                 directly from this computer.",
             ))
             .child(
                 setting(
@@ -795,7 +837,8 @@ impl Shell {
                         .flex_col()
                         .gap_2()
                         .child(torznab)
-                        .child(
+                        .child(choices().child(self.fold("add-indexer", "Add an indexer", cx)))
+                        .children(indexer_open.then(|| {
                             div()
                                 .flex()
                                 .flex_wrap()
@@ -807,25 +850,45 @@ impl Shell {
                                     add("add-torznab", "Add Torznab endpoint").on_click(
                                         cx.listener(|this, _, _, cx| this.add_torznab(cx)),
                                     ),
-                                ),
-                        ),
+                                )
+                        })),
                 )
                 .items_start(),
             )
             .child(setting(
                 "RSS feeds",
-                div().flex().flex_col().gap_2().child(feeds).child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(feed_label.min_w(px(120.)).w(px(130.)))
-                        .child(feed_url.min_w(px(150.)).flex_1())
-                        .child(
-                            add("add-feed", "Add feed")
-                                .on_click(cx.listener(|this, _, _, cx| this.add_feed(cx))),
-                        ),
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(feeds)
+                    .child(choices().child(self.fold("add-rss", "Add a feed", cx)))
+                    .children(feed_open.then(|| {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(feed_label.min_w(px(120.)).w(px(130.)))
+                            .child(feed_url.min_w(px(150.)).flex_1())
+                            .child(
+                                add("add-feed", "Add feed")
+                                    .on_click(cx.listener(|this, _, _, cx| this.add_feed(cx))),
+                            )
+                    })),
+            ))
+            .child(setting(
+                "PeerTube",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(hosts.child(self.fold("add-site", "Add a site", cx)))
+                    .children(host_open.then(|| {
+                        div().flex().flex_wrap().gap_2().child(add_host).child(
+                            add("add-peertube", "Add PeerTube instance")
+                                .on_click(cx.listener(|this, _, w, cx| this.add_peertube(w, cx))),
+                        )
+                    })),
             ))
             .when(!self.settings_page.sources.status.is_empty(), |section| {
                 section.child(
@@ -838,12 +901,10 @@ impl Shell {
                         .child(self.settings_page.sources.status.clone()),
                 )
             })
-            .child(setting("Working now", health))
             .child(note(
                 "providers-private",
-                "Searches go directly from this computer. An indexer is a Torznab address, as \
-                 Prowlarr and Jackett give. Addresses and keys are kept in the system credential \
-                 store and never written to logs.",
+                "Addresses and keys are kept in the system credential store and never written to \
+                 logs.",
             ))
     }
 }

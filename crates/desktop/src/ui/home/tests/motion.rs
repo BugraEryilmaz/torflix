@@ -180,7 +180,12 @@ fn an_opening_that_gets_nothing_offers_a_way_on(cx: &mut TestAppContext) {
     opening(5., cx);
     let stop = cx.debug_bounds("opening-stop").expect("Stop");
     assert!(cx.debug_bounds("stall-source").is_none());
-    opening(12., cx);
+    // The player's clock starts late: the press is what counts.
+    for _ in 0..12 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    opening(6., cx);
     assert!(cx.debug_bounds("stall-source").is_some());
     let after = cx.debug_bounds("opening-stop").expect("Stop");
     assert_eq!(stop, after, "Stop stays where it was");
@@ -488,8 +493,8 @@ fn followed(cx: &mut VisualTestContext) -> String {
     tree["nodes"][id].to_string()
 }
 
-/// Its way out of a stall stands beside an open panel, never under it: the
-/// Sources panel alone takes its place, as the way on itself.
+/// Its way out of a stall stands beside an open panel, never under it. The
+/// Sources panel is its way on: the card then keeps the words and Stop.
 #[gpui::test]
 fn a_stall_keeps_its_way_on_beside_an_open_panel(cx: &mut TestAppContext) {
     let (store, first, _second) = two_episodes();
@@ -505,8 +510,10 @@ fn a_stall_keeps_its_way_on_beside_an_open_panel(cx: &mut TestAppContext) {
         (1280., "l"),
         (1280., "v"),
         (1280., "i"),
+        (1280., "o"),
         (900., "l"),
         (900., "i"),
+        (900., "o"),
     ] {
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(640.)));
         press(cx, key);
@@ -516,12 +523,208 @@ fn a_stall_keeps_its_way_on_beside_an_open_panel(cx: &mut TestAppContext) {
             card.right() <= panel.left() && card.left() >= gpui::px(0.),
             "{key} at {width}: {card:?} beside {panel:?}"
         );
+        assert!(cx.debug_bounds("stall-stop").is_some(), "{key}");
+        assert_eq!(
+            cx.debug_bounds("stall-source").is_none(),
+            key == "o",
+            "{key}: the sources are offered once"
+        );
         press(cx, key);
     }
-    press(cx, "o");
-    assert!(cx.debug_bounds("panel-layer").is_some());
-    assert!(cx.debug_bounds("player-stalled").is_none());
-    assert!(cx.debug_bounds("player-buffering").is_some());
+}
+
+/// Preparing a source can take as long as it likes before the player says
+/// anything: the wait is counted from the press, and at the deadline
+/// another source is offered. The system's overlay says it opens meanwhile.
+#[gpui::test]
+fn a_slow_preparation_offers_a_way_on_too(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    cx.simulate_accessibility_activation();
+    play_work(&shell, cx, first);
+    shell.update(cx, |s, _| {
+        s.session.as_mut().unwrap().state = Snapshot::default();
+        assert!(s.now_playing().unwrap().opening);
+    });
+    let mut offered = None;
+    for second in 1..=15 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        if offered.is_none() && cx.debug_bounds("stall-source").is_some() {
+            offered = Some(second);
+        }
+    }
+    assert!(
+        offered.is_some_and(|s| (10..=15).contains(&s)),
+        "{offered:?}"
+    );
+    let tree = a11y(cx);
+    assert!(tree.contains("Starting · 15 s"), "{tree}");
+    // It plays: the count and the card go, and the overlay says so.
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    assert!(cx.debug_bounds("player-opening").is_none());
+    shell.read_with(cx, |s, _| assert!(!s.now_playing().unwrap().opening));
+}
+
+/// Trying one source after another can take a while too: the list of them
+/// is offered from the card, on the title's page.
+#[gpui::test]
+fn a_long_search_offers_the_list_of_sources(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[episode(1, "Pilot", Some("2020-01-01"), None)],
+            )?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let (_answer, events) = async_channel::unbounded();
+    shell.update_in(cx, |s, window, cx| {
+        s.device.torrents_allowed = true;
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events));
+        s.show_title(saved, None, false, window, cx);
+        s.play_title(window, cx);
+    });
+    cx.run_until_parked();
+    let stop = cx.debug_bounds("handoff-stop").expect("Stop");
+    for _ in 0..13 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    assert_eq!(cx.debug_bounds("handoff-stop"), Some(stop), "it stays put");
+    super::click(cx, "handoff-sources");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Title);
+        assert!(!s.handoff && !s.starting());
+        assert!(s.discover.title.as_ref().unwrap().search.is_some());
+    });
+}
+
+/// How a switch came out is said over the picture when its panel is
+/// closed: a failure in plain words, with what was said behind Details and
+/// the other sources a press away. It goes by itself unless it is read.
+#[gpui::test]
+fn a_failed_switch_is_told_over_the_picture(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    cx.simulate_accessibility_activation();
+    let fail = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.switch_came(
+                "Could not switch: nobody is sharing it. This one plays on.".into(),
+                Some("no data in 20 s: swarm silent".into()),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+    };
+    fail(cx);
+    assert!(cx.debug_bounds("switch-came").is_some());
+    let tree = a11y(cx);
+    assert!(tree.contains("This one plays on"), "{tree}");
+    assert!(!tree.contains("swarm silent"), "{tree}");
+    super::click(cx, "switch-details");
+    assert!(a11y(cx).contains("swarm silent"));
+    cx.executor().advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("switch-came").is_some(), "being read");
+    super::click(cx, "switch-other");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.panel, Some(crate::ui::controls::Panel::Sources))
+    });
+    assert!(cx.debug_bounds("switch-came").is_some(), "in the panel");
+    shell.update(cx, |s, _| s.panel = None);
+    fail(cx);
+    cx.executor().advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("switch-came").is_none(), "gone by itself");
+}
+
+/// A closed panel fades out of the way: the picture takes the pointer at
+/// once. With reduced motion it is gone in the same frame.
+#[gpui::test]
+fn a_closed_panel_fades_and_never_takes_a_click(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    press(cx, "v");
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let was = cx.debug_bounds("panel-layer").expect("open");
+    press(cx, "v");
+    assert!(cx.debug_bounds("panel-layer").is_none());
+    assert_eq!(cx.debug_bounds("panel-leaving"), Some(was), "in its place");
+    let _ = sent.try_iter().count();
+    cx.simulate_click(was.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert_eq!(actions, [Action::Pause], "the picture took it");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("panel-leaving").is_none());
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    press(cx, "v");
+    press(cx, "v");
+    assert!(cx.debug_bounds("panel-leaving").is_none());
+}
+
+/// A genre whose first page has nothing of the kind chosen still goes on:
+/// it says so, and the next page can be asked for.
+#[gpui::test]
+fn a_filter_that_hides_a_whole_page_keeps_the_way_to_the_next(cx: &mut TestAppContext) {
+    let (store, _) = ada_store(false);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_keystrokes("d");
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| {
+        let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.browse_catalog = |_, _, _, page| {
+            let hit = |id: u64, name: &str, kind| torflix_providers::tmdb::Hit {
+                id,
+                kind,
+                name: name.into(),
+                year: Some(2020),
+                overview: String::new(),
+                poster: None,
+            };
+            Ok(match page {
+                1 => vec![hit(10, "Big Laughs", torflix_providers::Kind::Movie)],
+                2 => vec![hit(11, "Small Laughs", torflix_providers::Kind::Movie)],
+                3 => vec![hit(12, "Sitcom Street", torflix_providers::Kind::Series)],
+                _ => Vec::new(),
+            })
+        };
+        s.discover.kind = Some(torflix_core::catalog::TitleKind::Series);
+        s.choose_genre(Some("Comedy".into()), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("results-empty").is_some(), "it says so");
+    super::click(cx, "browse-more");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("results-empty").is_some());
+    super::click(cx, "browse-more");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.discover.hits.len(), 1);
+        assert_eq!(s.discover.hits[0].name, "Sitcom Street");
+    });
+    assert!(cx.debug_bounds("results-empty").is_none());
 }
 
 /// A source taking over is a switch with its own words, on the picture or

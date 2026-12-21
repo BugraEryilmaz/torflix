@@ -347,7 +347,17 @@ impl Shell {
                     .truncate()
                     .text_sm()
                     .text_color(rgb(style::WARNING))
-                    .when(!long, |slot| slot.child(self.notice.clone())),
+                    .when(!long, |slot| {
+                        slot.child(match under_way(&self.notice) {
+                            true => crate::ui::motion::waiting(
+                                "notice-ring",
+                                div().truncate().child(self.notice.clone()),
+                                0xffffff,
+                            )
+                            .into_any_element(),
+                            false => self.notice.clone().into_any_element(),
+                        })
+                    }),
             )
             .when_some(playing, |bar, playing| {
                 bar.child(
@@ -467,7 +477,17 @@ impl Shell {
                         .bg(rgb(style::ROW))
                         .text_sm()
                         .text_color(rgb(style::WARNING))
-                        .when(failure.is_none(), |line| line.child(notice.clone()))
+                        .when(failure.is_none(), |line| {
+                            line.child(match under_way(&notice) {
+                                true => crate::ui::motion::waiting(
+                                    "notice-line-ring",
+                                    notice.clone(),
+                                    0xffffff,
+                                )
+                                .into_any_element(),
+                                false => notice.clone().into_any_element(),
+                            })
+                        })
                         .when_some(failure, |line, (retry, detail, open)| {
                             use crate::ui::home::Retry;
                             // A saved torrent that failed can be swapped for
@@ -744,7 +764,18 @@ impl Shell {
                     .when(said, |line| line.min_w(gpui::rems(18.)))
                     .text_sm()
                     .text_color(rgb(style::WARNING))
-                    .child(status),
+                    .child(match under_way(&status) {
+                        true => crate::ui::motion::waiting("status-ring", status, 0xffffff)
+                            .into_any_element(),
+                        false => status.into_any_element(),
+                    }),
             )
     }
+}
+
+/// A line that says something is being done, for as long as it is.
+fn under_way(line: &str) -> bool {
+    ["Opening ", "Finding ", "Stopping "]
+        .iter()
+        .any(|start| line.starts_with(start))
 }

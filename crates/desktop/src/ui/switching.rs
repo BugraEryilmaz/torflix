@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use gpui::{Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, rgb};
+use gpui::{
+    AnyElement, Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, rgb,
+};
 use torflix_core::WorkId;
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
 use torflix_player::{Request, Switch, SwitchStatus};
@@ -21,6 +23,7 @@ use torflix_torrent::Cancel;
 use crate::sources::{self, Keep, Origin};
 use crate::ui::card::MUTED;
 use crate::ui::home::{Shell, button_style};
+use crate::ui::style;
 
 /// The target is warmed for at most this long before the switch starts.
 const WARM_BUDGET: Duration = Duration::from_secs(12);
@@ -44,6 +47,32 @@ pub struct Pending {
     pub origin: Option<Origin>,
 }
 
+/// How a switch came out, said where the viewer is: over the picture, or
+/// in the Sources panel while it is open.
+pub struct Came {
+    pub said: SharedString,
+    pub failed: bool,
+    /// What the engine or the player said, behind Details.
+    pub detail: Option<SharedString>,
+    pub open: bool,
+    /// Takes it off the picture after a while.
+    _gone: gpui::Task<()>,
+}
+
+/// A switch that worked is said this long, and one that did not this long.
+const SAID: Duration = Duration::from_secs(4);
+const FAILED: Duration = Duration::from_secs(15);
+
+/// Why a switch did not happen, in a viewer's words.
+fn not_switched(why: &str) -> String {
+    let plain = sources::plain(why);
+    let plain = plain.split(": ").next().unwrap_or(&plain);
+    format!(
+        "Could not switch: {}. This one plays on.",
+        plain.trim_end_matches('.')
+    )
+}
+
 /// A session's sources and switch state.
 pub struct Switcher {
     pub sender: mpsc::Sender<Request>,
@@ -59,6 +88,7 @@ pub struct Switcher {
     /// The runtime of the current source was saved.
     pub recorded: bool,
     pub status: SharedString,
+    pub came: Option<Came>,
     /// Stops opening or warming a target.
     pub cancel: Cancel,
     /// A source just found for this title, by info hash and file: the
@@ -78,6 +108,7 @@ impl Switcher {
             generation: 0,
             recorded: false,
             status: SharedString::default(),
+            came: None,
             cancel: Cancel::new(),
             want: None,
         }
@@ -145,9 +176,138 @@ pub fn describe(source: &SavedSource) -> String {
     parts.join(" · ")
 }
 
+/// The words of how a switch came out, and what is behind Details.
+fn came_said(came: &Came) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("switch-came")
+        .debug_selector(|| "switch-came".into())
+        .role(match came.failed {
+            true => Role::Alert,
+            false => Role::Status,
+        })
+        .aria_label(came.said.clone())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .when(came.failed, |said| said.text_color(rgb(style::WARNING)))
+                .child(came.said.clone()),
+        )
+        .when_some(came.detail.clone().filter(|_| came.open), |said, detail| {
+            said.child(
+                div()
+                    .id("switch-came-detail")
+                    .role(Role::Paragraph)
+                    .aria_label(detail.clone())
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(detail),
+            )
+        })
+}
+
 impl Shell {
     fn session_work(&self) -> Option<WorkId> {
         self.session.as_ref()?.saving.as_ref().map(|s| s.work)
+    }
+
+    /// Say how a switch came out, for a while.
+    pub(crate) fn switch_came(
+        &mut self,
+        said: String,
+        why: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let failed = why.is_some();
+        let gone = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(if failed { FAILED } else { SAID })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(session) = shell.session.as_mut() {
+                    // Being read, it stays.
+                    if session.switcher.came.as_ref().is_some_and(|c| !c.open) {
+                        session.switcher.came = None;
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if let Some(session) = self.session.as_mut() {
+            session.switcher.status = SharedString::default();
+            session.switcher.came = Some(Came {
+                said: said.into(),
+                failed,
+                detail: why.map(Into::into),
+                open: false,
+                _gone: gone,
+            });
+        }
+        cx.notify();
+    }
+
+    /// How a switch came out, over the picture: in the Sources panel while
+    /// that is open.
+    pub(crate) fn switch_came_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.panel == Some(crate::ui::controls::Panel::Sources) || self.switching().is_some() {
+            return None;
+        }
+        let came = self.session.as_ref()?.switcher.came.as_ref()?;
+        let actions = came.failed.then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_2()
+                .child(
+                    style::tab_button("switch-other", "Try another source", false)
+                        .debug_selector(|| "switch-other".into())
+                        .text_sm()
+                        .aria_keyshortcuts("O")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_panel(crate::ui::controls::Panel::Sources, window, cx)
+                        })),
+                )
+                .children(self.came_details(cx))
+        });
+        Some(
+            crate::ui::motion::fade(
+                "switch-came-in",
+                came_said(came)
+                    .max_w(gpui::px(520.))
+                    .px_5()
+                    .py_3()
+                    .rounded_xl()
+                    .bg(gpui::rgba(0x100f1cf0))
+                    .occlude()
+                    .items_center()
+                    .children(actions),
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// The button that shows what was said of a failed switch.
+    fn came_details(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let came = self.session.as_ref()?.switcher.came.as_ref()?;
+        came.detail.as_ref()?;
+        Some(
+            style::tab_button(
+                "switch-details",
+                if came.open { "Hide details" } else { "Details" },
+                false,
+            )
+            .text_sm()
+            .aria_expanded(came.open)
+            .on_click(cx.listener(|this, _, _, cx| {
+                let came = this.session.as_mut().and_then(|s| s.switcher.came.as_mut());
+                if let Some(came) = came {
+                    came.open = !came.open;
+                }
+                cx.notify();
+            })),
+        )
     }
 
     /// Read the playing title's saved sources for the panel.
@@ -248,11 +408,15 @@ impl Shell {
             Plan::FromStart => false,
             Plan::Ask(why) => {
                 switcher.confirm = Some((index, why));
+                // Asked in the panel, which may be closed: the source was
+                // chosen on the title's page.
+                self.panel = Some(crate::ui::controls::Panel::Sources);
                 cx.notify();
                 return;
             }
         };
         switcher.confirm = None;
+        switcher.came = None;
         let label = describe(&target);
         let token = format!("switch-{}", REQUESTS.fetch_add(1, Ordering::Relaxed));
         switcher.status = format!("Opening {label}").into();
@@ -337,7 +501,7 @@ impl Shell {
                     }
                     Err(e) => {
                         switcher.pending = None;
-                        switcher.status = format!("Not switched: {e}").into();
+                        shell.switch_came(not_switched(&e), Some(e), cx);
                     }
                 }
                 cx.notify();
@@ -418,8 +582,8 @@ impl Shell {
                         self.device.free_space_floor_mib.saturating_mul(1 << 20),
                     ));
                 }
-                switcher.status = format!("Now playing {}", pending.label).into();
-                self.notice = format!("Switched to {}", pending.label).into();
+                let said = format!("Now playing {}", pending.label);
+                self.switch_came(said, None, cx);
                 if let Some(work) = work {
                     let (hash, file) = (pending.info_hash, pending.file);
                     let reply = self.store.run(move |r| r.use_source(work, &hash, file));
@@ -437,8 +601,6 @@ impl Shell {
             }
             SwitchStatus::RolledBack { label, reason } if ours(label) => {
                 let pending = switcher.pending.take().expect("checked above");
-                switcher.status = format!("Kept the current source: {reason}").into();
-                self.notice = format!("Kept the current source: {reason}").into();
                 // The player found another runtime once the file opened. Ask,
                 // as for a runtime known up front, instead of failing again.
                 if is_runtime_gap(reason)
@@ -448,6 +610,11 @@ impl Shell {
                         .position(|s| s.info_hash == pending.info_hash && s.file == pending.file)
                 {
                     switcher.confirm = Some((index, reason.clone()));
+                    switcher.status = SharedString::default();
+                    self.panel = Some(crate::ui::controls::Panel::Sources);
+                    self.chrome.panel_cursor = None;
+                } else {
+                    self.switch_came(not_switched(reason), Some(reason.clone()), cx);
                 }
             }
             _ => {}
@@ -634,6 +801,14 @@ impl Shell {
             )
         })
         .children(confirm)
+        .when_some(switcher.came.as_ref(), |panel, came| {
+            panel.child(
+                came_said(came).children(
+                    self.came_details(cx)
+                        .map(|button| div().flex().child(button)),
+                ),
+            )
+        })
         .when(!switcher.status.is_empty(), |panel| {
             panel.child(
                 div()

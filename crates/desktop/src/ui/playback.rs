@@ -109,6 +109,15 @@ pub struct Session {
     pub opened: bool,
 }
 
+/// A press of Play still being answered.
+pub struct Asked {
+    at: Instant,
+    /// The title's other sources were read, for the way on.
+    late: bool,
+    /// Moves the count on, and the way on into sight, each second.
+    _tick: gpui::Task<()>,
+}
+
 /// A stall this long, in seconds, offers another source: a swarm that has
 /// only slowed down comes back sooner.
 pub const STUCK: f64 = 12.;
@@ -206,6 +215,57 @@ fn read_late(
 }
 
 impl Shell {
+    /// Play was pressed: what the viewer waits is counted from here, over
+    /// finding a source, preparing it and connecting, to the first picture.
+    pub(crate) fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let going = this.update_in(cx, |shell, window, cx| {
+                    let finding = shell.handoff && shell.session.is_none();
+                    if !finding && !shell.opening() {
+                        return false;
+                    }
+                    let late = shell.opening_wait(cx) >= STUCK && shell.session.is_some();
+                    if let Some(asked) = shell.asked.as_mut()
+                        && late
+                        && !asked.late
+                    {
+                        asked.late = true;
+                        shell.load_sources(window, cx);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !going.unwrap_or(false) {
+                    break;
+                }
+            }
+        });
+        self.asked = Some(Asked {
+            at: cx.background_executor().now(),
+            late: false,
+            _tick: tick,
+        });
+    }
+
+    /// How long ago Play was pressed for what opens now, in seconds.
+    pub(crate) fn opening_wait(&self, cx: &gpui::App) -> f64 {
+        let now = cx.background_executor().now();
+        self.asked
+            .as_ref()
+            .map_or(0., |a| now.saturating_duration_since(a.at).as_secs_f64())
+    }
+
+    /// A session has just begun: its opening goes on from the press that
+    /// found its source, or starts here, and the system hears of it.
+    fn begun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.handoff || self.asked.is_none() {
+            self.ask(window, cx);
+        }
+        self.sync_media();
+    }
+
     /// Settings that apply when the next session starts.
     fn options(&self) -> Options {
         Options {
@@ -477,6 +537,7 @@ impl Shell {
             starved_at: None,
             opened: false,
         });
+        self.begun(window, cx);
         if let Some(updater) = &self.updater {
             updater.set_playing(true);
         }
@@ -513,6 +574,7 @@ impl Shell {
             });
         }
         self.session = Some(session);
+        self.begun(window, cx);
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
         self.show_controls(window, cx);
@@ -707,15 +769,13 @@ impl Shell {
                 } else {
                     None
                 };
-                // Its other sources, for the way out of a source that sends
-                // nothing, before the first frame or after it.
-                let waited =
-                    |s: &Session| s.stuck() || (s.state.time.is_none() && s.state.clock >= STUCK);
-                let before = waited(session);
+                // Its other sources, for the way out of a source that has
+                // stopped sending. Before the first frame the press counts.
+                let before = session.stuck();
                 session.opened |= state.time.is_some()
                     && (state.duration.is_some() || (state.loaded && !state.starving));
                 session.state = state;
-                if waited(session) && !before {
+                if session.stuck() && !before {
                     self.load_sources(window, cx);
                 }
                 if let Some(checkpoint) = checkpoint
@@ -800,6 +860,9 @@ impl Shell {
                 // until it opens. Anything else returns to the page it was
                 // started from.
                 self.handoff = onward(after) && stopped_saving;
+                if self.handoff {
+                    self.ask(window, cx);
+                }
                 self.holding = (after == AfterStop::Again).then(|| session.title.clone());
                 self.next_up = session.next.clone().filter(|_| after == AfterStop::Next);
                 self.discover.in_player = None;

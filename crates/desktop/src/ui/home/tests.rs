@@ -1313,6 +1313,11 @@ fn a_limit_takes_a_value_of_ones_own(cx: &mut TestAppContext) {
     });
     cx.simulate_resize(size(px(1280.), px(2400.)));
     cx.run_until_parked();
+    // One line until the viewer wants to change it.
+    let tree = a11y(cx);
+    assert!(tree.contains("Download unlimited · Upload"), "{tree}");
+    assert!(!tree.contains("Custom…"), "{tree}");
+    click(cx, "fold-limits");
     assert!(a11y(cx).contains("Custom…"));
     click(cx, "download-custom");
     // Opened with the value now, selected, so typing replaces it.
@@ -4170,6 +4175,40 @@ fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
     press("enter", cx);
     assert!(a11y(cx).contains("Profile default (off)"));
 
+    // Its episodes' own menus open from the keys too: Tab reaches the
+    // chosen episode's, Enter opens it, and Escape gives the keys back.
+    click(cx, &*format!("episode-more-{lies}").leak());
+    press("escape", cx);
+    shell.update_in(cx, |s, window, cx| s.discover.focus.focus(window, cx));
+    let name = |cx: &mut VisualTestContext| {
+        let json: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
+        let key = json["gpui_focus"].as_str().unwrap_or_default().to_owned();
+        let label = &json["nodes"][key.as_str()]["aria"]["label"];
+        label.as_str().unwrap_or_default().to_owned()
+    };
+    let mut passed = Vec::new();
+    for _ in 0..60 {
+        press("tab", cx);
+        passed.push(name(cx));
+        if passed.last().unwrap().starts_with("More for E2") {
+            break;
+        }
+    }
+    let more = passed.iter().filter(|n| n.starts_with("More for")).count();
+    assert_eq!(more, 1, "one stop, the chosen episode's: {passed:?}");
+    for key in ["enter", "space"] {
+        press(key, cx);
+        assert!(a11y(cx).contains("Mark watched up to here"), "{key}");
+        press("escape", cx);
+        assert!(
+            name(cx).starts_with("More for E2"),
+            "{key}: the keys are back"
+        );
+    }
+    press("shift-tab", cx);
+    press("tab", cx);
+    assert!(name(cx).starts_with("More for E2"), "both ways");
+
     // Watched up to the second episode: the next one has no date yet.
     // An episode's own button opens its menu, as a right click does: it
     // marks the episode, or everything up to it.
@@ -4349,7 +4388,10 @@ fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
         let switcher = &s.session.as_ref().unwrap().switcher;
         assert!(switcher.pending.is_none());
         assert!(matches!(&switcher.origin, Some(crate::sources::Origin::Torrent { info_hash, .. }) if *info_hash == "a".repeat(40)));
-        assert!(s.notice.contains("Kept the current source"));
+        // Over the picture, in plain words, with the player's own behind.
+        let came = switcher.came.as_ref().expect("told");
+        assert!(came.failed && came.said.ends_with("This one plays on."), "{}", came.said);
+        assert_eq!(came.detail.as_deref(), Some("The new file could not be played"));
     });
     assert_eq!(current_source(&store, work), "a".repeat(40));
 
@@ -4370,8 +4412,9 @@ fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
     );
     assert_eq!(current_source(&store, work), "b".repeat(40));
     shell.read_with(cx, |s, _| {
-        assert!(s.notice.contains("Switched to 2160p"));
         let switcher = &s.session.as_ref().unwrap().switcher;
+        let came = switcher.came.as_ref().expect("told");
+        assert!(!came.failed && came.said.starts_with("Now playing 2160p"), "{}", came.said);
         assert!(matches!(&switcher.origin, Some(crate::sources::Origin::Torrent { info_hash, .. }) if *info_hash == "b".repeat(40)));
     });
     // The measured runtime is saved for the next compatibility check.
@@ -4428,6 +4471,7 @@ fn torznab_addresses_and_keys_stay_out_of_the_tree(cx: &mut TestAppContext) {
         s.choose_category(crate::ui::settings::Category::Sources, cx)
     });
     shell.update_in(cx, |s, window, cx| {
+        s.settings_page.unfolded.extend(["add-indexer", "add-site"]);
         let fields = &mut s.settings_page.sources;
         fields.torznab_label.text = "Home".into();
         fields.torznab_url.text = "https://idx.example:9117/api?apikey=hunter2".into();
@@ -4466,6 +4510,7 @@ fn indexers_are_ordered_by_trust_in_settings(cx: &mut TestAppContext) {
     });
     for label in ["torrentgalaxyclone", "1337x", "piratebay"] {
         shell.update_in(cx, |s, window, cx| {
+            s.settings_page.unfolded.insert("add-indexer");
             let fields = &mut s.settings_page.sources;
             fields.torznab_label.text = label.into();
             fields.torznab_url.text =
@@ -4673,6 +4718,7 @@ fn sources_out_of_reach_in_a_locked_store_are_not_replaced(cx: &mut TestAppConte
         s.choose_category(crate::ui::settings::Category::Sources, cx)
     });
     shell.update_in(cx, |s, window, cx| {
+        s.settings_page.unfolded.insert("add-rss");
         let fields = &mut s.settings_page.sources;
         fields.feed_label.text = "Mine".into();
         fields.feed_url.text = "https://feeds.example/rss".into();
@@ -4973,7 +5019,10 @@ fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
+    let folds = ["audio-languages", "subtitle-languages"];
+    shell.update(cx, |s, _| s.settings_page.unfolded.extend(folds));
     let tree = every_settings_tree(&shell, cx);
+    shell.update(cx, |s, _| s.settings_page.unfolded.clear());
     for name in [
         "Spoken languages, best first",
         "Add Japanese",
@@ -4994,6 +5043,10 @@ fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
     });
     cx.simulate_resize(size(px(1600.), px(3000.)));
     cx.run_until_parked();
+    // The rest of the languages are folded away until asked for.
+    assert!(cx.debug_bounds("audio-add-ja").is_none());
+    click(cx, "fold-audio-languages");
+    click(cx, "fold-subtitle-languages");
     click(cx, "audio-add-ja");
     click(cx, "audio-up-ja");
     click(cx, "subtitle-add-fr");
@@ -5095,7 +5148,7 @@ fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppConte
         tree.contains("Download Harbour from the source it plays from now"),
         "{tree}"
     );
-    assert!(tree.contains("plays from another source now"), "{tree}");
+    assert!(tree.contains("A new one is ready"), "{tree}");
     // With part of it saved, the button says that moving deletes it.
     store
         .run_blocking(move |r| r.download_progress(old, 1 << 20))
@@ -5107,7 +5160,7 @@ fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppConte
         tree.contains("Start Harbour over from the source it plays from now, deleting the"),
         "{tree}"
     );
-    assert!(tree.contains("starts over and deletes the"), "{tree}");
+    assert!(tree.contains("Starting over deletes the"), "{tree}");
 
     // So it asks first, as Cancel does, with how much goes; Keep it keeps it.
     click(cx, &*format!("download-{old}-switch").leak());

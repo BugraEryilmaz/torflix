@@ -501,6 +501,7 @@ impl Shell {
         {
             self.navigate(crate::ui::home::Page::Player);
             self.handoff = true;
+            self.ask(window, cx);
             self.holding = Some(open.title.name.clone().into());
             self.player_focus.focus(window, cx);
         }

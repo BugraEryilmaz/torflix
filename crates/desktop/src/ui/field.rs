@@ -68,6 +68,9 @@ pub struct Field {
     dead: bool,
     /// Where the field was last drawn, for the input method's window.
     pub(crate) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The runs of text last drawn, each with where it starts in what is
+    /// shown: input methods ask what stands where.
+    drawn: Rc<RefCell<Vec<(usize, TextLayout)>>>,
     /// Where its caret was last drawn: candidates are listed there.
     pub(crate) caret_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
@@ -181,8 +184,57 @@ impl Field {
             marked: None,
             dead: false,
             bounds: Rc::default(),
+            drawn: Rc::default(),
             caret_drawn: Rc::default(),
         }
+    }
+
+    /// Byte `at` of the text as a byte of what is shown: a secret shows a
+    /// dot for each character.
+    fn shown_byte(&self, at: usize) -> usize {
+        match self.secret {
+            true => self.text[..at].chars().count() * '•'.len_utf8(),
+            false => at,
+        }
+    }
+
+    /// Where `range16` of the text was drawn, as much of it as is in sight.
+    /// None when it was not drawn yet.
+    pub fn ime_bounds(&self, range16: Range<usize>) -> Option<Bounds<Pixels>> {
+        let field = self.bounds.get()?;
+        let drawn = self.drawn.borrow();
+        let place = |unit: usize| {
+            let at = self.shown_byte(from16(&self.text, unit));
+            drawn.iter().rev().find_map(|(from, layout)| {
+                let inside = at.checked_sub(*from).filter(|i| *i <= layout.len())?;
+                layout.position_for_index(inside)
+            })
+        };
+        let (start, end) = (place(range16.start)?, place(range16.end)?);
+        let height = drawn.first()?.1.line_height();
+        let clip = |x: Pixels| x.max(field.left()).min(field.right());
+        let (left, right) = (clip(start.x), clip(end.x));
+        Some(Bounds::new(
+            gpui::point(left, start.y),
+            gpui::size((right - left).max(px(2.)), height),
+        ))
+    }
+
+    /// The character under `position`, in UTF-16 units. None off the field.
+    pub fn ime_index(&self, position: Point<Pixels>) -> Option<usize> {
+        self.bounds.get().filter(|b| b.contains(&position))?;
+        let drawn = self.drawn.borrow();
+        let end = self.shown_byte(self.text.len());
+        let shown = shown_at(&drawn, end, position);
+        let at = match self.secret {
+            true => self
+                .text
+                .char_indices()
+                .nth(shown / '•'.len_utf8())
+                .map_or(self.text.len(), |(i, _)| i),
+            false => shown.min(self.text.len()),
+        };
+        Some(to16(&self.text, at))
     }
 
     /// A key the platform turns into text itself, which the field leaves
@@ -569,13 +621,7 @@ impl Field {
         } else {
             self.text.clone()
         };
-        let at = |byte: usize| -> usize {
-            if self.secret {
-                self.text[..byte].chars().count() * '•'.len_utf8()
-            } else {
-                byte
-            }
-        };
+        let at = |byte: usize| self.shown_byte(byte);
         let (caret_at, _) = self.ends();
         let caret_at = at(caret_at);
         let selected = self.selection().map(|r| at(r.start)..at(r.end));
@@ -614,37 +660,32 @@ impl Field {
         if let Some(m) = marked {
             // What an input method is composing: underlined, with the caret
             // where the method has it and the clause it chose marked.
-            let head = before(piece(0, &shown[..m.start]));
             let inside = |at: usize| at.clamp(m.start, m.end);
             let caret_at = inside(caret_at);
             let chosen = selected
                 .clone()
                 .map_or(caret_at..caret_at, |s| inside(s.start)..inside(s.end));
-            let composing = div()
-                .flex()
-                .items_center()
-                .child(piece(m.start, &shown[m.start..chosen.start]))
+            let run = || div().flex().flex_none().items_center();
+            let composed = |part: gpui::Div| part.border_b_1().border_color(rgb(ACCENT));
+            // However long it gets, the clause it chose and the caret stay
+            // in sight: what is before them gives way on the left, and what
+            // comes after on the right.
+            let head = run()
+                .child(piece(0, &shown[..m.start]))
+                .child(composed(piece(m.start, &shown[m.start..chosen.start])))
                 .when(caret_at == chosen.start, |run| run.child(caret()))
                 .when(!chosen.is_empty(), |run| {
-                    run.child(
+                    run.child(composed(
                         div()
                             .bg(rgba(0xff602d66))
                             .child(piece(chosen.start, &shown[chosen.clone()])),
-                    )
+                    ))
                     .when(caret_at == chosen.end, |run| run.child(caret()))
-                })
-                .child(piece(chosen.end, &shown[chosen.end..m.end]));
-            let tail = after(piece(m.end, &shown[m.end..]));
-            line = line
-                .child(head)
-                .child(
-                    div()
-                        .flex_none()
-                        .border_b_1()
-                        .border_color(rgb(ACCENT))
-                        .child(composing),
-                )
-                .child(tail);
+                });
+            let tail = run()
+                .child(composed(piece(chosen.end, &shown[chosen.end..m.end])))
+                .child(piece(m.end, &shown[m.end..]));
+            line = line.child(before(head)).child(after(tail));
         } else if empty {
             line = line
                 .when(focused, |line| line.child(caret()))
@@ -690,6 +731,7 @@ impl Field {
                 .map_or(text.len(), |(i, _)| i)
         };
         let pieces = Rc::new(pieces);
+        let (drawn, laid) = (self.drawn.clone(), pieces.clone());
         let press = {
             let (pieces, cursor, focus) = (pieces.clone(), self.cursor.clone(), self.focus.clone());
             let text = self.text.clone();
@@ -768,11 +810,18 @@ impl Field {
             .child(line)
             // Where it is, for the input method's candidate window.
             .child(
-                canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                canvas(
+                    move |area, _, _| {
+                        bounds.set(Some(area));
+                        // The text before it is laid out by now.
+                        drawn.replace(laid.to_vec());
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             )
     }
 }

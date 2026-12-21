@@ -869,21 +869,15 @@ impl Shell {
         if replaced && !flowing {
             // Moving starts over: what came so far is deleted, and it says so.
             let lost = if done > 0 {
-                format!(
-                    " Moving there starts over and deletes the {} saved so far.",
-                    style::size(done)
-                )
+                format!(" Starting over deletes the {} saved.", style::size(done))
             } else {
                 String::new()
             };
-            status = format!(
-                "This title plays from another source now: the one this download uses was given \
-                 up.{lost}"
-            );
+            status = format!("Its source stopped sending. A new one is ready.{lost}");
             trouble = true;
             let (label, said) = if done > 0 {
                 (
-                    "Start over from the new source",
+                    "Start over",
                     format!(
                         "Start {title} over from the source it plays from now, deleting the {} \
                          saved so far",
@@ -1166,10 +1160,55 @@ impl Shell {
             list = list.child(self.download_row(d, art, cx));
         }
         if shown.is_empty() && self.downloads.loaded {
-            list = list.child(div().text_color(rgb(MUTED)).child(
-                "Nothing downloaded yet. Select a torrent title on Home and press W to download it \
-                 for offline viewing.",
-            ));
+            let library = self.shelves.iter().any(|shelf| {
+                shelf
+                    .works
+                    .iter()
+                    .any(|w| matches!(w.source, Some(crate::ui::library::Source::Torrent { .. })))
+            });
+            list = list.child(
+                div()
+                    .id("downloads-empty")
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_3()
+                    .p_6()
+                    .rounded_lg()
+                    .bg(rgb(style::ROW))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Nothing downloaded yet"),
+                    )
+                    .child(div().text_color(rgb(MUTED)).child(
+                        "Downloads play without a connection. On Home, open a title's menu with \
+                         a right click and choose Download for offline, or select it and press W.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            // Home first when it has something to download.
+                            .child(
+                                style::tab_button("downloads-home", "Choose on Home", library)
+                                    .debug_selector(|| "downloads-home".into())
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.show_home_fresh(w, cx)),
+                                    ),
+                            )
+                            .child(
+                                style::tab_button(
+                                    "downloads-discover",
+                                    "Find a title in Discover",
+                                    !library,
+                                )
+                                .debug_selector(|| "downloads-discover".into())
+                                .on_click(cx.listener(|this, _, w, cx| this.show_discover(w, cx))),
+                            ),
+                    ),
+            );
         }
         // The total is the rows' own numbers added up, so the two agree.
         // What other profiles keep is on this computer too, and is said.

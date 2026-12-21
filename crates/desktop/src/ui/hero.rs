@@ -74,7 +74,7 @@ impl Shell {
 
     /// A title that just failed to play says so on every card it has, not
     /// that it is ready.
-    pub(crate) fn mark_failed(&self, work: &mut crate::ui::library::Work) {
+    pub(crate) fn mark_failed(&self, work: &mut crate::ui::library::Work) -> bool {
         let failed = self
             .failure
             .as_ref()
@@ -88,6 +88,7 @@ impl Shell {
                 crate::ui::style::Tone::Caution,
             ));
         }
+        failed
     }
 
     pub(crate) fn lead_view(
@@ -99,7 +100,9 @@ impl Shell {
         let shelf = &self.shelves[index];
         let shelf_title = shelf.title;
         let mut work = shelf.works[0].clone();
-        self.mark_failed(&mut work);
+        // Its failure is told above with Try again, the same step: one
+        // button leads.
+        let failed = self.mark_failed(&mut work);
         let focused = solo && shelf.focus.is_focused(window);
         let focus = shelf.focus.clone();
         let scale = window.scale_factor();
@@ -269,7 +272,7 @@ impl Shell {
             .items_center()
             .gap_3()
             .child(
-                style::button("lead-play", play, true)
+                style::button("lead-play", play, !failed)
                     .aria_label(SharedString::from(format!(
                         "{} {}",
                         play.trim_start_matches("▶  "),

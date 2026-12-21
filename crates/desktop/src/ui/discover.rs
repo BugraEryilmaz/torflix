@@ -289,6 +289,8 @@ impl TitleView {
 
 pub struct DiscoverPage {
     pub focus: FocusHandle,
+    /// The chosen episode's ⋯.
+    pub(crate) more_focus: FocusHandle,
     /// The results and the title page scroll apart, so Back finds the
     /// results where they were left.
     pub(crate) results_scroll: ScrollHandle,
@@ -443,6 +445,7 @@ impl DiscoverPage {
         Self {
             // Tab comes back to the results from the field and the filters.
             focus: cx.focus_handle().tab_stop(true),
+            more_focus: cx.focus_handle().tab_stop(true),
             results_scroll: ScrollHandle::new(),
             title_scroll: ScrollHandle::new(),
             title_back: Vec::new(),
@@ -3896,16 +3899,32 @@ impl Shell {
                     .id("results-empty")
                     .role(Role::Status)
                     .text_color(rgb(MUTED))
+                    .debug_selector(|| "results-empty".into())
                     .child(if suggesting {
-                        "Type a title above: results come as you type."
+                        "Type a title above: results come as you type.".to_owned()
+                    } else if let Some(genre) = &self.discover.browsing {
+                        let kind = match self.discover.kind {
+                            Some(TitleKind::Movie) => "movies",
+                            _ => "series",
+                        };
+                        match self.discover.browse {
+                            Browse { asking: true, .. } => {
+                                format!("Looking further for {kind} in {genre}.")
+                            }
+                            Browse { more: true, .. } => format!(
+                                "No {kind} among the most popular {genre} titles so far. Show \
+                                 more looks further."
+                            ),
+                            _ => format!("TMDB lists no popular {kind} in {genre}."),
+                        }
                     } else {
-                        "Nothing found. Try the original title or fewer words."
+                        "Nothing found. Try the original title or fewer words.".to_owned()
                     })
                     .into_any_element(),
             );
         }
         parts.push(grid.into_any_element());
-        if let Some(genre) = self.discover.browsing.clone().filter(|_| count > 0) {
+        if let Some(genre) = self.discover.browsing.clone() {
             let browse = &self.discover.browse;
             let row = div().flex().flex_wrap().items_center().gap_3();
             if browse.asking {
@@ -4017,9 +4036,10 @@ impl Shell {
         let Some(view) = self.discover.title.as_ref() else {
             return;
         };
-        self.handoff = true;
         self.holding = Some(view.catalog.title.name.clone().into());
+        self.handoff = true;
         self.hold_here = true;
+        self.ask(window, cx);
         self.player_focus.focus(window, cx);
     }
 
@@ -4513,13 +4533,21 @@ impl Shell {
                 Command::ChooseSource(index),
             ));
         }
-        self.discover.focus.focus(window, cx);
+        // Opened from the row's own button by the keys, it gives them back
+        // there; otherwise to the list.
+        let from = self.discover.more_focus.is_focused(window);
+        if !from {
+            self.discover.focus.focus(window, cx);
+        }
         if let Some(view) = self.discover.title.as_mut()
             && view.episode != Some(index)
         {
             self.select_episode(index, window, cx);
         }
         self.open_menu(position, items, window, cx);
+        if let Some(menu) = self.menu.as_mut().filter(|_| from) {
+            menu.return_to = Some((self.discover.more_focus.clone(), Page::Title));
+        }
     }
 
     /// What Play is doing on this page, with a way out, or why it did not
@@ -4769,6 +4797,7 @@ impl Shell {
                 }
             })
         };
+        let tight = window.viewport_size().height / window.rem_size() < SHORT_REMS;
         let follow = self.follow_toggle(cx);
         let next = self.follow_strip(banner.is_some(), cx);
         let view = self.discover.title.as_ref().expect("a title");
@@ -4793,10 +4822,13 @@ impl Shell {
         if !t.status.is_empty() && t.status != "Released" {
             facts.push(t.status.clone());
         }
+        // In a short window a series leads to its episodes: a smaller
+        // poster, and who made it after them.
+        let tight = tight && series;
         let poster = div()
             .flex_none()
-            .w(px(200.))
-            .h(px(300.))
+            .w(px(if tight { 132. } else { 200. }))
+            .h(px(if tight { 198. } else { 300. }))
             .rounded_lg()
             .bg(rgb(SURFACE))
             .overflow_hidden()
@@ -4950,8 +4982,10 @@ impl Shell {
                     .id("title-overview")
                     .role(Role::Paragraph)
                     .aria_label(SharedString::from(t.overview.clone()))
-                    .mt_1()
-                    .line_height(gpui::rems(1.6))
+                    .when(!tight, |words| words.mt_1().line_height(gpui::rems(1.6)))
+                    .when(tight, |words| {
+                        words.text_sm().line_height(gpui::rems(1.35)).line_clamp(4)
+                    })
                     .text_color(rgb(0xe6e5f5))
                     .child(if t.overview.is_empty() {
                         "No synopsis.".to_owned()
@@ -4959,9 +4993,14 @@ impl Shell {
                         t.overview.clone()
                     }),
             );
+        let mut credits = div().flex().flex_col().gap_3();
+        // Cut short above, it is whole here.
+        if tight && t.overview.chars().count() > 300 {
+            credits = credits.child(div().text_sm().child(t.overview.clone()));
+        }
         let releases = t.releases_in(region.as_deref());
         if let Some(line) = release_said(&releases, region.as_deref(), jiff::Zoned::now().date()) {
-            about = about.child(
+            credits = credits.child(
                 div()
                     .id("title-releases")
                     .role(Role::Paragraph)
@@ -5001,11 +5040,18 @@ impl Shell {
                 .child(div().flex_1().min_w_0().text_color(rgb(MUTED)).child(names))
         };
         if !crew.is_empty() {
-            about = about.child(credit("By", crew.join(", ")));
+            credits = credits.child(credit("By", crew.join(", ")));
         }
         if !cast.is_empty() {
-            about = about.child(credit("With", cast.join(", ")));
+            credits = credits.child(credit("With", cast.join(", ")));
         }
+        let after_all = match tight {
+            true => Some(section("About").child(credits)),
+            false => {
+                about = about.child(credits);
+                None
+            }
+        };
         let top = div()
             .relative()
             .rounded_xl()
@@ -5041,8 +5087,10 @@ impl Shell {
                     .relative()
                     .flex()
                     .flex_wrap()
-                    .gap_6()
-                    .p_6()
+                    .map(|top| match tight {
+                        true => top.gap_5().p_4(),
+                        false => top.gap_6().p_6(),
+                    })
                     .child(poster)
                     .child(about),
             );
@@ -5061,6 +5109,7 @@ impl Shell {
         }
         parts.push(self.sources_view(window, cx).into_any_element());
         // Last, so the sections above keep their places.
+        parts.extend(after_all.map(IntoElement::into_any_element));
         parts.extend(self.related_view(window, cx));
         parts
     }
@@ -5349,6 +5398,15 @@ impl Shell {
                         div()
                             .id(("episode-more", i))
                             .debug_selector(move || format!("episode-more-{i}"))
+                            // One Tab stop for the list, as the list itself
+                            // is: the chosen episode's.
+                            .when(selected, |more| {
+                                more.track_focus(&self.discover.more_focus)
+                                    .tab_index(0)
+                                    .focus_visible(|s| s.border_color(rgb(style::FOCUS)))
+                            })
+                            .border_1()
+                            .border_color(gpui::transparent_black())
                             .role(Role::Button)
                             .aria_label(SharedString::from(format!(
                                 "More for {code_said}: mark it watched or choose its source"
@@ -5361,13 +5419,14 @@ impl Shell {
                             .justify_center()
                             .text_color(rgb(MUTED))
                             .hover(|s| s.bg(rgb(style::HOVER)).text_color(rgb(0xf4f3ff)))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, event: &gpui::MouseDownEvent, w, cx| {
-                                    cx.stop_propagation();
-                                    this.episode_menu(i, event.position, w, cx)
-                                }),
-                            )
+                            // The row under it plays: not from here.
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
+                                cx.stop_propagation();
+                                this.episode_menu(i, event.position(), w, cx)
+                            }))
                             .child("⋯"),
                     )
                     .child(style::record(&laid, crate::ui::menu::episode_key(i))),

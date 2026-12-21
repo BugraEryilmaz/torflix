@@ -86,7 +86,8 @@ impl Shell {
         Some(NowPlaying {
             title,
             subtitle,
-            opening: false,
+            // Its source may still be connecting: nothing plays yet.
+            opening: self.opening(),
             paused: session.state.paused,
             next: session.next.is_some(),
             position: session.state.time,
