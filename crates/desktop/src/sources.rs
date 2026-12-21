@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
 use torflix_core::policy::availability::{
     DEADLINE_MS, EARLY_MS, GRACE_MS, Probe, SETTLE_MS, START_NOBODY_MS, START_SILENCE_MS, Slow,
-    Start, Verdict, WAVE_MS, WIDTH, bitrate, decide, keeps_up, least_slow, nobody_there, start,
-    worth_measuring,
+    Start, Verdict, WAVE_MS, WIDTH, bitrate, decide, keeps_up, least_slow, nobody_there,
+    played_prepared, start, worth_measuring,
 };
 use torflix_core::policy::health::Health;
 use torflix_core::policy::prefetch::TOO_SLOW;
@@ -510,8 +510,10 @@ impl StartWatch {
 /// or it arrives slower than the `runtime_seconds` it plays in while the
 /// player waits, its reads are interrupted so that playback ends and
 /// another source can take its place. With no runtime, only silence is
-/// judged. `limit_bps` is the viewer's own download limit in bytes a
-/// second: a source is not slow because of it.
+/// judged. A source that plays from what was prepared, with the player
+/// never waiting, is not judged once its start is over. `limit_bps` is the
+/// viewer's own download limit in bytes a second: a source is not slow
+/// because of it.
 pub fn watch_start(
     transfer: Box<dyn Fn(bool) -> torflix_torrent::Transfer + Send>,
     interrupt: Box<dyn Fn() + Send + Sync>,
@@ -523,7 +525,10 @@ pub fn watch_start(
     let thread = {
         let (done, verdict) = (done.clone(), verdict.clone());
         std::thread::spawn(move || {
+            let began = Instant::now();
             let mut first: Option<Instant> = None;
+            // The longest any read of the player has waited so far.
+            let mut longest = 0;
             // What its engine had received before this start: one that was
             // handed over has read the beginning already, and is judged by
             // what it sends from here on.
@@ -538,6 +543,12 @@ pub fn watch_start(
                     .and_then(|seconds| bitrate(now.size, seconds))
                     .filter(|needed| limit_bps.is_none_or(|limit| u64::from(limit) * 8 > *needed));
                 let waited = now.waiting.map(|waited| waited.as_millis() as u64);
+                longest = longest.max(waited.unwrap_or(0));
+                // It plays from what was prepared: the start is over, and the
+                // end of what was saved, minutes later, is not judged as one.
+                if first.is_none() && played_prepared(began.elapsed().as_millis() as u64, longest) {
+                    return;
+                }
                 // Not one peer is connected: nobody is there to wait for.
                 if nobody_there(now.peers, now.received, waited) {
                     *verdict.lock().unwrap() = Some(format!(

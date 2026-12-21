@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ffi::{END_EOF, Mpv, Update};
 pub use framing::{Action, Edge, Framing};
-use stream::Input;
+use stream::{Input, ReadFailure};
 pub use stream::{Progress, ReadSeek, Source};
 use torflix_core::policy::switch::{self, Compat, Handoff};
 pub use torflix_core::policy::tracks::{Track, TrackKind};
@@ -515,19 +515,21 @@ type Status = Box<dyn Fn(bool) -> Progress + Send>;
 type Rollback = Box<dyn FnOnce() -> Result<Source, String> + Send>;
 
 /// Open `source` as the next load, paused at `start` seconds. Returns its
-/// transfer status sampler.
-fn load(mpv: &Mpv, source: Source, start: f64, n: u64) -> Result<Status, String> {
+/// transfer status sampler, and where a failed read of it is told.
+fn load(mpv: &Mpv, source: Source, start: f64, n: u64) -> Result<(Status, ReadFailure), String> {
     let format = format_of(&source.name)?;
+    let failed = ReadFailure::default();
     mpv.set_input(Input {
         size: source.size,
         reader: source.reader,
         interrupt: source.interrupt,
+        failed: failed.clone(),
     });
     mpv.command(&["set", "demuxer-lavf-format", format])?;
     mpv.command(&["set", "pause", "yes"])?;
     mpv.command(&["set", "start", &format!("{:.3}", start.max(0.))])?;
     mpv.command(&["loadfile", &stream::uri(n)])?;
-    Ok(source.status)
+    Ok((source.status, failed))
 }
 
 /// A switch in progress: the new file is loading, or the original is
@@ -661,11 +663,15 @@ pub unsafe fn play(
             ("hwdec", hwdec("videotoolbox")),
         ]);
     }
+    // The playing file's: libmpv ends a file whose read failed as if it
+    // played to the end.
+    let mut failed = ReadFailure::default();
     let mpv = Mpv::new(
         Input {
             size: source.size,
             reader: source.reader,
             interrupt: source.interrupt,
+            failed: failed.clone(),
         },
         &settings,
     )?;
@@ -741,6 +747,11 @@ pub unsafe fn play(
                     current = None;
                 } else if let Some(e) = error {
                     return Err(e);
+                } else if reason == END_EOF
+                    && let Some(why) = failed.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    // Its data stopped, wherever it had played to.
+                    return Err(format!("The file stopped arriving: {why}"));
                 } else if reason == END_EOF {
                     // The last sample can be half a second short of the end.
                     if let Some(end) = last.duration {
@@ -825,7 +836,7 @@ pub unsafe fn play(
                 };
                 restarted = false;
                 match load(&mpv, request.source, start, loads) {
-                    Ok(next) => status = next,
+                    Ok(next) => (status, failed) = next,
                     Err(e) => failure = Some(e),
                 }
                 if failure.is_none() {
@@ -937,7 +948,7 @@ pub unsafe fn play(
             p.rolling_back = Some(reason);
             p.loaded = false;
             p.deadline = Instant::now() + p.timeout;
-            status = load(&mpv, original, p.handoff.time, loads).map_err(|e| {
+            (status, failed) = load(&mpv, original, p.handoff.time, loads).map_err(|e| {
                 format!("The switch failed and the original source could not be reopened: {e}")
             })?;
             deadline = Instant::now();

@@ -67,6 +67,14 @@ pub const START_JUDGE_MS: u64 = 20_000;
 pub const START_EARLY_MS: u64 = 10_000;
 const FAR_PERCENT: u64 = 35;
 const STALLED_MS: u64 = 2_000;
+/// A playing source whose player has read this long without once waiting
+/// [`PREPARED_WAIT_MS`] for data plays from what was prepared, and its start
+/// is over. Minutes later, at the end of what was saved, an engine that sat
+/// idle meanwhile is not judged by how fast a new one answers.
+pub const START_PREPARED_MS: u64 = 20_000;
+/// A read that waits this long is the player waiting for the network, not a
+/// read from the disk.
+const PREPARED_WAIT_MS: u64 = 1_000;
 
 /// How a release's torrent has answered so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +158,13 @@ pub enum Start {
 /// given the longer [`START_SILENCE_MS`].
 pub fn nobody_there(peers: Option<usize>, received: u64, waiting_ms: Option<u64>) -> bool {
     received == 0 && peers == Some(0) && waiting_ms.is_some_and(|waited| waited >= START_NOBODY_MS)
+}
+
+/// Whether a playing source that has received nothing plays from what was
+/// prepared: for `playing_ms` its player has read, and no read waited longer
+/// than `longest_wait_ms`. See [`START_PREPARED_MS`].
+pub fn played_prepared(playing_ms: u64, longest_wait_ms: u64) -> bool {
+    playing_ms >= START_PREPARED_MS && longest_wait_ms < PREPARED_WAIT_MS
 }
 
 /// Judge the start of a playing source that has received `received` bytes,
@@ -360,6 +375,13 @@ mod tests {
         assert!(!nobody_there(Some(0), 0, None));
         // A start that plays from what was prepared waits for nothing.
         assert_eq!(start(0, None, None, Some(15_000_000)), Start::Wait);
+        // Once it has played a while that way its start is over, so the end
+        // of what was saved is not judged as a start minutes later. A player
+        // that waited for the network early on is still being judged.
+        assert!(!played_prepared(START_PREPARED_MS - 1, 0));
+        assert!(played_prepared(START_PREPARED_MS, 0));
+        assert!(played_prepared(START_PREPARED_MS, PREPARED_WAIT_MS - 1));
+        assert!(!played_prepared(5 * 60_000, PREPARED_WAIT_MS));
         // 1.2 Mbit/s of the 15 it needs, twenty seconds in.
         let received = 1_200_000 / 8 * 20;
         assert_eq!(
