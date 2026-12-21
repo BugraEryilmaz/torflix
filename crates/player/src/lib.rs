@@ -228,6 +228,8 @@ pub struct Snapshot {
     /// How loud it plays, in percent, once the player says.
     pub volume: Option<u8>,
     pub muted: bool,
+    /// Where the file's own chapters say the end credits start, in seconds.
+    pub credits: Option<f64>,
 }
 
 fn mapping(source: &str, target: &str) -> &'static str {
@@ -366,7 +368,38 @@ fn sample(
             .ok()
             .map(|v| v.round().clamp(0., 100.) as u8),
         muted: get("mute") == "yes",
+        credits: credits_chapter(&chapters(mpv)),
     }
+}
+
+/// The file's chapters: where each starts and what it is called.
+fn chapters(mpv: &Mpv) -> Vec<(f64, String)> {
+    let count = mpv.get("chapter-list/count").parse::<usize>().unwrap_or(0);
+    (0..count)
+        .filter_map(|i| {
+            let get = |field: &str| mpv.get(&format!("chapter-list/{i}/{field}"));
+            Some((get("time").parse().ok()?, get("title")))
+        })
+        .collect()
+}
+
+/// Where the end credits start, if a chapter is named for them. Opening
+/// credits come first, so only a chapter with others before it counts, and
+/// the last such one.
+fn credits_chapter(chapters: &[(f64, String)]) -> Option<f64> {
+    chapters
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, (_, title))| {
+            let title = title.to_lowercase();
+            !title.contains("opening")
+                && ["credits", "ending", "outro"]
+                    .iter()
+                    .any(|name| title.contains(name))
+        })
+        .map(|(_, (at, _))| *at)
+        .next_back()
 }
 
 /// Set how loud it plays, from 0 to 100 percent. Changing it turns the
@@ -1019,6 +1052,31 @@ mod tests {
         }
         assert!(!plays("notes.txt"));
         assert!(!plays("Film"));
+    }
+
+    /// Chapters named for the end credits mark them; the opening's do not.
+    #[test]
+    fn end_credits_are_read_from_the_files_chapters() {
+        let chapters = |names: &[&str]| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (i as f64 * 600., (*name).to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let at = |names: &[&str]| credits_chapter(&chapters(names));
+        assert_eq!(at(&["Intro", "Part A", "End Credits"]), Some(1200.));
+        assert_eq!(at(&["Opening Credits", "Part A", "Part B"]), None);
+        assert_eq!(
+            at(&["Part A", "Opening credits", "Part B", "Credits"]),
+            Some(1800.)
+        );
+        assert_eq!(
+            at(&["Avant", "OP", "Part B", "Ending", "Preview"]),
+            Some(1800.)
+        );
+        assert_eq!(at(&["Credits"]), None, "the whole file");
+        assert_eq!(at(&[]), None);
     }
 
     #[test]

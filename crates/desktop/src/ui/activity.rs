@@ -560,8 +560,13 @@ impl Shell {
             .p_3()
             .rounded_lg()
             .bg(rgb(style::ROW))
+            .border_1()
+            .border_color(rgb(style::ROW))
             .when_some(page, |row, open| {
-                row.cursor_pointer()
+                // Tab reaches the row as the pointer does: Enter opens the
+                // title's page.
+                style::tabbable(row)
+                    .cursor_pointer()
                     .hover(|s| s.bg(rgb(style::ROW_HOVER)))
                     .on_click(
                         cx.listener(move |this, _, w, cx| {
@@ -579,7 +584,7 @@ impl Shell {
                     .bg(rgb(SURFACE))
                     .when_some(
                         match art {
-                            Poster::Ready(image) => Some(image),
+                            Poster::Ready(image, _) => Some(image),
                             _ => None,
                         },
                         |frame, image| {

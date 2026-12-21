@@ -46,16 +46,21 @@ const SOFT_SCALE: u32 = 8;
 /// paint a new one for every pixel.
 const SOFT_STEP: u32 = 160;
 
+/// How long a loaded poster counts as new: time for its ease.
+const FRESH: Duration = Duration::from_millis(400);
+
 enum Slot {
     Loading(#[allow(dead_code)] Task<()>),
-    Ready(Arc<RenderImage>, u64),
+    /// The frame it was last drawn in, and since when it is loaded.
+    Ready(Arc<RenderImage>, u64, std::time::Instant),
     /// Since when.
     Missing(std::time::Instant),
 }
 
 pub enum Poster {
     Pending,
-    Ready(Arc<RenderImage>),
+    /// Whether it has only just loaded: it eases in over its placeholder.
+    Ready(Arc<RenderImage>, bool),
     Missing,
 }
 
@@ -161,9 +166,9 @@ impl Posters {
         } = key;
         self.seen.insert(key);
         match self.slots.get_mut(&key) {
-            Some(Slot::Ready(image, used)) => {
+            Some(Slot::Ready(image, used, since)) => {
                 *used = self.frame;
-                return Poster::Ready(image.clone());
+                return Poster::Ready(image.clone(), since.elapsed() < FRESH);
             }
             Some(Slot::Missing(since)) if since.elapsed() < RETRY => return Poster::Missing,
             Some(Slot::Loading(_)) => return Poster::Pending,
@@ -203,7 +208,11 @@ impl Posters {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 let slot = match image {
-                    Some(image) => Slot::Ready(Arc::new(image), shell.posters.frame),
+                    Some(image) => Slot::Ready(
+                        Arc::new(image),
+                        shell.posters.frame,
+                        std::time::Instant::now(),
+                    ),
                     None => Slot::Missing(std::time::Instant::now()),
                 };
                 shell.posters.slots.insert(key, slot);
@@ -224,7 +233,7 @@ impl Posters {
             .slots
             .iter()
             .filter_map(|(key, slot)| match slot {
-                Slot::Ready(_, used) if !seen.contains(key) => Some((*used, *key)),
+                Slot::Ready(_, used, _) if !seen.contains(key) => Some((*used, *key)),
                 _ => None,
             })
             .collect();
@@ -232,7 +241,7 @@ impl Posters {
         let excess = self.loaded().saturating_sub(KEEP);
         ready.sort_unstable_by_key(|(used, _)| *used);
         for (_, key) in ready.into_iter().take(excess) {
-            if let Some(Slot::Ready(image, _)) = self.slots.remove(&key) {
+            if let Some(Slot::Ready(image, ..)) = self.slots.remove(&key) {
                 // Frees the texture GPUI uploaded for this image.
                 let _ = window.drop_image(image);
             }

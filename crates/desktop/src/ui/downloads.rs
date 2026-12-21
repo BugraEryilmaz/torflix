@@ -145,6 +145,8 @@ pub struct DownloadsPage {
     /// A download whose Cancel or Delete would delete what it saved: its
     /// row asks first.
     pub(crate) confirm: Option<i64>,
+    /// The download whose error is shown in full.
+    detail: Option<i64>,
     /// The question's safe answer, which takes the keys when it is asked.
     keep_focus: FocusHandle,
 }
@@ -160,6 +162,7 @@ impl DownloadsPage {
             job: None,
             loaded: false,
             confirm: None,
+            detail: None,
             keep_focus: cx.focus_handle(),
         }
     }
@@ -810,14 +813,23 @@ impl Shell {
             }
         }
         // What the transfer is doing, in a few words; trouble stands out.
+        let mut detail = None;
         let (mut status, mut trouble) = match (d.state, live) {
             (State::Running, Some(p)) => {
                 doing(p.rate, d.size.saturating_sub(done), p.peers, &p.status)
             }
             (State::Running, None) => ("Starting".into(), false),
             (State::Failed | State::Missing, _) => {
+                // What the engine said waits behind Details.
                 let error = d.error.clone().unwrap_or_default();
-                (plain_error(&error).unwrap_or(error), true)
+                let plain = plain_error(&error).unwrap_or_else(|| match d.state {
+                    State::Missing => "Its files are not where they were.".into(),
+                    _ => "It stopped before it was done. Resume goes on from here.".into(),
+                });
+                if !error.is_empty() && error != plain {
+                    detail = Some(error);
+                }
+                (plain, true)
             }
             _ => (String::new(), false),
         };
@@ -859,10 +871,16 @@ impl Shell {
                     format!("Download {title} from the source it plays from now"),
                 )
             };
-            actions = actions.child(
-                button("switch", label, said)
-                    .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
-            );
+            // The way on comes first, before waiting or giving up.
+            actions = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    button("switch", label, said)
+                        .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
+                )
+                .child(actions);
         }
         // Asked to delete what was saved: the row says how much, and the
         // question takes the place of its actions.
@@ -910,6 +928,23 @@ impl Shell {
                         })),
                 );
         }
+        let unfolded = self.downloads.detail == Some(id);
+        if detail.is_some() && self.downloads.confirm != Some(id) {
+            actions = actions.child(
+                button(
+                    "details",
+                    if unfolded { "Hide details" } else { "Details" },
+                    format!("What went wrong with {title}, in detail"),
+                )
+                .aria_expanded(unfolded)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let open = &mut this.downloads.detail;
+                    *open = (*open != Some(id)).then_some(id);
+                    cx.notify();
+                })),
+            );
+        }
+        let detail = detail.filter(|_| unfolded);
         let owners = match (d.owners.is_empty(), others) {
             (true, _) => "Kept by no profile. Delete its files when you no longer need them".into(),
             (false, 0) => String::new(),
@@ -926,7 +961,7 @@ impl Shell {
             .bg(rgb(SURFACE))
             .when_some(
                 match art {
-                    Poster::Ready(image) => Some(image),
+                    Poster::Ready(image, _) => Some(image),
                     _ => None,
                 },
                 |frame, image| frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
@@ -1014,7 +1049,18 @@ impl Shell {
                     .when(!owners.is_empty(), |row| {
                         row.child(div().text_xs().text_color(rgb(MUTED)).child(owners))
                     })
-                    .child(actions),
+                    .child(actions)
+                    .when_some(detail, |row, detail| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("download-{id}-detail")))
+                                .role(Role::Paragraph)
+                                .aria_label(SharedString::from(detail.clone()))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(detail),
+                        )
+                    }),
             )
     }
 

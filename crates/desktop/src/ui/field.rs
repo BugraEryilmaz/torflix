@@ -238,8 +238,13 @@ impl Field {
         self.text.replace_range(range.clone(), text);
         self.edited();
         self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
-        let caret = selected16.map_or(text.len(), |s| from16(text, s.end));
-        self.settle(range.start + caret, None);
+        // The clause the input method marks as chosen, or its caret, which
+        // may stand anywhere in what is composed.
+        let chosen = selected16.map_or(text.len()..text.len(), |s| {
+            let end = from16(text, s.end);
+            from16(text, s.start).min(end)..end
+        });
+        self.settle(range.start + chosen.end, Some(range.start + chosen.start));
     }
 
     /// Before committed text arrives through the key path: what it
@@ -574,10 +579,28 @@ impl Field {
             .clone()
             .filter(|m| focused && !self.secret && m.end <= shown.len());
         if let Some(m) = marked {
-            // What an input method is composing: underlined, the caret
-            // after it.
+            // What an input method is composing: underlined, with the caret
+            // where the method has it and the clause it chose marked.
             let head = before(piece(0, &shown[..m.start]));
-            let composing = piece(m.start, &shown[m.clone()]);
+            let inside = |at: usize| at.clamp(m.start, m.end);
+            let caret_at = inside(caret_at);
+            let chosen = selected
+                .clone()
+                .map_or(caret_at..caret_at, |s| inside(s.start)..inside(s.end));
+            let composing = div()
+                .flex()
+                .items_center()
+                .child(piece(m.start, &shown[m.start..chosen.start]))
+                .when(caret_at == chosen.start, |run| run.child(caret()))
+                .when(!chosen.is_empty(), |run| {
+                    run.child(
+                        div()
+                            .bg(rgba(0xff602d66))
+                            .child(piece(chosen.start, &shown[chosen.clone()])),
+                    )
+                    .when(caret_at == chosen.end, |run| run.child(caret()))
+                })
+                .child(piece(chosen.end, &shown[chosen.end..m.end]));
             let tail = after(piece(m.end, &shown[m.end..]));
             line = line
                 .child(head)
@@ -588,7 +611,6 @@ impl Field {
                         .border_color(rgb(ACCENT))
                         .child(composing),
                 )
-                .child(caret())
                 .child(tail);
         } else if empty {
             line = line

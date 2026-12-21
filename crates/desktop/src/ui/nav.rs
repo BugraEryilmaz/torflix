@@ -454,7 +454,8 @@ impl Shell {
             )
             .child(bar)
             .when(long && !notice.is_empty(), |header| {
-                header.child(
+                header.child(crate::ui::motion::fade(
+                    "notice-in",
                     div()
                         .id("notice-line")
                         .debug_selector(|| "notice-line".into())
@@ -593,7 +594,7 @@ impl Shell {
                                     )
                                 })
                         }),
-                )
+                ))
             })
     }
 
@@ -684,7 +685,11 @@ impl Shell {
             self.page,
             Page::Discover | Page::Downloads | Page::Activity | Page::Settings
         );
-        let back = !tabbed || matches!(target, Page::Title | Page::Player);
+        // Setting up a new profile: the way back to its steps stays in sight.
+        let setting_up =
+            self.welcome.is_some() && self.page == Page::Settings && target == Page::Home;
+        let to = if setting_up { "Setup".into() } else { to };
+        let back = !tabbed || setting_up || matches!(target, Page::Title | Page::Player);
         // A status too long for the room beside the heading takes a line
         // of its own below it and wraps there, never cut.
         let said = !status.is_empty();

@@ -145,7 +145,7 @@ impl Shell {
             .shadow_lg()
             .when_some(
                 match poster {
-                    Poster::Ready(image) => Some(image),
+                    Poster::Ready(image, _) => Some(image),
                     _ => None,
                 },
                 |frame, image| frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
@@ -332,7 +332,7 @@ impl Shell {
             .bg(rgb(style::PANEL))
             .when_some(
                 match backdrop {
-                    Poster::Ready(image) => Some(image),
+                    Poster::Ready(image, _) => Some(image),
                     _ => None,
                 },
                 |lead, image| {

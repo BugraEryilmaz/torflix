@@ -159,7 +159,12 @@ impl Shell {
             return;
         }
         // A short episode's credits are short too: its last quarter.
-        let window = CREDITS.min(duration / 4.);
+        let short = CREDITS.min(duration / 4.);
+        // The file's own chapter for them, in its second half, knows best.
+        let marked = session.state.credits.map(|at| duration - at);
+        let window = marked
+            .filter(|left| *left > 5. && *left < duration / 2.)
+            .unwrap_or(short);
         let left = duration - time;
         let credits = &mut session.credits;
         if left > window + 5. {
@@ -589,7 +594,8 @@ impl Shell {
             (None, false) => ("Next episode · no source yet".to_owned(), "Find sources"),
         };
         let line = countdown.line.clone();
-        Some(
+        Some(crate::ui::motion::appear(
+            "autoplay-in",
             div()
                 .id("autoplay")
                 .role(Role::Alert)
@@ -638,6 +644,6 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_autoplay(cx)))
                         .child("Cancel"),
                 ),
-        )
+        ))
     }
 }

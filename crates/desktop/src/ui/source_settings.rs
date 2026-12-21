@@ -14,7 +14,7 @@ use crate::sources::{self, Saved, SavedEndpoint, SavedFeed};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::Shell;
-use crate::ui::settings::{chip, choices, label, note, section, setting};
+use crate::ui::settings::{chip, choices, fact, label, note, section, setting};
 use crate::ui::style;
 use crate::ui::style::tab_button_style as button_style;
 
@@ -782,16 +782,18 @@ impl Shell {
                         ),
                 ),
             ))
-            .child(
-                div()
-                    .id("sources-settings-status")
-                    .role(Role::Status)
-                    .aria_label(self.settings_page.sources.status.clone())
-                    .text_sm()
-                    .text_color(rgb(0xff956b))
-                    .child(self.settings_page.sources.status.clone()),
-            )
-            .child(setting("Provider health", status))
+            .when(!self.settings_page.sources.status.is_empty(), |section| {
+                section.child(
+                    div()
+                        .id("sources-settings-status")
+                        .role(Role::Status)
+                        .aria_label(self.settings_page.sources.status.clone())
+                        .text_sm()
+                        .text_color(rgb(0xff956b))
+                        .child(self.settings_page.sources.status.clone()),
+                )
+            })
+            .child(fact("Provider health", status))
     }
 }
 

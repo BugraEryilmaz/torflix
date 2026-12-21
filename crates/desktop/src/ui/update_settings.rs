@@ -9,7 +9,7 @@ use torflix_update::now_ms;
 
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::Shell;
-use crate::ui::settings::{chip, choices, note, section, setting};
+use crate::ui::settings::{chip, choices, fact, note, section, setting};
 use crate::ui::style::tab_button_style as button_style;
 use crate::updates::{Status, VERSION};
 
@@ -225,12 +225,12 @@ impl Shell {
         .filter(|n| !n.trim().is_empty())
         .map(|n| n.chars().take(NOTES_MAX).collect::<String>());
         let mut section = section("Updates")
-            .child(setting(
+            .child(fact(
                 "Version",
                 note("update-version", format!("Torflix {VERSION}")),
             ))
             .child(setting("New versions", modes))
-            .child(setting(
+            .child(fact(
                 "Status",
                 div()
                     .flex()
@@ -251,7 +251,7 @@ impl Shell {
                     .child(actions),
             ));
         if let Some(notes) = notes {
-            section = section.child(setting("What changed", note("update-notes", notes)));
+            section = section.child(fact("What changed", note("update-notes", notes)));
         }
         section.child(note(
             "updates-note",

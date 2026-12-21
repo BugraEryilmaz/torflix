@@ -1276,6 +1276,7 @@ fn shortcuts_and_large_text_fit_any_window_shape(cx: &mut TestAppContext) {
 
     shell.update(cx, |s, _| s.settings.text_size = 175);
     let _sent = super::fake_session(&shell, cx);
+    snapshot(&shell, cx, 0., 30., 100.);
     // Narrow, 4:3, 21:9 and portrait.
     for (width, height) in [(420., 480.), (640., 480.), (1680., 720.), (480., 900.)] {
         cx.simulate_resize(size(px(width), px(height)));
@@ -1301,6 +1302,7 @@ fn shortcuts_and_large_text_fit_any_window_shape(cx: &mut TestAppContext) {
 fn the_players_icons_say_what_they_do_on_hover(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 3);
     let _sent = super::fake_session(&shell, cx);
+    snapshot(&shell, cx, 0., 30., 100.);
     cx.simulate_resize(size(px(900.), px(640.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("tip").is_none());

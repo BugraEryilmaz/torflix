@@ -132,6 +132,10 @@ pub struct SettingsPage {
     pub tmdb: Field,
     pub tmdb_saved: bool,
     pub key_status: SharedString,
+    /// The saved token was not checked: TMDB did not answer.
+    pub key_unchecked: bool,
+    /// The token is being checked now.
+    pub key_checking: bool,
     /// The page that sent the viewer here to connect TMDB, to go back to
     /// once it is connected.
     pub connect_from: Option<crate::ui::home::Page>,
@@ -247,6 +251,8 @@ impl SettingsPage {
             tmdb: Field::new(cx.focus_handle(), 1024, true),
             tmdb_saved: credentials.get(TMDB).is_some(),
             key_status: SharedString::default(),
+            key_unchecked: false,
+            key_checking: false,
             connect_from: None,
             connected: false,
             subdl: Field::new(cx.focus_handle(), 256, true),
@@ -316,6 +322,7 @@ pub(crate) fn note(id: &'static str, text: impl Into<SharedString>) -> gpui::Sta
         .id(id)
         .role(Role::Paragraph)
         .aria_label(text.clone())
+        .text_sm()
         .text_color(rgb(MUTED))
         .child(text)
 }
@@ -351,11 +358,33 @@ pub(crate) fn setting(name: &'static str, control: impl IntoElement) -> gpui::St
         .aria_label(name)
         .flex()
         .flex_wrap()
-        .items_center()
+        .items_start()
         .gap_3()
-        // In rems, so a larger text size keeps each label on one line.
+        // In rems, so a larger text size keeps each label on one line. Its
+        // text is level with that of the first row of controls, however
+        // many rows there are.
+        .child(
+            div()
+                .w(gpui::rems(11.875))
+                .flex_none()
+                .pt(px(9.))
+                .child(name),
+        )
+        .child(div().flex_1().min_w(px(280.)).child(control))
+}
+
+/// A named line of text, in the same two columns as [`setting`].
+pub(crate) fn fact(name: &'static str, text: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(name)
+        .role(Role::Group)
+        .aria_label(name)
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap_3()
         .child(div().w(gpui::rems(11.875)).flex_none().child(name))
-        .child(control)
+        .child(div().flex_1().min_w(px(280.)).pt(px(2.)).child(text))
 }
 
 pub(crate) fn choices() -> gpui::Div {
@@ -645,13 +674,19 @@ impl Shell {
             return;
         }
         self.settings_page.key_status = "Checking the token with TMDB…".into();
+        self.settings_page.key_unchecked = false;
+        self.settings_page.key_checking = true;
         let http = self.http.clone();
         let check = self.check_token;
         let asked = key.clone();
         let checking = cx.background_spawn(async move { check(&http, &asked) });
         cx.spawn(async move |this, cx| {
             let checked = checking.await;
-            let _ = this.update(cx, |shell, cx| shell.key_checked(key, checked, cx));
+            let _ = this.update(cx, |shell, cx| {
+                shell.settings_page.key_checking = false;
+                shell.key_checked(key, checked, cx);
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -682,9 +717,13 @@ impl Shell {
                 format!(" Kept until Torflix quits: the credential store refused it ({reason}).")
             }
         };
+        self.settings_page.key_unchecked = checked.is_err();
         self.settings_page.key_status = match checked {
             Ok(()) => format!("Connected. Discover and Home's suggestions use TMDB now.{kept}"),
-            Err(e) => format!("Saved, but TMDB could not be reached to check it ({e}).{kept}"),
+            Err(e) => {
+                log::warn!("Cannot check the TMDB token: {e}");
+                format!("Saved, but TMDB did not answer to check it.{kept}")
+            }
         }
         .into();
         self.settings_page.tmdb.text.clear();
@@ -693,6 +732,15 @@ impl Shell {
         self.posters.set_fetch(Some(self.http.clone()));
         self.providers_changed();
         cx.notify();
+    }
+
+    /// Ask TMDB again about the saved token, after it did not answer.
+    fn recheck_key(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.credentials.get(TMDB) else {
+            return;
+        };
+        self.settings_page.tmdb.text = key;
+        self.save_key(cx);
     }
 
     /// Settings where the TMDB token goes, with the field ready for it.
@@ -1331,8 +1379,9 @@ impl Shell {
             .child(note(
                 "autoplay-note",
                 "Over an episode's last 40 seconds (a short one's last quarter) the player offers the next one. With this on, \
-                 it plays as soon as this one ends; Play now skips the rest. After Watch \
-                 credits, Home counts down the time chosen here before playing it.",
+                 it plays as soon as this one ends; Play now skips the rest, and Watch credits \
+                 plays them to the end and stops there. When you leave an episode at its end, \
+                 Home offers the next one and starts it after the time chosen here.",
             ))
             .child(setting("Text size", text))
             .child(note(
@@ -1679,6 +1728,7 @@ impl Shell {
         // Connected on this visit: back to what needed it, leading.
         let back = page.connected.then(|| {
             let (label, to) = match page.connect_from {
+                Some(Page::Home) if self.welcome.is_some() => ("Back to setup", Page::Home),
                 Some(Page::Home) => ("Back to Home", Page::Home),
                 Some(Page::Discover) => ("Back to Discover", Page::Discover),
                 _ => ("Open Discover", Page::Discover),
@@ -1727,7 +1777,8 @@ impl Shell {
                     }),
                 )
         });
-        let saving_leads = !page.connected;
+        // One button leads: the key being typed in is the one to save.
+        let saving_leads = !page.connected && page.subdl.text.is_empty();
         section("Provider keys")
             .child(note("storage-note", storage))
             .child(setting(
@@ -1774,21 +1825,32 @@ impl Shell {
                     .aria_label(page.key_status.clone())
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child(if page.key_status.is_empty() {
-                        if page.tmdb_saved {
-                            SharedString::from(
-                                "A token is saved. Discover (D on Home) searches the catalog.",
-                            )
-                        } else {
-                            SharedString::from(
-                                "Not set. Discover's search and Home's suggestions need it, \
-                                 and a free TMDB account gives one:",
-                            )
-                        }
+                    .child(if page.key_checking {
+                        crate::ui::motion::waiting("key-ring", page.key_status.clone(), 0xffffff)
                     } else {
-                        page.key_status.clone()
+                        div().child(if !page.key_status.is_empty() {
+                            page.key_status.clone()
+                        } else if page.tmdb_saved {
+                            "A token is saved. Discover (D on Home) searches the catalog.".into()
+                        } else {
+                            "Not set. Discover's search and Home's suggestions need it, and a \
+                             free TMDB account gives one:"
+                                .into()
+                        })
                     }),
             )
+            .when(page.key_unchecked, |section| {
+                section.child(
+                    div().flex().child(
+                        button_style(false)
+                            .id("recheck-key")
+                            .role(Role::Button)
+                            .aria_label("Check the TMDB token again")
+                            .on_click(cx.listener(|this, _, _, cx| this.recheck_key(cx)))
+                            .child("Check again"),
+                    ),
+                )
+            })
             .children(back.map(|b| div().flex().child(b)))
             .children(steps)
             .child(subtitles)
@@ -1834,8 +1896,13 @@ impl Shell {
                 "Paste a key",
             ))
             .child(
-                button("save-subdl", "Save", "Save SubDL key", true)
-                    .on_click(cx.listener(|this, _, _, cx| this.save_subdl(cx))),
+                button(
+                    "save-subdl",
+                    "Save",
+                    "Save SubDL key",
+                    !page.subdl.text.is_empty(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.save_subdl(cx))),
             )
             .when(page.subdl_saved, |row| {
                 row.child(
@@ -1862,7 +1929,7 @@ impl Shell {
                     "Password",
                 ))
                 .child(
-                    button("save-login", "Save", "Save OpenSubtitles login", true)
+                    button("save-login", "Save", "Save OpenSubtitles login", false)
                         .on_click(cx.listener(|this, _, _, cx| this.save_login(cx))),
                 )
                 .when(page.os_saved, |row| {
@@ -1955,7 +2022,7 @@ impl Shell {
 
     fn storage_section(&self) -> impl IntoElement + use<> {
         let row = |name: &'static str, path: &std::path::Path| {
-            setting(name, div().text_sm().child(path.display().to_string()))
+            fact(name, div().text_sm().child(path.display().to_string()))
         };
         section("Storage")
             .child(row("History and settings", &self.paths.data))

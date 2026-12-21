@@ -94,6 +94,25 @@ fn row() -> gpui::Div {
     div().flex().flex_wrap().items_center().gap_2()
 }
 
+/// A name, then its value between the buttons that lower and raise it.
+fn stepper(name: &str, value: &str, less: impl IntoElement, more: impl IntoElement) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .child(label(name).w(gpui::rems(4.)))
+        .child(less)
+        .child(
+            div()
+                .w(gpui::rems(3.5))
+                .flex()
+                .justify_center()
+                .child(value.to_owned()),
+        )
+        .child(more)
+}
+
 fn label(text: &str) -> gpui::Div {
     div().text_color(rgb(MUTED)).child(text.to_owned())
 }
@@ -120,6 +139,25 @@ pub(crate) fn panel_frame(
         .flex_col()
         .gap_3()
         .bg(rgba(style::PANEL_GLASS))
+}
+
+/// The key that does what a framing button does.
+fn framing_key(action: Action) -> Option<&'static str> {
+    Some(match action {
+        Action::Fit => "1",
+        Action::Fill => "2",
+        Action::Bars => "B",
+        Action::Reset => "R",
+        Action::Zoom(by) if by > 0 => "=",
+        Action::Zoom(_) => "−",
+        Action::Pan(-1, _) => "A",
+        Action::Pan(1, _) => "D",
+        Action::Pan(_, -1) => "W",
+        Action::Pan(..) => "S",
+        Action::Subtitle(by) if by > 0 => "Shift+↑",
+        Action::Subtitle(_) => "Shift+↓",
+        _ => return None,
+    })
 }
 
 /// How a panel with options is used from the keyboard.
@@ -230,6 +268,11 @@ impl Shell {
                 })
             })
             .aria_label(SharedString::from(description.to_owned()))
+            // What a sign does, and its key, for the pointer resting on it.
+            .tooltip(tip(match framing_key(action) {
+                Some(key) => format!("{description} ({key})"),
+                None => description.to_owned(),
+            }))
             .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
             .child(name.to_owned())
     }
@@ -342,7 +385,9 @@ impl Shell {
             || self.control_focused(window, cx)
             || self.chrome.pointer_in_bar
             || self.chrome.scrub.is_some()
-            || self.bar_until.is_some_and(|until| now < until)
+            // Before the picture there is nothing to seek or pause: the
+            // opening card has the screen until the pointer or Tab asks.
+            || (!self.opening() && self.bar_until.is_some_and(|until| now < until))
     }
 
     /// Show the bar for a few seconds, after a key or a button.
@@ -1321,78 +1366,80 @@ impl Shell {
     fn details_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let s = self.session.as_ref().expect("a session").state.clone();
         let f = s.framing;
-        let mut edges = div().flex().flex_col().gap_2();
-        for (edge, value) in [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom]
+        // Each value stands between its two buttons, two to a line where
+        // the panel has room.
+        let mut edges = div().flex().flex_wrap().gap_x_4().gap_y_2();
+        for (edge, value) in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
             .into_iter()
-            .zip(f.edges)
+            .map(|edge| (edge, f.edges[edge as usize]))
         {
-            edges = edges.child(
-                row()
-                    .child(
-                        div()
-                            .w(px(110.))
-                            .child(label(&format!("{edge:?}  {value} px"))),
-                    )
-                    .child(self.button(
-                        "−",
-                        &format!("Restore {edge:?} edge"),
-                        Action::Crop(edge, -4),
-                        false,
-                        cx,
-                    ))
-                    .child(self.button(
-                        "+",
-                        &format!("Crop {edge:?} edge"),
-                        Action::Crop(edge, 4),
-                        false,
-                        cx,
-                    )),
-            );
+            edges = edges.child(stepper(
+                &format!("{edge:?}"),
+                &format!("{value} px"),
+                self.button(
+                    "−",
+                    &format!("Restore {edge:?} edge"),
+                    Action::Crop(edge, -4),
+                    false,
+                    cx,
+                ),
+                self.button(
+                    "+",
+                    &format!("Crop {edge:?} edge"),
+                    Action::Crop(edge, 4),
+                    false,
+                    cx,
+                ),
+            ));
         }
         let fit = self.button("Fit", "Fit picture", Action::Fit, !f.fill, cx);
         let fill = self.button("Fill", "Fill window", Action::Fill, f.fill, cx);
         let mut button = |name: &str, description: &str, action| {
             self.button(name, description, action, false, cx)
         };
-        let framing = row()
+        let whole = row()
+            .child(fit)
+            .child(fill)
             .child(button(
                 "Crop 276 px bars",
                 "Crop 276 pixel bars",
                 Action::Bars,
             ))
             .child(button("Reset", "Reset framing", Action::Reset));
-        let zoom = row()
-            .child(label(&format!("Zoom  {:.2}×", f.scale())))
-            .child(button("−", "Zoom out", Action::Zoom(-1)))
-            .child(button("+", "Zoom in", Action::Zoom(1)));
+        edges = edges
+            .child(stepper(
+                "Zoom",
+                &format!("{:.2}×", f.scale()),
+                button("−", "Zoom out", Action::Zoom(-1)),
+                button("+", "Zoom in", Action::Zoom(1)),
+            ))
+            .child(stepper(
+                "Subtitles",
+                &format!("{}% up", f.subtitle_lift),
+                button("−", "Lower subtitles", Action::Subtitle(-5)),
+                button("+", "Raise subtitles", Action::Subtitle(5)),
+            ));
         let pan = row()
-            .child(label("Pan"))
+            .child(label("Pan").w(gpui::rems(4.)))
             .child(button("←", "Pan left", Action::Pan(-1, 0)))
             .child(button("↑", "Pan up", Action::Pan(0, -1)))
             .child(button("↓", "Pan down", Action::Pan(0, 1)))
             .child(button("→", "Pan right", Action::Pan(1, 0)));
-        let subtitles = row()
-            .child(label(&format!("Subtitle lift  {}%", f.subtitle_lift)))
-            .child(button("Up", "Raise subtitles", Action::Subtitle(5)))
-            .child(button("Down", "Lower subtitles", Action::Subtitle(-5)));
         panel_frame(
             "details-panel",
             "Framing and diagnostics",
-            380.,
+            430.,
             &self.chrome.panel_scroll,
         )
             .child(
                 row()
                     .justify_between()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Framing"))
-                    .child(label("Crop in source pixels")),
+                    .child(label("Crop in source pixels").text_xs()),
             )
-            .child(row().child(fit).child(fill))
-            .child(framing)
+            .child(whole)
             .child(edges)
-            .child(zoom)
             .child(pan)
-            .child(subtitles)
             .child(div().h_px().bg(rgb(0x333142)))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Output"))
             .child(s.transfer.clone())
@@ -1749,6 +1796,10 @@ impl Shell {
         let bar = self.bar_layer(window, cx);
         let zone = bar_zone(window);
         let panel_open = self.panel.is_some();
+        let more_below = {
+            let scroll = &self.chrome.panel_scroll;
+            scroll.max_offset().y + scroll.offset().y > px(8.)
+        };
         let stage = self.opening_stage();
         let panel = match self.panel {
             Some(Panel::Details) => Some(self.details_panel(cx).into_any_element()),
@@ -1970,7 +2021,33 @@ impl Shell {
                             .on_mouse_move(cx.listener(|this, _, window, cx| {
                                 this.pointer_moved(false, window, cx)
                             }))
-                            .child(panel),
+                            .child(panel)
+                            // More below than fits: the last lines fade, so
+                            // a cut-off panel never looks like all of it.
+                            .when(more_below, |layer| {
+                                layer.child(
+                                    div()
+                                        .id("panel-more")
+                                        .debug_selector(|| "panel-more".into())
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(44.))
+                                        .flex()
+                                        .items_end()
+                                        .justify_center()
+                                        .pb_1()
+                                        .bg(gpui::linear_gradient(
+                                            180.,
+                                            gpui::linear_color_stop(rgba(0x14131f00), 0.),
+                                            gpui::linear_color_stop(rgba(0x14131fff), 0.8),
+                                        ))
+                                        .text_xs()
+                                        .text_color(rgb(0xcfcde6))
+                                        .child("Scroll for more ↓"),
+                                )
+                            }),
                     ))
             }))
             .into_any_element()

@@ -1387,7 +1387,14 @@ impl Shell {
             let added = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match added {
                 Ok((added, skipped)) => {
-                    shell.notice = skipped_notice(added.len(), &skipped).into();
+                    let said = skipped_notice(added.len(), &skipped);
+                    if skipped.len() > SKIPPED_NAMED {
+                        // Every name is a click away.
+                        let all = skipped.join(", ");
+                        shell.fail(said, Retry::Nothing, format!("Skipped: {all}"), cx);
+                    } else {
+                        shell.notice = said.into();
+                    }
                     let card = added.first().map(|w| w.0 as u64);
                     shell.refresh(card, window, cx);
                 }
@@ -2086,21 +2093,23 @@ pub fn button_style(active: bool) -> gpui::Div {
 #[cfg(test)]
 mod tests;
 
+/// How many skipped files are named before the rest are only counted.
+const SKIPPED_NAMED: usize = 3;
+
 /// What Add files says about the files it left out, by name: nothing when
 /// it took them all.
 pub(crate) fn skipped_notice(added: usize, skipped: &[String]) -> String {
     if skipped.is_empty() {
         return String::new();
     }
-    const NAMED: usize = 3;
     let mut names = skipped
         .iter()
-        .take(NAMED)
+        .take(SKIPPED_NAMED)
         .map(|n| format!("“{n}”"))
         .collect::<Vec<_>>()
         .join(", ");
-    if skipped.len() > NAMED {
-        names.push_str(&format!(" and {} more", skipped.len() - NAMED));
+    if skipped.len() > SKIPPED_NAMED {
+        names.push_str(&format!(" and {} more", skipped.len() - SKIPPED_NAMED));
     }
     let added = match added {
         0 => String::new(),

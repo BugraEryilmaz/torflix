@@ -311,6 +311,34 @@ fn a_shelf_glides_to_the_chosen_card(cx: &mut TestAppContext) {
     assert_eq!(at(cx), 0.);
 }
 
+/// The file's own credits chapter brings the next episode's card, however
+/// long before the end it is; a file without one goes by its last seconds.
+#[gpui::test]
+fn a_credits_chapter_brings_the_next_episodes_card(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    play_work(&shell, cx, first);
+    let at = |time: f64, credits: Option<f64>, cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| {
+            let state = Snapshot {
+                clock: time,
+                time: Some(time),
+                duration: Some(600.),
+                loaded: true,
+                credits,
+                ..Default::default()
+            };
+            s.handle(Event::Snapshot(Box::new(state)), window, cx)
+        });
+        cx.run_until_parked();
+        cx.debug_bounds("credits-card").is_some()
+    };
+    assert!(!at(450., None, cx), "no chapter: not yet");
+    assert!(!at(479., Some(480.), cx));
+    assert!(at(481., Some(480.), cx), "the chapter began");
+}
+
 /// Space chooses in a player panel's list, as Enter does: it is not Pause
 /// while the list has the keys.
 #[gpui::test]

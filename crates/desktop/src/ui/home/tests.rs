@@ -377,7 +377,7 @@ fn player_keys_reach_libmpv_and_fullscreen_belongs_to_the_window(cx: &mut TestAp
     let bar = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
         cx.update(|window, cx| shell.read(cx).bar_visible(window, cx))
     };
-    assert!(bar(&shell, cx));
+    assert!(!bar(&shell, cx), "nothing to control yet");
     // Until the stream reports a length it is still opening: the page says
     // so, and Stop stays in reach on the card, whether the bar is up or not.
     cx.executor().advance_clock(Duration::from_secs(4));
@@ -758,6 +758,7 @@ fn the_bar_sets_the_volume_and_keeps_it(cx: &mut TestAppContext) {
 fn the_control_bar_fits_the_narrowest_window(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 50);
     let _sent = fake_session(&shell, cx);
+    snapshot(&shell, cx, 0., 30., 100.);
     cx.simulate_resize(size(px(420.), px(480.)));
     cx.run_until_parked();
     assert!(
@@ -5621,6 +5622,14 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
         );
         assert!(s.welcome.is_some(), "still there to finish on Home");
     });
+    // And the way back to its steps leads the page.
+    assert!(a11y(cx).contains("Back to Setup"));
+    click(cx, "settings-back");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert!(s.welcome.is_some());
+    });
 }
 
 /// The library work of the open title page.
@@ -6036,6 +6045,31 @@ fn a_full_disk_says_what_to_do() {
     assert!(said.contains("Resume"), "{said}");
     assert!(plain_error("Access is denied. (os error 5)").is_some());
     assert!(plain_error("tracker said no").is_none());
+}
+
+/// More skipped files than the notice names are all behind its Details.
+#[gpui::test]
+fn every_skipped_file_is_behind_details(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    let folder = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = ["a.txt", "b.pdf", "c.zip", "d.doc", "e.nfo"]
+        .map(|name| {
+            let path = folder.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            path
+        })
+        .into();
+    shell.update_in(cx, |s, window, cx| s.add_files(paths, window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.notice.contains("and 2 more"), "{}", s.notice);
+        assert_eq!(
+            s.failure.as_ref().expect("the rest").detail,
+            "Skipped: a.txt, b.pdf, c.zip, d.doc, e.nfo"
+        );
+    });
+    assert!(cx.debug_bounds("failure-details").is_some());
+    assert!(cx.debug_bounds("failure-retry").is_none());
 }
 
 /// Enter on a title page's focused button presses that button, not the

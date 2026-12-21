@@ -220,10 +220,17 @@ impl RenderOnce for PosterCard {
         let caption = fit(caption, rem * 0.75, FontWeight::NORMAL, room, window);
         let badge = self.work.badge.clone();
         let art = match self.poster {
-            Poster::Ready(image) => img(image)
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
+            Poster::Ready(image, fresh) => {
+                let art = img(image).size_full().object_fit(ObjectFit::Cover);
+                match fresh {
+                    true => div()
+                        .size_full()
+                        .bg(rgb(SURFACE))
+                        .child(crate::ui::motion::fade("art-in", art))
+                        .into_any_element(),
+                    false => art.into_any_element(),
+                }
+            }
             Poster::Pending => placeholder(&self.work.title, "").into_any_element(),
             Poster::Missing => placeholder(&self.work.title, "No artwork").into_any_element(),
         };

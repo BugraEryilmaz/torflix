@@ -3428,6 +3428,10 @@ impl Shell {
                 this.discover.query.focus.focus(window, cx);
                 cx.notify();
             }));
+        let connected = self
+            .credentials
+            .get(crate::ui::settings::TMDB)
+            .is_some_and(|k| !k.trim().is_empty());
         let mut search = div()
             .flex()
             .flex_wrap()
@@ -3442,7 +3446,9 @@ impl Shell {
                     } else {
                         "Search"
                     },
-                    true,
+                    // One button leads: what is missing, or went wrong,
+                    // comes before another search.
+                    connected && self.failure.is_none(),
                 )
                 .aria_label("Search")
                 .on_click(cx.listener(|this, _, w, cx| this.search_titles(w, cx))),
@@ -3604,7 +3610,7 @@ impl Shell {
         }
         let mut parts = vec![search.into_any_element()];
         parts.extend(filters.map(IntoElement::into_any_element));
-        parts.extend([div()
+        let heading = div()
             .id("results-heading")
             .role(Role::Heading)
             .aria_level(2)
@@ -3613,11 +3619,7 @@ impl Shell {
             .text_lg()
             .font_weight(FontWeight::SEMIBOLD)
             .child(heading)
-            .into_any_element()]);
-        let connected = self
-            .credentials
-            .get(crate::ui::settings::TMDB)
-            .is_some_and(|k| !k.trim().is_empty());
+            .into_any_element();
         if !connected {
             parts.push(
                 div()
@@ -3636,13 +3638,30 @@ impl Shell {
                          token; the library, files and torrents work without it.",
                     ))
                     .child(
-                        style::button("connect-tmdb-button", "Connect TMDB…", true)
-                            .aria_label("Connect TMDB")
-                            .on_click(cx.listener(|this, _, w, cx| this.connect_catalog(w, cx))),
+                        style::button(
+                            "connect-tmdb-button",
+                            "Connect TMDB…",
+                            self.failure.is_none(),
+                        )
+                        .aria_label("Connect TMDB")
+                        .on_click(cx.listener(|this, _, w, cx| this.connect_catalog(w, cx))),
                     )
                     .into_any_element(),
             );
-        } else if count == 0 && !self.discover.searching {
+        }
+        parts.push(heading);
+        if self.discover.searching {
+            // The results before stay until the new ones are in.
+            parts.push(
+                motion::waiting("searching-ring", "Searching TMDB…", 0xffffff)
+                    .id("results-searching")
+                    .role(Role::Status)
+                    .aria_label("Searching TMDB")
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .into_any_element(),
+            );
+        } else if connected && count == 0 {
             parts.push(
                 div()
                     .id("results-empty")
@@ -3660,10 +3679,10 @@ impl Shell {
         parts.push(
             note(
                 "tmdb-credit",
-                "Click a title to open its page, P plays it, and right-click has more. This \
-                 product uses the TMDB API but is not endorsed or certified by TMDB. Episode \
-                 schedules come from TVmaze.",
+                "This product uses the TMDB API but is not endorsed or certified by TMDB. \
+                 Episode schedules come from TVmaze.",
             )
+            .text_xs()
             .into_any_element(),
         );
         parts
@@ -4005,18 +4024,21 @@ impl Shell {
                     )
             };
             return Some(
-                panel(
-                    "play-trouble",
-                    div().child(format!("{name} did not start")),
-                    vec![why.clone()],
+                motion::appear(
+                    "trouble-in",
+                    panel(
+                        "play-trouble",
+                        div().child(format!("{name} did not start")),
+                        vec![why.clone()],
+                    )
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(format!("{name} did not start. {why}")))
+                    .bg(rgb(0x29231a))
+                    .border_color(rgb(0x6b5630))
+                    // The two ways on stay side by side: in a narrow window
+                    // they go under the words together, not one of them alone.
+                    .child(ways.flex().flex_none().items_center().gap_3()),
                 )
-                .role(Role::Alert)
-                .aria_label(SharedString::from(format!("{name} did not start. {why}")))
-                .bg(rgb(0x29231a))
-                .border_color(rgb(0x6b5630))
-                // The two ways on stay side by side: in a narrow window
-                // they go under the words together, not one of them alone.
-                .child(ways.flex().flex_none().items_center().gap_3())
                 .into_any_element(),
             );
         }
@@ -4088,21 +4110,24 @@ impl Shell {
             .collect::<Vec<_>>()
             .join(". ");
         Some(
-            panel(
-                "starting",
-                motion::waiting("starting-ring", format!("Starting {name}"), 0xffffff),
-                lines,
-            )
-            .role(Role::Status)
-            .aria_label(SharedString::from(format!("Starting {name}. {said}")))
-            .bg(rgb(0x2a1d24))
-            .border_color(rgb(ACCENT))
-            .child(
-                style::button("starting-choose", "Stop · Esc", false)
-                    .aria_label("Stop and choose a source")
-                    .aria_keyshortcuts("Escape")
-                    .text_sm()
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_autoplay_start(cx))),
+            motion::appear(
+                "starting-in",
+                panel(
+                    "starting",
+                    motion::waiting("starting-ring", format!("Starting {name}"), 0xffffff),
+                    lines,
+                )
+                .role(Role::Status)
+                .aria_label(SharedString::from(format!("Starting {name}. {said}")))
+                .bg(rgb(0x2a1d24))
+                .border_color(rgb(ACCENT))
+                .child(
+                    style::button("starting-choose", "Stop · Esc", false)
+                        .aria_label("Stop and choose a source")
+                        .aria_keyshortcuts("Escape")
+                        .text_sm()
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_autoplay_start(cx))),
+                ),
             )
             .into_any_element(),
         )
@@ -4165,7 +4190,7 @@ impl Shell {
                     .posters
                     .backdrop(id, Some(&art), width, (360. * scale) as u32, cx)
                 {
-                    crate::ui::poster::Poster::Ready(image) => Some(image),
+                    crate::ui::poster::Poster::Ready(image, _) => Some(image),
                     _ => None,
                 }
             })
