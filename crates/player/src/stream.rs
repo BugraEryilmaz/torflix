@@ -4,8 +4,8 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[repr(C)]
 struct Stream {
@@ -103,11 +103,16 @@ impl Source {
     }
 }
 
+/// Why the last read or seek of an input failed, until it reads again.
+/// libmpv ends a file whose read fails as if it played to the end.
+pub type ReadFailure = Arc<Mutex<Option<String>>>;
+
 /// What libmpv opens: everything except the status sampler.
 pub struct Input {
     pub size: u64,
     pub reader: Box<dyn ReadSeek>,
     pub interrupt: Box<dyn Fn() + Send + Sync>,
+    pub failed: ReadFailure,
 }
 
 // mpv serializes read, seek, size and close for one stream. Cancel arrives
@@ -118,6 +123,17 @@ struct Cookie {
     reader: Mutex<Box<dyn ReadSeek>>,
     cancelled: AtomicBool,
     interrupt: Box<dyn Fn() + Send + Sync>,
+    failed: ReadFailure,
+}
+
+impl Cookie {
+    /// Note a failed read or seek. libmpv's own cancel is a stop, not a
+    /// failure.
+    fn fail(&self, error: &std::io::Error) {
+        if !self.cancelled.load(Ordering::Acquire) {
+            *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
+        }
+    }
 }
 
 // The player holds this allocation through mpv_terminate_destroy. Each open
@@ -147,6 +163,7 @@ unsafe extern "C" fn open(data: *mut c_void, uri: *const c_char, out: *mut Strea
         reader: Mutex::new(input.reader),
         cancelled: AtomicBool::new(false),
         interrupt: input.interrupt,
+        failed: input.failed,
     };
     unsafe {
         out.write(Stream {
@@ -183,7 +200,18 @@ unsafe extern "C" fn read(cookie: *mut c_void, buffer: *mut u8, len: u64) -> i64
     let Ok(mut reader) = cookie.reader.lock() else {
         return -1;
     };
-    reader.read(bytes).map_or(-1, |n| n as i64)
+    match reader.read(bytes) {
+        Ok(n) => {
+            if n > 0 {
+                *cookie.failed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            n as i64
+        }
+        Err(e) => {
+            cookie.fail(&e);
+            -1
+        }
+    }
 }
 
 unsafe extern "C" fn seek(cookie: *mut c_void, offset: i64) -> i64 {
@@ -194,9 +222,13 @@ unsafe extern "C" fn seek(cookie: *mut c_void, offset: i64) -> i64 {
     let Ok(mut reader) = cookie.reader.lock() else {
         return -1;
     };
-    reader
-        .seek(SeekFrom::Start(offset as u64))
-        .map_or(-1, |n| n as i64)
+    match reader.seek(SeekFrom::Start(offset as u64)) {
+        Ok(n) => n as i64,
+        Err(e) => {
+            cookie.fail(&e);
+            -1
+        }
+    }
 }
 
 unsafe extern "C" fn size(cookie: *mut c_void) -> i64 {
@@ -221,10 +253,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn input(source: Source) -> Mutex<Option<Input>> {
+        input_failing(source, ReadFailure::default())
+    }
+
+    fn input_failing(source: Source, failed: ReadFailure) -> Mutex<Option<Input>> {
         Mutex::new(Some(Input {
             size: source.size,
             reader: source.reader,
             interrupt: source.interrupt,
+            failed,
         }))
     }
 
@@ -269,6 +306,7 @@ mod tests {
             size: next.size,
             reader: next.reader,
             interrupt: next.interrupt,
+            failed: ReadFailure::default(),
         });
         unsafe {
             assert_eq!(
@@ -318,16 +356,20 @@ mod tests {
     fn cancel_releases_a_blocked_read_and_fails_later_calls() {
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let wake = state.clone();
-        let source = input(Source {
-            name: "stalled.mkv".into(),
-            size: 100,
-            reader: Box::new(Stalled(state)),
-            interrupt: Box::new(move || {
-                *wake.0.lock().unwrap() = true;
-                wake.1.notify_all();
-            }),
-            status: Box::new(|_| Progress::default()),
-        });
+        let failed = ReadFailure::default();
+        let source = input_failing(
+            Source {
+                name: "stalled.mkv".into(),
+                size: 100,
+                reader: Box::new(Stalled(state)),
+                interrupt: Box::new(move || {
+                    *wake.0.lock().unwrap() = true;
+                    wake.1.notify_all();
+                }),
+                status: Box::new(|_| Progress::default()),
+            },
+            failed.clone(),
+        );
         let data = std::ptr::from_ref(&source).cast_mut().cast();
         let mut out = MaybeUninit::uninit();
         unsafe {
@@ -354,6 +396,71 @@ mod tests {
             assert_eq!((s.read)(cookie, buf.as_mut_ptr(), 8), -1);
             assert_eq!((s.seek)(cookie, 0), -1);
             (s.close)(cookie);
+        }
+        // Stopped by libmpv itself: nothing failed.
+        assert_eq!(*failed.lock().unwrap(), None);
+    }
+
+    /// Fails its reads while `failing` is set, like a torrent whose read the
+    /// app interrupted.
+    struct Flaky(Arc<AtomicBool>);
+
+    impl Read for Flaky {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.load(Ordering::Acquire) {
+                Err(std::io::Error::other("torrent read cancelled"))
+            } else {
+                buf.fill(1);
+                Ok(buf.len())
+            }
+        }
+    }
+
+    impl Seek for Flaky {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            match position {
+                SeekFrom::Start(n) => Ok(n),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_read_is_kept_until_the_next_read_succeeds() {
+        let failing = Arc::new(AtomicBool::new(false));
+        let failed = ReadFailure::default();
+        let source = input_failing(
+            Source {
+                name: "flaky.mkv".into(),
+                size: 100,
+                reader: Box::new(Flaky(failing.clone())),
+                interrupt: Box::new(|| {}),
+                status: Box::new(|_| Progress::default()),
+            },
+            failed.clone(),
+        );
+        let data = std::ptr::from_ref(&source).cast_mut().cast();
+        let mut out = MaybeUninit::uninit();
+        unsafe {
+            assert_eq!(
+                open(data, c"torflix://source".as_ptr(), out.as_mut_ptr()),
+                0
+            );
+            let s = out.assume_init_ref();
+            let mut buf = [0; 8];
+            assert_eq!((s.read)(s.cookie, buf.as_mut_ptr(), 8), 8);
+            assert_eq!(*failed.lock().unwrap(), None);
+            // libmpv reads this as the end of the file; the player must not.
+            failing.store(true, Ordering::Release);
+            assert_eq!((s.read)(s.cookie, buf.as_mut_ptr(), 8), -1);
+            assert_eq!(
+                failed.lock().unwrap().as_deref(),
+                Some("torrent read cancelled")
+            );
+            failing.store(false, Ordering::Release);
+            assert_eq!((s.read)(s.cookie, buf.as_mut_ptr(), 8), 8);
+            assert_eq!(*failed.lock().unwrap(), None);
+            (s.close)(s.cookie);
         }
     }
 }
