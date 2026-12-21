@@ -14,7 +14,7 @@ use crate::sources::{self, Saved, SavedEndpoint, SavedFeed};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::Shell;
-use crate::ui::settings::{chip, choices, fact, label, note, section, setting};
+use crate::ui::settings::{chip, choices, note, section, setting};
 use crate::ui::style;
 use crate::ui::style::tab_button_style as button_style;
 
@@ -364,7 +364,7 @@ impl Shell {
         placeholder: &str,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Stateful<gpui::Div> {
         self.settings_page
             .sources
             .field(input)
@@ -691,8 +691,17 @@ impl Shell {
         );
         let now = torflix_store::now_ms();
         let mut health: Vec<_> = self.health.values().cloned().collect();
-        health.sort_by(|a, b| a.provider.cmp(&b.provider));
+        // Those with something wrong first.
+        health.sort_by(|a, b| (a.failures == 0, &a.provider).cmp(&(b.failures == 0, &b.provider)));
         let mut status = div().flex().flex_col().gap_1().text_sm();
+        let failing = health.iter().filter(|h| h.failures > 0).count();
+        let summary: SharedString = match (health.len(), failing) {
+            (0, _) => "No searches yet".into(),
+            (1, 0) => "The one asked is answering".into(),
+            (all, 0) => format!("All {all} are answering").into(),
+            (all, failing) => format!("{} of {all} are answering", all - failing).into(),
+        };
+        let unfolded = self.settings_page.health_open;
         for h in &health {
             let kind = match h.provider.split_once(':') {
                 Some(("peertube", _)) => " (PeerTube)",
@@ -709,13 +718,49 @@ impl Shell {
                     .id(SharedString::from(format!("health-{}", h.provider)))
                     .role(Role::Paragraph)
                     .aria_label(SharedString::from(line.clone()))
-                    .text_color(rgb(if h.cooling(now) { 0xff956b } else { MUTED }))
+                    .text_color(rgb(if h.failures > 0 { 0xff956b } else { MUTED }))
                     .child(line),
             );
         }
-        if health.is_empty() {
-            status = status.child(label("No searches yet"));
-        }
+        let health = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("health-summary")
+                            .debug_selector(|| "health-summary".into())
+                            .role(Role::Status)
+                            .aria_label(summary.clone())
+                            .text_sm()
+                            .text_color(rgb(if failing > 0 { style::CAUTION } else { MUTED }))
+                            .child(summary),
+                    )
+                    .when(!health.is_empty(), |row| {
+                        row.child(
+                            button_style(false)
+                                .id("health-details")
+                                .debug_selector(|| "health-details".into())
+                                .role(Role::Button)
+                                .aria_label("How each provider has answered")
+                                .aria_expanded(unfolded)
+                                .text_sm()
+                                .child(if unfolded { "Hide details" } else { "Details" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_page.health_open =
+                                        !this.settings_page.health_open;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(unfolded, |part| part.child(status));
         let add = |id: &'static str, text: &'static str| {
             button_style(false)
                 .id(id)
@@ -726,10 +771,10 @@ impl Shell {
         section("Source providers")
             .child(note(
                 "providers-note",
-                "Searches ask these directly from this computer. Torznab addresses, keys and feed \
-                 addresses are kept in the system credential store and never written to logs.",
+                "Where Torflix looks for something to play. The free films work as they are; add \
+                 your own indexers or feeds for more.",
             ))
-            .child(setting("Internet Archive", choices().child(archive)))
+            .child(setting("Free films", choices().child(archive)))
             .child(setting(
                 "PeerTube",
                 div().flex().flex_col().gap_2().child(hosts).child(
@@ -741,7 +786,7 @@ impl Shell {
             ))
             .child(
                 setting(
-                    "Torznab",
+                    "Torrent indexers",
                     // Takes the rest of the line, so the note wraps inside it.
                     div()
                         .flex_1()
@@ -755,9 +800,9 @@ impl Shell {
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
-                                .child(torznab_label)
-                                .child(torznab_url)
-                                .child(torznab_key)
+                                .child(torznab_label.min_w(px(120.)).w(px(130.)))
+                                .child(torznab_url.min_w(px(190.)).flex_1())
+                                .child(torznab_key.min_w(px(190.)).flex_1())
                                 .child(
                                     add("add-torznab", "Add Torznab endpoint").on_click(
                                         cx.listener(|this, _, _, cx| this.add_torznab(cx)),
@@ -768,14 +813,14 @@ impl Shell {
                 .items_start(),
             )
             .child(setting(
-                "Feeds",
+                "RSS feeds",
                 div().flex().flex_col().gap_2().child(feeds).child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(feed_label)
-                        .child(feed_url)
+                        .child(feed_label.min_w(px(120.)).w(px(130.)))
+                        .child(feed_url.min_w(px(150.)).flex_1())
                         .child(
                             add("add-feed", "Add feed")
                                 .on_click(cx.listener(|this, _, _, cx| this.add_feed(cx))),
@@ -793,7 +838,13 @@ impl Shell {
                         .child(self.settings_page.sources.status.clone()),
                 )
             })
-            .child(fact("Provider health", status))
+            .child(setting("Working now", health))
+            .child(note(
+                "providers-private",
+                "Searches go directly from this computer. An indexer is a Torznab address, as \
+                 Prowlarr and Jackett give. Addresses and keys are kept in the system credential \
+                 store and never written to logs.",
+            ))
     }
 }
 

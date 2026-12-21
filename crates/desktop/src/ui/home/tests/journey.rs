@@ -779,8 +779,20 @@ fn the_player_goes_on_to_the_next_episode(cx: &mut TestAppContext) {
     let tree = cx
         .update(|window, _| window.debug_a11y_tree_json())
         .unwrap();
-    assert!(tree.contains("Opening the next episode"), "{tree}");
+    assert!(
+        tree.contains("Up next: Coastline · S1 E2 · Lies. Looking up"),
+        "{tree}"
+    );
     assert!(cx.debug_bounds("player-up-next").is_some());
+    // The system's overlay names it as well, and offers only Stop.
+    shell.read_with(cx, |s, _| {
+        let now = s.now_playing().expect("the overlay stays");
+        assert_eq!(
+            (now.title.as_str(), now.subtitle.as_str()),
+            ("Coastline", "S1 E2 · Lies")
+        );
+        assert!(now.opening && !now.next);
+    });
     // The next episode plays, and the first is not marked watched for it.
     cx.run_until_parked();
     assert_eq!(playing(&shell, cx), Some(second));
@@ -2252,7 +2264,7 @@ fn home_cards_play_what_is_being_watched_and_open_the_rest(cx: &mut TestAppConte
 
 /// Press at `at` with nothing else run, then draw one frame: what the
 /// viewer sees in the frame after the press.
-fn click_frame(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+pub(super) fn click_frame(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
     use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
     cx.update(|window, cx| {
         window.dispatch_event(
@@ -3471,7 +3483,7 @@ fn a_genre_browses_the_whole_catalog(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.update(cx, |s, cx| {
         let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
-        s.browse_catalog = |_, _, genre| {
+        s.browse_catalog = |_, _, genre, page| {
             assert_eq!(genre, "Comedy");
             let hit = |id: u64, name: &str, kind| torflix_providers::tmdb::Hit {
                 id,
@@ -3481,10 +3493,18 @@ fn a_genre_browses_the_whole_catalog(cx: &mut TestAppContext) {
                 overview: String::new(),
                 poster: None,
             };
-            Ok(vec![
-                hit(10, "Big Laughs", torflix_providers::Kind::Movie),
-                hit(11, "Sitcom Street", torflix_providers::Kind::Series),
-            ])
+            Ok(match page {
+                1 => vec![
+                    hit(10, "Big Laughs", torflix_providers::Kind::Movie),
+                    hit(11, "Sitcom Street", torflix_providers::Kind::Series),
+                ],
+                // One of the first page again: it moved down meanwhile.
+                2 => vec![
+                    hit(11, "Sitcom Street", torflix_providers::Kind::Series),
+                    hit(12, "Small Laughs", torflix_providers::Kind::Movie),
+                ],
+                _ => Vec::new(),
+            })
         };
         s.all_suggested = vec![crate::ui::library::Work::opening(
             3,
@@ -3514,6 +3534,24 @@ fn a_genre_browses_the_whole_catalog(cx: &mut TestAppContext) {
     });
     let tree = a11y(cx);
     assert!(tree.contains("Popular Comedy on TMDB"), "{tree}");
+    // Show more: the next page after it, each title once, with the keys on
+    // the first new one; gone once there is no more.
+    let names = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let names: Vec<_> = s.discover.hits.iter().map(|h| h.name.clone()).collect();
+            (names.join(", "), s.discover.selected)
+        })
+    };
+    for _ in 0..2 {
+        let more = cx.debug_bounds("browse-more").expect("more to show");
+        cx.simulate_click(more.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            names(&shell, cx),
+            ("Big Laughs, Sitcom Street, Small Laughs".to_owned(), 2)
+        );
+    }
+    assert!(cx.debug_bounds("browse-more").is_none(), "that was all");
     // Pressed again: the suggestions, all of them.
     let at = cx
         .debug_bounds("filter-genre-Comedy")

@@ -9,7 +9,7 @@ use gpui::{
 use torflix_core::settings::GENRES;
 
 use crate::ui::card::MUTED;
-use crate::ui::home::{Shell, button_style};
+use crate::ui::home::Shell;
 use crate::ui::settings::{TMDB, choices, plain_chip as chip};
 
 actions!(
@@ -22,12 +22,12 @@ actions!(
         ToggleGenre,
         Done,
         Skip,
-        Leave,
     ]
 );
 
-/// The welcome panel's keys. They take precedence over Home's while it has
-/// focus.
+/// The welcome panel's keys. They take precedence over Home's while its
+/// genres have focus; Tab goes on through its buttons, in the order they
+/// are laid out, and then to the shelves.
 pub fn bind_keys(cx: &mut App) {
     let context = Some("Welcome");
     cx.bind_keys([
@@ -38,12 +38,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", ToggleGenre, context),
         KeyBinding::new("enter", Done, context),
         KeyBinding::new("escape", Skip, context),
-        KeyBinding::new("tab", Leave, context),
+        // From its buttons too, which Enter and Space press.
+        KeyBinding::new("escape", Skip, Some("WelcomePanel")),
     ]);
 }
 
 pub struct Welcome {
     pub focus: FocusHandle,
+    /// The whole panel, its buttons included.
+    pub panel: FocusHandle,
+    /// Its last button, which Shift+Tab from the shelves comes back to.
+    pub last: FocusHandle,
     /// The highlighted genre.
     pub selected: usize,
     pub chosen: Vec<String>,
@@ -54,6 +59,8 @@ impl Welcome {
         Self {
             // Before the shelves in Tab order.
             focus: cx.focus_handle().tab_stop(true).tab_index(-1),
+            panel: cx.focus_handle(),
+            last: cx.focus_handle().tab_stop(true).tab_index(-1),
             selected: 0,
             chosen: Vec::new(),
         }
@@ -138,8 +145,12 @@ impl Shell {
             .unwrap_or_default();
         let mut genres = choices()
             .id("genres")
+            .key_context("Welcome")
+            .track_focus(&welcome.focus)
             .role(Role::Group)
-            .aria_label("Genres");
+            .aria_label(
+                "Genres you like. Arrows move, Space chooses, Enter finishes, Escape skips.",
+            );
         for (i, genre) in GENRES.iter().enumerate() {
             let on = welcome.chosen.iter().any(|g| g == genre);
             let highlighted = focused && welcome.selected == i;
@@ -224,16 +235,16 @@ impl Shell {
                 )
         };
         let picked = welcome.chosen.len();
+        // After the genres and before the shelves in Tab order.
+        let tabbed =
+            |button: gpui::Stateful<gpui::Div>| crate::ui::style::tabbable(button).tab_index(-1);
         Some(
             div()
                 .id("welcome")
-                .key_context("Welcome")
-                .track_focus(&welcome.focus)
+                .key_context("WelcomePanel")
+                .track_focus(&welcome.panel)
                 .role(Role::Group)
-                .aria_label(SharedString::from(format!(
-                    "Welcome, {name}. Choose genres you like. Arrows move, Space chooses, \
-                     Enter finishes, Escape skips."
-                )))
+                .aria_label(SharedString::from(format!("Welcome, {name}")))
                 .on_action(cx.listener(|this, _: &GenreLeft, _, cx| this.move_genre(-1, cx)))
                 .on_action(cx.listener(|this, _: &GenreRight, _, cx| this.move_genre(1, cx)))
                 .on_action(cx.listener(|this, _: &GenreUp, _, cx| this.move_genre(-6, cx)))
@@ -245,7 +256,6 @@ impl Shell {
                 }))
                 .on_action(cx.listener(|this, _: &Done, w, cx| this.finish_welcome(false, w, cx)))
                 .on_action(cx.listener(|this, _: &Skip, w, cx| this.finish_welcome(true, w, cx)))
-                .on_action(cx.listener(|this, _: &Leave, w, cx| this.focus_shelf(w, cx)))
                 .flex()
                 .flex_col()
                 .gap_4()
@@ -285,26 +295,31 @@ impl Shell {
                     )
                     .when(!tmdb, |row| {
                         row.child(
-                            button_style(false)
-                                .flex_none()
-                                .self_center()
-                                .id("welcome-connect")
-                                .role(Role::Button)
-                                .aria_label("Connect TMDB for search and suggestions")
-                                .on_click(cx.listener(|this, _, w, cx| this.connect_catalog(w, cx)))
-                                .child("Connect TMDB…"),
+                            tabbed(crate::ui::style::button(
+                                "welcome-connect",
+                                "Connect TMDB…",
+                                false,
+                            ))
+                            .flex_none()
+                            .self_center()
+                            .aria_label("Connect TMDB for search and suggestions")
+                            .on_click(cx.listener(|this, _, w, cx| this.connect_catalog(w, cx))),
                         )
                     }),
                 )
                 .child(
                     step(3, indexers > 0, "Where titles play from", sources).child(
-                        crate::ui::style::button("welcome-sources", "Set up sources…", false)
-                            .flex_none()
-                            .self_center()
-                            .aria_label("Set up sources in Settings")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.show_settings_at(crate::ui::settings::Category::Sources, w, cx)
-                            })),
+                        tabbed(crate::ui::style::button(
+                            "welcome-sources",
+                            "Set up sources…",
+                            false,
+                        ))
+                        .flex_none()
+                        .self_center()
+                        .aria_label("Set up sources in Settings")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.show_settings_at(crate::ui::settings::Category::Sources, w, cx)
+                        })),
                     ),
                 )
                 .child(
@@ -313,26 +328,19 @@ impl Shell {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            button_style(true)
-                                .id("welcome-done")
-                                .role(Role::Button)
-                                .aria_label("Done")
+                            tabbed(crate::ui::style::button("welcome-done", "Done", true))
                                 .aria_keyshortcuts("Enter")
                                 .on_click(
                                     cx.listener(|this, _, w, cx| this.finish_welcome(false, w, cx)),
-                                )
-                                .child("Done"),
+                                ),
                         )
                         .child(
-                            button_style(false)
-                                .id("welcome-skip")
-                                .role(Role::Button)
-                                .aria_label("Skip")
+                            tabbed(crate::ui::style::button("welcome-skip", "Skip", false))
+                                .track_focus(&welcome.last)
                                 .aria_keyshortcuts("Escape")
                                 .on_click(
                                     cx.listener(|this, _, w, cx| this.finish_welcome(true, w, cx)),
-                                )
-                                .child("Skip"),
+                                ),
                         ),
                 ),
         )

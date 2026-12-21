@@ -1101,19 +1101,22 @@ fn the_card_menu_takes_a_title_out_of_continue_watching(cx: &mut TestAppContext)
     let tree = a11y(cx);
     assert!(tree.contains("Resume"), "{tree}");
     assert!(tree.contains("Mark watched"), "{tree}");
-    assert!(tree.contains("Remove from Continue Watching"), "{tree}");
+    assert!(
+        tree.contains("Remove from Continue Watching and forget the place"),
+        "{tree}"
+    );
     // A local file is already on this computer.
     assert!(!tree.contains("Download for offline"), "{tree}");
     cx.simulate_keystrokes("escape");
     shell.read_with(cx, |s, _| assert!(s.menu.is_none()));
     assert_eq!(focused(&shell, cx), Some(0), "focus returns to the card");
 
-    cx.simulate_keystrokes("shift-f10 down down");
+    cx.simulate_keystrokes("shift-f10 down down down");
     shell.read_with(cx, |s, _| {
         let menu = s.menu.as_ref().expect("open");
         assert_eq!(
             menu.items[menu.selected].label,
-            "Remove from Continue Watching"
+            "Remove from Continue Watching and forget the place"
         );
     });
     cx.simulate_keystrokes("enter");
@@ -1861,7 +1864,7 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
     let tree = a11y(cx);
     assert!(tree.contains("Sprite Fright (2021)"), "{tree}");
     // A film that is out does not also say "Released".
-    assert!(tree.contains("Movie · 2021 · 10 min · Comedy, Horror"));
+    assert!(tree.contains("Movie · 10 min · Comedy, Horror"));
     assert!(!tree.contains("Comedy, Horror · Released"));
     assert!(tree.contains("mushroom folk"));
     // The profile's region decides which dates show.
@@ -4764,6 +4767,8 @@ fn panel_options_are_chosen_with_the_keys(cx: &mut TestAppContext) {
     let sent = fake_session(&shell, cx);
     shell.update_in(cx, |s, window, cx| {
         s.handle(tracks_snapshot(&bilingual(1, Some(1))), window, cx);
+        // It plays: while it opens, Escape gives up instead.
+        s.session.as_mut().unwrap().opened = true;
         s.player_focus.focus(window, cx);
     });
     let _ = sent.try_iter().count();
@@ -5769,18 +5774,15 @@ fn a_result_already_in_the_library_offers_its_history_actions(cx: &mut TestAppCo
     assert_eq!(items[0], "Resume", "{items:?}");
     assert!(items.contains(&"Mark watched".to_owned()), "{items:?}");
     assert!(
-        items.contains(&"Remove from Continue Watching".to_owned()),
+        items.contains(&"Remove from Continue Watching and forget the place".to_owned()),
         "{items:?}"
     );
     // Removing it from Continue Watching from here works on the saved film.
     shell.update(cx, |s, _| {
-        let at = s
-            .menu
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .position(|i| i.label.as_ref() == "Remove from Continue Watching");
+        let at =
+            s.menu.as_ref().unwrap().items.iter().position(|i| {
+                i.label.as_ref() == "Remove from Continue Watching and forget the place"
+            });
         s.menu.as_mut().unwrap().selected = at.unwrap();
     });
     cx.simulate_keystrokes("enter");
@@ -5794,7 +5796,7 @@ fn a_result_already_in_the_library_offers_its_history_actions(cx: &mut TestAppCo
     let items = labels(&shell, cx);
     assert_eq!(items[0], "Play", "{items:?}");
     assert!(
-        !items.contains(&"Remove from Continue Watching".to_owned()),
+        !items.contains(&"Remove from Continue Watching and forget the place".to_owned()),
         "{items:?}"
     );
 }

@@ -105,6 +105,8 @@ pub struct Session {
     /// When playback began to wait for data, on the session's clock. None
     /// while it plays or is paused.
     pub starved_at: Option<f64>,
+    /// It has shown its first picture: what comes after is not an opening.
+    pub opened: bool,
 }
 
 /// A stall this long, in seconds, offers another source: a swarm that has
@@ -139,6 +141,7 @@ impl Session {
             next: None,
             credits: Default::default(),
             starved_at: None,
+            opened: false,
         }
     }
 }
@@ -233,6 +236,18 @@ impl Shell {
         self.play_card(&work, window, cx);
     }
 
+    /// Play a card that was left partway from its beginning.
+    pub(crate) fn play_from_start(
+        &mut self,
+        work: &Work,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.from_start = true;
+        self.play_card(work, window, cx);
+        self.from_start = false;
+    }
+
     /// Play a card, or open its title page when it has no source yet.
     pub(crate) fn play_card(&mut self, work: &Work, window: &mut Window, cx: &mut Context<Self>) {
         if work.source.is_none()
@@ -276,6 +291,7 @@ impl Shell {
             _ => None,
         };
         let mut options = self.options();
+        let from_start = self.from_start;
         let (card, title) = (work.id, work.title.clone());
         log::info!("Playing {}", Sensitive(&title));
         let (actions, receive) = mpsc::channel();
@@ -306,7 +322,9 @@ impl Shell {
             if let Some((profile, work)) = saving {
                 match store.run_blocking(move |r| r.start_playback(profile, work)) {
                     Ok(progress) => {
-                        options.start = progress.resume_at();
+                        if !from_start {
+                            options.start = progress.resume_at();
+                        }
                         let revision = progress.revision;
                         let _ = send.send_blocking(Event::Started { revision });
                     }
@@ -457,6 +475,7 @@ impl Shell {
             next: None,
             credits: Default::default(),
             starved_at: None,
+            opened: false,
         });
         if let Some(updater) = &self.updater {
             updater.set_playing(true);
@@ -488,7 +507,10 @@ impl Shell {
                 work: id,
                 revision: Some(progress.revision),
             });
-            session.state.time = Some(progress.resume_at());
+            session.state.time = Some(match self.from_start {
+                true => 0.,
+                false => progress.resume_at(),
+            });
         }
         self.session = Some(session);
         self.after_stop = AfterStop::Return;
@@ -690,6 +712,8 @@ impl Shell {
                 let waited =
                     |s: &Session| s.stuck() || (s.state.time.is_none() && s.state.clock >= STUCK);
                 let before = waited(session);
+                session.opened |= state.time.is_some()
+                    && (state.duration.is_some() || (state.loaded && !state.starving));
                 session.state = state;
                 if waited(session) && !before {
                     self.load_sources(window, cx);
@@ -777,6 +801,7 @@ impl Shell {
                 // started from.
                 self.handoff = onward(after) && stopped_saving;
                 self.holding = (after == AfterStop::Again).then(|| session.title.clone());
+                self.next_up = session.next.clone().filter(|_| after == AfterStop::Next);
                 self.discover.in_player = None;
                 self.sync_media();
                 if was_playing && !self.handoff {

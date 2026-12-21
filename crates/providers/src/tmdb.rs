@@ -333,8 +333,8 @@ impl<'a> Tmdb<'a> {
     }
 
     /// Popular movies or series of one of Torflix's genres, from the whole
-    /// catalog, most popular first.
-    pub fn by_genre(&self, kind: Kind, genre: &str) -> Result<Vec<Suggested>> {
+    /// catalog, most popular first. `page` counts from 1, 20 titles each.
+    pub fn by_genre(&self, kind: Kind, genre: &str, page: u32) -> Result<Vec<Suggested>> {
         let ids = genre_ids(genre);
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -345,7 +345,11 @@ impl<'a> Tmdb<'a> {
         };
         let found: Listed = self.get(
             path,
-            &[("with_genres", &ids), ("sort_by", "popularity.desc")],
+            &[
+                ("with_genres", &ids),
+                ("sort_by", "popularity.desc"),
+                ("page", &page.to_string()),
+            ],
         )?;
         Ok(suggested(found, Some(kind)))
     }

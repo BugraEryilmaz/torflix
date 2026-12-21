@@ -69,18 +69,24 @@ impl Shell {
     pub(crate) fn now_playing(&self) -> Option<NowPlaying> {
         // Between two titles the overlay stays, with the one being opened.
         let Some(session) = self.session.as_ref() else {
-            return self.handoff.then(|| NowPlaying {
-                title: match &self.holding {
-                    Some(name) => name.to_string(),
-                    None => "Opening the next episode".into(),
-                },
-                ..Default::default()
+            return self.handoff.then(|| {
+                let (title, subtitle) = match self.handoff_title() {
+                    Some(name) => split_title(&name),
+                    None => ("Opening the next episode".to_owned(), String::new()),
+                };
+                NowPlaying {
+                    title,
+                    subtitle,
+                    opening: true,
+                    ..Default::default()
+                }
             });
         };
         let (title, subtitle) = split_title(&session.title);
         Some(NowPlaying {
             title,
             subtitle,
+            opening: false,
             paused: session.state.paused,
             next: session.next.is_some(),
             position: session.state.time,

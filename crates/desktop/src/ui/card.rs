@@ -171,7 +171,7 @@ pub fn fit(
 
 /// A poster with no artwork: the title's name on a quiet ground, as a
 /// title card reads, rather than a picture that says nothing of it.
-fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
+pub(crate) fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
     div()
         .size_full()
         .flex()

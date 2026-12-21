@@ -291,7 +291,12 @@ fn media_stop_gives_up_what_is_opening(cx: &mut TestAppContext) {
         s.page = Page::Player;
         s.player_focus.focus(window, cx);
         cx.notify();
-        assert_eq!(s.now_playing().expect("shown").title, "Coastline S01E01");
+        let now = s.now_playing().expect("shown");
+        assert_eq!(
+            (now.title.as_str(), now.subtitle.as_str()),
+            ("Coastline", "S1 E1")
+        );
+        assert!(now.opening);
         s.media_button(Button::Play, window, cx);
         assert!(s.handoff, "nothing to play yet");
         s.media_button(Button::Stop, window, cx);
@@ -472,4 +477,491 @@ fn space_chooses_in_an_open_list(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let sent: Vec<_> = sent.try_iter().collect();
     assert_eq!(sent, [Action::Subtitles(0)]);
+}
+
+/// The name of what assistive technology follows in the list with the keys.
+fn followed(cx: &mut VisualTestContext) -> String {
+    let tree: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
+    let Some(id) = tree["active_descendant_focus"].as_str() else {
+        return String::new();
+    };
+    tree["nodes"][id].to_string()
+}
+
+/// Its way out of a stall stands beside an open panel, never under it: the
+/// Sources panel alone takes its place, as the way on itself.
+#[gpui::test]
+fn a_stall_keeps_its_way_on_beside_an_open_panel(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    waits(&shell, cx, true, clock);
+    waits(&shell, cx, true, clock + 12.);
+    shell.update_in(cx, |s, window, cx| s.player_focus.focus(window, cx));
+    for (width, key) in [
+        (1280., "l"),
+        (1280., "v"),
+        (1280., "i"),
+        (900., "l"),
+        (900., "i"),
+    ] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(640.)));
+        press(cx, key);
+        let panel = cx.debug_bounds("panel-layer").expect(key);
+        let card = cx.debug_bounds("player-stalled").expect(key);
+        assert!(
+            card.right() <= panel.left() && card.left() >= gpui::px(0.),
+            "{key} at {width}: {card:?} beside {panel:?}"
+        );
+        press(cx, key);
+    }
+    press(cx, "o");
+    assert!(cx.debug_bounds("panel-layer").is_some());
+    assert!(cx.debug_bounds("player-stalled").is_none());
+    assert!(cx.debug_bounds("player-buffering").is_some());
+}
+
+/// A source taking over is a switch with its own words, on the picture or
+/// between the two files, and never an opening again.
+#[gpui::test]
+fn a_switch_is_never_an_opening_again(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    shell.update(cx, |s, cx| {
+        let switcher = &mut s.session.as_mut().unwrap().switcher;
+        switcher.status = "Opening 1080p WEB".into();
+        switcher.pending = Some(crate::ui::switching::Pending {
+            token: "switch-x".into(),
+            label: "1080p WEB".into(),
+            info_hash: "e".repeat(40),
+            file: 0,
+            origin: None,
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("player-switching").is_some());
+    // The new file loads: the player has no time to tell for a moment.
+    shell.update_in(cx, |s, window, cx| {
+        let state = Snapshot {
+            clock: clock + 1.,
+            generation: 1,
+            starving: true,
+            ..Default::default()
+        };
+        s.handle(Event::Snapshot(Box::new(state)), window, cx);
+        assert!(!s.opening());
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("player-switching").is_some());
+    assert!(cx.debug_bounds("player-opening").is_none());
+    // Escape is not a way to give up an opening then: nothing is stopped.
+    let _ = sent.try_iter().count();
+    shell.update_in(cx, |s, window, cx| {
+        s.panel = Some(crate::ui::controls::Panel::Sources);
+        s.player_focus.focus(window, cx);
+    });
+    press(cx, "escape");
+    assert!(!sent.try_iter().any(|a| a == Action::Quit));
+    shell.read_with(cx, |s, _| assert!(s.panel.is_none()));
+}
+
+/// One Escape gives up an opening whatever is open over it and whatever
+/// has the keys.
+#[gpui::test]
+fn escape_gives_up_an_opening_over_any_panel(cx: &mut TestAppContext) {
+    for key in ["o", "i", "l", "v"] {
+        for (tabs, fullscreen) in [(0, false), (1, false), (0, true), (3, true)] {
+            let (store, first, _second) = two_episodes();
+            let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+            let sent = fake_player(&shell, cx);
+            play_work(&shell, cx, first);
+            shell.update_in(cx, |s, window, cx| {
+                if fullscreen {
+                    window.toggle_fullscreen();
+                }
+                let state = Snapshot {
+                    clock: 12.,
+                    starving: true,
+                    ..Default::default()
+                };
+                s.handle(Event::Snapshot(Box::new(state)), window, cx)
+            });
+            cx.run_until_parked();
+            press(cx, key);
+            for _ in 0..tabs {
+                press(cx, "tab");
+            }
+            let _ = sent.try_iter().count();
+            press(cx, "escape");
+            assert!(
+                sent.try_iter().any(|a| a == Action::Quit),
+                "{key}, {tabs} tabs, fullscreen {fullscreen}"
+            );
+        }
+    }
+}
+
+/// Screen readers follow the ring through a player list, and the ring goes
+/// when a button outside the list takes the keys.
+#[gpui::test]
+fn a_player_lists_ring_is_followed_and_leaves_with_the_keys(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let _sent = super::fake_session(&shell, cx);
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(
+            super::tracks_snapshot(&super::bilingual(1, Some(1))),
+            window,
+            cx,
+        );
+        s.session.as_mut().unwrap().opened = true;
+        s.player_focus.focus(window, cx);
+    });
+    press(cx, "v");
+    for (key, name) in [("home", "Off"), ("down", "English"), ("up", "Off")] {
+        press(cx, key);
+        let row = followed(cx);
+        assert!(row.contains(name), "after {key}: {row}");
+    }
+    press(cx, "tab");
+    assert!(!followed(cx).contains("\"Off\""), "the keys are elsewhere");
+}
+
+/// Subtitles change size while they are watched, and stay so.
+#[gpui::test]
+fn subtitles_are_sized_from_their_panel(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let sent = super::fake_session(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(
+            super::tracks_snapshot(&super::bilingual(1, Some(1))),
+            window,
+            cx,
+        );
+        s.player_focus.focus(window, cx);
+    });
+    press(cx, "v");
+    let _ = sent.try_iter().count();
+    super::click(cx, "subtitles-larger");
+    super::click(cx, "subtitles-larger");
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SubtitleSize(125), Action::SubtitleSize(150)]
+    );
+    shell.read_with(cx, |s, _| assert_eq!(s.settings.subtitle_size, 150));
+}
+
+/// The next episode's source is still to be found when this one ends in
+/// fullscreen: the screen is kept through the search, the opening and the
+/// first picture.
+#[gpui::test]
+fn a_next_episode_found_keeps_fullscreen_to_its_first_picture(cx: &mut TestAppContext) {
+    use torflix_providers::search::Event as SearchEvent;
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    find_and_save(&shell, cx, 1, 0);
+    let first = playing(&shell, cx).expect("the first episode plays");
+    cx.update(|window, _| window.toggle_fullscreen());
+    let left = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = left.clone();
+    let _watch = cx.update(|window, cx| {
+        window.observe(&shell, cx, move |_, window, _| {
+            seen.set(seen.get() || !window.is_fullscreen())
+        })
+    });
+    let (_answer, events) = async_channel::unbounded();
+    shell.update(cx, |s, _| {
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events));
+        s.discover.mute_sources = true;
+    });
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    shell.read_with(cx, |s, _| assert!(s.finding_next()));
+    // Its source is found, and answers.
+    let found = shell.update_in(cx, |s, window, cx| {
+        let candidates = vec![candidate(
+            "Coastline.S01E02.1080p.WEB.x264",
+            'b',
+            "torznab",
+            40,
+            torflix_core::policy::release::Confidence::High,
+        )];
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "torznab:Home".into(),
+                candidates,
+                elapsed: Duration::from_millis(500),
+            },
+            window,
+            cx,
+        );
+        s.apply_search(SearchEvent::Done, window, cx);
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        search.ranked[0].index
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("player-up-next").is_some(), "still held");
+    shell.update_in(cx, |s, window, cx| {
+        s.checked(found, pack('b'), 1, window, cx)
+    });
+    for _ in 0..4 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    let second = playing(&shell, cx).expect("the next episode plays");
+    assert_ne!(first, second);
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    assert!(cx.update(|window, _| window.is_fullscreen()));
+    assert!(!left.get(), "it never left fullscreen");
+}
+
+/// Play best match and a source's own Play hold the screen as every other
+/// Play does, within 100 ms, and Escape stops them on the page.
+#[gpui::test]
+fn plays_from_the_source_list_are_answered_within_100_ms(cx: &mut TestAppContext) {
+    use torflix_providers::search::Event as SearchEvent;
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[episode(1, "Pilot", Some("2020-01-01"), None)],
+            )?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(2400.)));
+    shell.update_in(cx, |s, window, cx| {
+        s.device.torrents_allowed = true;
+        s.discover.mute_sources = true;
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    let (_answer, events) = async_channel::unbounded();
+    shell.update(cx, |s, _| {
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events))
+    });
+    cx.simulate_keystrokes("f");
+    shell.update_in(cx, |s, window, cx| {
+        let candidates = vec![candidate(
+            "Coastline.S01E01.1080p.WEB.x264",
+            'a',
+            "torznab",
+            40,
+            torflix_core::policy::release::Confidence::High,
+        )];
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "torznab:Home".into(),
+                candidates,
+                elapsed: Duration::from_millis(500),
+            },
+            window,
+            cx,
+        );
+        s.apply_search(SearchEvent::Done, window, cx);
+    });
+    cx.run_until_parked();
+    for button in ["play-best", "source-play-0"] {
+        let at = cx.debug_bounds(button).expect(button).center();
+        let pressed = std::time::Instant::now();
+        super::journey::click_frame(cx, at);
+        let took = pressed.elapsed();
+        assert!(cx.debug_bounds("player-opening").is_some(), "{button}");
+        assert!(took < Duration::from_millis(100), "{button}: {took:?}");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("player-opening").is_some(),
+            "{button}: held"
+        );
+        press(cx, "escape");
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.page, Page::Title, "{button}");
+            assert!(!s.handoff && !s.starting(), "{button}");
+        });
+    }
+}
+
+/// Tab leaves the welcome's genres for its buttons in the order they are
+/// laid out, each pressed with Enter, and then for the shelves.
+#[gpui::test]
+fn tab_goes_through_the_welcome_in_its_order(cx: &mut TestAppContext) {
+    // Over a Home with shelves, which Tab reaches after the last of them.
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.welcome = Some(crate::ui::welcome::Welcome::new(cx));
+        cx.notify();
+        s.focus_welcome(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_accessibility_activation();
+    let on = |cx: &mut VisualTestContext| {
+        let tree: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
+        let id = tree["gpui_focus"].as_str().unwrap_or_default().to_owned();
+        tree["nodes"][&id]["aria"]["label"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut seen = vec![on(cx)];
+    for _ in 0..4 {
+        press(cx, "tab");
+        seen.push(on(cx));
+    }
+    assert!(seen[0].starts_with("Genres you like"), "{seen:?}");
+    assert_eq!(
+        seen[1..],
+        [
+            "Connect TMDB for search and suggestions",
+            "Set up sources in Settings",
+            "Done",
+            "Skip"
+        ]
+    );
+    press(cx, "tab");
+    assert_eq!(super::focused(&shell, cx), Some(0), "then the shelves");
+    press(cx, "shift-tab");
+    assert_eq!(on(cx), "Skip", "and back the same way");
+    press(cx, "shift-tab");
+    press(cx, "enter");
+    shell.read_with(cx, |s, _| assert!(s.welcome.is_none(), "Done was pressed"));
+}
+
+/// An episode told of still plays from its notification once its series is
+/// followed no more.
+#[gpui::test]
+fn a_notification_plays_after_its_series_is_unfollowed(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[episode(1, "Pilot", Some("2020-01-01"), None)],
+            )?;
+            let ada = r.profiles()?[0].id;
+            r.follow(ada, id)?;
+            r.notify(
+                ada,
+                &format!("release:{id}:1:1"),
+                "release",
+                "New episode: Coastline S1 E1",
+                "A source was found",
+            )?;
+            r.unfollow(ada, id)
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let (_answer, events) = async_channel::unbounded();
+    shell.update(cx, |s, _| {
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events))
+    });
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    super::click(cx, "notification-play-0");
+    shell.read_with(cx, |s, _| {
+        assert!(s.handoff);
+        assert_eq!(
+            s.handoff_title().as_deref(),
+            Some("Coastline · S1 E1 · Pilot")
+        );
+    });
+}
+
+/// A failed update says what it means; what went wrong waits in Details.
+#[gpui::test]
+fn a_failed_update_keeps_its_error_behind_details(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Device, window, cx);
+        let error = torflix_update::Error::Offline("dns error: 11001".into());
+        s.update_status(crate::updates::failed_status(&error), false, cx)
+    });
+    let tree = a11y(cx);
+    assert!(tree.contains("could not reach GitHub. Check the connection"));
+    assert!(!tree.contains("dns error"));
+    let details = "update-details";
+    shell.update_in(cx, |s, _, cx| {
+        s.settings_page.scroll.scroll_to_item(1);
+        cx.notify();
+    });
+    super::click(cx, details);
+    assert!(a11y(cx).contains("dns error: 11001"));
+}
+
+/// A title left partway plays from its beginning when asked, and one that
+/// is in the library says so in search results.
+#[gpui::test]
+fn a_title_left_partway_plays_from_its_beginning(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 100.);
+    end(&shell, cx, End::Stopped);
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.run_until_parked();
+    let time = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.session.as_ref().and_then(|s| s.state.time))
+    };
+    super::click(cx, "lead-play");
+    assert!(time(&shell, cx).is_some_and(|t| t > 60.), "resumes");
+    end(&shell, cx, End::Stopped);
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.run_until_parked();
+    super::click(cx, "lead-restart");
+    assert_eq!(time(&shell, cx), Some(0.));
+    end(&shell, cx, End::Stopped);
+    shell.update(cx, |s, _| {
+        s.discover.all_hits = vec![torflix_providers::tmdb::Hit {
+            id: 100,
+            kind: torflix_providers::Kind::Series,
+            name: "Coastline".into(),
+            year: Some(2020),
+            overview: String::new(),
+            poster: None,
+        }];
+        s.filter_results();
+        let cards = s.result_cards();
+        assert_eq!(
+            cards[0].badge.as_ref().map(|b| b.text.as_ref()),
+            Some("In your library")
+        );
+    });
 }

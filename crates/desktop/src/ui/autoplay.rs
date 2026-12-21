@@ -537,6 +537,8 @@ impl Shell {
         self.handoff
             && self.session.is_none()
             && self.page == Page::Title
+            // A question about its files is asked on the page.
+            && !self.asking_file()
             && (self.starting() || self.discover.loading_saved)
     }
 

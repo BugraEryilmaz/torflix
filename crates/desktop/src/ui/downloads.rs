@@ -148,7 +148,7 @@ pub struct DownloadsPage {
     /// The question is whether to start over from another source.
     pub(crate) starts_over: bool,
     /// The download whose error is shown in full.
-    detail: Option<i64>,
+    pub(crate) detail: Option<i64>,
     /// The question's safe answer, which takes the keys when it is asked.
     keep_focus: FocusHandle,
 }
@@ -709,7 +709,23 @@ impl Shell {
                 .text_sm()
                 .child(text)
         };
+        // The step to take next, when there is one, leads its row.
+        let leading = |name: &str, text: &'static str, description: String| {
+            let selector = format!("download-{id}-{name}");
+            button_style(true)
+                .debug_selector({
+                    let selector = selector.clone();
+                    move || selector
+                })
+                .id(SharedString::from(selector))
+                .role(Role::Button)
+                .aria_label(SharedString::from(description))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text)
+        };
         let title = d.title.clone();
+        let replaced = self.downloads.replaced.contains(&id);
         let mut actions = div().flex().flex_wrap().gap_2();
         // Cancel and Delete delete what was saved unless another profile
         // keeps it: with something saved, they ask first.
@@ -741,9 +757,13 @@ impl Shell {
             State::Paused | State::Failed => {
                 actions = actions
                     .child(
-                        button("resume", "Resume", format!("Resume downloading {title}")).on_click(
-                            cx.listener(move |this, _, _, cx| this.resume_download(id, cx)),
-                        ),
+                        // Moving to the new source leads instead, below.
+                        if replaced {
+                            button("resume", "Resume", format!("Resume downloading {title}"))
+                        } else {
+                            leading("resume", "Resume", format!("Resume downloading {title}"))
+                        }
+                        .on_click(cx.listener(move |this, _, _, cx| this.resume_download(id, cx))),
                     )
                     .child(button("cancel", "Cancel", cancel_said.clone()).on_click(
                         cx.listener(move |this, _, w, cx| this.ask_remove(id, loses, w, cx)),
@@ -752,9 +772,10 @@ impl Shell {
             State::Missing => {
                 actions = actions
                     .child(
-                        button("locate", "Locate…", format!("Show where {title} is now")).on_click(
-                            cx.listener(move |this, _, w, cx| this.locate_download(id, w, cx)),
-                        ),
+                        leading("locate", "Locate…", format!("Show where {title} is now"))
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.locate_download(id, w, cx)),
+                            ),
                     )
                     .child(
                         button("check", "Check again", "Check every download again".into())
@@ -845,7 +866,7 @@ impl Shell {
             State::Running if !flowing => "Waiting for data",
             state => state.label(),
         };
-        if self.downloads.replaced.contains(&id) && !flowing {
+        if replaced && !flowing {
             // Moving starts over: what came so far is deleted, and it says so.
             let lost = if done > 0 {
                 format!(
@@ -880,7 +901,7 @@ impl Shell {
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(button("switch", label, said).on_click(cx.listener(
+                .child(leading("switch", label, said).on_click(cx.listener(
                     move |this, _, window, cx| {
                         if done == 0 {
                             this.switch_download(id, cx);
@@ -954,12 +975,15 @@ impl Shell {
                 );
         }
         let unfolded = self.downloads.detail == Some(id);
-        if detail.is_some() && self.downloads.confirm != Some(id) {
+        if self.downloads.confirm != Some(id) {
             actions = actions.child(
                 button(
                     "details",
                     if unfolded { "Hide details" } else { "Details" },
-                    format!("What went wrong with {title}, in detail"),
+                    match detail {
+                        Some(_) => format!("What went wrong with {title}, and where its files are"),
+                        None => format!("Where the files of {title} are"),
+                    },
                 )
                 .aria_expanded(unfolded)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -969,7 +993,14 @@ impl Shell {
                 })),
             );
         }
-        let detail = detail.filter(|_| unfolded);
+        // Where its files are, and what the engine said of a failure.
+        let detail = unfolded.then(|| {
+            let folder = format!("Folder: {}", d.dir().display());
+            match detail {
+                Some(error) => format!("{error}\n{folder}"),
+                None => folder,
+            }
+        });
         let owners = match (d.owners.is_empty(), others) {
             (true, _) => "Kept by no profile. Delete its files when you no longer need them".into(),
             (false, 0) => String::new(),
@@ -1034,12 +1065,26 @@ impl Shell {
                             .child(
                                 div()
                                     .debug_selector(move || format!("download-{id}-size"))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
                                     .text_sm()
                                     .text_color(rgb(MUTED))
                                     .child(format!(
-                                        "{word} · {} of {}",
+                                        "{} of {}",
                                         style::size(done),
                                         style::size(d.size)
+                                    ))
+                                    // The state at a glance, in its colour.
+                                    .child(style::pill(
+                                        word,
+                                        match d.state {
+                                            State::Failed | State::Missing => style::Tone::Caution,
+                                            State::Complete => style::Tone::Good,
+                                            State::Running if flowing => style::Tone::Accent,
+                                            _ => style::Tone::Quiet,
+                                        },
                                     )),
                             ),
                     )
@@ -1065,12 +1110,6 @@ impl Shell {
                                 .child(status),
                         )
                     })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(d.dir().display().to_string()),
-                    )
                     .when(!owners.is_empty(), |row| {
                         row.child(div().text_xs().text_color(rgb(MUTED)).child(owners))
                     })

@@ -41,7 +41,7 @@ pub(crate) fn describe(status: &Status) -> String {
         } => format!("Up to date. Last checked {}.", ago(*at)),
         Status::Idle { checked_ms: None } => "Not checked yet.".into(),
         Status::Checking => "Checking for a new version…".into(),
-        Status::Failed(why) => format!("{why}. Torflix tries again later."),
+        Status::Failed { why, .. } => (*why).to_owned(),
         Status::Available(available) => format!("Torflix {} is available.", available.version),
         Status::Downloading {
             version,
@@ -224,6 +224,26 @@ impl Shell {
         }
         .filter(|n| !n.trim().is_empty())
         .map(|n| n.chars().take(NOTES_MAX).collect::<String>());
+        let detail = match &self.update {
+            Status::Failed { detail, .. } => Some(SharedString::from(detail.clone())),
+            _ => None,
+        };
+        let unfolded = self.settings_page.update_detail;
+        if detail.is_some() {
+            actions = actions.child(
+                button_style(false)
+                    .id("update-details")
+                    .debug_selector(|| "update-details".into())
+                    .role(Role::Button)
+                    .aria_label("What the update said, in detail")
+                    .aria_expanded(unfolded)
+                    .child(if unfolded { "Hide details" } else { "Details" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_page.update_detail = !this.settings_page.update_detail;
+                        cx.notify();
+                    })),
+            );
+        }
         let mut section = section("Updates")
             .child(fact(
                 "Version",
@@ -248,7 +268,17 @@ impl Shell {
                                 div().child(status)
                             }),
                     )
-                    .child(actions),
+                    .child(actions)
+                    .children(detail.filter(|_| unfolded).map(|detail| {
+                        div()
+                            .id("update-detail")
+                            .debug_selector(|| "update-detail".into())
+                            .role(Role::Paragraph)
+                            .aria_label(detail.clone())
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(detail)
+                    })),
             ));
         if let Some(notes) = notes {
             section = section.child(fact("What changed", note("update-notes", notes)));

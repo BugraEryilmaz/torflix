@@ -83,6 +83,19 @@ pub enum ProviderState {
     Skipped(String),
 }
 
+/// How far a genre's popular titles have been read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Browse {
+    /// The last page shown, from 1.
+    pub page: u32,
+    /// There may be another.
+    pub more: bool,
+    /// It is being read.
+    pub asking: bool,
+    /// The last one asked for did not come.
+    pub failed: bool,
+}
+
 /// Choosing, resolving, checking and saving one candidate.
 pub enum Adding {
     /// Finding the best source that works: several are asked at once.
@@ -302,6 +315,9 @@ pub struct DiscoverPage {
     /// The genre whose popular titles across the catalog are shown, in
     /// place of search results.
     pub browsing: Option<String>,
+    /// The pages of it shown, whether there may be another, and how the
+    /// next one is going.
+    pub browse: Browse,
     /// Every genre is offered, not only the common ones.
     pub more_genres: bool,
     /// The highlighted result, or suggestion before a search.
@@ -348,6 +364,9 @@ pub struct DiscoverPage {
     /// answers come from, in place of the network.
     #[cfg(test)]
     pub(crate) fake_sources: Option<(Vec<String>, async_channel::Receiver<SearchEvent>)>,
+    /// Tests: a source asked to play never answers, with no network used.
+    #[cfg(test)]
+    pub(crate) mute_sources: bool,
     /// The query of the search on its way, and of the results shown: the
     /// heading names what was searched, not what is typed since.
     asking: String,
@@ -437,6 +456,7 @@ impl DiscoverPage {
             kind: None,
             genre: None,
             browsing: None,
+            browse: Browse::default(),
             more_genres: false,
             selected: 0,
             searching: false,
@@ -458,6 +478,8 @@ impl DiscoverPage {
             loading_saved: false,
             #[cfg(test)]
             fake_sources: None,
+            #[cfg(test)]
+            mute_sources: false,
             generation: 0,
             typed: 0,
             search_generation: 0,
@@ -736,7 +758,7 @@ impl Shell {
         let http = self.http.clone();
         let browse = self.browse_catalog;
         let asked = genre.clone();
-        let asking = cx.background_spawn(async move { browse(&http, &key, &asked) });
+        let asking = cx.background_spawn(async move { browse(&http, &key, &asked, 1) });
         cx.spawn_in(window, async move |this, cx| {
             let found = asking.await;
             let _ = this.update(cx, |shell, cx| {
@@ -755,12 +777,82 @@ impl Shell {
                         shell.titles_found(generation, found.map_err(|e| e.to_string()), cx);
                         if !shell.discover.all_hits.is_empty() {
                             shell.discover.browsing = Some(genre);
+                            shell.discover.browse = Browse {
+                                page: 1,
+                                more: true,
+                                ..Default::default()
+                            };
                         }
                     }
                 }
             });
         })
         .detach();
+    }
+
+    /// The next page of the genre browsed, after the titles shown.
+    pub(crate) fn browse_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(genre) = self.discover.browsing.clone() else {
+            return;
+        };
+        let Some(key) = self.credentials.get(TMDB) else {
+            return;
+        };
+        if self.discover.browse.asking || !self.discover.browse.more {
+            return;
+        }
+        let page = self.discover.browse.page + 1;
+        self.discover.browse.asking = true;
+        self.discover.browse.failed = false;
+        let generation = self.discover.generation;
+        let (http, browse) = (self.http.clone(), self.browse_catalog);
+        let asking = cx.background_spawn(async move { browse(&http, &key, &genre, page) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = asking.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.discover.generation != generation {
+                    return;
+                }
+                let state = &mut shell.discover.browse;
+                state.asking = false;
+                match found {
+                    Ok(hits) => {
+                        state.page = page;
+                        // A title may have moved to a later page since.
+                        let new: Vec<Hit> = hits
+                            .into_iter()
+                            .filter(|hit| {
+                                !shell
+                                    .discover
+                                    .all_hits
+                                    .iter()
+                                    .any(|h| h.id == hit.id && h.kind == hit.kind)
+                            })
+                            .collect();
+                        shell.discover.browse.more = !new.is_empty();
+                        let before = shell.discover.hits.len();
+                        shell.discover.all_hits.extend(new);
+                        shell.filter_results();
+                        // The keys go on where the button was: at the first
+                        // of the new ones.
+                        if shell.discover.hits.len() > before
+                            && shell.page == Page::Discover
+                            && !shell.discover.query.focus.is_focused(window)
+                        {
+                            shell.discover.selected = before;
+                            shell.discover.focus.focus(window, cx);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Cannot read more of a genre: {e}");
+                        state.failed = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// A TMDB search answered. An answer to an older search, or one that
@@ -1966,6 +2058,12 @@ impl Shell {
         let (send, receive) = async_channel::unbounded();
         let (worker, asked) = (cancel.clone(), snapshot.clone());
         let background = self.background.clone();
+        #[cfg(test)]
+        if self.discover.mute_sources {
+            self.hold_from_title(window, cx);
+            cx.notify();
+            return;
+        }
         std::thread::spawn(move || {
             // A preparation gives way while starts are read: it would
             // share the line with them, and the cache entry with one. It
@@ -2013,6 +2111,7 @@ impl Shell {
             }
         })
         .detach();
+        self.hold_from_title(window, cx);
         cx.notify();
     }
 
@@ -2199,6 +2298,14 @@ impl Shell {
         let (http, config, device) = (self.http.clone(), self.config.clone(), self.device.clone());
         let (send, receive) = async_channel::bounded(1);
         let worker = cancel.clone();
+        #[cfg(test)]
+        if self.discover.mute_sources {
+            if play {
+                self.hold_from_title(window, cx);
+            }
+            cx.notify();
+            return;
+        }
         std::thread::spawn(move || {
             let _ = send.send_blocking(sources::resolve(
                 &candidate, &http, &config, &device, &worker,
@@ -2216,7 +2323,20 @@ impl Shell {
             });
         })
         .detach();
+        if play {
+            self.hold_from_title(window, cx);
+        }
         cx.notify();
+    }
+
+    /// The source being added is to play once it answers.
+    fn play_adding(&self) -> bool {
+        self.discover
+            .title
+            .as_ref()
+            .and_then(|view| view.search.as_ref())
+            .and_then(|search| search.adding.as_ref())
+            .is_some_and(|(_, play, ..)| *play)
     }
 
     /// The file list of the source being added arrived: choose its video,
@@ -2310,6 +2430,9 @@ impl Shell {
             });
         if let Some(metainfo) = metainfo {
             self.check_candidate(metainfo, file, window, cx);
+            if self.play_adding() {
+                self.hold_from_title(window, cx);
+            }
         }
     }
 
@@ -2784,6 +2907,16 @@ impl Shell {
         self.discover.title.as_ref().is_some_and(|view| {
             view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some())
         })
+    }
+
+    /// The viewer is asked which file of a torrent holds the title.
+    pub(crate) fn asking_file(&self) -> bool {
+        self.discover
+            .title
+            .as_ref()
+            .and_then(|view| view.search.as_ref())
+            .and_then(|search| search.adding.as_ref())
+            .is_some_and(|(_, _, adding, _)| matches!(adding, Adding::ChoosingFile { .. }))
     }
 
     /// Up, Down and Enter while the viewer is asked which file of a
@@ -3444,10 +3577,18 @@ impl Shell {
             .collect()
     }
 
-    fn result_cards(&self) -> Vec<crate::ui::library::Work> {
+    pub(crate) fn result_cards(&self) -> Vec<crate::ui::library::Work> {
         if !self.showing_hits() {
             return self.suggested.clone();
         }
+        let owned: std::collections::HashSet<(TitleKind, u64)> = self
+            .shelves
+            .iter()
+            .flat_map(|shelf| &shelf.works)
+            .filter(|work| work.source.is_some())
+            .filter_map(|work| work.open.as_ref())
+            .map(|open| (open.title.kind, open.title.tmdb_id))
+            .collect();
         self.discover
             .hits
             .iter()
@@ -3478,7 +3619,8 @@ impl Shell {
                     genres: Vec::new(),
                 };
                 let id = hit_identity(hit);
-                crate::ui::library::Work::opening(
+                let mine = owned.contains(&(kind, hit.id));
+                let mut card = crate::ui::library::Work::opening(
                     id,
                     &name,
                     detail.join(" · "),
@@ -3487,7 +3629,15 @@ impl Shell {
                         catalog: None,
                         episode: None,
                     },
-                )
+                );
+                // Plays from what is here already, with nothing to find.
+                if mine {
+                    card.badge = Some(crate::ui::library::Badge::new(
+                        "In your library",
+                        style::Tone::Good,
+                    ));
+                }
+                card
             })
             .collect()
     }
@@ -3755,6 +3905,51 @@ impl Shell {
             );
         }
         parts.push(grid.into_any_element());
+        if let Some(genre) = self.discover.browsing.clone().filter(|_| count > 0) {
+            let browse = &self.discover.browse;
+            let row = div().flex().flex_wrap().items_center().gap_3();
+            if browse.asking {
+                parts.push(
+                    row.child(
+                        style::busy(
+                            "browse-more",
+                            "Finding more…",
+                            "Unavailable while more titles are found",
+                        )
+                        .debug_selector(|| "browse-more".into()),
+                    )
+                    .into_any_element(),
+                );
+            } else if browse.more {
+                parts.push(
+                    row.when(browse.failed, |row| {
+                        row.child(
+                            div()
+                                .id("browse-failed")
+                                .role(Role::Status)
+                                .text_sm()
+                                .text_color(rgb(style::CAUTION))
+                                .child("TMDB did not answer."),
+                        )
+                    })
+                    .child(
+                        style::tabbable(style::button(
+                            "browse-more",
+                            if browse.failed {
+                                "Try again"
+                            } else {
+                                "Show more"
+                            },
+                            false,
+                        ))
+                        .debug_selector(|| "browse-more".into())
+                        .aria_label(SharedString::from(format!("Show more {genre} titles")))
+                        .on_click(cx.listener(|this, _, window, cx| this.browse_more(window, cx))),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
         parts.push(
             note(
                 "tmdb-credit",
@@ -4106,7 +4301,9 @@ impl Shell {
                             candidate.name
                         )))
                         .aria_selected(keyed)
-                        .when(keyed, |b| b.border_color(rgb(style::FOCUS)))
+                        .when(keyed, |b| {
+                            b.border_color(rgb(style::FOCUS)).aria_active_descendant()
+                        })
                         .when(busy && !taking, |b| b.opacity(0.55))
                         .when(!busy, |b| {
                             b.on_click(
@@ -4582,9 +4779,7 @@ impl Shell {
             TitleKind::Movie => "Movie".into(),
             TitleKind::Series => "Series".into(),
         });
-        if let Some(year) = t.year {
-            facts.push(year.to_string());
-        }
+        // Its year is in the page's heading.
         if let Some(runtime) = t.runtime {
             facts.push(format!("{runtime} min"));
         }
@@ -4606,8 +4801,10 @@ impl Shell {
             .bg(rgb(SURFACE))
             .overflow_hidden()
             .shadow_lg()
-            .when_some(view.poster.clone(), |frame, path| {
-                frame.child(img(path).size_full())
+            .child(match view.poster.clone() {
+                Some(path) => img(path).size_full().into_any_element(),
+                // As its cards show it.
+                None => crate::ui::card::placeholder(&t.name.clone().into(), "").into_any_element(),
             });
         // Play and its alternatives, beside the title.
         let mut rewatch = false;
@@ -5387,6 +5584,7 @@ impl Shell {
                     } else {
                         button_style(leads)
                             .id("play-best")
+                            .debug_selector(|| "play-best".into())
                             .role(Role::Button)
                             .aria_label("Play the best source")
                             .aria_keyshortcuts("B")
@@ -5792,15 +5990,16 @@ pub fn search_catalog(
 /// Lists a genre's popular titles from TMDB. Tests answer without the
 /// network.
 pub type BrowseCatalog =
-    fn(&torflix_providers::Http, &str, &str) -> torflix_providers::Result<Vec<Hit>>;
+    fn(&torflix_providers::Http, &str, &str, u32) -> torflix_providers::Result<Vec<Hit>>;
 
 #[cfg(not(test))]
 pub fn browse_catalog(
     http: &torflix_providers::Http,
     key: &str,
     genre: &str,
+    page: u32,
 ) -> torflix_providers::Result<Vec<Hit>> {
-    torflix_providers::meta::browse_genre(http, key, genre)
+    torflix_providers::meta::browse_genre(http, key, genre, page)
 }
 
 #[cfg(test)]
@@ -5808,6 +6007,7 @@ pub fn browse_catalog(
     _: &torflix_providers::Http,
     _: &str,
     _: &str,
+    _: u32,
 ) -> torflix_providers::Result<Vec<Hit>> {
     Ok(Vec::new())
 }

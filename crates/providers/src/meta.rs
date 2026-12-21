@@ -48,11 +48,12 @@ fn merge_hits(first: Vec<Hit>, more: Vec<Hit>, others: Vec<Hit>) -> Vec<Hit> {
 }
 
 /// Popular movies and series of one genre, from the whole catalog: the
-/// two lists taken in turn, at most 20.
-pub fn browse_genre(http: &Http, key: &str, genre: &str) -> Result<Vec<Hit>> {
+/// two lists taken in turn. `page` counts from 1; one with nothing in it is
+/// past the last.
+pub fn browse_genre(http: &Http, key: &str, genre: &str, page: u32) -> Result<Vec<Hit>> {
     let tmdb = Tmdb::new(http, key.to_owned());
-    let movies = tmdb.by_genre(Kind::Movie, genre)?;
-    let series = tmdb.by_genre(Kind::Series, genre)?;
+    let movies = tmdb.by_genre(Kind::Movie, genre, page)?;
+    let series = tmdb.by_genre(Kind::Series, genre, page)?;
     let mut movies = movies.into_iter();
     let mut series = series.into_iter();
     let mut hits = Vec::new();
@@ -63,7 +64,6 @@ pub fn browse_genre(http: &Http, key: &str, genre: &str) -> Result<Vec<Hit>> {
         }
         hits.extend(a.into_iter().chain(b).map(|s| s.hit));
     }
-    hits.truncate(20);
     Ok(hits)
 }
 

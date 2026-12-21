@@ -67,6 +67,14 @@ fn about(key: &str) -> Option<String> {
     }
 }
 
+/// The series an episode's notification is about.
+fn told_catalog(key: &str) -> Option<i64> {
+    let mut parts = key.split(':');
+    matches!(parts.next()?, "release" | "ready")
+        .then(|| parts.next()?.parse().ok())
+        .flatten()
+}
+
 /// What a notification's Play starts.
 #[derive(Clone, Debug)]
 enum Act {
@@ -83,6 +91,8 @@ pub struct ActivityPage {
     pub plans: Vec<PlanRow>,
     pub queue: Vec<QueueRow>,
     pub notifications: Vec<Notification>,
+    /// The series its notifications are about, followed still or not.
+    pub told_of: std::collections::HashMap<i64, torflix_store::TitleRef>,
     pub usage: Usage,
     /// The running preparation: info hash, done, total and rate.
     pub live: Option<(String, u64, u64, u64)>,
@@ -109,6 +119,7 @@ impl ActivityPage {
             plans: Vec::new(),
             queue: Vec::new(),
             notifications: Vec::new(),
+            told_of: Default::default(),
             usage: Usage::default(),
             live: None,
             loaded: false,
@@ -145,6 +156,7 @@ fn progress_said(done: u64, total: u64, rate_bps: u64) -> String {
 
 /// Everything the page shows, read on the store's worker.
 struct Read {
+    told_of: std::collections::HashMap<i64, torflix_store::TitleRef>,
     shows: Vec<Show>,
     plans: Vec<PlanRow>,
     queue: Vec<QueueRow>,
@@ -275,7 +287,20 @@ impl Shell {
                     error: queued.last_error,
                 });
             }
+            // An episode told of keeps its Play whatever is followed now.
+            let mut told_of = std::collections::HashMap::new();
+            for catalog in notifications.iter().filter_map(|n| told_catalog(&n.key)) {
+                if told_of.contains_key(&catalog) {
+                    continue;
+                }
+                if let Some(saved) = r.catalog(catalog)?
+                    && let Some(title) = torflix_store::TitleRef::of_catalog(&saved.title)
+                {
+                    told_of.insert(catalog, title);
+                }
+            }
             Ok(Read {
+                told_of,
                 shows: shows(r, profile, &device, allowed, now_ms())?,
                 plans,
                 queue,
@@ -304,6 +329,7 @@ impl Shell {
                     let page = &mut shell.activity;
                     page.shows = read.shows;
                     page.plans = read.plans;
+                    page.told_of = read.told_of;
                     if !read.queue.iter().any(|q| q.running) {
                         page.live = None;
                     }
@@ -414,23 +440,27 @@ impl Shell {
     fn notification_act(&self, n: &Notification) -> Option<Act> {
         let mut parts = n.key.split(':');
         match (parts.next()?, parts.next()?) {
-            ("release" | "ready", catalog) => {
-                let catalog: i64 = catalog.parse().ok()?;
+            ("release" | "ready", _) => {
+                let catalog = told_catalog(&n.key)?;
                 let season: u32 = parts.next()?.parse().ok()?;
                 let number: u32 = parts.next()?.parse().ok()?;
                 let show = self
                     .activity
                     .shows
                     .iter()
-                    .find(|s| s.follow.catalog == catalog)?;
-                let saved = show
-                    .work
-                    .filter(|_| show.next == Some((season, number)) && show.readiness.playable());
+                    .find(|s| s.follow.catalog == catalog);
+                let saved = show.and_then(|show| {
+                    show.work.filter(|_| {
+                        show.next == Some((season, number)) && show.readiness.playable()
+                    })
+                });
                 Some(match saved {
                     Some(work) => Act::Work(work),
                     None => Act::Open(Open {
-                        title: show.title.clone()?,
-                        catalog: Some(show.follow.catalog),
+                        title: show
+                            .and_then(|show| show.title.clone())
+                            .or_else(|| self.activity.told_of.get(&catalog).cloned())?,
+                        catalog: Some(catalog),
                         episode: Some((season, number)),
                     }),
                 })

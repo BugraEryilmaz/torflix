@@ -153,6 +153,10 @@ pub struct SettingsPage {
     pub(crate) custom: Option<Custom>,
     pub(crate) custom_field: Field,
     pub(crate) custom_status: SharedString,
+    /// What a failed update said is unfolded.
+    pub(crate) update_detail: bool,
+    /// How each source provider has answered is unfolded.
+    pub(crate) health_open: bool,
 }
 
 /// A limit that takes a typed value as well as its presets.
@@ -266,6 +270,8 @@ impl SettingsPage {
             custom: None,
             custom_field: Field::new(cx.focus_handle(), 8, false),
             custom_status: SharedString::default(),
+            update_detail: false,
+            health_open: false,
         }
     }
 
@@ -1279,7 +1285,7 @@ impl Shell {
             .child(note(
                 "playback-note",
                 format!(
-                    "For {name}. Other profiles keep their own. Changes apply from the next title you play."
+                    "For {name}. Other profiles keep their own. Changes apply from the next title you play; the player's own panels change what plays now."
                 ),
             ))
             .child(setting("Spoken languages", spoken))
@@ -1475,7 +1481,7 @@ impl Shell {
                     .child(tray)
                     .child(label("Otherwise closing quits")),
             ))
-            .child(setting("Hardware decoding", hwdec))
+            .child(setting("Hardware decoding", choices().child(hwdec)))
     }
 
     fn following_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1673,7 +1679,7 @@ impl Shell {
                  while a title plays. Nothing connects until you allow it, and transfers stop \
                  when playback stops and when Torflix quits.",
             ))
-            .child(setting("Peers", allow))
+            .child(setting("Peers", choices().child(allow)))
             .child(setting("Download limit", download))
             .child(setting("Upload limit", upload))
             .child(setting("Keep free on the cache drive", floor))
@@ -1735,77 +1741,105 @@ impl Shell {
                 }))
                 .child(label)
         });
-        // Not connected yet: the steps, in order.
-        let steps = (!page.tmdb_saved).then(|| {
+        let missing = !page.tmdb_saved;
+        // Not connected yet: the steps in the order they are done, each
+        // with what it needs, the field last.
+        let step = |number: usize, said: &'static str| {
             div()
-                .id("tmdb-steps")
-                .role(Role::List)
-                .aria_label("How to connect TMDB")
                 .flex()
-                .flex_col()
-                .gap_1()
+                .gap_2()
                 .text_sm()
                 .text_color(rgb(MUTED))
-                .children(
-                    [
-                        "1. Get a free token: sign in to TMDB (or make a free account) and open its API page.",
-                        "2. Copy the API Read Access Token: the long one, starting with eyJ.",
-                        "3. Paste it in the field above and press Save or Enter. Torflix checks it with TMDB.",
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, step)| {
-                        div()
-                            .id(("tmdb-step", i))
-                            .role(Role::ListItem)
-                            .aria_label(step)
-                            .child(step)
-                    }),
+                .child(
+                    div()
+                        .flex_none()
+                        .w(gpui::rems(1.))
+                        .child(format!("{number}.")),
                 )
+                .child(
+                    div()
+                        .id(("tmdb-step", number))
+                        .role(Role::Paragraph)
+                        .aria_label(SharedString::from(format!("Step {number}. {said}")))
+                        .flex_1()
+                        .min_w_0()
+                        .child(said),
+                )
+        };
+        let steps = missing.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(step(
+                    1,
+                    "Sign in to TMDB, or make a free account, and open its API page.",
+                ))
+                .child(
+                    div().pl(gpui::rems(1.5)).flex().child(
+                        button_style(false)
+                            .id("get-key")
+                            .debug_selector(|| "get-key".into())
+                            .role(Role::Link)
+                            .aria_label("Get a free TMDB token (opens the browser)")
+                            .on_click(cx.listener(|_, _, _, cx| cx.open_url(TMDB_TOKENS)))
+                            .child("Open TMDB's API page ↗"),
+                    ),
+                )
+                .child(step(
+                    2,
+                    "Copy the API Read Access Token there: the long one, starting with eyJ.",
+                ))
+                .child(step(
+                    3,
+                    "Paste it here. Torflix checks it with TMDB and saves it.",
+                ))
         });
         // One button leads: the key being typed in is the one to save.
         let saving_leads = !page.connected && page.subdl.text.is_empty();
         section("Provider keys")
-            .child(note("storage-note", storage))
+            .when(missing, |section| {
+                section.child(note(
+                    "tmdb-why",
+                    "Discover's search and Home's suggestions come from TMDB, with a free token.",
+                ))
+            })
             .child(setting(
                 "TMDB token",
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(field)
-                    .child(
-                        button_style(saving_leads)
-                            .id("save-key")
-                            .role(Role::Button)
-                            .aria_label("Save TMDB token")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_key(cx)))
-                            .child("Save"),
-                    )
-                    .when(!page.tmdb_saved, |row| {
-                        row.child(
-                            button_style(false)
-                                .id("get-key")
-                                .role(Role::Link)
-                                .aria_label("Get a free TMDB token (opens the browser)")
-                                .on_click(cx.listener(|_, _, _, cx| cx.open_url(TMDB_TOKENS)))
-                                .child("Get a free token ↗"),
-                        )
-                    })
-                    .when(page.tmdb_saved, |row| {
-                        row.child(
-                            button_style(false)
-                                .id("remove-key")
+                div().flex().flex_col().gap_2().children(steps).child(
+                    div()
+                        .when(missing, |row| row.pl(gpui::rems(1.5)))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(field)
+                        .child(
+                            button_style(saving_leads)
+                                .id("save-key")
                                 .role(Role::Button)
-                                .aria_label("Remove TMDB token")
-                                .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx)))
-                                .child("Remove"),
+                                .aria_label("Save TMDB token")
+                                .on_click(cx.listener(|this, _, _, cx| this.save_key(cx)))
+                                .child("Save"),
                         )
-                    }),
+                        .when(page.tmdb_saved, |row| {
+                            row.child(
+                                button_style(false)
+                                    .id("remove-key")
+                                    .role(Role::Button)
+                                    .aria_label("Remove TMDB token")
+                                    .on_click(cx.listener(|this, _, _, cx| this.remove_key(cx)))
+                                    .child("Remove"),
+                            )
+                        }),
+                ),
             ))
             .child(
                 div()
+                    // No room kept while there is nothing to say.
+                    .when(missing && page.key_status.is_empty(), |line| {
+                        line.absolute()
+                    })
                     .id("key-status")
                     .role(Role::Status)
                     .aria_label(page.key_status.clone())
@@ -1819,9 +1853,7 @@ impl Shell {
                         } else if page.tmdb_saved {
                             "A token is saved. Discover (D on Home) searches the catalog.".into()
                         } else {
-                            "Not set. Discover's search and Home's suggestions need it, and a \
-                             free TMDB account gives one:"
-                                .into()
+                            SharedString::default()
                         })
                     }),
             )
@@ -1838,8 +1870,8 @@ impl Shell {
                 )
             })
             .children(back.map(|b| div().flex().child(b)))
-            .children(steps)
             .child(subtitles)
+            .child(note("storage-note", storage))
     }
 
     /// SubDL's key and the viewer's OpenSubtitles login.

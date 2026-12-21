@@ -20,6 +20,7 @@ pub enum Command {
     AddTorrent,
     /// Cards, by card ID.
     Play(u64),
+    PlayFromStart(u64),
     Details(u64),
     Watched(u64, bool),
     ClearPosition(u64),
@@ -91,6 +92,13 @@ pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
         };
         items.push(MenuItem::new(play, Some("Enter"), Command::Play(card)));
     }
+    if resumes && work.source.is_some() {
+        items.push(MenuItem::new(
+            "Play from the beginning",
+            None,
+            Command::PlayFromStart(card),
+        ));
+    }
     if work.open.is_some() && !series_page {
         items.push(MenuItem::new("Details", Some("T"), Command::Details(card)));
         items.push(MenuItem::new(
@@ -108,7 +116,8 @@ pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
     }
     if work.work.is_some() && work.played > 0. {
         items.push(MenuItem::new(
-            "Remove from Continue Watching",
+            // It says what goes with it: the place it was left at.
+            "Remove from Continue Watching and forget the place",
             None,
             Command::ClearPosition(card),
         ));
@@ -263,6 +272,11 @@ impl Shell {
             Command::Play(card) => {
                 if let Some(work) = self.card(card) {
                     self.play_card(&work, window, cx);
+                }
+            }
+            Command::PlayFromStart(card) => {
+                if let Some(work) = self.card(card) {
+                    self.play_from_start(&work, window, cx);
                 }
             }
             Command::Details(card) => match self.card(card).and_then(|w| w.open) {

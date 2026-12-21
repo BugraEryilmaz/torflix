@@ -453,6 +453,7 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
         Action::SubtitleDelayTo(ms) => {
             mpv.command(&["set", "sub-delay", &format!("{:.3}", ms as f64 / 1000.)])
         }
+        Action::SubtitleSize(percent) => mpv.command(&["set", "sub-scale", &sub_scale(percent)]),
         Action::Volume(step) => {
             let now = mpv.get("volume").parse::<f64>().unwrap_or(100.);
             set_volume(mpv, now + f64::from(step))
@@ -549,6 +550,11 @@ type Rollback = Box<dyn FnOnce() -> Result<Source, String> + Send>;
 
 /// Open `source` as the next load, paused at `start` seconds. Returns its
 /// transfer status sampler, and where a failed read of it is told.
+/// mpv's `sub-scale` for a subtitle size in percent.
+fn sub_scale(percent: u8) -> String {
+    format!("{:.2}", f64::from(percent.clamp(50, 250)) / 100.)
+}
+
 fn load(mpv: &Mpv, source: Source, start: f64, n: u64) -> Result<(Status, ReadFailure), String> {
     let format = format_of(&source.name)?;
     let failed = ReadFailure::default();
@@ -623,7 +629,7 @@ pub unsafe fn play(
     let log = std::env::var("TORFLIX_MPV_LOG").unwrap_or_default();
     let volume = options.volume.min(100).to_string();
     let sub_pos = (100 - options.subtitle_lift.min(90)).to_string();
-    let sub_scale = format!("{:.2}", options.subtitle_size.clamp(50, 250) as f64 / 100.);
+    let sub_scale = sub_scale(options.subtitle_size);
     let alang = options.audio_languages.join(",");
     let cache = if options.read_ahead { "yes" } else { "auto" };
     let hwdec = |native| {

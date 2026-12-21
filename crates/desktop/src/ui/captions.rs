@@ -179,6 +179,15 @@ fn selected_audio(tracks: &[Track]) -> Option<i64> {
         .map(|t| t.id)
 }
 
+/// The subtitle size after `size`, or before it; none past the ends.
+fn next_size(size: u8, larger: bool) -> Option<u8> {
+    let mut sizes = torflix_core::settings::SUBTITLE_SIZES.iter().copied();
+    match larger {
+        true => sizes.find(|s| *s > size),
+        false => sizes.rfind(|s| *s < size),
+    }
+}
+
 impl Shell {
     pub(crate) fn prepared(&mut self, prepared: Prepared) {
         let Some(session) = &mut self.session else {
@@ -754,6 +763,12 @@ impl Shell {
     }
 
     /// Delay, local files and online results, below the subtitle tracks.
+    /// Draw subtitles at `size` percent, now and from here on.
+    fn size_subtitles(&mut self, size: u8, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_profile(move |s| s.subtitle_size = size, window, cx);
+        self.perform(Action::SubtitleSize(size), window, cx);
+    }
+
     pub(crate) fn captions_section(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let Some(session) = &self.session else {
             return div();
@@ -790,6 +805,45 @@ impl Shell {
                 small("delay-reset", "Reset", "Reset the subtitle delay").on_click(
                     cx.listener(|this, _, w, cx| this.perform(Action::SubtitleDelayTo(0), w, cx)),
                 ),
+            );
+        // Its size is the profile's, so the next title has it too.
+        let size = self.settings.subtitle_size;
+        let sized = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("subtitle-size")
+                    .debug_selector(|| "subtitle-size".into())
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(format!("Subtitle size {size}%")))
+                    .text_color(rgb(MUTED))
+                    .child(format!("Size  {size}%")),
+            )
+            .children(
+                [
+                    ("subtitles-smaller", "Smaller", "Smaller subtitles", false),
+                    ("subtitles-larger", "Larger", "Larger subtitles", true),
+                ]
+                .into_iter()
+                .map(|(id, text, said, larger)| match next_size(size, larger) {
+                    Some(to) => small(id, text, said)
+                        .debug_selector(move || id.into())
+                        .on_click(cx.listener(move |this, _, w, cx| this.size_subtitles(to, w, cx)))
+                        .into_any_element(),
+                    None => crate::ui::style::unavailable(
+                        id,
+                        text,
+                        if larger {
+                            "Already the largest"
+                        } else {
+                            "Already the smallest"
+                        },
+                    )
+                    .into_any_element(),
+                }),
             );
         let offline = captions.prepared.as_ref().is_some_and(|p| p.offline);
         let mut sources = div().flex().flex_wrap().gap_2().child(
@@ -963,6 +1017,7 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(div().h_px().bg(rgb(0x333142)))
+            .child(sized)
             .child(delay)
             .child(
                 div()

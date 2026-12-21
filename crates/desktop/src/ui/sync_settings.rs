@@ -679,7 +679,10 @@ impl Shell {
             .aria_label(panel.status.clone())
             .text_sm()
             .text_color(rgb(MUTED))
-            .child(panel.status.clone());
+            .child(match panel.busy && !panel.status.is_empty() {
+                true => crate::ui::motion::waiting("sync-ring", panel.status.clone(), 0xffffff),
+                false => div().child(panel.status.clone()),
+            });
         let mut part = section("Watch sync");
         let Some(link) = &panel.link else {
             let field = |which: SyncField, id: &'static str, name: &str, hint: &str| {

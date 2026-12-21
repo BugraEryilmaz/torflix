@@ -636,7 +636,11 @@ impl Shell {
                 .aria_label(self.import.status.clone())
                 .text_sm()
                 .text_color(rgb(0xff956b))
-                .child(self.import.status.clone()),
+                .child(if resolving {
+                    crate::ui::motion::waiting("import-ring", self.import.status.clone(), 0xffffff)
+                } else {
+                    div().child(self.import.status.clone())
+                }),
         )
         .child(found)
     }

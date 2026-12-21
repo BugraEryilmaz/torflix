@@ -133,6 +133,23 @@ fn word_end(text: &str, at: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+/// The word at `at`, for a double click: the one it is in or touches, else
+/// the gap between two.
+fn word_at(text: &str, at: usize) -> (usize, usize) {
+    let words = || {
+        text.unicode_word_indices()
+            .map(|(i, word)| (i, i + word.len()))
+    };
+    words()
+        .find(|(start, end)| *start <= at && at < *end)
+        .or_else(|| words().find(|(_, end)| *end == at))
+        .unwrap_or_else(|| {
+            let before = words().map(|(_, end)| end).rfind(|end| *end < at);
+            let after = words().map(|(start, _)| start).find(|start| *start > at);
+            (before.unwrap_or(0), after.unwrap_or(text.len()))
+        })
+}
+
 /// The text's byte offset under `position`, from the drawn pieces: each is
 /// a run of the shown text starting at a shown byte offset.
 fn shown_at(pieces: &[(usize, TextLayout)], end: usize, position: Point<Pixels>) -> usize {
@@ -682,7 +699,10 @@ impl Field {
                 let mut cursor = cursor.borrow_mut();
                 let kept = (cursor.edited == text).then_some(cursor.caret);
                 let (caret, anchor) = match event.click_count {
-                    2 => (word_end(&text, at), Some(word_start(&text, at))),
+                    2 => {
+                        let (start, end) = word_at(&text, at);
+                        (end, Some(start))
+                    }
                     n if n >= 3 => (text.len(), Some(0)),
                     _ if event.modifiers.shift => (at, cursor.anchor.or(kept)),
                     _ => (at, None),
@@ -754,5 +774,26 @@ impl Field {
                     .left_0()
                     .size_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_double_click_takes_the_word_under_it_alone() {
+        let text = "the long night";
+        let word = |at: usize| {
+            let (start, end) = word_at(text, at);
+            &text[start..end]
+        };
+        assert_eq!(word(5), "long", "inside it");
+        assert_eq!(word(4), "long", "where it starts");
+        assert_eq!(word(8), "long", "where it ends");
+        assert_eq!(word(0), "the");
+        assert_eq!(word(text.len()), "night");
+        assert_eq!(word_at("a  - b", 3), (1, 5), "the gap between two");
+        assert_eq!(word_at("", 0), (0, 0));
     }
 }

@@ -119,6 +119,11 @@ fn label(text: &str) -> gpui::Div {
     div().text_color(rgb(MUTED)).child(text.to_owned())
 }
 
+/// How wide each panel is: what stands beside one keeps clear of it.
+const TRACKS_WIDTH: f32 = 340.;
+const DETAILS_WIDTH: f32 = 460.;
+pub(crate) const SOURCES_WIDTH: f32 = 360.;
+
 /// A panel over the video: translucent, scrolling and above the bar.
 pub(crate) fn panel_frame(
     id: &'static str,
@@ -343,11 +348,35 @@ impl Shell {
     /// what is happening.
     ///
     /// A file that never says how long it is has opened once it plays.
+    ///
+    /// Once it has played, a source taking over from another is a switch,
+    /// never an opening again.
     pub(crate) fn opening(&self) -> bool {
         self.session.as_ref().is_some_and(|s| {
-            let s = &s.state;
-            s.time.is_none() || (s.duration.is_none() && (!s.loaded || s.starving))
+            let state = &s.state;
+            !s.opened
+                && (state.time.is_none()
+                    || (state.duration.is_none() && (!state.loaded || state.starving)))
         })
+    }
+
+    /// Another source is taking over from the one that played: what the
+    /// switch is doing.
+    pub(crate) fn switching(&self) -> Option<SharedString> {
+        let session = self.session.as_ref().filter(|s| s.opened)?;
+        let switcher = &session.switcher;
+        if switcher.pending.is_some() {
+            return Some(match switcher.status.is_empty() {
+                true => "Switching source".into(),
+                false => switcher.status.clone(),
+            });
+        }
+        // Between the two files the player reports no time.
+        session
+            .state
+            .time
+            .is_none()
+            .then(|| "Switching source".into())
     }
 
     /// What the opening waits on, in plain words, and for how long.
@@ -622,15 +651,20 @@ impl Shell {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // While it opens, Escape gives up in one press, whatever has the
+        // keys and whatever is open.
+        if event.keystroke.key == "escape" && self.opening() {
+            self.perform(Action::Quit, window, cx);
+            return;
+        }
         if self.control_focused(window, cx) && !event.keystroke.modifiers.modified() {
             match event.keystroke.key.as_str() {
                 // The focused control acts on the key's release; a slider
                 // has no press of its own, so Space still pauses there.
                 "enter" | "space" if !self.slider_focused(window) => return,
                 // Back to the picture's own keys, and the credits card, the
-                // topmost thing, closes with it. While it opens Escape gives
-                // up, whatever has the keys.
-                "escape" if !self.opening() || self.panel.is_some() => {
+                // topmost thing, closes with it.
+                "escape" => {
                     if self.credits_card().is_some() {
                         self.watch_credits(cx);
                     }
@@ -666,8 +700,6 @@ impl Shell {
                 self.panel = None;
                 cx.notify();
             }
-            // Still opening: Escape gives up, as on the card before it.
-            "escape" if self.opening() => self.perform(Action::Quit, window, cx),
             "escape" if !window.is_fullscreen() => self.go_back(window, cx),
             "i" => self.toggle_panel(Panel::Details, window, cx),
             "l" => self.toggle_panel(Panel::Audio, window, cx),
@@ -1438,7 +1470,7 @@ impl Shell {
         panel_frame(
             "details-panel",
             "Framing and diagnostics",
-            460.,
+            DETAILS_WIDTH,
             &self.chrome.panel_scroll,
         )
         .child(
@@ -1482,6 +1514,7 @@ impl Shell {
     fn tracks_panel(
         &mut self,
         kind: TrackKind,
+        cursor: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tracks: Vec<_> = self
@@ -1500,7 +1533,6 @@ impl Shell {
             TrackKind::Audio => ("Audio", "audio-panel"),
             TrackKind::Subtitle => ("Subtitles", "subtitles-panel"),
         };
-        let cursor = self.chrome.panel_cursor;
         let option = |at: usize, id: String, text: String, on: bool| {
             let keyed = cursor == Some(at);
             style::chip_style(on)
@@ -1509,7 +1541,9 @@ impl Shell {
                 .aria_label(SharedString::from(text.clone()))
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .aria_selected(keyed)
-                .when(keyed, |b| b.border_color(rgb(style::FOCUS)))
+                .when(keyed, |b| {
+                    b.border_color(rgb(style::FOCUS)).aria_active_descendant()
+                })
                 .child(text)
         };
         let mut list = div()
@@ -1555,12 +1589,38 @@ impl Shell {
         }
         let series = self.series_section(kind, cx);
         let more = (kind == TrackKind::Subtitle).then(|| self.captions_section(cx));
-        panel_frame(id, title, 340., &self.chrome.panel_scroll)
+        panel_frame(id, title, TRACKS_WIDTH, &self.chrome.panel_scroll)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(list)
             .child(div().text_xs().text_color(rgb(MUTED)).child(PANEL_KEYS))
             .children(series)
             .children(more)
+    }
+
+    /// What is being opened with no player yet: "Coastline · S1 E2 · The
+    /// Pier", or a film's name. None until the next episode is known.
+    pub(crate) fn handoff_title(&self) -> Option<String> {
+        let page = self
+            .discover
+            .title
+            .as_ref()
+            .filter(|_| self.page == crate::ui::home::Page::Title);
+        let Some(view) = page else {
+            return match &self.holding {
+                Some(name) => Some(name.to_string()),
+                None => self.next_up.clone(),
+            };
+        };
+        let show = &view.catalog.title.name;
+        let episode = view.episode.and_then(|i| view.catalog.episodes.get(i));
+        Some(match episode {
+            Some(e) => match e.number {
+                Some(n) if e.name.is_empty() => format!("{show} · S{} E{n}", e.season),
+                Some(n) => format!("{show} · S{} E{n} · {}", e.season, e.name),
+                None => format!("{show} · {}", e.name),
+            },
+            None => show.clone(),
+        })
     }
 
     /// Between one episode and the next: the player's black, saying what
@@ -1571,28 +1631,20 @@ impl Shell {
         }
         // Once its page is open under this card: which episode, and how
         // far finding its source has got.
-        let (what, stage) = match self
+        let what = self.handoff_title();
+        let stage = match self
             .discover
             .title
             .as_ref()
             .filter(|_| self.page == crate::ui::home::Page::Title)
         {
             Some(view) => {
-                let episode = view.episode.and_then(|i| view.catalog.episodes.get(i));
-                let what = match episode {
-                    Some(e) => match e.number {
-                        Some(n) => format!(
-                            "{} · S{} E{} · {}",
-                            view.catalog.title.name, e.season, n, e.name
-                        ),
-                        None => format!("{} · {}", view.catalog.title.name, e.name),
+                match view.search.as_ref() {
+                    // What trying the source has come to.
+                    Some(search) if search.adding.is_some() => match search.status.is_empty() {
+                        true => "Connecting to its source".to_owned(),
+                        false => search.status.trim_end_matches('.').to_owned(),
                     },
-                    None => view.catalog.title.name.clone(),
-                };
-                let stage = match view.search.as_ref() {
-                    Some(search) if search.adding.is_some() => {
-                        "Connecting to its source".to_owned()
-                    }
                     // Why it is looking, when a saved source gave out.
                     Some(search) if !search.status.is_empty() => format!(
                         "{} · {} s",
@@ -1604,16 +1656,14 @@ impl Shell {
                         search.started.elapsed().as_secs()
                     ),
                     None => "Finding a source".to_owned(),
-                };
-                (Some(what), stage)
+                }
             }
-            None if self.holding.is_some() => (None, "Looking it up".to_owned()),
-            None => (None, "Looking up the next episode".to_owned()),
+            None if self.holding.is_some() => "Looking it up".to_owned(),
+            None => "Looking up the next episode".to_owned(),
         };
         // Play pressed on a title opens as any title does; the next
         // episode is Up next.
         let cold = self.holding.clone();
-        let what = what.or_else(|| cold.as_ref().map(|name| name.to_string()));
         let (heading, selector) = match cold {
             Some(_) => ("Opening", "player-opening"),
             None => ("Up next", "player-up-next"),
@@ -1720,30 +1770,40 @@ impl Shell {
         )
     }
 
+    /// What the picture waits for, and whether it stands in the middle: a
+    /// switch while the source before it still plays is said at the top.
+    fn waiting_view(&mut self, cx: &mut Context<Self>) -> Option<(bool, AnyElement)> {
+        if let Some(line) = self.switching() {
+            // The Sources panel says the same.
+            let playing = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.state.time.is_some() && !s.state.starving);
+            if playing && self.panel == Some(Panel::Sources) {
+                return None;
+            }
+            return Some((
+                !playing,
+                waiting_pill("player-switching", line).into_any_element(),
+            ));
+        }
+        let line = self.buffering()?;
+        Some((true, self.buffering_view(line, cx)))
+    }
+
     /// Mid-play, waiting for data: a ring over the middle of the picture,
     /// with who sends and how fast, until playback goes on. A wait that
     /// lasts becomes a card with the ways out of it.
     fn buffering_view(&mut self, line: String, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.as_ref().expect("a session");
-        let switching = session.switcher.pending.is_some();
-        if !session.stuck() || switching || self.panel.is_some() {
-            return motion::fade(
-                "buffering-in",
-                motion::waiting("buffering-ring", line.clone(), 0xffffff)
-                    .id("player-buffering")
-                    .debug_selector(|| "player-buffering".into())
-                    .role(Role::Status)
-                    .aria_label(SharedString::from(line))
-                    .px_5()
-                    .py_3()
-                    .rounded_xl()
-                    .bg(rgba(0x100f1cd9)),
-            )
-            .into_any_element();
+        // The Sources panel is itself the way on.
+        if !session.stuck() || self.panel == Some(Panel::Sources) {
+            return waiting_pill("player-buffering", line.into()).into_any_element();
         }
         let sent = session.state.summary.clone();
         let hint = if self.source_button(cx).is_some() {
-            "It goes on by itself if data comes. Another source picks up at this moment."
+            "It goes on by itself if data comes. Another source of the same cut picks up at this \
+             moment."
         } else {
             "It goes on by itself if data comes."
         };
@@ -1772,6 +1832,8 @@ impl Shell {
                 .aria_label(SharedString::from(format!(
                     "This source has stopped sending. {sent}. {hint}"
                 )))
+                // Narrower beside a wide panel, never past the window.
+                .w_full()
                 .max_w(px(480.))
                 .px_8()
                 .py_6()
@@ -1823,12 +1885,26 @@ impl Shell {
             scroll.max_offset().y + scroll.offset().y > px(8.)
         };
         let stage = self.opening_stage();
+        let panel_width = self.panel.map(|panel| match panel {
+            Panel::Details => DETAILS_WIDTH,
+            Panel::Sources => SOURCES_WIDTH,
+            Panel::Audio | Panel::Subtitles => TRACKS_WIDTH,
+        });
+        // The ring in a panel is the keys' place: gone while a control
+        // outside it has them.
+        let keyed = self
+            .chrome
+            .panel_cursor
+            .filter(|_| self.player_focus.is_focused(window));
         let panel = match self.panel {
             Some(Panel::Details) => Some(self.details_panel(cx).into_any_element()),
-            Some(Panel::Audio) => Some(self.tracks_panel(TrackKind::Audio, cx).into_any_element()),
-            Some(Panel::Sources) => Some(self.sources_panel(cx).into_any_element()),
+            Some(Panel::Audio) => Some(
+                self.tracks_panel(TrackKind::Audio, keyed, cx)
+                    .into_any_element(),
+            ),
+            Some(Panel::Sources) => Some(self.sources_panel(keyed, cx).into_any_element()),
             Some(Panel::Subtitles) => Some(
-                self.tracks_panel(TrackKind::Subtitle, cx)
+                self.tracks_panel(TrackKind::Subtitle, keyed, cx)
                     .into_any_element(),
             ),
             None => None,
@@ -1954,18 +2030,27 @@ impl Shell {
             )
             // Mid-play, waiting for data: said over the picture, with who
             // sends and how fast, until playback goes on.
-            .children(self.buffering().map(|line| {
+            //
+            // A source taking over says so instead: that is the way on.
+            .children(self.waiting_view(cx).map(|(low, view)| {
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
-                    .right_0()
+                    // Beside an open panel, never under it.
+                    .right(match panel_width {
+                        Some(width) => px(width + 12.),
+                        None => px(0.),
+                    })
                     .bottom(zone)
                     .flex()
-                    .items_center()
                     .justify_center()
+                    .map(|layer| match low {
+                        true => layer.items_center(),
+                        false => layer.items_start().pt_6(),
+                    })
                     .px_6()
-                    .child(self.buffering_view(line, cx))
+                    .child(view)
             }))
             // In the middle of the picture, where the first frame will be,
             // until it plays.
@@ -2076,6 +2161,22 @@ impl Shell {
             }))
             .into_any_element()
     }
+}
+
+/// A ring and a line over the picture, while it waits.
+fn waiting_pill(selector: &'static str, line: SharedString) -> impl IntoElement {
+    motion::fade(
+        selector,
+        motion::waiting("buffering-ring", line.clone(), 0xffffff)
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .role(Role::Status)
+            .aria_label(line)
+            .px_5()
+            .py_3()
+            .rounded_xl()
+            .bg(rgba(0x100f1cd9)),
+    )
 }
 
 /// What opens, how far it has got and a way out, in the middle of the

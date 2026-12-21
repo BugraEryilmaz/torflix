@@ -280,6 +280,23 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .on_click(cx.listener(move |this, _, w, cx| this.play_at(index, 0, w, cx))),
             );
+        // Seen by someone else, or slept through: again from the start.
+        if left.is_some() && work.source.is_some() {
+            let again = work.clone();
+            actions = actions.child(
+                style::button("lead-restart", "From the beginning", false)
+                    .aria_label(SharedString::from(format!(
+                        "Play {} from the beginning",
+                        work.title
+                    )))
+                    .px_4()
+                    .py(px(if short { 8. } else { 10. }))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.select(index, 0, w, cx);
+                        this.play_from_start(&again, w, cx)
+                    })),
+            );
+        }
         if let Some(open) = work.open.clone() {
             actions = actions.child(
                 style::button("lead-details", "Episodes and details", false)

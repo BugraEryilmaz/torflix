@@ -479,11 +479,14 @@ impl Shell {
         }
     }
 
-    pub(crate) fn sources_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn sources_panel(
+        &mut self,
+        cursor: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let session = self.session.as_ref().expect("a session");
         let switcher = &session.switcher;
         let busy = switcher.pending.is_some();
-        let cursor = self.chrome.panel_cursor;
         let mut list = div()
             .on_children_prepainted(self.chrome.panel_rows.record())
             .id("sources-list")
@@ -507,6 +510,7 @@ impl Shell {
                     .aria_selected(cursor == Some(index))
                     .when(cursor == Some(index), |b| {
                         b.border_color(rgb(crate::ui::style::FOCUS))
+                            .aria_active_descendant()
                     })
                     .when(!busy && !on, |b| {
                         b.on_click(cx.listener(move |this, _, window, cx| {
@@ -607,7 +611,7 @@ impl Shell {
         crate::ui::controls::panel_frame(
             "sources-panel",
             "Sources",
-            360.,
+            crate::ui::controls::SOURCES_WIDTH,
             &self.chrome.panel_scroll,
         )
         .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))

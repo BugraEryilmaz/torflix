@@ -440,6 +440,9 @@ pub struct Shell {
     /// the player's opening card holds the screen, named so, until it plays
     /// or the page shows why it cannot. None for the next episode's handoff.
     pub(crate) holding: Option<SharedString>,
+    /// The next episode's name while its handoff lasts, as the bar's Next
+    /// button had it.
+    pub(crate) next_up: Option<String>,
     /// The hold began on the title page's own Play: stopping it stays on
     /// that page.
     pub(crate) hold_here: bool,
@@ -450,6 +453,11 @@ pub struct Shell {
     pub(crate) deferred: bool,
     pub(crate) started: Instant,
     bench: Option<Bench>,
+    /// The card being played starts from its beginning, not where it was
+    /// left. Read, and forgotten, as its session starts.
+    pub(crate) from_start: bool,
+    /// Motion follows the system's setting: not in timed runs and tests.
+    follows_motion: bool,
     pub(crate) background: Option<Background>,
     pub(crate) live: Option<Arc<Live>>,
     pub(crate) syncer: Option<crate::sync::Syncer>,
@@ -596,10 +604,13 @@ impl Shell {
             handoff_ticking: false,
             holding: None,
             hold_here: false,
+            next_up: None,
             composing: None,
             deferred: false,
             started: Instant::now(),
             bench: None,
+            follows_motion: false,
+            from_start: false,
             background,
             live,
             syncer,
@@ -650,13 +661,23 @@ impl Shell {
 
     /// Keep still when the system asks apps to, also once that setting
     /// changes while the window is in the background.
+    ///
+    /// Read at every frame too, so a change made while Torflix stays the
+    /// active window holds from the next thing that would move.
     pub fn follow_reduced_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.observe_window_activation(window, |this, _, cx| {
-            if this.bench.is_none() {
-                cx.set_reduce_motion(crate::platform::motion::reduced());
-            }
-        })
-        .detach();
+        self.follows_motion = self.bench.is_none();
+        cx.observe_window_activation(window, |this, _, cx| this.read_reduced_motion(cx))
+            .detach();
+    }
+
+    fn read_reduced_motion(&self, cx: &mut Context<Self>) {
+        if !self.follows_motion {
+            return;
+        }
+        let reduced = crate::platform::motion::reduced();
+        if reduced != cx.reduce_motion() {
+            cx.set_reduce_motion(reduced);
+        }
     }
 
     /// Hand linked profiles' credentials to watch sync, then apply what it
@@ -1782,6 +1803,18 @@ impl Shell {
                 this.enter(w, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusNext, w, cx| {
+                // Through the welcome's genres and buttons, then to the
+                // shelves under it.
+                if let Some(panel) = this.welcome.as_ref().map(|p| p.panel.clone())
+                    && panel.contains_focused(w, cx)
+                {
+                    w.focus_next(cx);
+                    if !panel.contains_focused(w, cx) && !this.shelves.is_empty() {
+                        this.select(0, this.shelves[0].selected, w, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 // From the bar, or past the last shelf, Tab goes on through
                 // the page's controls and round to the bar again.
                 if this.shelves.is_empty()
@@ -1812,8 +1845,13 @@ impl Shell {
                 }
                 // Back from the first shelf reaches the welcome or the
                 // update offer above it.
-                if this.current == 0 && this.welcome.is_some() {
-                    this.focus_welcome(w, cx);
+                if this.current == 0
+                    && let Some(welcome) = &this.welcome
+                {
+                    let last = welcome.last.clone();
+                    this.page_scroll.set_offset(gpui::Point::default());
+                    last.focus(w, cx);
+                    cx.notify();
                     return;
                 }
                 if this.current == 0 && this.update_offer.is_some() {
@@ -1930,6 +1968,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rendered = Instant::now();
+        self.read_reduced_motion(cx);
         // Tab moves focus between shelves. Follow it.
         if let Some(i) = self.shelves.iter().position(|s| s.focus.is_focused(window)) {
             self.current = i;
