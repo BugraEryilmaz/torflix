@@ -22,6 +22,7 @@ use torflix_store::{SubtitleMatch, WorkContext};
 use crate::subtitles::{self, Auto};
 use crate::ui::card::MUTED;
 use crate::ui::home::{Shell, button_style};
+use crate::ui::motion;
 
 /// Subtitle files larger than this are not subtitles.
 const MAX_LOCAL: u64 = 4 << 20;
@@ -886,8 +887,20 @@ impl Shell {
         };
         match &captions.online {
             Online::Idle => {}
-            Online::Searching => online = online.child(said("Searching…".into(), MUTED)),
-            Online::Fetching => online = online.child(said("Downloading…".into(), MUTED)),
+            Online::Searching => {
+                online = online.child(motion::waiting(
+                    "online-ring",
+                    said("Searching…".into(), MUTED),
+                    0xffffff,
+                ))
+            }
+            Online::Fetching => {
+                online = online.child(motion::waiting(
+                    "online-ring",
+                    said("Downloading…".into(), MUTED),
+                    0xffffff,
+                ))
+            }
             Online::Failed(reason) => online = online.child(said(reason.clone().into(), 0xff956b)),
             Online::Found(candidates) => {
                 let shown = candidates.len().min(12);

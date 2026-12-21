@@ -212,78 +212,83 @@ impl Shell {
             None => "Next episode".to_owned(),
         };
         Some(
-            div()
-                .id("credits-card")
-                .debug_selector(|| "credits-card".into())
-                .role(Role::Alert)
-                .aria_label(SharedString::from(format!(
-                    "{status}: {}. {} Escape watches the credits.",
-                    card.line,
-                    if enter {
-                        "Enter plays it now;"
-                    } else {
-                        "Play now plays it;"
-                    }
-                )))
-                .w(gpui::rems(22.))
-                .max_w_full()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_lg()
-                .bg(gpui::rgba(0x100f1ceb))
-                .border_1()
-                .border_color(gpui::rgba(0xffffff26))
-                .occlude()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_sm().text_color(rgb(MUTED)).child(status))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .line_clamp(2)
-                                .child(card.line),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            crate::ui::style::tab_button_style(true)
-                                .id("credits-next")
-                                .debug_selector(|| "credits-next".into())
-                                .role(Role::Button)
-                                .aria_label("Play the next episode now")
-                                .when(enter, |b| b.aria_keyshortcuts("Enter"))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .on_click(cx.listener(|this, _, w, cx| this.play_next(w, cx)))
-                                .flex()
-                                .child("▶ Play now")
-                                // The key's hint keeps its room when Enter is
-                                // another control's, so a click that focuses
-                                // the button lands where it was aimed.
-                                .child(
-                                    div().when(!enter, |d| d.opacity(0.)).child("\u{a0}· Enter"),
-                                ),
-                        )
-                        .child(
-                            crate::ui::style::tab_button_style(false)
-                                .id("credits-stay")
-                                .debug_selector(|| "credits-stay".into())
-                                .role(Role::Button)
-                                .aria_keyshortcuts("Escape")
-                                .aria_label("Watch the credits")
-                                .on_click(cx.listener(|this, _, _, cx| this.watch_credits(cx)))
-                                .child("Watch credits · Esc"),
-                        ),
-                )
-                .into_any_element(),
+            crate::ui::motion::appear(
+                "credits-in",
+                div()
+                    .id("credits-card")
+                    .debug_selector(|| "credits-card".into())
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(format!(
+                        "{status}: {}. {} Escape watches the credits.",
+                        card.line,
+                        if enter {
+                            "Enter plays it now;"
+                        } else {
+                            "Play now plays it;"
+                        }
+                    )))
+                    .w(gpui::rems(22.))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(gpui::rgba(0x100f1ceb))
+                    .border_1()
+                    .border_color(gpui::rgba(0xffffff26))
+                    .occlude()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().text_color(rgb(MUTED)).child(status))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_clamp(2)
+                                    .child(card.line),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                crate::ui::style::tab_button_style(true)
+                                    .id("credits-next")
+                                    .debug_selector(|| "credits-next".into())
+                                    .role(Role::Button)
+                                    .aria_label("Play the next episode now")
+                                    .when(enter, |b| b.aria_keyshortcuts("Enter"))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(|this, _, w, cx| this.play_next(w, cx)))
+                                    .flex()
+                                    .child("▶ Play now")
+                                    // The key's hint keeps its room when Enter is
+                                    // another control's, so a click that focuses
+                                    // the button lands where it was aimed.
+                                    .child(
+                                        div()
+                                            .when(!enter, |d| d.opacity(0.))
+                                            .child("\u{a0}· Enter"),
+                                    ),
+                            )
+                            .child(
+                                crate::ui::style::tab_button_style(false)
+                                    .id("credits-stay")
+                                    .debug_selector(|| "credits-stay".into())
+                                    .role(Role::Button)
+                                    .aria_keyshortcuts("Escape")
+                                    .aria_label("Watch the credits")
+                                    .on_click(cx.listener(|this, _, _, cx| this.watch_credits(cx)))
+                                    .child("Watch credits · Esc"),
+                            ),
+                    ),
+            )
+            .into_any_element(),
         )
     }
 
@@ -540,10 +545,13 @@ impl Shell {
             return;
         }
         let opening = self.discover.status.starts_with("Opening");
+        // The Up next card stands for as long as this does: a saved episode
+        // being read from the library is still on its way to playing.
         let finding = self.page == Page::Title
-            && self.discover.title.as_ref().is_some_and(|view| {
-                view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some())
-            });
+            && (self.discover.loading_saved
+                || self.discover.title.as_ref().is_some_and(|view| {
+                    view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some())
+                }));
         if !opening && !finding {
             self.next_fullscreen = false;
             window.toggle_fullscreen();

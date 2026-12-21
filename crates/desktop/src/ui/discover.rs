@@ -31,6 +31,7 @@ use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::field::{Field, Outcome as FieldOutcome};
 use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::menu::{Command, MenuItem};
+use crate::ui::motion;
 use crate::ui::settings::{TMDB, choices, note, plain_chip as chip, section, setting};
 use crate::ui::style;
 
@@ -3945,14 +3946,14 @@ impl Shell {
             },
             _ => view.catalog.title.name.clone(),
         };
-        let panel = |id: &'static str, heading: String, lines: Vec<SharedString>| {
+        let panel = |id: &'static str, heading: gpui::Div, lines: Vec<SharedString>| {
             let mut words = div()
                 .flex_1()
                 .min_w(px(240.))
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(heading));
+                .child(heading.font_weight(FontWeight::SEMIBOLD));
             for line in lines {
                 words = words.child(
                     div()
@@ -4006,7 +4007,7 @@ impl Shell {
             return Some(
                 panel(
                     "play-trouble",
-                    format!("{name} did not start"),
+                    div().child(format!("{name} did not start")),
                     vec![why.clone()],
                 )
                 .role(Role::Alert)
@@ -4087,19 +4088,23 @@ impl Shell {
             .collect::<Vec<_>>()
             .join(". ");
         Some(
-            panel("starting", format!("▶  Starting {name}"), lines)
-                .role(Role::Status)
-                .aria_label(SharedString::from(format!("Starting {name}. {said}")))
-                .bg(rgb(0x2a1d24))
-                .border_color(rgb(ACCENT))
-                .child(
-                    style::button("starting-choose", "Stop · Esc", false)
-                        .aria_label("Stop and choose a source")
-                        .aria_keyshortcuts("Escape")
-                        .text_sm()
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_autoplay_start(cx))),
-                )
-                .into_any_element(),
+            panel(
+                "starting",
+                motion::waiting("starting-ring", format!("Starting {name}"), 0xffffff),
+                lines,
+            )
+            .role(Role::Status)
+            .aria_label(SharedString::from(format!("Starting {name}. {said}")))
+            .bg(rgb(0x2a1d24))
+            .border_color(rgb(ACCENT))
+            .child(
+                style::button("starting-choose", "Stop · Esc", false)
+                    .aria_label("Stop and choose a source")
+                    .aria_keyshortcuts("Escape")
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_autoplay_start(cx))),
+            )
+            .into_any_element(),
         )
     }
 
@@ -4256,14 +4261,11 @@ impl Shell {
                     },
                     None => "Starting…".to_owned(),
                 };
-                style::unavailable(
-                    "title-play",
-                    match self.play_starting() {
-                        true => &starting,
-                        false => &play_label,
-                    },
-                    "Unavailable while a source is starting",
-                )
+                const WHY: &str = "Unavailable while a source is starting";
+                match self.play_starting() {
+                    true => style::busy("title-play", &starting, WHY),
+                    false => style::unavailable("title-play", &play_label, WHY),
+                }
                 .px_5()
                 .py(px(10.))
             } else {
@@ -4857,7 +4859,11 @@ impl Shell {
                         .role(Role::Status)
                         .aria_label(SharedString::from(summary.clone()))
                         .text_color(rgb(MUTED))
-                        .child(summary),
+                        .child(if waiting > 0 {
+                            motion::waiting("providers-ring", summary, 0xffffff).gap_2()
+                        } else {
+                            div().child(summary)
+                        }),
                 )
                 .child(
                     style::quiet(
@@ -5804,7 +5810,14 @@ fn source_row(
 
     let mut actions = div().flex().flex_none().items_center().gap_2();
     if shown {
-        actions = actions.child(style::pill(badge.clone(), tone));
+        let working = matches!(progress, Progress::Starting | Progress::Checking)
+            && badge.starts_with(['S', 'C'])
+            && !rejected;
+        actions = actions.child(if working {
+            style::pill_busy(("source-ring", index), badge.clone(), tone)
+        } else {
+            style::pill(badge.clone(), tone)
+        });
     }
     if let Some(plays) = plays {
         actions = actions.child(style::pill(plays, Tone::Good));

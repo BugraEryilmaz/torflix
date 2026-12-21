@@ -184,6 +184,33 @@ pub fn unavailable(id: impl Into<ElementId>, text: &str, why: &'static str) -> S
         .child(text.to_owned())
 }
 
+/// [`unavailable`] because what it starts is under way: a ring turns before
+/// its words.
+pub fn busy(id: &'static str, text: &str, why: &'static str) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(SharedString::from(text.to_owned()))
+        .aria_description(why)
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .cursor_default()
+        .bg(rgb(RAISED))
+        .text_color(rgb(0xcfcde6))
+        .border_1()
+        .border_color(rgb(RAISED))
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(crate::ui::motion::spinner(
+            SharedString::from(format!("{id}-ring")),
+            14.,
+            0xffffff,
+        ))
+        .child(text.to_owned())
+}
+
 /// Text on a control that cannot act right now.
 pub const DISABLED_TEXT: u32 = 0x6d6b85;
 
@@ -224,6 +251,18 @@ pub fn pill(text: impl Into<SharedString>, tone: Tone) -> gpui::Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(color))
         .child(text.into())
+}
+
+/// A status pill for what is under way: a ring turns before its words.
+pub fn pill_busy(id: impl Into<ElementId>, text: impl Into<SharedString>, tone: Tone) -> gpui::Div {
+    pill("", tone).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(crate::ui::motion::spinner(id, 11., tone.color()))
+            .child(text.into()),
+    )
 }
 
 /// A status pill over artwork, where a tint alone would not read.

@@ -45,6 +45,8 @@ fn open_store<'a>(
     profile: Option<&str>,
 ) -> (Entity<Shell>, &'a mut VisualTestContext) {
     cx.update(bind_keys);
+    // Tests read where things end up. Those about motion turn it on.
+    cx.update(|cx| cx.set_reduce_motion(true));
     let start = Start::load(&store, profile.map(str::to_owned)).unwrap();
     let services = services(store, samples);
     cx.add_window_view(move |window, cx| Shell::new(services, start, window, cx))
@@ -376,12 +378,12 @@ fn player_keys_reach_libmpv_and_fullscreen_belongs_to_the_window(cx: &mut TestAp
         cx.update(|window, cx| shell.read(cx).bar_visible(window, cx))
     };
     assert!(bar(&shell, cx));
-    // Until the stream reports a length it is still opening: Stop stays in
-    // reach and the page says so.
+    // Until the stream reports a length it is still opening: the page says
+    // so, and Stop stays in reach on the card, whether the bar is up or not.
     cx.executor().advance_clock(Duration::from_secs(4));
     cx.run_until_parked();
-    assert!(bar(&shell, cx), "the bar stays while opening");
     assert!(cx.debug_bounds("player-opening").is_some());
+    assert!(cx.debug_bounds("opening-stop").is_some());
     snapshot(&shell, cx, 0., 0., 1500.);
     cx.run_until_parked();
     assert!(cx.debug_bounds("player-opening").is_none());
@@ -5436,6 +5438,7 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
 }
 
 mod journey;
+mod motion;
 
 /// The accessibility tree of every part of Settings, one after another.
 fn every_settings_tree(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {

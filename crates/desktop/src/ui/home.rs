@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, FocusHandle, FontWeight, KeyBinding, Orientation, PathPromptOptions, Role,
-    ScrollHandle, SharedString, Task, Window, actions, canvas, div, point, prelude::*, px, rgb,
+    AnimationExt, App, Context, FocusHandle, FontWeight, KeyBinding, Orientation,
+    PathPromptOptions, Role, ScrollHandle, SharedString, Task, Window, actions, canvas, div, point,
+    prelude::*, px, rgb,
 };
 use torflix_core::policy::health::Health;
 use torflix_core::{DeviceSettings, Profile, ProfileId, ProfileSettings, WorkId};
@@ -25,6 +26,7 @@ use crate::platform::paths::Paths;
 use crate::ui::card::{ACCENT, CARD_WIDTH, GAP, MUTED, PosterCard, STRIDE, SURFACE};
 use crate::ui::discover::DiscoverPage;
 use crate::ui::downloads::DownloadsPage;
+use crate::ui::icons::Icon;
 use crate::ui::import::ImportPage;
 use crate::ui::library::{self, Saved, ShelfData, Work};
 use crate::ui::playback::Session;
@@ -134,6 +136,7 @@ pub struct Shelf {
     pub(crate) folded: Vec<Work>,
     pub(crate) selected: usize,
     scroll: ScrollHandle,
+    glide: crate::ui::motion::Glide,
     pub(crate) focus: FocusHandle,
 }
 
@@ -143,15 +146,37 @@ impl Shelf {
         viewport(&self.scroll)
     }
 
-    fn scroll_to(&self, left: f32) {
+    /// [`Self::viewport`] once the shelf has come to rest.
+    fn aimed(&self) -> (f32, f32) {
+        let left = -f32::from(self.glide.target(&self.scroll).x);
+        (left, self.viewport().1)
+    }
+
+    fn offset_for(&self, left: f32) -> gpui::Point<gpui::Pixels> {
         let max = (self.works.len() as f32 * STRIDE - GAP - self.viewport().1).max(0.);
-        self.scroll
-            .set_offset(point(px(-left.clamp(0., max)), px(0.)));
+        point(px(-left.clamp(0., max)), px(0.))
+    }
+
+    fn scroll_to(&self, left: f32) {
+        self.glide.aim(&self.scroll, self.offset_for(left));
+    }
+
+    /// At once, without gliding there.
+    fn jump_to(&self, left: f32) {
+        self.glide.stop();
+        self.scroll.set_offset(self.offset_for(left));
+    }
+
+    /// Whether there is more to the left and to the right.
+    fn more(&self) -> (bool, bool) {
+        let (left, width) = self.aimed();
+        let end = self.works.len() as f32 * STRIDE - GAP;
+        (left > 0.5, left + width < end - 0.5)
     }
 
     /// Scroll the least distance that shows the whole selected card.
     fn reveal(&self) {
-        let (left, width) = self.viewport();
+        let (left, width) = self.aimed();
         if width <= 0. {
             return;
         }
@@ -371,6 +396,12 @@ pub struct Shell {
     /// opened from the keyboard appears beside the selected one.
     pub(crate) card_bounds: crate::ui::style::Laid,
     page_scroll: ScrollHandle,
+    page_glide: crate::ui::motion::Glide,
+    /// The page shown last, and how many times it changed: each change
+    /// eases the new page in.
+    page_shown: (Page, usize),
+    /// Where the bar at the top of the page ends.
+    pub(crate) header_bottom: Rc<std::cell::Cell<gpui::Pixels>>,
     pub(crate) store: Store,
     pub(crate) credentials: Credentials,
     pub(crate) paths: Paths,
@@ -530,6 +561,9 @@ impl Shell {
             menu: None,
             card_bounds: Default::default(),
             page_scroll: ScrollHandle::new(),
+            page_glide: Default::default(),
+            page_shown: (Page::Home, 0),
+            header_bottom: Default::default(),
             store,
             credentials,
             paths,
@@ -599,7 +633,26 @@ impl Shell {
         shell.listen_background(window, cx);
         shell.listen_sync(window, cx);
         shell.listen_updates(window, cx);
+        // A control with the keys can go while they are on it (the card
+        // over a stalled picture, once it plays): the player keeps them.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.page == Page::Player || this.finding_next() {
+                this.player_focus.focus(window, cx);
+            }
+        })
+        .detach();
         shell
+    }
+
+    /// Keep still when the system asks apps to, also once that setting
+    /// changes while the window is in the background.
+    pub fn follow_reduced_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_activation(window, |this, _, cx| {
+            if this.bench.is_none() {
+                cx.set_reduce_motion(crate::platform::motion::reduced());
+            }
+        })
+        .detach();
     }
 
     /// Hand linked profiles' credentials to watch sync, then apply what it
@@ -794,16 +847,32 @@ impl Shell {
             .welcome
             .as_ref()
             .is_some_and(|w| w.focus.is_focused(window));
+        // A shelf that was there keeps its place: news from the background
+        // does not send one the viewer has paged along back to its start.
+        let mut before = std::mem::take(&mut self.shelves);
         self.shelves = data
             .into_iter()
             .enumerate()
-            .map(|(i, data)| Shelf {
-                title: data.title,
-                works: data.works,
-                folded: data.folded,
-                selected: 0,
-                scroll: ScrollHandle::new(),
-                focus: cx.focus_handle().tab_stop(true).tab_index(i as isize),
+            .map(|(i, data)| {
+                let old = before
+                    .iter()
+                    .position(|s| s.title == data.title)
+                    .map(|at| before.swap_remove(at));
+                let selected = old
+                    .as_ref()
+                    .and_then(|s| s.works.get(s.selected))
+                    .and_then(|chosen| data.works.iter().position(|w| w.id == chosen.id))
+                    .unwrap_or(0);
+                let (scroll, glide) = old.map(|s| (s.scroll, s.glide)).unwrap_or_default();
+                Shelf {
+                    title: data.title,
+                    works: data.works,
+                    folded: data.folded,
+                    selected,
+                    scroll,
+                    glide,
+                    focus: cx.focus_handle().tab_stop(true).tab_index(i as isize),
+                }
             })
             .collect();
         self.current = 0;
@@ -1077,7 +1146,8 @@ impl Shell {
         if moved {
             self.drop_opening();
         }
-        self.page_scroll.scroll_to_item(self.shelf_place(shelf));
+        self.page_glide
+            .reveal_item(&self.page_scroll, self.shelf_place(shelf));
         cx.notify();
     }
 
@@ -1112,8 +1182,8 @@ impl Shell {
             return;
         };
         let from = &self.shelves[self.current];
-        let column = from.selected as f32 * STRIDE - from.viewport().0;
-        let (left, _) = self.shelves[next].viewport();
+        let column = from.selected as f32 * STRIDE - from.aimed().0;
+        let (left, _) = self.shelves[next].aimed();
         let item = ((column + left + CARD_WIDTH / 2.) / STRIDE).max(0.) as usize;
         self.select(next, item, window, cx);
     }
@@ -1344,8 +1414,9 @@ impl Shell {
             self.current = 0;
             for shelf in &mut self.shelves {
                 shelf.selected = 0;
-                shelf.scroll.set_offset(gpui::Point::default());
+                shelf.jump_to(0.);
             }
+            self.page_glide.stop();
             self.page_scroll.set_offset(gpui::Point::default());
         }
         self.show_home(window, cx);
@@ -1455,6 +1526,7 @@ impl Shell {
         let scale = window.scale_factor();
         let viewport_fallback = f32::from(window.viewport_size().width);
         let shelf = &self.shelves[index];
+        shelf.glide.advance(&shelf.scroll, window, cx);
         let count = shelf.works.len();
         let focused = shelf.focus.is_focused(window);
         let used = shelf.viewport();
@@ -1502,25 +1574,32 @@ impl Shell {
         let page = |delta: f32| {
             cx.listener(move |this: &mut Self, _, _, cx| {
                 let shelf = &this.shelves[index];
-                let (left, width) = shelf.viewport();
+                let (left, width) = shelf.aimed();
                 shelf.scroll_to(left + delta * (width - STRIDE).max(STRIDE));
                 cx.notify();
             })
         };
-        let arrow = |id: &'static str, label: &'static str, glyph: &'static str| {
+        let (more_left, more_right) = shelf.more();
+        // One that has nowhere to go stays in its place, dimmed.
+        let arrow = |id: &'static str, label: &'static str, glyph: Icon, live: bool| {
             div()
                 .id((id, index))
                 .role(Role::Button)
                 .aria_label(SharedString::from(format!("{label} {}", shelf.title)))
-                .size(px(28.))
+                .when(!live, |b| b.aria_description("Nothing more this way"))
+                .size(px(32.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .bg(rgb(0x282837))
-                .hover(|s| s.bg(rgb(0x3a3950)))
-                .cursor_pointer()
-                .child(glyph)
+                .bg(rgb(crate::ui::style::RAISED))
+                .when(live, |b| {
+                    b.cursor_pointer()
+                        .hover(|s| s.bg(rgb(crate::ui::style::HOVER)))
+                        .active(|s| s.bg(rgb(crate::ui::style::PRESSED)))
+                })
+                .when(!live, |b| b.opacity(0.35))
+                .child(crate::ui::icons::icon(glyph, 16., 0xf4f3ff))
         };
         let empty = (count == 0).then(|| {
             div()
@@ -1559,8 +1638,13 @@ impl Shell {
                     .child(div().flex_1())
                     // Only a shelf with more cards than fit scrolls.
                     .when(count as f32 * STRIDE - GAP > width + 0.5, |row| {
-                        row.child(arrow("back", "Scroll back", "‹").on_click(page(-1.)))
-                            .child(arrow("forward", "Scroll forward", "›").on_click(page(1.)))
+                        row.child(
+                            arrow("back", "Scroll back", Icon::Left, more_left).on_click(page(-1.)),
+                        )
+                        .child(
+                            arrow("forward", "Scroll forward", Icon::Right, more_right)
+                                .on_click(page(1.)),
+                        )
                     }),
             )
             .child(
@@ -1607,6 +1691,7 @@ impl Shell {
     }
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.page_glide.advance(&self.page_scroll, window, cx);
         let header = self.nav_bar(window, cx);
         let welcome = self.welcome_view(window, cx);
         let countdown = self.autoplay_view(cx);
@@ -1793,7 +1878,7 @@ impl Shell {
             let shelf = &self.shelves[bench.shelf];
             let (left, width) = shelf.viewport();
             let end = shelf.works.len() as f32 * STRIDE - width;
-            shelf.scroll_to(if left + 24. >= end { 0. } else { left + 24. });
+            shelf.jump_to(if left + 24. >= end { 0. } else { left + 24. });
             bench.scrolled += (shelf.viewport().0 - left).abs();
             window.request_animation_frame();
             return;
@@ -1843,6 +1928,9 @@ impl Render for Shell {
             self.notice = SharedString::default();
         }
         self.release_fullscreen(window);
+        if self.page_shown.0 != self.page {
+            self.page_shown = (self.page, self.page_shown.1 + 1);
+        }
         // The next episode started, or its page stopped finding a source
         // (none found): the handoff is over, and that page shows why.
         if self.handoff
@@ -1923,6 +2011,29 @@ impl Render for Shell {
             .absolute()
             .size_0()
         });
+        // A page just come to eases in under the bar: a veil of the page's
+        // own colour lifts off it. The page itself is there, and takes keys
+        // and clicks, from its first frame. The player draws its own.
+        let veil =
+            (self.page != Page::Player && !finding_next && self.page_shown.1 > 0).then(|| {
+                let top = match self.page {
+                    Page::Profiles => px(0.),
+                    _ => self.header_bottom.get(),
+                };
+                div()
+                    .absolute()
+                    .top(top)
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .bg(rgb(crate::ui::style::BG))
+                    .with_animation(
+                        ("page-veil", self.page_shown.1),
+                        gpui::Animation::new(crate::ui::motion::EASE)
+                            .with_easing(gpui::ease_out_quint()),
+                        |veil, seen| veil.opacity(0.7 * (1. - seen).clamp(0., 1.)),
+                    )
+            });
         div()
             .size_full()
             .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, _| {
@@ -1933,6 +2044,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| this.show_shortcuts(w, cx)))
             .on_action(cx.listener(|this, _: &OpenMenu, w, cx| this.menu_for_selection(w, cx)))
             .child(page)
+            .children(veil)
             .children(menu)
             .children(input)
     }

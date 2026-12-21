@@ -14,10 +14,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, SharedString,
-    Task, Toggled, Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px,
-    relative, rgb, rgba,
+    AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
+    SharedString, Task, Toggled, Window, canvas, div, linear_color_stop, linear_gradient,
+    prelude::*, px, relative, rgb, rgba,
 };
 use torflix_core::policy::tracks::SubtitleControl;
 use torflix_player::{Action, Edge, TrackKind, clock, shortcut};
@@ -25,6 +25,7 @@ use torflix_player::{Action, Edge, TrackKind, clock, shortcut};
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{Shell, button_style};
 use crate::ui::icons::{Icon, icon};
+use crate::ui::motion;
 use crate::ui::style;
 use crate::ui::style::tip;
 
@@ -76,6 +77,10 @@ pub struct Chrome {
     /// The open panel's scroll, so the keyed option stays in view.
     pub panel_scroll: gpui::ScrollHandle,
     pub panel_rows: crate::ui::discover::Rows,
+    /// The bar was drawn in the last frame.
+    pub bar_was: bool,
+    /// The bar is leaving: drawn fading until this is done.
+    pub bar_leaving: Option<Task<()>>,
 }
 
 /// What choosing a panel option does.
@@ -118,7 +123,7 @@ pub(crate) fn panel_frame(
 }
 
 /// How a panel with options is used from the keyboard.
-pub(crate) const PANEL_KEYS: &str = "↑ ↓ to move · Enter to choose · Esc to close";
+pub(crate) const PANEL_KEYS: &str = "↑ ↓ to move · Enter or Space to choose · Esc to close";
 
 /// A button on the bar: an icon, and its name beside it where one is
 /// given. No fill until the pointer is over it.
@@ -290,10 +295,13 @@ impl Shell {
     /// Playback has not reported a length and a playing position yet: the
     /// stream is still opening, so Stop stays in reach and the page says
     /// what is happening.
+    ///
+    /// A file that never says how long it is has opened once it plays.
     pub(crate) fn opening(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.state.duration.is_none() || s.state.time.is_none())
+        self.session.as_ref().is_some_and(|s| {
+            let s = &s.state;
+            s.time.is_none() || (s.duration.is_none() && (!s.loaded || s.starving))
+        })
     }
 
     /// What the opening waits on, in plain words, and for how long.
@@ -332,7 +340,6 @@ impl Shell {
         let now = cx.background_executor().now();
         self.panel.is_some()
             || self.control_focused(window, cx)
-            || self.opening()
             || self.chrome.pointer_in_bar
             || self.chrome.scrub.is_some()
             || self.bar_until.is_some_and(|until| now < until)
@@ -524,7 +531,9 @@ impl Shell {
             "down" => reveal(self, (at + 1).min(last), window),
             "home" => reveal(self, 0, window),
             "end" => reveal(self, last, window),
-            "enter" => {
+            // Space chooses too, as in every list: it is not Pause while
+            // the list has the keys.
+            "enter" | "space" => {
                 self.chrome.panel_cursor = Some(at);
                 match options[at] {
                     (PanelOption::Track(action), _) => self.choose_track(action, window, cx),
@@ -1019,7 +1028,7 @@ impl Shell {
             .when(track, |row| row.child(slider))
     }
 
-    fn bar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn bar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let session = self.session.as_ref().expect("a session");
         let s = &session.state;
         let title = session.title.clone();
@@ -1547,6 +1556,17 @@ impl Shell {
         div()
             .id("player-handoff")
             .track_focus(&self.player_focus)
+            .key_context("Player")
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .size_full()
             .bg(rgb(0x000000))
             .flex()
@@ -1560,43 +1580,154 @@ impl Shell {
                     this.end_handoff(window, cx);
                 }
             }))
-            .child(
-                div()
-                    .id(selector)
-                    .debug_selector(move || selector.into())
-                    .role(Role::Status)
-                    .aria_label(said)
-                    .max_w(px(560.))
-                    .px_8()
-                    .py_6()
-                    .rounded_xl()
-                    .bg(rgba(0x100f1ce6))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(heading))
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_center()
-                            .child(what.unwrap_or_else(|| "Opening the next episode".into())),
-                    )
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(stage))
-                    // Stopping is a click away as well as a key.
-                    .child(
-                        style::button("handoff-stop", "Stop · Esc", false)
-                            .debug_selector(|| "handoff-stop".into())
-                            .aria_label("Stop opening it")
-                            .aria_keyshortcuts("Escape")
-                            .text_sm()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.end_handoff(window, cx)),
-                            ),
-                    ),
-            )
+            .child(opening_card(
+                selector,
+                heading,
+                what.unwrap_or_else(|| "Opening the next episode".into()),
+                stage,
+                said,
+                None,
+                // Stopping is a click away as well as a key.
+                style::tabbable(style::button("handoff-stop", "Stop · Esc", false))
+                    .aria_label("Stop opening it")
+                    .aria_keyshortcuts("Escape")
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, window, cx| this.end_handoff(window, cx))),
+            ))
             .into_any_element()
+    }
+
+    /// The bar, easing in when it is called for and out when it is not.
+    fn bar_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.bar_visible(window, cx) {
+            self.chrome.bar_was = true;
+            self.chrome.bar_leaving = None;
+            return Some(motion::fade("bar-in", self.bar(window, cx)).into_any_element());
+        }
+        if std::mem::take(&mut self.chrome.bar_was) && !cx.reduce_motion() {
+            self.chrome.bar_leaving = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(motion::LEAVE).await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.chrome.bar_leaving = None;
+                    cx.notify();
+                });
+            }));
+        }
+        self.chrome.bar_leaving.as_ref()?;
+        Some(
+            self.bar(window, cx)
+                .with_animation(
+                    "bar-out",
+                    gpui::Animation::new(motion::LEAVE),
+                    |bar, gone| bar.opacity((1. - gone).clamp(0., 1.)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The way on when the source being played sends nothing: another one
+    /// the library has, or a search for one. None for a file with neither.
+    fn source_button(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let session = self.session.as_ref()?;
+        let saved = session.switcher.sources.iter().any(|s| !s.current);
+        // Another source can be found for a title the catalog knows.
+        let open = self.card(session.card).and_then(|card| card.open);
+        if !saved && open.is_none() {
+            return None;
+        }
+        let name = match saved {
+            true => "Try another source",
+            false => "Find another source",
+        };
+        Some(
+            style::tabbable(style::button("stall-source", name, true))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(saved, |button| button.aria_keyshortcuts("O"))
+                .on_click(cx.listener(move |this, _, window, cx| match open.clone() {
+                    Some(open) if !saved => this.choose_card_source(open, window, cx),
+                    _ => this.toggle_panel(Panel::Sources, window, cx),
+                })),
+        )
+    }
+
+    /// Mid-play, waiting for data: a ring over the middle of the picture,
+    /// with who sends and how fast, until playback goes on. A wait that
+    /// lasts becomes a card with the ways out of it.
+    fn buffering_view(&mut self, line: String, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.as_ref().expect("a session");
+        let switching = session.switcher.pending.is_some();
+        if !session.stuck() || switching || self.panel.is_some() {
+            return motion::fade(
+                "buffering-in",
+                motion::waiting("buffering-ring", line.clone(), 0xffffff)
+                    .id("player-buffering")
+                    .debug_selector(|| "player-buffering".into())
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(line))
+                    .px_5()
+                    .py_3()
+                    .rounded_xl()
+                    .bg(rgba(0x100f1cd9)),
+            )
+            .into_any_element();
+        }
+        let sent = session.state.summary.clone();
+        let hint = if self.source_button(cx).is_some() {
+            "It goes on by itself if data comes. Another source picks up at this moment."
+        } else {
+            "It goes on by itself if data comes."
+        };
+        let actions = div()
+            .mt_1()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap_2()
+            .children(self.source_button(cx))
+            .child(
+                style::tabbable(style::button("stall-stop", "Stop", false))
+                    .text_sm()
+                    .aria_label("Stop playback")
+                    .aria_keyshortcuts("Q")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.perform(Action::Quit, window, cx)),
+                    ),
+            );
+        motion::fade(
+            "stall-in",
+            div()
+                .id("player-stalled")
+                .debug_selector(|| "player-stalled".into())
+                .role(Role::Alert)
+                .aria_label(SharedString::from(format!(
+                    "This source has stopped sending. {sent}. {hint}"
+                )))
+                .max_w(px(480.))
+                .px_8()
+                .py_6()
+                .rounded_xl()
+                .bg(rgba(0x100f1cf0))
+                .occlude()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(motion::spinner("stall-ring", 28., 0xffffff))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_center()
+                        .child("This source has stopped sending"),
+                )
+                .when(!sent.is_empty(), |card| {
+                    card.child(div().text_center().child(sent))
+                })
+                .child(div().text_center().text_color(rgb(MUTED)).child(hint))
+                .child(actions),
+        )
+        .into_any_element()
     }
 
     pub fn player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1615,7 +1746,7 @@ impl Shell {
                 .child(error.clone())
                 .into_any_element(),
         };
-        let bar = self.bar_visible(window, cx).then(|| self.bar(window, cx));
+        let bar = self.bar_layer(window, cx);
         let zone = bar_zone(window);
         let panel_open = self.panel.is_some();
         let stage = self.opening_stage();
@@ -1751,76 +1882,49 @@ impl Shell {
             .children(self.buffering().map(|line| {
                 div()
                     .absolute()
-                    .top(px(64.))
+                    .top_0()
                     .left_0()
                     .right_0()
+                    .bottom(zone)
                     .flex()
+                    .items_center()
                     .justify_center()
-                    .child(
-                        div()
-                            .id("player-buffering")
-                            .debug_selector(|| "player-buffering".into())
-                            .role(Role::Status)
-                            .aria_label(SharedString::from(line.clone()))
-                            .px_4()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(rgba(0x100f1ccc))
-                            .text_sm()
-                            .child(line),
-                    )
+                    .px_6()
+                    .child(self.buffering_view(line, cx))
             }))
             // In the middle of the picture, where the first frame will be,
             // until it plays.
             .when(self.opening(), |page| {
+                let said = format!("Opening {title}. {stage}");
                 page.child(
                     div()
                         .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .bottom(zone)
+                        .inset_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .px_6()
-                        .child(
-                            div()
-                                .id("player-opening")
-                                .debug_selector(|| "player-opening".into())
-                                .role(Role::Status)
-                                .aria_label(SharedString::from(format!("Opening {title}. {stage}")))
-                                .max_w(px(560.))
-                                .px_8()
-                                .py_6()
-                                .rounded_xl()
-                                .bg(rgba(0x100f1ce6))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_3()
-                                .child(div().text_sm().text_color(rgb(MUTED)).child("Opening"))
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_center()
-                                        .child(title.clone()),
-                                )
-                                .child(div().text_center().child(stage.clone()))
-                                // Where the card before it had Stop: one
-                                // place to give up through the whole opening.
-                                .child(
-                                    style::button("opening-stop", "Stop · Esc", false)
-                                        .debug_selector(|| "opening-stop".into())
-                                        .aria_label("Stop opening it")
-                                        .aria_keyshortcuts("Escape")
-                                        .text_sm()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.perform(Action::Quit, window, cx)
-                                        })),
-                                ),
-                        ),
+                        // Where the card before it had Stop: one place to
+                        // give up through the whole opening.
+                        .child(opening_card(
+                            "player-opening",
+                            "Opening",
+                            title.to_string(),
+                            stage,
+                            said.into(),
+                            // A source that has sent nothing for this long
+                            // may never: there is another way on.
+                            self.session
+                                .as_ref()
+                                .filter(|s| s.state.clock >= crate::ui::playback::STUCK)
+                                .and_then(|_| self.source_button(cx)),
+                            style::tabbable(style::button("opening-stop", "Stop · Esc", false))
+                                .aria_label("Stop opening it")
+                                .aria_keyshortcuts("Escape")
+                                .text_sm()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.perform(Action::Quit, window, cx)
+                                })),
+                        )),
                 )
             })
             // The next episode, over the end credits: at the right, or at
@@ -1847,7 +1951,8 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .justify_end()
-                    .child(
+                    .child(motion::appear(
+                        "panel-in",
                         div()
                             .id("panel-layer")
                             .debug_selector(|| "panel-layer".into())
@@ -1866,10 +1971,69 @@ impl Shell {
                                 this.pointer_moved(false, window, cx)
                             }))
                             .child(panel),
-                    )
+                    ))
             }))
             .into_any_element()
     }
+}
+
+/// What opens, how far it has got and a way out, in the middle of the
+/// window. The lookup before the player and the player's own opening share
+/// it, so nothing moves when one becomes the other.
+fn opening_card(
+    selector: &'static str,
+    heading: &'static str,
+    what: String,
+    stage: String,
+    said: SharedString,
+    way_on: Option<gpui::Stateful<gpui::Div>>,
+    stop: gpui::Stateful<gpui::Div>,
+) -> impl IntoElement {
+    div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .role(Role::Status)
+        .aria_label(said)
+        .w(px(560.))
+        .max_w_full()
+        .px_8()
+        .py_6()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_4()
+        .child(motion::spinner("opening-ring", 36., 0xffffff))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .child(div().text_sm().text_color(rgb(MUTED)).child(heading))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_center()
+                        .child(what),
+                ),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_center()
+                .text_color(rgb(MUTED))
+                .child(stage),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_2()
+                .children(way_on)
+                .child(stop),
+        )
 }
 
 #[cfg(test)]

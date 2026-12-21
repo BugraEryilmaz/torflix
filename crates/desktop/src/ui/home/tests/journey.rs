@@ -21,7 +21,7 @@ use crate::ui::playback::Event;
 
 const DAY: i64 = 86_400_000;
 
-fn series(name: &str, tmdb: &str) -> CatalogTitle {
+pub(super) fn series(name: &str, tmdb: &str) -> CatalogTitle {
     CatalogTitle {
         kind: TitleKind::Series,
         name: name.into(),
@@ -47,7 +47,12 @@ fn movie(name: &str, tmdb: u64) -> CatalogTitle {
     }
 }
 
-fn episode(number: u32, name: &str, date: Option<&str>, stamp_ms: Option<i64>) -> CatalogEpisode {
+pub(super) fn episode(
+    number: u32,
+    name: &str,
+    date: Option<&str>,
+    stamp_ms: Option<i64>,
+) -> CatalogEpisode {
     CatalogEpisode {
         season: 1,
         number: Some(number),
@@ -74,7 +79,7 @@ fn suggested(kind: TitleKind, tmdb_id: u64, name: &str, genres: &[&str]) -> Titl
 
 /// A store with Ada, who has seen the welcome unless `fresh`, with torrents
 /// allowed and no source providers, so nothing reaches the network.
-fn ada_store(fresh: bool) -> (Store, torflix_core::ProfileId) {
+pub(super) fn ada_store(fresh: bool) -> (Store, torflix_core::ProfileId) {
     let store = memory_store();
     let ada = store
         .run_blocking(move |r| {
@@ -125,20 +130,23 @@ fn label(shell: &Entity<Shell>, cx: &mut VisualTestContext, shelf: &str, title: 
     shell.read_with(cx, |s, _| s.shelves[at].works[item].label().to_string())
 }
 
-fn end(shell: &Entity<Shell>, cx: &mut VisualTestContext, how: End) {
+pub(super) fn end(shell: &Entity<Shell>, cx: &mut VisualTestContext, how: End) {
     shell.update_in(cx, |s, window, cx| {
         s.handle(Event::Ended(Ok(how)), window, cx)
     });
     cx.run_until_parked();
 }
 
-fn playing(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<torflix_core::WorkId> {
+pub(super) fn playing(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+) -> Option<torflix_core::WorkId> {
     shell.read_with(cx, |s, _| {
         s.session.as_ref()?.saving.as_ref().map(|x| x.work)
     })
 }
 
-fn fake_player(
+pub(super) fn fake_player(
     shell: &Entity<Shell>,
     cx: &mut VisualTestContext,
 ) -> std::sync::mpsc::Receiver<Action> {
@@ -666,7 +674,7 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
 }
 
 /// Two episodes of Coastline, both in the library.
-fn two_episodes() -> (Store, torflix_core::WorkId, torflix_core::WorkId) {
+pub(super) fn two_episodes() -> (Store, torflix_core::WorkId, torflix_core::WorkId) {
     let (store, _) = ada_store(false);
     let (first, second) = store
         .run_blocking(move |r| {
@@ -700,7 +708,11 @@ fn two_episodes() -> (Store, torflix_core::WorkId, torflix_core::WorkId) {
     (store, first, second)
 }
 
-fn play_work(shell: &Entity<Shell>, cx: &mut VisualTestContext, work: torflix_core::WorkId) {
+pub(super) fn play_work(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    work: torflix_core::WorkId,
+) {
     // Shown, or folded into its series' card: either plays.
     shell.update_in(cx, |s, window, cx| {
         let card = s.card(work.0 as u64).expect("a card");
@@ -1048,7 +1060,12 @@ fn the_next_episode_is_offered_at_the_end_and_can_be_cancelled(cx: &mut TestAppC
 
 /// Results for the episode on the page, then the best one saved as if its
 /// torrent resolved to `file` of the pack.
-fn find_and_save(shell: &Entity<Shell>, cx: &mut VisualTestContext, number: u32, file: usize) {
+pub(super) fn find_and_save(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    number: u32,
+    file: usize,
+) {
     cx.simulate_keystrokes("f");
     shell.update_in(cx, |s, window, cx| {
         s.apply_search(

@@ -40,6 +40,10 @@ pub enum Icon {
     Down,
     /// Fold away again.
     Up,
+    /// More to the left.
+    Left,
+    /// More to the right.
+    Right,
 }
 
 /// A five-pointed star.
@@ -181,6 +185,8 @@ fn shapes(icon: Icon) -> &'static [Shape] {
         Icon::Check => &[Line(&[(4.5, 12.5), (9.5, 17.5), (19.5, 6.5)])],
         Icon::Down => &[Line(&[(6., 9.5), (12., 15.5), (18., 9.5)])],
         Icon::Up => &[Line(&[(6., 14.5), (12., 8.5), (18., 14.5)])],
+        Icon::Left => &[Line(&[(14.5, 6.), (8.5, 12.), (14.5, 18.)])],
+        Icon::Right => &[Line(&[(9.5, 6.), (15.5, 12.), (9.5, 18.)])],
         Icon::Sources => &[
             Line(&[(9., 6.5), (20.5, 6.5)]),
             Line(&[(9., 12.), (20.5, 12.)]),

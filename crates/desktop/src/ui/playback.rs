@@ -102,9 +102,22 @@ pub struct Session {
     pub next: Option<String>,
     /// The next episode's card over the end credits.
     pub credits: crate::ui::autoplay::Credits,
+    /// When playback began to wait for data, on the session's clock. None
+    /// while it plays or is paused.
+    pub starved_at: Option<f64>,
 }
 
+/// A stall this long, in seconds, offers another source: a swarm that has
+/// only slowed down comes back sooner.
+pub const STUCK: f64 = 12.;
+
 impl Session {
+    /// Playback has waited so long that it may never go on by itself.
+    pub fn stuck(&self) -> bool {
+        self.starved_at
+            .is_some_and(|since| self.state.clock - since >= STUCK)
+    }
+
     /// A session with no player or history behind it, for tests.
     #[cfg(test)]
     pub fn fake(card: u64, title: &str, actions: mpsc::Sender<Action>) -> Self {
@@ -125,6 +138,7 @@ impl Session {
             captions,
             next: None,
             credits: Default::default(),
+            starved_at: None,
         }
     }
 }
@@ -442,6 +456,7 @@ impl Shell {
             captions: Captions::new(&self.settings),
             next: None,
             credits: Default::default(),
+            starved_at: None,
         });
         if let Some(updater) = &self.updater {
             updater.set_playing(true);
@@ -665,7 +680,20 @@ impl Shell {
                         paused: state.paused,
                     })
                 });
+                session.starved_at = if state.starving && !state.paused && state.time.is_some() {
+                    session.starved_at.or(Some(state.clock))
+                } else {
+                    None
+                };
+                // Its other sources, for the way out of a source that sends
+                // nothing, before the first frame or after it.
+                let waited =
+                    |s: &Session| s.stuck() || (s.state.time.is_none() && s.state.clock >= STUCK);
+                let before = waited(session);
                 session.state = state;
+                if waited(session) && !before {
+                    self.load_sources(window, cx);
+                }
                 if let Some(checkpoint) = checkpoint
                     && let Some(task) = self.save(checkpoint, cx)
                 {

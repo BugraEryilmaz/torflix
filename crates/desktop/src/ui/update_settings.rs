@@ -242,7 +242,11 @@ impl Shell {
                             .role(Role::Status)
                             .aria_label(status.clone())
                             .text_sm()
-                            .child(status),
+                            .child(if busy {
+                                crate::ui::motion::waiting("update-ring", status, 0xffffff)
+                            } else {
+                                div().child(status)
+                            }),
                     )
                     .child(actions),
             ));

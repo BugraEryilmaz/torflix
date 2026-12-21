@@ -424,7 +424,7 @@ impl Shell {
                         anchored()
                             .position(position)
                             .snap_to_window_with_margin(px(8.))
-                            .child(list),
+                            .child(crate::ui::motion::fade("menu-in", list)),
                     ),
             )
             .with_priority(1)

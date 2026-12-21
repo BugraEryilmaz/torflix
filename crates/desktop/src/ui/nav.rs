@@ -437,11 +437,21 @@ impl Shell {
                     .text_sm()
                     .on_click(cx.listener(|this, _, window, cx| this.show_profiles(window, cx))),
             );
+        let bottom = self.header_bottom.clone();
         div()
             .id("header")
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
+            .child(
+                gpui::canvas(
+                    move |bounds: gpui::Bounds<gpui::Pixels>, _, _| bottom.set(bounds.bottom()),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(bar)
             .when(long && !notice.is_empty(), |header| {
                 header.child(

@@ -324,6 +324,8 @@ fn main() {
     let has_background = services.background.is_some();
     gpui_platform::application().run(move |cx: &mut App| {
         ui::home::bind_keys(cx);
+        // A scrolling measurement moves the shelves itself.
+        cx.set_reduce_motion(bench.is_some() || platform::motion::reduced());
         let (send, commands) = async_channel::unbounded();
         // A timed --play run has nothing to return to, so it skips the tray.
         let tray = if want_tray && play.is_none() {
@@ -363,6 +365,7 @@ fn main() {
                     let mut shell = Shell::new(services, start, window, cx);
                     shell.tray = shell_tray;
                     shell.listen_media(window, cx);
+                    shell.follow_reduced_motion(window, cx);
                     shell
                 });
                 let weak = shell.downgrade();
