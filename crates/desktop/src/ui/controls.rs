@@ -1812,7 +1812,7 @@ impl Shell {
         // they are looking.
         let files = self.file_choice(window, cx);
         let stage = match files.is_some() {
-            true => "It holds several videos. Choose the one to play.".to_owned(),
+            true => "This source holds several videos. Choose the one to play.".to_owned(),
             false => self.counted(stage, cx),
         };
         // Trying sources one after another can take a while: the list of
@@ -2484,6 +2484,7 @@ fn waiting_pill(selector: &'static str, line: SharedString) -> impl IntoElement 
 /// What opens, how far it has got and a way out, in the middle of the
 /// window. The lookup before the player and the player's own opening share
 /// it, so nothing moves when one becomes the other.
+#[allow(clippy::too_many_arguments)]
 fn opening_card(
     selector: &'static str,
     heading: &'static str,
