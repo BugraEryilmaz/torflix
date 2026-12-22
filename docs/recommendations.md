@@ -2,7 +2,7 @@
 
 Torflix suggests movies and series from a profile's whole history: everything it watched, here or elsewhere, how it rated each title, what it gave up on, and how lately. Every suggestion answers to all of it at once. None is "because you watched one title".
 
-It runs on the viewer's computer. A profile can choose a **recommendation model** for it, a file trained on what tens of thousands of people watched and rated. The file is not part of Torflix: the [training guide](../tools/recommender/README.md) says how to make one, and why it cannot be passed on. Without one, Torflix weighs TMDB's lists of related titles by the whole history.
+It runs on the viewer's computer. A profile can choose a **recommendation model** for it, a file trained on what more than 250,000 people watched and rated. The file is not part of Torflix: the [training guide](../tools/recommender/README.md) says how to make one, and why it cannot be passed on. Without one, Torflix weighs TMDB's lists of related titles by the whole history.
 
 ## What counts
 
@@ -13,7 +13,7 @@ It runs on the viewer's computer. A profile can choose a **recommendation model*
 | A rating clearly below their usual | Against titles like it. It is never given as a reason for one. |
 | A favorite without a rating | As a 9. |
 | A movie left part way for 30 days, or a series left before its third episode for 60 days | It was given up on, and counts against titles like it. A series that is followed, or with nothing left to watch, was not. |
-| "I stopped watching it" | The same, at once. Watching it again takes it back. |
+| "I stopped watching it" | The same, at once, unless it is rated or a favorite: those come first. Watching it again takes it back. |
 | A suggestion dismissed with **X** | Against titles like it, unless it was watched. |
 | How long ago | What was watched lately counts more. That fades by a third in about 50 days, and what was watched earlier still counts. |
 
@@ -68,7 +68,29 @@ The say of the linear model grows with the length of the history. How much each 
 
 The app does the arithmetic itself, in the `torflix-recommend` crate, with no machine-learning library. It holds the same made-up test model to the same scores as the training code.
 
-RESULTS
+### How well it does
+
+People were kept out of training, and suggestions made for each from the first part of what they watched. The numbers say how well the first 20 suggestions agree with what they went on to like (NDCG@20), out of 12,000 movies or 4,984 series. 1 would be as well as can be.
+
+| Whose history | Before | Without a model | With the model |
+| --- | --- | --- | --- |
+| 1,500 from Trakt: movies | 0.056 | 0.072 | **0.140** |
+| The same: series | 0.102 | 0.110 | **0.157** |
+| 2,000 from Letterboxd, by 3 ratings | 0.066 | 0.070 | **0.098** |
+| by 10 ratings | 0.081 | 0.087 | **0.116** |
+| by 30 ratings | 0.094 | 0.111 | **0.138** |
+| by 100 ratings | 0.109 | 0.149 | **0.187** |
+| by up to 256 ratings | 0.136 | 0.206 | **0.282** |
+
+"Before" is Torflix 0.6.0, which went by six titles of the history. Neither it nor Torflix without a model could be tested with TMDB's own lists, which may not be used here. Lists made from what the same people watch stand in for them, and make those two look better than they are.
+
+New releases were tested by keeping one title in ten out of training altogether, and telling the network only what each is about in a sentence or two. Ranking just those titles, it comes to 0.067 for movies and 0.078 for series. Titles of the same genres come to 0.017 and 0.034, and chance to 0.004 and 0.014.
+
+What the data cannot show:
+
+- The Trakt histories hold at most the latest 100 plays and 100 ratings of each person, and end in August 2025. A series that began later is known only by what it is about.
+- Letterboxd has movies only, without dates, up to August 2026.
+- People who keep such lists watch more than most, and other things.
 
 ## Without a model
 

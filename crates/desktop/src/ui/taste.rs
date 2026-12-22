@@ -327,11 +327,10 @@ impl Shell {
             (What::Stopped, _) => {
                 self.marks.stopped.insert(key);
                 let leaves = match key.0 {
-                    TitleKind::Series => "it leaves Home, is not followed",
+                    TitleKind::Series => "it leaves Home and is not followed",
                     TitleKind::Movie => "it leaves Continue Watching",
                 };
-                self.notice =
-                    format!("Stopped “{name}”: {leaves}, and speaks against titles like it").into();
+                self.notice = format!("Stopped “{name}”: {leaves}").into();
             }
         }
         let mark = Mark {

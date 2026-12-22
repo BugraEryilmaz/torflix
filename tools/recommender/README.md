@@ -6,9 +6,9 @@ Neither the data nor a model file belongs in this repository. The sources below 
 
 ## What is needed
 
-- An NVIDIA card with 12 GB. The largest step also takes about 14 GB of memory and 25 GB of disk.
+- An NVIDIA card with 12 GB. The largest step also takes about 14 GB of memory. The work folder grows to about 12 GB.
 - Python 3.13, with `pip install -r requirements.txt`. That installs PyTorch for CUDA 12.6.
-- About an hour, most of it spent waiting for Wikipedia.
+- About two hours, most of it spent waiting for Wikipedia.
 
 ## Steps
 
@@ -23,19 +23,21 @@ python content.py WORK                   the titles' stories, genres and people 
 python train.py WORK linear              measure: train without the people kept for testing
 python train.py WORK net 1
 python train.py WORK net 2
-python evaluate.py WORK blend 1 2        weigh the models against each other, and test them
+python train.py WORK net 3
+python evaluate.py WORK blend 1 2 3      weigh the models against each other, and test them
 
 python train.py WORK net 1 --new         measure: new releases, which nobody was seen watching
 python evaluate.py WORK new 1
 python baselines.py WORK                 measure: Torflix without a model
 
 python train.py WORK linear --everyone   the models to use, trained on everyone
-python train.py WORK net 1 --everyone --steps 600
-python train.py WORK net 2 --everyone --steps 600
+python train.py WORK net 1 --everyone --steps 700
+python train.py WORK net 2 --everyone --steps 700
+python train.py WORK net 3 --everyone --steps 700
 python export.py WORK recommender.safetensors
 ```
 
-`--steps` is where the measured network was at its best, which `train.py` prints last. Choose the exported file in Torflix, which keeps its own copy.
+`--steps` is about where the measured networks, taken together, were at their best: `train.py` prints how each does along the way. Choose the exported file in Torflix, which keeps its own copy.
 
 `fixture.py` writes the small made-up model that the app's tests use, with the scores the Rust code must give for it. Run it again after changing `model.py` or `export.py`.
 
