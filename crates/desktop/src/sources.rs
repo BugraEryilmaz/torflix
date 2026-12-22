@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
 use torflix_core::policy::availability::{
-    DEADLINE_MS, EARLY_MS, GRACE_MS, Probe, SETTLE_MS, START_NOBODY_MS, START_SILENCE_MS, Slow,
-    Start, Verdict, WAVE_MS, WIDTH, bitrate, decide, keeps_up, least_slow, nobody_there,
-    played_prepared, start, worth_measuring,
+    DEADLINE_MS, EARLY_MS, GRACE_MS, Probe, SAVED_SILENCE_MS, SETTLE_MS, START_NOBODY_MS,
+    START_SILENCE_MS, Slow, Start, Verdict, WAVE_MS, WIDTH, bitrate, decide, keeps_up, least_slow,
+    nobody_there, played_prepared, start, worth_measuring,
 };
 use torflix_core::policy::health::Health;
 use torflix_core::policy::prefetch::TOO_SLOW;
@@ -511,14 +511,16 @@ impl StartWatch {
 /// player waits, its reads are interrupted so that playback ends and
 /// another source can take its place. With no runtime, only silence is
 /// judged. A source that plays from what was prepared, with the player
-/// never waiting, is not judged once its start is over. `limit_bps` is the
-/// viewer's own download limit in bytes a second: a source is not slow
-/// because of it.
+/// never waiting, is not judged as a start any more once that is over: see
+/// [`watch_saved`]. `limit_bps` is the viewer's own download limit in bytes a
+/// second: a source is not slow because of it. While `held` is set the viewer
+/// is seeing to it, and a source that ran dry is left alone.
 pub fn watch_start(
     transfer: Box<dyn Fn(bool) -> torflix_torrent::Transfer + Send>,
     interrupt: Box<dyn Fn() + Send + Sync>,
     runtime_seconds: Option<u64>,
     limit_bps: Option<u32>,
+    held: Arc<AtomicBool>,
 ) -> StartWatch {
     let done = Arc::new(AtomicBool::new(false));
     let verdict: Arc<Mutex<Option<String>>> = Arc::default();
@@ -547,6 +549,11 @@ pub fn watch_start(
                 // It plays from what was prepared: the start is over, and the
                 // end of what was saved, minutes later, is not judged as one.
                 if first.is_none() && played_prepared(began.elapsed().as_millis() as u64, longest) {
+                    let silent = Duration::from_millis(SAVED_SILENCE_MS);
+                    if let Some(why) = watch_saved(&*transfer, before, silent, &held, &done) {
+                        *verdict.lock().unwrap() = Some(why);
+                        interrupt();
+                    }
                     return;
                 }
                 // Not one peer is connected: nobody is there to wait for.
@@ -593,6 +600,39 @@ pub fn watch_start(
         verdict,
         thread: Some(thread),
     }
+}
+
+/// Watch a source that plays from what was saved until its engine sends the
+/// first byte, which shows that somebody shares it. When the saved part runs
+/// out, playback stands still, and nothing has come for `silent`, this
+/// returns why the source is given up. `before` is what the engine had
+/// received when the watch began. A wait the viewer is seeing to (`held`)
+/// does not count.
+fn watch_saved(
+    transfer: &(dyn Fn(bool) -> torflix_torrent::Transfer + Send),
+    before: u64,
+    silent: Duration,
+    held: &AtomicBool,
+    done: &AtomicBool,
+) -> Option<String> {
+    let mut dry: Option<Instant> = None;
+    while !done.load(Ordering::Acquire) {
+        let now = transfer(false);
+        if now.received > before {
+            return None;
+        }
+        // Reading ahead can wait too, with minutes still to play.
+        let stands = now.starving && now.waiting.is_some() && !held.load(Ordering::Acquire);
+        dry = stands.then(|| dry.unwrap_or_else(Instant::now));
+        if dry.is_some_and(|since| since.elapsed() >= silent) {
+            return Some(format!(
+                "{SILENT_START} {} s: nobody seems to be sharing it now",
+                silent.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
 }
 
 /// Whether the bytes start like the container the name promises.
@@ -3307,6 +3347,7 @@ mod tests {
                     opened.interrupt,
                     title.runtime.map(|m| u64::from(m) * 60),
                     device.download_bps(),
+                    Arc::default(),
                 );
                 // What the player does first.
                 let mut source = opened.source;
@@ -5119,7 +5160,13 @@ mod tests {
         };
         let started = Instant::now();
         let opened = torrents::open(&metainfo, 0, &config, &device, 2048, &Cancel::new()).unwrap();
-        let watch = watch_start(opened.transfer, opened.interrupt, Some(60), None);
+        let watch = watch_start(
+            opened.transfer,
+            opened.interrupt,
+            Some(60),
+            None,
+            Arc::default(),
+        );
         // What the player does first.
         let mut source = opened.source;
         let mut head = [0; 4096];
@@ -5194,6 +5241,55 @@ mod tests {
         drop(living);
     }
 
+    /// A source that played from what was saved is watched until its engine
+    /// is first needed. When the saved part runs out and nothing comes, it is
+    /// given up like one that never started, instead of buffering forever.
+    #[test]
+    fn a_source_that_runs_out_of_what_was_saved_is_given_up() {
+        use std::sync::atomic::AtomicU64;
+        const SILENT: Duration = Duration::from_millis(600);
+        /// Watch a player that waits for data all along, if `starving`. The
+        /// engine sends its first byte after `sends`.
+        fn watched(starving: bool, held: bool, sends: Option<Duration>) -> Option<String> {
+            let done = Arc::new(AtomicBool::new(false));
+            let received = Arc::new(AtomicU64::new(7));
+            let ended = {
+                let (done, received) = (done.clone(), received.clone());
+                std::thread::spawn(move || {
+                    if let Some(after) = sends {
+                        std::thread::sleep(after);
+                        received.store(8, Ordering::Release);
+                    }
+                    std::thread::sleep(SILENT * 3);
+                    done.store(true, Ordering::Release);
+                })
+            };
+            let transfer = move |_| torflix_torrent::Transfer {
+                source: "Torrent",
+                host: None,
+                verified: 5,
+                size: 10,
+                rate: 0.,
+                received: received.load(Ordering::Acquire),
+                peers: Some(1),
+                waiting: Some(Duration::from_secs(9)),
+                cache: String::new(),
+                starving,
+            };
+            let why = watch_saved(&transfer, 7, SILENT, &AtomicBool::new(held), &done);
+            ended.join().unwrap();
+            why
+        }
+        let why = watched(true, false, None).expect("the source is given up");
+        assert!(gave_up(&why), "{why}");
+        // It only reads ahead: there is still something to play.
+        assert_eq!(watched(false, false, None), None);
+        // The viewer paused, or is changing the source.
+        assert_eq!(watched(true, true, None), None);
+        // Somebody sends after all.
+        assert_eq!(watched(true, false, Some(SILENT / 3)), None);
+    }
+
     /// A saved source whose peer is connected and says nothing is not taken
     /// for one nobody is there for. It is given the seven seconds of a
     /// silent swarm, not the four of an empty one: a peer that has just
@@ -5257,7 +5353,13 @@ mod tests {
         };
         let started = Instant::now();
         let opened = torrents::open(&metainfo, 0, &config, &device, 2048, &Cancel::new()).unwrap();
-        let watch = watch_start(opened.transfer, opened.interrupt, Some(60), None);
+        let watch = watch_start(
+            opened.transfer,
+            opened.interrupt,
+            Some(60),
+            None,
+            Arc::default(),
+        );
         let mut source = opened.source;
         let read = source.reader.read(&mut [0; 4096]);
         let waited = started.elapsed();
@@ -5311,7 +5413,13 @@ mod tests {
         };
         let started = Instant::now();
         let opened = torrents::open(&metainfo, 0, &config, &device, 2048, &Cancel::new()).unwrap();
-        let watch = watch_start(opened.transfer, opened.interrupt, Some(10), None);
+        let watch = watch_start(
+            opened.transfer,
+            opened.interrupt,
+            Some(10),
+            None,
+            Arc::default(),
+        );
         // What the player does first.
         let mut source = opened.source;
         let mut head = [0; 4096];

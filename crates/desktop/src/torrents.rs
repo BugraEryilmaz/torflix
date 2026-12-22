@@ -5,6 +5,8 @@
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use torflix_core::DeviceSettings;
@@ -233,12 +235,19 @@ fn stream_on(
 
 /// The player's view of a stream.
 pub fn into_source(stream: torflix_torrent::Stream) -> Source {
+    told_source(stream, Arc::default())
+}
+
+/// As [`into_source`]. `short` is set while the player says that playback
+/// waits for data.
+fn told_source(stream: torflix_torrent::Stream, short: Arc<AtomicBool>) -> Source {
     Source {
         name: stream.name.clone(),
         size: stream.size,
         status: {
             let transfer = stream.transfer();
             Box::new(move |starving| {
+                short.store(starving, Ordering::Release);
                 let now = transfer(starving);
                 torflix_player::Progress {
                     detail: now.describe(),
@@ -260,7 +269,8 @@ pub struct Opened {
     pub late: Option<LateSubtitles>,
     pub engine: Engine,
     pub cache: Cache,
-    /// What the stream has received, for whoever watches its start.
+    /// What the stream has received, for whoever watches its start. Whether
+    /// playback waits for it is as the player said last.
     pub transfer: Box<dyn Fn(bool) -> torflix_torrent::Transfer + Send>,
     /// Ends the player's reads, so a source nobody sends can be given up.
     pub interrupt: Box<dyn Fn() + Send + Sync>,
@@ -356,10 +366,14 @@ fn open_with(
         beside: stream.beside(),
         files: late,
     });
+    let short = Arc::<AtomicBool>::default();
     Ok(Opened {
-        transfer: Box::new(stream.transfer()),
+        transfer: {
+            let (transfer, short) = (stream.transfer(), short.clone());
+            Box::new(move |starving| transfer(starving || short.load(Ordering::Acquire)))
+        },
         interrupt: Box::new(stream.interrupt()),
-        source: into_source(stream),
+        source: told_source(stream, short),
         subtitles,
         late,
         engine,

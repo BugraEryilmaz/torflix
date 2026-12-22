@@ -8,6 +8,8 @@
 mod cache;
 mod download;
 mod space;
+#[cfg(test)]
+mod stalls;
 mod webseed;
 
 pub use cache::{Cache, Entry};

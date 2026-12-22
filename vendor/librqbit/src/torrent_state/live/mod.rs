@@ -1023,6 +1023,12 @@ const URGENT_LOOK: Duration = Duration::from_millis(100);
 /// are kept for when nobody waits.
 const URGENT_NAP: Duration = Duration::from_millis(250);
 
+/// Torflix: a peer that has been reached before is tried again this long
+/// after it was lost while a reader is stopped, whatever its backoff.
+const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Torflix: for that, the reader has been stopped at one piece this long.
+const RETRY_BLOCKED: Duration = Duration::from_secs(3);
+
 /// Torflix: the chunks a second a peer has sent in its current stretch of
 /// being asked, or in the one before.
 #[derive(Default)]
@@ -1065,6 +1071,9 @@ struct ChunkJob {
 
 struct PeerFlowControl {
     i_am_choked: bool,
+    /// Torflix: how often the peer has choked. What it was asked for before
+    /// its last choke never comes.
+    chokes: usize,
     request_window: usize,
 }
 
@@ -1072,6 +1081,7 @@ impl PeerFlowControl {
     fn new(max_request_window: usize) -> Self {
         Self {
             i_am_choked: true,
+            chokes: 0,
             request_window: max_request_window,
         }
     }
@@ -1433,7 +1443,7 @@ impl PeerHandler {
                 format!("[{}][addr={}]wait_for_peer", self.state.shared.id, handle),
                 async move {
                     trace!("waiting to reconnect again");
-                    tokio::time::sleep(dur).await;
+                    self.wait_to_reconnect(dur).await;
                     trace!("finished waiting");
                     let should_requeue = self
                         .state
@@ -1475,6 +1485,35 @@ impl PeerHandler {
             self.state.peers.drop_peer(handle);
         };
         Ok(())
+    }
+
+    /// Torflix: wait before the peer is tried again: for its backoff, or less
+    /// when a reader is stopped at a piece and the peer has been reached
+    /// before. Upstream waits ten seconds, then a minute, six minutes and so
+    /// on up to an hour, until the peer brings a whole piece. While a stream
+    /// plays from what is on disk nobody is asked for anything, so the peers
+    /// that drop an idle connection were put off for longer each time, and
+    /// when the saved data ran out there was nobody left to ask.
+    async fn wait_to_reconnect(&self, backoff: Duration) {
+        let reached = self.counters.outgoing_connections.load(Ordering::Relaxed) > 0;
+        let died = Instant::now();
+        loop {
+            let waited = died.elapsed();
+            let Some(left) = backoff.checked_sub(waited).filter(|left| !left.is_zero()) else {
+                return;
+            };
+            if reached
+                && waited >= RETRY_AFTER
+                && self.state.streams.any_blocked_for(RETRY_BLOCKED)
+            {
+                return;
+            }
+            tokio::time::sleep(match reached {
+                true => left.min(Duration::from_secs(1)),
+                false => left,
+            })
+            .await;
+        }
     }
 
     /// Acquire a piece for this peer: try steal (10x) → reserve → steal (3x).
@@ -1732,6 +1771,7 @@ impl PeerHandler {
         let mut own: Option<ChunkJob> = None;
         let mut urgent: Option<ChunkJob> = None;
         let mut looked = Instant::now();
+        let mut chokes = self.chokes();
         let mut pace = Pace::default();
         let fetched = || self.counters.fetched_chunks.load(Ordering::Relaxed);
 
@@ -1770,6 +1810,14 @@ impl PeerHandler {
 
             update_interest(self, true)?;
             aframe!(self.wait_for_request_slot()).await;
+
+            // Torflix: it choked since it was last asked for something, and
+            // dropped all of it. Its pieces were let go of: start over.
+            if self.chokes() != chokes {
+                chokes = self.chokes();
+                own = None;
+                urgent = None;
+            }
 
             // Torflix: a piece a reader is stopped at comes before the rest of
             // this peer's own piece. Upstream asked a peer for all of one piece
@@ -1872,6 +1920,11 @@ impl PeerHandler {
 
             aframe!(self.wait_for_request_slot()).await;
 
+            // Torflix: it choked meanwhile, see above.
+            if self.chokes() != chokes {
+                continue;
+            }
+
             match self
                 .state
                 .peers
@@ -1923,8 +1976,36 @@ impl PeerHandler {
     }
 
     fn on_i_am_choked(&self) {
-        self.lock_flow_control("i_am_choked = true").i_am_choked = true;
+        {
+            let mut flow = self.lock_flow_control("i_am_choked = true");
+            flow.i_am_choked = true;
+            flow.chokes += 1;
+        }
+        // Torflix: upstream only noted the choke. A peer that chokes drops
+        // what it was asked for, and each chunk was asked for once: the piece
+        // stayed this peer's for good, with chunks that never came, and the
+        // lost requests went on filling its window. A stream whose piece it
+        // was waited forever, however soon the peer unchoked.
+        let freed = self
+            .state
+            .peers
+            .with_live_mut(self.addr, "choked", |live| {
+                live.forget_inflight_requests();
+                self.state
+                    .lock_write("choked")
+                    .get_pieces_mut()
+                    .is_ok_and(|pieces| pieces.let_go_by(self.addr))
+            })
+            .unwrap_or(false);
+        if freed {
+            self.state.new_pieces_notify.notify_waiters();
+        }
         self.notify_request_slots_changed();
+    }
+
+    /// Torflix: how often the peer has choked so far.
+    fn chokes(&self) -> usize {
+        self.lock_flow_control("chokes").chokes
     }
 
     fn on_peer_interested(&self) {

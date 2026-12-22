@@ -107,6 +107,9 @@ pub struct Session {
     pub starved_at: Option<f64>,
     /// It has shown its first picture: what comes after is not an opening.
     pub opened: bool,
+    /// The viewer is seeing to a wait for data, or paused: the source is not
+    /// given up over it.
+    pub held: Arc<AtomicBool>,
 }
 
 /// A press of Play still being answered.
@@ -157,6 +160,7 @@ impl Session {
             credits: Default::default(),
             starved_at: None,
             opened: false,
+            held: Arc::default(),
         }
     }
 }
@@ -435,6 +439,8 @@ impl Shell {
         let settings = self.settings.clone();
         let subtitle_cache = self.paths.cache.join("subtitles");
         let background = self.background.clone();
+        let held = Arc::<AtomicBool>::default();
+        let watch_held = held.clone();
         thread::spawn(move || {
             // A background preparation gives way first, so two engines
             // never fill the same cache entry.
@@ -511,6 +517,7 @@ impl Shell {
                                 opened.interrupt,
                                 runtime,
                                 device.download_bps(),
+                                watch_held,
                             ));
                             options.read_ahead = true;
                             // Switch targets and rollbacks share this engine.
@@ -604,6 +611,7 @@ impl Shell {
             credits: Default::default(),
             starved_at: None,
             opened: false,
+            held,
         });
         self.begun(window, cx);
         if let Some(updater) = &self.updater {
@@ -824,6 +832,7 @@ impl Shell {
                 self.follow_captions(&state, cx);
                 self.follow_switch(&state, window, cx);
                 self.guard_space();
+                let choosing = self.panel == Some(crate::ui::controls::Panel::Sources);
                 let session = self.session.as_mut().expect("checked above");
                 let checkpoint = state.time.and_then(|time| {
                     session.watch.observe(Sample {
@@ -846,6 +855,10 @@ impl Shell {
                 // Its other sources, for the way out of a source that has
                 // stopped sending. Before the first frame the press counts.
                 let before = session.stuck();
+                session.held.store(
+                    state.paused || session.switcher.pending.is_some() || choosing,
+                    Ordering::Release,
+                );
                 session.state = state;
                 if session.stuck() && !before {
                     self.load_sources(window, cx);
