@@ -443,6 +443,7 @@ impl Field {
         let range = self.selection().unwrap_or(caret..caret);
         let kept = self.text.chars().count() - self.text[range.clone()].chars().count();
         let mut room = self.max.saturating_sub(kept);
+        let asked = typed;
         // What fits, never half an accented letter or emoji.
         let typed: String = typed
             .graphemes(true)
@@ -454,7 +455,8 @@ impl Field {
                 fits
             })
             .collect();
-        if typed.is_empty() && range.is_empty() {
+        // None of it fits, even in place of the selection: that stays.
+        if typed.is_empty() && (range.is_empty() || !asked.is_empty()) {
             return false;
         }
         // Letters typed in a row are one edit; one typed over a

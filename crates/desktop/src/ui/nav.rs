@@ -5,7 +5,7 @@
 
 use gpui::{
     Context, FontWeight, MouseButton, MouseDownEvent, Role, SharedString, Window, div, prelude::*,
-    px, rgb,
+    px, rgb, rgba,
 };
 
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
@@ -34,6 +34,7 @@ impl Shell {
         if page != Page::Player && !finding {
             self.handoff = false;
             self.holding = None;
+            self.discover.picking = None;
             self.hold_here = false;
         }
         // A title still opening belongs to the page it was asked on.
@@ -368,8 +369,8 @@ impl Shell {
             )
             .when_some(playing, |bar, playing| {
                 bar.child(
-                    div()
-                        .id("now-playing")
+                    style::tabbable(div().id("now-playing").border_1().border_color(rgba(0)))
+                        .debug_selector(|| "now-playing".into())
                         .role(Role::Button)
                         .aria_label(SharedString::from(format!(
                             "Playing {playing}. Show the player"
@@ -510,6 +511,10 @@ impl Shell {
                                 _ => None,
                             }
                             .map(|w| (w.id, detail.clone().unwrap_or_default()));
+                            let show = match &retry {
+                                Retry::AddedSeveral(first) => Some(*first),
+                                _ => None,
+                            };
                             // A local file that failed can be pointed at
                             // where it is now.
                             let locate = match &retry {
@@ -544,6 +549,9 @@ impl Shell {
                                 }
                                 Retry::Downloads => Some(("Open Downloads", "Open Downloads")),
                                 Retry::Added(_) => Some(("▶ Play", "Play the file just added")),
+                                Retry::AddedSeveral(_) => {
+                                    Some(("▶ Play", "Play the first of the files just added"))
+                                }
                                 Retry::ShowHome(_) => {
                                     Some(("Show on Home", "Show what was added on Home"))
                                 }
@@ -570,6 +578,21 @@ impl Shell {
                                                             this.retry(retry.clone(), w, cx)
                                                         },
                                                     )),
+                                            )
+                                        })
+                                        .when_some(show, |row, first| {
+                                            row.child(
+                                                style::tab_button(
+                                                    "added-show",
+                                                    "Show on Home",
+                                                    false,
+                                                )
+                                                .debug_selector(|| "added-show".into())
+                                                .aria_label("Show what was added on Home")
+                                                .text_sm()
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.retry(Retry::ShowHome(first), w, cx)
+                                                })),
                                             )
                                         })
                                         .when_some(locate, |row, work| {
@@ -658,10 +681,12 @@ impl Shell {
                     self.select(shelf, item, window, cx);
                 }
             }
-            Retry::Play(card) | Retry::Added(card) => match self.card(card) {
-                Some(found) => self.play_card(&found, window, cx),
-                None => self.report("That title is no longer in the library".into(), cx),
-            },
+            Retry::Play(card) | Retry::Added(card) | Retry::AddedSeveral(card) => {
+                match self.card(card) {
+                    Some(found) => self.play_card(&found, window, cx),
+                    None => self.report("That title is no longer in the library".into(), cx),
+                }
+            }
             Retry::Search => self.search_titles(window, cx),
             Retry::Import(input) => self.resolve_input(input, window, cx),
             Retry::OpenHit(hit, play) => {

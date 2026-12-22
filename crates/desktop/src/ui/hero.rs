@@ -151,13 +151,7 @@ impl Shell {
                 rgba(0xffffff1f)
             })
             .shadow_lg()
-            .when_some(
-                match poster {
-                    Poster::Ready(image, _) => Some(image),
-                    _ => None,
-                },
-                |frame, image| frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
-            );
+            .children(poster.filling());
         let mut words = div()
             .flex_1()
             .min_w_0()

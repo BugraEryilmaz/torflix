@@ -377,7 +377,9 @@ pub(crate) enum Retry {
     Downloads,
     /// No failure: play the file just added.
     Added(u64),
-    /// No failure: the files just added, on Home, from this card.
+    /// No failure: play the first of the files just added, or show them.
+    AddedSeveral(u64),
+    /// The files just added, on Home, from this card.
     ShowHome(u64),
     /// Nothing to try again: what went wrong, and its details.
     Nothing,
@@ -455,6 +457,8 @@ pub struct Shell {
     pub(crate) handoff: bool,
     /// When Play was pressed for what opens now, and what counts from it.
     pub(crate) asked: Option<crate::ui::playback::Asked>,
+    /// Counts the openings: what was asked for one never starts another.
+    pub(crate) openings: u64,
     /// Play was pressed on a title whose source its page must find first:
     /// the player's opening card holds the screen, named so, until it plays
     /// or the page shows why it cannot. None for the next episode's handoff.
@@ -630,6 +634,7 @@ impl Shell {
             asked: None,
             holding: None,
             hold_here: false,
+            openings: 0,
             next_up: None,
             composing: None,
             deferred: false,
@@ -803,6 +808,7 @@ impl Shell {
         if synced.changed {
             self.refresh(None, window, cx);
         }
+        self.sync_over();
         if self.page == Page::Settings {
             self.reload_sync(window, cx);
         }
@@ -1438,11 +1444,12 @@ impl Shell {
             for path in paths {
                 match crate::local_media(&path) {
                     Ok((path, size)) => added.push(r.add_local_file(&path, size)?.id),
-                    Err(_) => skipped.push(
+                    Err(why) => skipped.push((
                         path.file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string()),
-                    ),
+                        why,
+                    )),
                 }
             }
             Ok((added, skipped))
@@ -1452,23 +1459,22 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match added {
                 Ok((added, skipped)) => {
                     let said = skipped_notice(added.len(), &skipped);
-                    if skipped.len() > SKIPPED_NAMED {
-                        // Every name is a click away.
-                        let all = skipped.join(", ");
-                        shell.fail(said, Retry::Nothing, format!("Skipped: {all}"), cx);
-                    } else {
-                        // What was added is a press away, whatever page is
-                        // open.
-                        match added.as_slice() {
-                            [] => shell.notice = said.into(),
-                            [one] => {
-                                let play = Retry::Added(one.0 as u64);
-                                shell.fail(said, play, String::new(), cx)
-                            }
-                            [first, ..] => {
-                                let show = Retry::ShowHome(first.0 as u64);
-                                shell.fail(said, show, String::new(), cx)
-                            }
+                    // Every name and why it was left out is a click away.
+                    let all = skipped
+                        .iter()
+                        .map(|(name, why)| format!("{name}: {}", why.said(false)))
+                        .collect::<Vec<_>>();
+                    let detail = match all.len() {
+                        n if n <= SKIPPED_NAMED => String::new(),
+                        _ => all.join("\n"),
+                    };
+                    // What was added is a press away, whatever page is open.
+                    match added.as_slice() {
+                        [] if detail.is_empty() => shell.notice = said.into(),
+                        [] => shell.fail(said, Retry::Nothing, detail, cx),
+                        [one] => shell.fail(said, Retry::Added(one.0 as u64), detail, cx),
+                        [first, ..] => {
+                            shell.fail(said, Retry::AddedSeveral(first.0 as u64), detail, cx)
                         }
                     }
                     let card = added.first().map(|w| w.0 as u64);
@@ -2046,6 +2052,7 @@ impl Render for Shell {
             self.handoff = false;
             self.holding = None;
             self.hold_here = false;
+            self.discover.picking = None;
             // Not played: the page that says why has the keys.
             if self.session.is_none() && self.player_focus.is_focused(window) {
                 self.restore_focus(window, cx);
@@ -2176,19 +2183,24 @@ mod tests;
 /// How many skipped files are named before the rest are only counted.
 const SKIPPED_NAMED: usize = 3;
 
-/// What Add files says of what it took and, by name, of what it left out.
-pub(crate) fn skipped_notice(added: usize, skipped: &[String]) -> String {
-    if skipped.is_empty() {
+/// What Add files says of what it took and, by name, of what it left out and
+/// why.
+pub(crate) fn skipped_notice(added: usize, skipped: &[(String, crate::Unusable)]) -> String {
+    let Some(&(_, why)) = skipped.first() else {
         return match added {
             0 => String::new(),
             1 => "Added 1 video to your library.".to_owned(),
             n => format!("Added {n} videos to your library."),
         };
-    }
+    };
+    let alike = skipped.iter().all(|(_, w)| *w == why);
     let mut names = skipped
         .iter()
         .take(SKIPPED_NAMED)
-        .map(|n| format!("“{n}”"))
+        .map(|(name, why)| match alike {
+            true => format!("“{name}”"),
+            false => format!("“{name}” ({})", why.said(false)),
+        })
         .collect::<Vec<_>>()
         .join(", ");
     if skipped.len() > SKIPPED_NAMED {
@@ -2199,13 +2211,13 @@ pub(crate) fn skipped_notice(added: usize, skipped: &[String]) -> String {
         1 => "Added 1 video. ".to_owned(),
         n => format!("Added {n} videos. "),
     };
-    let them = if skipped.len() == 1 {
-        "it is not a video"
-    } else {
-        "they are not videos"
+    if !alike {
+        return format!("{added}Skipped {names}.");
+    }
+    let said = why.said(skipped.len() > 1);
+    let kinds = match why {
+        crate::Unusable::NotVideo => format!(" {}.", torflix_player::NOT_VIDEO),
+        _ => String::new(),
     };
-    format!(
-        "{added}Skipped {names}: {them}. {}.",
-        torflix_player::NOT_VIDEO
-    )
+    format!("{added}Skipped {names}: {said}.{kinds}")
 }

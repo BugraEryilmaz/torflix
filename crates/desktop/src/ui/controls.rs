@@ -1875,11 +1875,24 @@ impl Shell {
         };
         // A question for the viewer is no wait: it is asked here, where
         // they are looking.
+        let keys_here = self.player_focus.is_focused(window);
         let files = self.file_choice(window, cx);
-        let stage = match files.is_some() {
-            true => "This source holds several videos. Choose the one to play.".to_owned(),
-            false => self.counted(stage, cx),
+        let picking = self.pick_view(keys_here, cx);
+        let looking_on = picking.as_ref().is_some_and(|(_, list)| list.is_none())
+            && self
+                .discover
+                .title
+                .as_ref()
+                .and_then(|view| view.search.as_ref())
+                .is_some_and(|search| !search.done);
+        let waits = looking_on || (files.is_none() && picking.is_none());
+        let stage = match (&picking, files.is_some()) {
+            (Some((said, _)), _) => said.clone(),
+            (None, true) => "This source holds several videos. Choose the one to play.".to_owned(),
+            (None, false) => self.counted(stage, cx),
         };
+        let asked_source = picking.is_some();
+        let asked = files.or(picking.and_then(|(_, list)| list));
         // Trying sources one after another can take a while: the list of
         // them is another way.
         let listed = self.page == crate::ui::home::Page::Title
@@ -1902,21 +1915,34 @@ impl Shell {
                 }))
         });
         let way_on = again.or_else(|| {
+            if asked_source {
+                return Some(
+                    style::tabbable(style::button(
+                        "handoff-page",
+                        "All sources on its page",
+                        false,
+                    ))
+                    .debug_selector(|| "handoff-page".into())
+                    .aria_label("All its sources, on its page")
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        // Stays on its page, at what was found so far.
+                        this.hold_here = true;
+                        this.end_handoff(window, cx);
+                        this.choose_source(window, cx);
+                    })),
+                );
+            }
             listed.then(|| {
                 style::tabbable(style::button(
                     "handoff-sources",
                     "Choose a source",
-                    files.is_none(),
+                    asked.is_none(),
                 ))
                 .debug_selector(|| "handoff-sources".into())
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    // Stays on its page, at what was found so far.
-                    this.hold_here = true;
-                    this.end_handoff(window, cx);
-                    this.choose_source(window, cx);
-                }))
+                .on_click(cx.listener(|this, _, window, cx| this.pick_here(window, cx)))
             })
         });
         // Play pressed on a title opens as any title does; the next
@@ -1962,6 +1988,12 @@ impl Shell {
                     if this.file_key(key, window, cx) {
                         cx.notify();
                     }
+                } else if this.asking_source()
+                    && !event.keystroke.modifiers.modified()
+                    && this.player_focus.is_focused(window)
+                {
+                    let key = if key == "space" { "enter" } else { key };
+                    this.pick_key(key, window, cx);
                 }
             }))
             .child(opening_card(
@@ -1970,7 +2002,8 @@ impl Shell {
                 what.unwrap_or_else(|| "Opening the next episode".into()),
                 stage,
                 said,
-                files,
+                waits,
+                asked,
                 way_on,
                 // Stopping is a click away as well as a key.
                 style::tabbable(style::button("handoff-stop", "Stop · Esc", false))
@@ -2448,6 +2481,7 @@ impl Shell {
                             title.to_string(),
                             stage,
                             said.into(),
+                            true,
                             None,
                             // A source that has sent nothing for this long
                             // may never: there is another way on.
@@ -2573,7 +2607,8 @@ fn opening_card(
     what: String,
     stage: String,
     said: SharedString,
-    // A question in place of the wait: the ring stops for it.
+    // The ring turns while something is waited for, and not over a question.
+    waits: bool,
     asked: Option<AnyElement>,
     way_on: Option<gpui::Stateful<gpui::Div>>,
     stop: gpui::Stateful<gpui::Div>,
@@ -2602,7 +2637,7 @@ fn opening_card(
                 .justify_end()
                 .items_center()
                 .gap_4()
-                .when(asked.is_none(), |card| {
+                .when(waits, |card| {
                     card.child(motion::spinner("opening-ring", 36., 0xffffff))
                 })
                 .child(

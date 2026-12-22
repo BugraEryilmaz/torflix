@@ -337,7 +337,9 @@ impl Shell {
                         }
                     }
                     Err(e) => {
-                        session.switcher.status = format!("Cannot read the sources: {e:#}").into()
+                        log::warn!("Cannot read the saved sources: {e:#}");
+                        session.switcher.status =
+                            "Its saved sources could not be read. Close this and try again.".into()
                     }
                 }
                 cx.notify();

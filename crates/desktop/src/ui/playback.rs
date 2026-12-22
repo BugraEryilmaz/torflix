@@ -251,6 +251,8 @@ impl Shell {
                 }
             }
         });
+        self.openings += 1;
+        self.discover.picking = None;
         self.asked = Some(Asked {
             at: cx.background_executor().now(),
             late: false,
@@ -383,8 +385,8 @@ impl Shell {
         let host = match &self.video {
             Ok(host) => host.id(),
             Err(error) => {
-                self.notice = format!("Cannot play here: {error}").into();
-                cx.notify();
+                let said = format!("Torflix cannot show video on this computer: {error}");
+                self.report(said, cx);
                 return;
             }
         };
@@ -999,6 +1001,7 @@ impl Shell {
                 // The viewer chose to watch the credits: the next episode
                 // is offered at the end, not counted down to.
                 let stayed = session.credits.dismissed;
+                let opening = self.openings;
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(saved) = last {
                         saved.await;
@@ -1018,13 +1021,13 @@ impl Shell {
                             }
                             match stopped {
                                 Some((profile, work)) => {
-                                    shell.play_following(profile, work, window, cx)
+                                    shell.play_following(profile, work, opening, window, cx)
                                 }
                                 None if window.is_fullscreen() => window.toggle_fullscreen(),
                                 None => {}
                             }
                         }
-                        AfterStop::Again => shell.play_again(card, window, cx),
+                        AfterStop::Again => shell.play_again(card, opening, window, cx),
                         AfterStop::Other => {
                             shell.refresh(None, window, cx);
                             shell.play_other(window, cx);

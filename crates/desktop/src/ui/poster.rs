@@ -64,6 +64,24 @@ pub enum Poster {
     Missing,
 }
 
+impl Poster {
+    /// The artwork filling its frame, easing in when it has only just
+    /// loaded. None while there is none to show.
+    pub fn filling(self) -> Option<gpui::AnyElement> {
+        use gpui::{IntoElement, Styled, StyledImage};
+        let Poster::Ready(image, fresh) = self else {
+            return None;
+        };
+        let art = gpui::img(image)
+            .size_full()
+            .object_fit(gpui::ObjectFit::Cover);
+        Some(match fresh {
+            true => crate::ui::motion::fade("art-in", art).into_any_element(),
+            false => art.into_any_element(),
+        })
+    }
+}
+
 pub struct Posters {
     slots: HashMap<Key, Slot>,
     seen: HashSet<Key>,

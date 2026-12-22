@@ -428,7 +428,10 @@ impl Shell {
                 if m.len() > MAX_LOCAL {
                     Err("That file is too large for subtitles".to_owned())
                 } else {
-                    std::fs::read(&path).map_err(|e| e.to_string())
+                    std::fs::read(&path).map_err(|e| {
+                        log::warn!("Cannot read the subtitle file: {e}");
+                        "It could not be read".to_owned()
+                    })
                 }
             })
             .and_then(|bytes| {
@@ -534,7 +537,11 @@ impl Shell {
                 };
                 session.captions.online = if found.candidates.is_empty() {
                     Online::Failed(match found.failures.first() {
-                        Some(e) => format!("Nothing found ({e})"),
+                        Some(e) => {
+                            log::warn!("Subtitle search: {e}");
+                            "Nothing found: not every subtitle site answered. Search again later."
+                                .into()
+                        }
                         None => "Nothing found".into(),
                     })
                 } else {
@@ -701,10 +708,10 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = reply.await;
             let _ = this.update(cx, |shell, cx| {
-                shell.notice = match result {
-                    Ok(()) => "Saved for every episode of this series".into(),
-                    Err(e) => format!("Cannot save the series choice: {e:#}").into(),
-                };
+                match result {
+                    Ok(()) => shell.notice = "Saved for every episode of this series".into(),
+                    Err(e) => shell.report(format!("Cannot save the series choice: {e:#}"), cx),
+                }
                 cx.notify();
             });
         })

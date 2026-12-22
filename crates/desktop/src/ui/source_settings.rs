@@ -106,18 +106,18 @@ impl Shell {
     /// Save the sources. False if the store cannot be read, so the viewer's
     /// typing stays.
     fn save_sources(&mut self, saved: Saved) -> bool {
-        if let Some(reason) = &self.settings_page.sources.unreadable {
-            self.settings_page.sources.status = format!(
-                "Nothing was changed: the credential store cannot read your saved sources now ({reason}). Open Settings again once it is unlocked."
-            )
-            .into();
+        if self.settings_page.sources.unreadable.is_some() {
+            self.settings_page.sources.status =
+                "Nothing was changed: your saved sources cannot be \
+                 read now. Unlock this computer's credential store, then open Settings again."
+                    .into();
             return false;
         }
         self.settings_page.sources.status = match saved.save(&mut self.credentials) {
             Storage::Os => "Saved in the system credential store".into(),
             Storage::Session { reason } => {
-                format!("Kept until Torflix quits. The credential store refused it: {reason}")
-                    .into()
+                log::warn!("The credential store refused the sources: {reason}");
+                "Kept until Torflix quits: this computer would not store it.".into()
             }
         };
         self.settings_page.sources.saved = saved;
@@ -224,9 +224,9 @@ impl Shell {
             Err(reason) => {
                 log::warn!("Cannot read the saved sources: {reason}");
                 fields.saved = Saved::default();
-                fields.status =
-                    format!("The credential store cannot read your saved sources now: {reason}")
-                        .into();
+                fields.status = "Your saved sources cannot be read now. Unlock this computer's \
+                                 credential store, then open Settings again."
+                    .into();
                 fields.unreadable = Some(reason);
             }
         }
@@ -842,8 +842,10 @@ impl Shell {
         section("Your own sources")
             .child(note(
                 "own-sources-note",
-                "An indexer is a Torznab address, as Prowlarr and Jackett give. Searches go \
-                 directly from this computer.",
+                "You can start without any: the free films, your own video files, and a magnet \
+                 link or .torrent file you have (Add, at the top) all play as they are. To find \
+                 other titles by name, Torflix asks the sources you add here, directly from this \
+                 computer.",
             ))
             .child(
                 setting(
@@ -864,8 +866,11 @@ impl Shell {
                                 .gap_2()
                                 .child(div().w_full().child(note(
                                     "add-indexer-where",
-                                    "In Jackett: Copy Torznab Feed beside the indexer gives the \
-                                     address, and the API key is at the top of the same page. In \
+                                    "An indexer is a search service for torrents. Prowlarr and \
+                                     Jackett are free programs you run on your own computer: each \
+                                     searches the sites you choose in it, and gives an address to \
+                                     copy here. In Jackett: Copy Torznab Feed beside the indexer \
+                                     gives the address, and the API key is at the top of the same page. In \
                                      Prowlarr: the indexer's details show its Torznab address, \
                                      and Settings, General has the API key.",
                                 )))

@@ -1273,7 +1273,7 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
         "Subtitle languages",
         "Media cache",
         "TMDB API read access token",
-        "Keys are kept until Torflix quits",
+        "so keys are kept until Torflix quits",
     ] {
         assert!(tree.contains(name), "{name} missing");
     }
@@ -5530,6 +5530,7 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
 
 mod journey;
 mod motion;
+mod ways_on;
 
 /// The accessibility tree of every part of Settings, one after another.
 fn every_settings_tree(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
@@ -6111,20 +6112,32 @@ fn add_files_names_what_it_skipped() {
     use crate::ui::home::skipped_notice;
     assert_eq!(skipped_notice(2, &[]), "Added 2 videos to your library.");
     assert_eq!(skipped_notice(0, &[]), "");
-    let one = skipped_notice(0, &["notes.txt".into()]);
+    use crate::Unusable::{Denied, Missing, NotVideo};
+    let one = skipped_notice(0, &[("notes.txt".into(), NotVideo)]);
     assert!(
         one.starts_with("Skipped “notes.txt”: it is not a video. Choose a video file"),
         "{one}"
     );
-    let many: Vec<String> = ["a.txt", "b.pdf", "c.zip", "d.doc"]
-        .map(String::from)
-        .into();
+    let many = ["a.txt", "b.pdf", "c.zip", "d.doc"].map(|name| (name.to_owned(), NotVideo));
     let said = skipped_notice(1, &many);
     assert!(
         said.starts_with(
             "Added 1 video. Skipped “a.txt”, “b.pdf”, “c.zip” and 1 more: they are not videos."
         ),
         "{said}"
+    );
+    // A video that cannot be read is not called something else.
+    assert_eq!(
+        skipped_notice(0, &[("Film.mkv".into(), Missing)]),
+        "Skipped “Film.mkv”: it is not there any more."
+    );
+    assert_eq!(
+        skipped_notice(
+            2,
+            &[("Film.mkv".into(), Denied), ("notes.txt".into(), NotVideo)]
+        ),
+        "Added 2 videos. Skipped “Film.mkv” (Torflix may not read it), “notes.txt” (it is not a \
+         video)."
     );
 }
 
@@ -6141,7 +6154,7 @@ fn a_full_disk_says_what_to_do() {
 }
 
 /// One file added from any page plays from the notice that says so; for
-/// several the notice leads to Home.
+/// several the first plays, and Home shows them all.
 #[gpui::test]
 fn an_added_file_is_a_press_from_playing(cx: &mut TestAppContext) {
     let (store, _) = journey::ada_store(false);
@@ -6167,8 +6180,18 @@ fn an_added_file_is_a_press_from_playing(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| {
         assert_eq!(s.notice.as_ref(), "Added 2 videos to your library.");
     });
-    click(cx, "failure-retry");
+    click(cx, "added-show");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
+    add(vec![file("Beach.mp4"), file("Pier.mkv")], cx);
+    click(cx, "failure-retry");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert!(s.session.as_ref().unwrap().title.contains("Beach"));
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
+    });
+    cx.run_until_parked();
     add(vec![file("Wedding.mp4")], cx);
     click(cx, "failure-retry");
     shell.read_with(cx, |s, _| {
@@ -6195,7 +6218,9 @@ fn every_skipped_file_is_behind_details(cx: &mut TestAppContext) {
         assert!(s.notice.contains("and 2 more"), "{}", s.notice);
         assert_eq!(
             s.failure.as_ref().expect("the rest").detail,
-            "Skipped: a.txt, b.pdf, c.zip, d.doc, e.nfo"
+            ["a.txt", "b.pdf", "c.zip", "d.doc", "e.nfo"]
+                .map(|name| format!("{name}: it is not a video"))
+                .join("\n")
         );
     });
     assert!(cx.debug_bounds("failure-details").is_some());

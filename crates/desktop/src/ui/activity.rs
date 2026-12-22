@@ -4,8 +4,8 @@
 //! background work and clear the media cache.
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, Role, ScrollHandle,
-    SharedString, Window, div, img, prelude::*, px, rgb,
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
+    SharedString, Window, div, prelude::*, px, rgb,
 };
 use torflix_core::policy::follow::Readiness;
 use torflix_core::policy::jobs::Job;
@@ -17,7 +17,6 @@ use crate::background::readiness::{Show, shows};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell};
 use crate::ui::library::Open;
-use crate::ui::poster::Poster;
 use crate::ui::status::{ago, of};
 use crate::ui::style;
 use crate::ui::style::tab_button_style as button_style;
@@ -477,7 +476,11 @@ impl Shell {
                     .downloads
                     .list
                     .iter()
-                    .find(|d| d.id == id)
+                    // Its file moved or was deleted since: Downloads says so,
+                    // and has the way on.
+                    .find(|d| {
+                        d.id == id && d.state == torflix_core::policy::download::State::Complete
+                    })
                     .and_then(|d| d.work)
                     .filter(|work| self.card(work.0 as u64).is_some());
                 Some(work.map_or(Act::Downloads, Act::Work))
@@ -537,6 +540,7 @@ impl Shell {
             format!("{name} · {episode}")
         };
         let arriving = live.clone().unwrap_or_default();
+        let saved_name = format!("{name}, start saved");
         let label = [
             heading.as_str(),
             said.short.as_str(),
@@ -628,15 +632,7 @@ impl Shell {
                     .rounded_md()
                     .overflow_hidden()
                     .bg(rgb(SURFACE))
-                    .when_some(
-                        match art {
-                            Poster::Ready(image, _) => Some(image),
-                            _ => None,
-                        },
-                        |frame, image| {
-                            frame.child(img(image).size_full().object_fit(ObjectFit::Cover))
-                        },
-                    ),
+                    .children(art.filling()),
             )
             .child(
                 div()
@@ -673,13 +669,14 @@ impl Shell {
                         )
                     })
                     .when_some(preparing, |words, fraction| {
-                        words.child(
-                            div()
-                                .mt_1()
-                                .w(px(220.))
-                                .max_w_full()
-                                .child(style::progress(fraction, ACCENT)),
-                        )
+                        words.child(div().mt_1().w(px(220.)).max_w_full().child(
+                            style::progress_said(
+                                ("activity-progress", index),
+                                saved_name,
+                                fraction,
+                                ACCENT,
+                            ),
+                        ))
                     }),
             )
             .when_some(pill, |row, short| {
@@ -932,7 +929,12 @@ impl Shell {
                 .border_color(rgb(if paused { style::CAUTION } else { SURFACE }))
                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
                 .when_some(fraction, |now, fraction| {
-                    now.child(style::progress(fraction, ACCENT))
+                    now.child(style::progress_said(
+                        "activity-now-progress",
+                        "Under way now",
+                        fraction,
+                        ACCENT,
+                    ))
                 })
                 .child(div().text_sm().text_color(rgb(MUTED)).child(line))
         });
@@ -1105,7 +1107,9 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().w(px(320.)).max_w_full().child(style::progress(
+            .child(div().w(px(320.)).max_w_full().child(style::progress_said(
+                "activity-usage-share",
+                "Share of the space used",
                 if target == 0 {
                     0.
                 } else {

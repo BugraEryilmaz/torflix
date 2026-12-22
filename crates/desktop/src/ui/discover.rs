@@ -113,7 +113,12 @@ pub struct Browse {
     pub asking: bool,
     /// The last one asked for did not come.
     pub failed: bool,
+    /// More was asked for, and there was no more.
+    pub ended: bool,
 }
+
+/// TMDB lists this many titles to a page: fewer are all there is.
+const FULL_PAGE: usize = 20;
 
 /// Choosing, resolving, checking and saving one candidate.
 pub enum Adding {
@@ -367,6 +372,9 @@ pub struct DiscoverPage {
     /// The library title playing, while other sources for it are looked
     /// for in the player: its page loads here without being shown.
     pub in_player: Option<u64>,
+    /// A source is chosen on the opening screen, in place of the one Play
+    /// was trying: the candidate the keys are at.
+    pub picking: Option<usize>,
     /// Bumped whenever a play request is dropped: a library lookup that
     /// was asked for before then does not play.
     pub play_epoch: u64,
@@ -524,6 +532,7 @@ impl DiscoverPage {
             related_focus: cx.focus_handle().tab_stop(true),
             choosing: false,
             in_player: None,
+            picking: None,
             play_epoch: 0,
             open_epoch: 0,
             asking: String::new(),
@@ -806,7 +815,7 @@ impl Shell {
         self.discover.status = "Searching TMDB".into();
         let http = self.http.clone();
         let search = self.search_catalog;
-        let asking = cx.background_spawn(async move { search(&http, &key, &query, 1) });
+        let asking = cx.background_spawn(async move { search(&http, &key, &query, None, 1) });
         cx.spawn_in(window, async move |this, cx| {
             let found = asking.await;
             let _ = this.update(cx, |shell, cx| {
@@ -858,10 +867,13 @@ impl Shell {
                 }
                 shell.discover.asking = String::new();
                 match found {
-                    // Nothing more of it: its suggestions stay, alone.
+                    // Nothing of it: that is said in its place, and not
+                    // hidden under suggestions.
                     Ok(hits) if hits.is_empty() => {
                         shell.discover.searching = false;
                         shell.discover.status = SharedString::default();
+                        shell.discover.browsing = Some(genre);
+                        shell.discover.browse = Browse::default();
                         cx.notify();
                     }
                     found => {
@@ -908,6 +920,18 @@ impl Shell {
             return;
         }
         self.filter_results();
+        if !self.discover.searched.is_empty() {
+            // The search's own first page holds the first of either kind.
+            // What follows is read for the kind chosen, from there on.
+            if self.discover.browse.asking {
+                self.discover.generation += 1;
+            }
+            self.discover.browse = Browse {
+                page: 1,
+                more: self.discover.hits.len() >= FULL_PAGE,
+                ..Default::default()
+            };
+        }
         cx.notify();
     }
 
@@ -948,7 +972,7 @@ impl Shell {
         let asking = cx.background_spawn(async move {
             match genre {
                 true => browse(&http, &key, &what, kind, page),
-                false => search(&http, &key, &what, page),
+                false => search(&http, &key, &what, kind, page),
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -976,15 +1000,20 @@ impl Shell {
                             .collect();
                         // Only a page with nothing on it is past the last.
                         shell.discover.browse.more = !ended;
-                        if new.is_empty() && !ended {
-                            // All of it was on earlier pages: the press
-                            // still has to bring something.
-                            shell.browse_from(from, window, cx);
-                            return;
-                        }
+                        shell.discover.browse.ended = ended;
                         let before = shell.discover.hits.len();
                         shell.discover.all_hits.extend(new);
                         shell.filter_results();
+                        if shell.discover.hits.len() == before && !ended {
+                            // All of it was on earlier pages, or is not
+                            // shown: the press still has to bring something.
+                            shell.browse_from(from, window, cx);
+                            return;
+                        }
+                        // The button that was pressed goes with the end.
+                        if ended && shell.page == Page::Discover && window.focused(cx) == from.0 {
+                            shell.discover.focus.focus(window, cx);
+                        }
                         // The keys go on where the button was: at the first
                         // of the new ones.
                         if shell.discover.hits.len() > before
@@ -1028,14 +1057,13 @@ impl Shell {
                 let held = (self.discover.selected != 0)
                     .then(|| self.result_identity(self.discover.selected))
                     .flatten();
-                // TMDB lists 20 to a page: fewer are all there is.
-                self.discover.browse = Browse {
-                    page: 1,
-                    more: hits.len() >= 20,
-                    ..Default::default()
-                };
                 self.discover.all_hits = hits;
                 self.filter_results();
+                self.discover.browse = Browse {
+                    page: 1,
+                    more: self.discover.hits.len() >= FULL_PAGE,
+                    ..Default::default()
+                };
                 let kept = held.and_then(|id| {
                     (0..self.discover.hits.len()).find(|i| self.result_identity(*i) == Some(id))
                 });
@@ -1622,14 +1650,21 @@ impl Shell {
         };
         if let torflix_core::WorkKind::LocalFile { path, .. } = &work.kind {
             // A file's title takes no torrent sources: say how to fix it.
-            self.notice = format!(
-                "“{}” did not play: {error}. If the file moved, “Locate the file…” on \
-                 this page points the title at its new place.",
-                path.display()
-            )
-            .into();
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
             view.missing_file = true;
-            cx.notify();
+            let detail = format!("{error}\n{}", path.display());
+            self.fail(
+                format!(
+                    "“{name}” did not play. If the file moved, “Locate the file…” on this page \
+                     points the title at its new place."
+                ),
+                Retry::Nothing,
+                detail,
+                cx,
+            );
             return true;
         }
         if !view.searchable() {
@@ -2642,15 +2677,25 @@ impl Shell {
 
     /// The source the viewer chose did not work: say why in their words,
     /// and mark its row. Nothing else starts in its place.
-    fn candidate_failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn candidate_failed(
+        &mut self,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let capability = self.capability(window, cx);
+        // On the opening screen the list comes back, as it was.
+        let picking = self.handoff && self.discover.picking.is_some();
         if let Some(view) = self.discover.title.as_mut()
             && let Some(search) = view.search.as_mut()
         {
             search.status = format!(
-                "That source did not work: {}. Choose another below, or Play picks the best \
-                 one that answers.",
-                sources::plain(&error)
+                "That source did not work: {}. Choose another{}",
+                sources::plain(&error),
+                match picking {
+                    true => ".",
+                    false => " below, or Play picks the best one that answers.",
+                }
             )
             .into();
             if let Some((added, ..)) = search.adding.take()
@@ -2886,7 +2931,11 @@ impl Shell {
                         Ok(CatalogImported::Existing(work)) => {
                             format!("“{}” already plays from this source", work.title)
                         }
-                        Err(e) => format!("Not saved: {e:#}"),
+                        Err(e) => {
+                            log::warn!("Cannot save the source: {e:#}");
+                            "This source could not be saved, so it does not play. Try again."
+                                .to_owned()
+                        }
                     },
                 };
                 if current && let Some(view) = shell.discover.title.as_mut() {
@@ -3409,7 +3458,7 @@ impl Shell {
                         say(shell, found.into());
                         shell.refresh(Some(id.0 as u64), window, cx);
                     }
-                    Err(e) => say(shell, format!("Cannot use that file: {e:#}").into()),
+                    Err(e) => shell.report(format!("That file could not be used: {e:#}"), cx),
                 }
                 cx.notify();
             });
@@ -3756,7 +3805,9 @@ impl Shell {
     /// Search results are up, rather than suggestions, even if there are
     /// none or the filter keeps none of them.
     pub(crate) fn showing_hits(&self) -> bool {
-        !self.discover.all_hits.is_empty() || !self.discover.searched.is_empty()
+        !self.discover.all_hits.is_empty()
+            || !self.discover.searched.is_empty()
+            || self.discover.browsing.is_some()
     }
 
     /// Show the results and suggestions the filter keeps.
@@ -4149,7 +4200,8 @@ impl Shell {
                     } else if let Some(genre) = &self.discover.browsing {
                         let kind = match self.discover.kind {
                             Some(TitleKind::Movie) => "movies",
-                            _ => "series",
+                            Some(TitleKind::Series) => "series",
+                            None => "titles",
                         };
                         match self.discover.browse {
                             Browse { asking: true, .. } => {
@@ -4173,7 +4225,7 @@ impl Shell {
                     })
                     .into_any_element(),
             );
-            if !suggesting && self.discover.browsing.is_none() {
+            if !suggesting {
                 parts.push(
                     div()
                         .flex()
@@ -4181,8 +4233,12 @@ impl Shell {
                             style::tab_button("results-clear", "Back to suggestions", false)
                                 .debug_selector(|| "results-clear".into())
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.discover.query.text.clear();
-                                    this.search_soon(window, cx);
+                                    if this.discover.browsing.is_some() {
+                                        this.choose_genre(None, window, cx);
+                                    } else {
+                                        this.discover.query.text.clear();
+                                        this.search_soon(window, cx);
+                                    }
                                     this.discover.focus.focus(window, cx);
                                     cx.notify();
                                 })),
@@ -4192,10 +4248,20 @@ impl Shell {
             }
         }
         parts.push(grid.into_any_element());
+        let kinds = match self.discover.kind {
+            Some(TitleKind::Movie) => Some("movies"),
+            Some(TitleKind::Series) => Some("series"),
+            None => None,
+        };
         let paged = match &self.discover.browsing {
-            Some(genre) => Some(format!("{genre} titles")),
-            None => (!self.discover.searched.is_empty())
-                .then(|| format!("results for “{}”", self.discover.searched)),
+            Some(genre) => Some(format!("{genre} {}", kinds.unwrap_or("titles"))),
+            None => (!self.discover.searched.is_empty()).then(|| {
+                format!(
+                    "{} for “{}”",
+                    kinds.unwrap_or("results"),
+                    self.discover.searched
+                )
+            }),
         };
         if let Some(titles) = paged {
             let browse = &self.discover.browse;
@@ -4242,6 +4308,19 @@ impl Shell {
                         .on_click(cx.listener(|this, _, window, cx| this.browse_more(window, cx))),
                     )
                     .into_any_element(),
+                );
+            } else if browse.ended {
+                let said = SharedString::from(format!("TMDB has no more {titles}."));
+                parts.push(
+                    div()
+                        .id("browse-ended")
+                        .debug_selector(|| "browse-ended".into())
+                        .role(Role::Status)
+                        .aria_label(said.clone())
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(said)
+                        .into_any_element(),
                 );
             }
         }
@@ -4474,6 +4553,159 @@ impl Shell {
             .collect()
     }
 
+    /// The sources of the title being opened, best first, that can play.
+    pub(crate) fn offered_here(&self) -> Vec<usize> {
+        let Some(search) = self.discover.title.as_ref().and_then(|t| t.search.as_ref()) else {
+            return Vec::new();
+        };
+        search
+            .ranked
+            .iter()
+            .filter(|r| !matches!(r.tier, Tier::Rejected(_)))
+            .take(FOUND)
+            .map(|r| r.index)
+            .collect()
+    }
+
+    /// Whether the opening screen asks which source to play.
+    pub(crate) fn asking_source(&self) -> bool {
+        self.discover.picking.is_some() && self.finding_next() && !self.starting()
+    }
+
+    /// Choose a source without leaving the opening screen: the one being
+    /// tried is let go, and what was found is listed there.
+    pub(crate) fn pick_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discover.cancel_adding();
+        if let Some(view) = self.discover.title.as_mut() {
+            view.autoplay = false;
+            if let Some(search) = view.search.as_mut() {
+                search.status = SharedString::default();
+            }
+        }
+        self.discover.picking = Some(self.offered_here().first().copied().unwrap_or(FIRST_ROW));
+        self.chrome.panel_scroll.set_offset(gpui::Point::default());
+        self.player_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Play source `index` from the opening screen, which counts from this
+    /// press. One that fails comes back to the list, which says why.
+    pub(crate) fn take_here(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.discover.picking = None;
+        if !self.transfers_allowed(true, cx) {
+            return;
+        }
+        self.ask(window, cx);
+        self.discover.picking = Some(index);
+        self.player_focus.focus(window, cx);
+        self.add_candidate(index, true, window, cx);
+    }
+
+    /// Up, Down and Enter in the opening screen's list of sources.
+    pub(crate) fn pick_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let offered = self.offered_here();
+        let Some(last) = offered.len().checked_sub(1) else {
+            return;
+        };
+        let at = offered
+            .iter()
+            .position(|i| Some(*i) == self.discover.picking)
+            .unwrap_or(0);
+        let to = match key {
+            "down" => (at + 1).min(last),
+            "up" => at.saturating_sub(1),
+            "home" => 0,
+            "end" => last,
+            "enter" => return self.take_here(offered[at], window, cx),
+            _ => return,
+        };
+        self.discover.picking = Some(offered[to]);
+        self.chrome.panel_rows.show(&self.chrome.panel_scroll, to);
+        cx.notify();
+    }
+
+    /// The opening screen's list of sources, and what it says above them.
+    pub(crate) fn pick_view(
+        &self,
+        keys_here: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Option<AnyElement>)> {
+        if !self.asking_source() {
+            return None;
+        }
+        let search = self.discover.title.as_ref()?.search.as_ref()?;
+        let offered = self.offered_here();
+        let said = if !search.status.is_empty() {
+            search.status.trim_end_matches('.').to_owned()
+        } else if !search.done {
+            let answered =
+                |(_, state): &&(String, ProviderState)| !matches!(state, ProviderState::Searching);
+            format!(
+                "Looking for sources · {} of {} answered",
+                search.providers.iter().filter(answered).count(),
+                search.providers.len()
+            )
+        } else if offered.is_empty() {
+            "No source was found for it".to_owned()
+        } else {
+            "Choose a source to play. Best first".to_owned()
+        };
+        if offered.is_empty() {
+            return Some((said, None));
+        }
+        let at = offered
+            .iter()
+            .position(|i| Some(*i) == self.discover.picking)
+            .unwrap_or(0);
+        let rows: Vec<_> = offered
+            .iter()
+            .enumerate()
+            .map(|(place, &index)| {
+                source_offer(
+                    &search.candidates[index],
+                    ("handoff-source", index),
+                    "Play",
+                    keys_here && place == at,
+                    false,
+                )
+                .map(style::tabbable)
+                .debug_selector(move || format!("handoff-source-{place}"))
+                .on_click(cx.listener(move |this, _, w, cx| this.take_here(index, w, cx)))
+            })
+            .collect();
+        let list = div()
+            .w_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .on_children_prepainted(self.chrome.panel_rows.record())
+                    .id("handoff-pick")
+                    .debug_selector(|| "handoff-pick".into())
+                    .role(Role::List)
+                    .aria_label("Which source?")
+                    .w_full()
+                    .min_h_0()
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.chrome.panel_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(style::FAINT))
+                    .child("↑ ↓ to move · Enter to play"),
+            );
+        Some((said, Some(list.into_any_element())))
+    }
+
     /// Check found source `index` and, once it answers, switch to it.
     pub(crate) fn take_found(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let switching = self
@@ -4572,62 +4804,20 @@ impl Shell {
         } else if let Some(search) = search {
             for (place, &index) in found.iter().enumerate() {
                 let candidate = &search.candidates[index];
-                let (headline, made) = plain_quality(candidate);
-                let size = candidate.size.map_or("Size unknown".into(), megabytes);
                 let taking = adding.is_some_and(|(a, ..)| a.same_release(candidate));
-                let note = match &candidate.verified {
-                    Some(Verified::Failed(why)) => failed_mark(why).to_owned(),
-                    Some(Verified::Slow { .. }) => "Too slow".into(),
-                    Some(Verified::Unanswered) => "No answer".into(),
-                    _ => health_word(candidate).to_owned(),
-                };
-                let facts = [size, note, made, candidate.providers()]
-                    .into_iter()
-                    .filter(|fact| !fact.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let keyed = cursor == Some(first + place);
                 rows = rows.child(
-                    style::chip_style(false)
-                        .id(("found-source", index))
-                        .debug_selector(move || format!("found-source-{place}"))
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(format!(
-                            "Switch to {headline}, {facts}. {}",
-                            candidate.name
-                        )))
-                        .aria_selected(keyed)
-                        .when(keyed, |b| {
-                            b.border_color(rgb(style::FOCUS)).aria_active_descendant()
-                        })
-                        .when(busy && !taking, |b| b.opacity(0.55))
-                        .when(!busy, |b| {
-                            b.on_click(
-                                cx.listener(move |this, _, w, cx| this.take_found(index, w, cx)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
-                                .when(taking, |line| {
-                                    line.child(style::pill_busy(
-                                        ("found-ring", index),
-                                        "Checking…",
-                                        style::Tone::Accent,
-                                    ))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .truncate()
-                                .child(facts),
-                        ),
+                    source_offer(
+                        candidate,
+                        ("found-source", index),
+                        "Switch to",
+                        cursor == Some(first + place),
+                        taking,
+                    )
+                    .debug_selector(move || format!("found-source-{place}"))
+                    .when(busy && !taking, |b| b.opacity(0.55))
+                    .when(!busy, |b| {
+                        b.on_click(cx.listener(move |this, _, w, cx| this.take_found(index, w, cx)))
+                    }),
                 );
             }
         }
@@ -5341,35 +5531,32 @@ impl Shell {
                 None
             }
         };
+        let backdrop_id = SharedString::from(format!("title-backdrop-{}", view.catalog.id));
         let top = div()
             .relative()
             .rounded_xl()
             .overflow_hidden()
             .bg(rgb(style::PANEL))
             .when_some(backdrop, |top, image| {
-                top.child(
-                    img(image)
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .rounded_xl()
-                        .object_fit(gpui::ObjectFit::Cover),
-                )
-                // The page's colour over the art, so the words read.
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .rounded_xl()
-                        .bg(gpui::linear_gradient(
+                let over = || div().absolute().top_0().left_0().size_full().rounded_xl();
+                // It arrives after the words, so it comes up behind them.
+                top.child(motion::fade(
+                    backdrop_id,
+                    over()
+                        .debug_selector(|| "title-backdrop".into())
+                        .child(
+                            img(image)
+                                .size_full()
+                                .rounded_xl()
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                        // The page's colour over the art, so the words read.
+                        .child(over().bg(gpui::linear_gradient(
                             90.,
                             gpui::linear_color_stop(gpui::rgba(0x100f1ce6), 0.),
                             gpui::linear_color_stop(gpui::rgba(0x100f1cb3), 1.),
-                        )),
-                )
+                        ))),
+                ))
             })
             .child(
                 div()
@@ -6382,17 +6569,17 @@ impl Shell {
 }
 
 /// Searches TMDB. Tests answer without the network.
-pub type SearchCatalog =
-    fn(&torflix_providers::Http, &str, &str, u32) -> torflix_providers::Result<Vec<Hit>>;
+pub type SearchCatalog = BrowseCatalog;
 
 #[cfg(not(test))]
 pub fn search_catalog(
     http: &torflix_providers::Http,
     key: &str,
     query: &str,
+    kind: Option<torflix_providers::Kind>,
     page: u32,
 ) -> torflix_providers::Result<Vec<Hit>> {
-    torflix_providers::meta::search(http, key, query, page)
+    torflix_providers::meta::search(http, key, query, kind, page)
 }
 
 #[cfg(test)]
@@ -6400,6 +6587,7 @@ pub fn search_catalog(
     _: &torflix_providers::Http,
     _: &str,
     _: &str,
+    _: Option<torflix_providers::Kind>,
     _: u32,
 ) -> torflix_providers::Result<Vec<Hit>> {
     Ok(Vec::new())
@@ -6703,6 +6891,64 @@ enum Cursor {
 /// being started, and what a check found (it plays, at what rate; it is
 /// too slow, by how much; it did not answer).
 #[allow(clippy::too_many_arguments)]
+/// A source offered over the picture or on the opening screen: how good it
+/// is, then its size, how well it is shared and where it is from. `keyed`
+/// is where the arrows are; `taking` while it is being checked.
+fn source_offer(
+    candidate: &Candidate,
+    id: (&'static str, usize),
+    verb: &str,
+    keyed: bool,
+    taking: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let (headline, made) = plain_quality(candidate);
+    let size = candidate.size.map_or("Size unknown".into(), megabytes);
+    let note = match &candidate.verified {
+        Some(Verified::Failed(why)) => failed_mark(why).to_owned(),
+        Some(Verified::Slow { .. }) => "Too slow".into(),
+        Some(Verified::Unanswered) => "No answer".into(),
+        _ => health_word(candidate).to_owned(),
+    };
+    let facts = [size, note, made, candidate.providers()]
+        .into_iter()
+        .filter(|fact| !fact.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    style::chip_style(false)
+        .id(id)
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!(
+            "{verb} {headline}, {facts}. {}",
+            candidate.name
+        )))
+        .aria_selected(keyed)
+        .when(keyed, |b| {
+            b.border_color(rgb(style::FOCUS)).aria_active_descendant()
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
+                .when(taking, |line| {
+                    line.child(style::pill_busy(
+                        ("found-ring", id.1),
+                        "Checking…",
+                        style::Tone::Accent,
+                    ))
+                }),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(facts),
+        )
+}
+
 fn source_row(
     ranked: &Ranked,
     candidate: &Candidate,

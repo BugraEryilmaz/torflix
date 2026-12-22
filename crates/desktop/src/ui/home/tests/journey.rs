@@ -2705,7 +2705,7 @@ fn discover_searches_as_the_viewer_types(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     shell.update_in(cx, |s, window, cx| {
         s.credentials.set(crate::ui::settings::TMDB, "token");
-        s.search_catalog = |_, _, _, _| {
+        s.search_catalog = |_, _, _, _, _| {
             ASKED.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         };
@@ -3827,7 +3827,7 @@ fn a_search_goes_past_its_first_page(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     shell.update_in(cx, |s, window, cx| {
         let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
-        s.search_catalog = |_, _, query, page| {
+        s.search_catalog = |_, _, query, _, page| {
             let ids = match (query, page) {
                 ("night", 1) => 1..=20,
                 ("night", 2) => 20..=24,

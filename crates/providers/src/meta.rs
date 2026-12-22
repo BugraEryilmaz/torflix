@@ -18,8 +18,17 @@ const SEASONS_MAX: usize = 40;
 /// are asked at once; the kinds' lists are a bonus, and a failure of one
 /// of them leaves the mixed list as it is. `page` counts from 1; one with
 /// nothing in it is past the last.
-pub fn search(http: &Http, key: &str, query: &str, page: u32) -> Result<Vec<Hit>> {
+pub fn search(
+    http: &Http,
+    key: &str,
+    query: &str,
+    kind: Option<Kind>,
+    page: u32,
+) -> Result<Vec<Hit>> {
     let tmdb = Tmdb::new(http, key.to_owned());
+    if let Some(kind) = kind {
+        return tmdb.search_kind(kind, query, page);
+    }
     let (mixed, movies, series) = std::thread::scope(|scope| {
         let movies = scope.spawn(|| tmdb.search_kind(Kind::Movie, query, page));
         let series = scope.spawn(|| tmdb.search_kind(Kind::Series, query, page));

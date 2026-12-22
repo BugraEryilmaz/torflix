@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, PathPromptOptions,
-    Role, ScrollHandle, SharedString, Window, div, img, prelude::*, px, relative, rgb,
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, PathPromptOptions, Role,
+    ScrollHandle, SharedString, Window, div, prelude::*, px, rgb,
 };
 use torflix_core::WorkKind;
 use torflix_core::policy::download::{Removal, State};
@@ -581,7 +581,16 @@ impl Shell {
             let _ = this.update(cx, |shell, cx| {
                 shell.notice = match (released, deleted) {
                     (Ok(r), Some(Err(e))) => {
-                        format!("Removed “{}”, but {e}", r.download.title).into()
+                        shell.fail(
+                            format!(
+                                "Removed “{}”, but some of its files could not be deleted.",
+                                r.download.title
+                            ),
+                            crate::ui::home::Retry::Nothing,
+                            format!("{e}\n{}", r.download.dir().display()),
+                            cx,
+                        );
+                        shell.notice.clone()
                     }
                     (Ok(r), _) => match r.removal {
                         Removal::DeleteFiles => {
@@ -599,7 +608,10 @@ impl Shell {
                         )
                         .into(),
                     },
-                    (Err(e), _) => format!("Cannot remove the download: {e:#}").into(),
+                    (Err(e), _) => {
+                        shell.report(format!("Cannot remove the download: {e:#}"), cx);
+                        shell.notice.clone()
+                    }
                 };
                 shell.reload_downloads(cx);
             });
@@ -643,10 +655,12 @@ impl Shell {
                 cx.spawn(async move |this, cx| {
                     let result = reply.await;
                     let _ = this.update(cx, |shell, cx| {
-                        shell.notice = match result {
-                            Ok(()) => "Found it. It plays from there now".into(),
-                            Err(e) => format!("Cannot update the download: {e:#}").into(),
-                        };
+                        match result {
+                            Ok(()) => shell.notice = "Found it. It plays from there now".into(),
+                            Err(e) => {
+                                shell.report(format!("Cannot update the download: {e:#}"), cx)
+                            }
+                        }
                         shell.reload_downloads(cx);
                     });
                 })
@@ -1023,13 +1037,7 @@ impl Shell {
             .rounded_md()
             .overflow_hidden()
             .bg(rgb(SURFACE))
-            .when_some(
-                match art {
-                    Poster::Ready(image, _) => Some(image),
-                    _ => None,
-                },
-                |frame, image| frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
-            );
+            .children(art.filling());
         let words = div().flex_1().min_w_0().flex().flex_col().gap_2();
         div()
             .id(SharedString::from(format!("download-{id}")))
@@ -1096,23 +1104,22 @@ impl Shell {
                                     )),
                             ),
                     )
-                    .child(
-                        div()
-                            .h(px(4.))
-                            .w_full()
-                            .rounded_full()
-                            .bg(rgb(0x2c2b3d))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .w(relative(fraction as f32))
-                                    .bg(rgb(ACCENT)),
-                            ),
-                    )
+                    .child(style::progress_said(
+                        SharedString::from(format!("download-{id}-progress")),
+                        format!("{title}, downloaded"),
+                        fraction as f32,
+                        ACCENT,
+                    ))
                     .when(!status.is_empty(), |row| {
                         row.child(
                             div()
+                                // Told when it changes, not at every rate.
+                                .id(SharedString::from(format!("download-{id}-state")))
+                                .role(Role::Status)
+                                .aria_label(SharedString::from(match trouble {
+                                    true => format!("{title}: {status}"),
+                                    false => format!("{title}: {word}"),
+                                }))
                                 .text_sm()
                                 .text_color(rgb(if trouble { style::CAUTION } else { MUTED }))
                                 .child(status),

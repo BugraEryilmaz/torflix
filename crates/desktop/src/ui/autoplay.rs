@@ -447,11 +447,13 @@ impl Shell {
     }
 
     /// Play the episode after `work`, which just stopped: from its saved
-    /// source, or from its page, which finds one.
+    /// source, or from its page, which finds one. `opening` is the wait it
+    /// belongs to: given up, or another title chosen, nothing starts.
     pub(crate) fn play_following(
         &mut self,
         profile: ProfileId,
         work: WorkId,
+        opening: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -470,6 +472,7 @@ impl Shell {
                 // for another page or profile.
                 let here = shell.session.is_none()
                     && shell.handoff
+                    && shell.openings == opening
                     && shell.profile.as_ref().map(|p| p.id) == Some(profile);
                 match next.filter(|_| here) {
                     // One without a source yet opens its page, which finds
@@ -498,8 +501,15 @@ impl Shell {
         .detach();
     }
 
-    /// Open library title `card` again, from the source it was just given.
-    pub(crate) fn play_again(&mut self, card: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open library title `card` again, from the source it was just given,
+    /// while `opening` is still what the viewer waits for.
+    pub(crate) fn play_again(
+        &mut self,
+        card: u64,
+        opening: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
@@ -517,7 +527,7 @@ impl Shell {
                     Err(e) => shell.report(format!("Cannot load the library: {e:#}"), cx),
                 }
                 // Given up with Escape, or left, meanwhile.
-                if !shell.handoff || shell.session.is_some() {
+                if !shell.handoff || shell.openings != opening || shell.session.is_some() {
                     return;
                 }
                 if let Some(found) = shell.card(card).filter(|c| c.source.is_some()) {
@@ -537,7 +547,7 @@ impl Shell {
         self.handoff
             && self.session.is_none()
             && self.page == Page::Title
-            && (self.starting() || self.discover.loading_saved)
+            && (self.starting() || self.discover.loading_saved || self.discover.picking.is_some())
     }
 
     /// No next episode after all, or the viewer gave up waiting for it:
@@ -548,6 +558,7 @@ impl Shell {
         }
         self.handoff = false;
         self.holding = None;
+        self.discover.picking = None;
         if self.play_after.take().is_some() {
             // What was playing stops all the same: its page comes back.
             self.after_stop = crate::ui::home::AfterStop::Return;
@@ -592,6 +603,7 @@ impl Shell {
         // being read from the library is still on its way to playing.
         let finding = self.page == Page::Title
             && (self.discover.loading_saved
+                || self.discover.picking.is_some()
                 || self.discover.title.as_ref().is_some_and(|view| {
                     view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some())
                 }));

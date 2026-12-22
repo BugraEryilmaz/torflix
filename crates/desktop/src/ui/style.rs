@@ -222,8 +222,7 @@ pub fn toggle(
     shown: &str,
     on: bool,
 ) -> Stateful<gpui::Div> {
-    div()
-        .id(id)
+    tabbable(div().id(id))
         .debug_selector(move || id.to_owned())
         .role(Role::CheckBox)
         .aria_label(SharedString::from(name.to_owned()))
@@ -378,6 +377,24 @@ pub fn progress(fraction: f32, color: u32) -> gpui::Div {
                 .w(gpui::relative(fraction.clamp(0., 1.)))
                 .bg(rgb(color)),
         )
+}
+
+/// [`progress`] of `name`, which assistive technology reads as a percentage.
+pub fn progress_said(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    fraction: f32,
+    color: u32,
+) -> Stateful<gpui::Div> {
+    let percent = (fraction.clamp(0., 1.) * 100.).floor();
+    progress(fraction, color)
+        .id(id)
+        .role(Role::ProgressIndicator)
+        .aria_label(name.into())
+        .aria_value(SharedString::from(format!("{percent}%")))
+        .aria_numeric_value(f64::from(percent))
+        .aria_min_numeric_value(0.)
+        .aria_max_numeric_value(100.)
 }
 
 /// A size: "1.4 GB", "350 MB". Every size and rate the app shows is

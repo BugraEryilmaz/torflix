@@ -991,7 +991,7 @@ fn many_seasons_stay_on_one_line(cx: &mut TestAppContext) {
 }
 
 /// Trying one source after another can take a while too: the list of them
-/// is offered from the card, on the title's page.
+/// is offered on the card, and from there on the title's page.
 #[gpui::test]
 fn a_long_search_offers_the_list_of_sources(cx: &mut TestAppContext) {
     let (store, _ada) = ada_store(false);
@@ -1021,6 +1021,8 @@ fn a_long_search_offers_the_list_of_sources(cx: &mut TestAppContext) {
     }
     assert_eq!(cx.debug_bounds("handoff-stop"), Some(stop), "it stays put");
     super::click(cx, "handoff-sources");
+    assert_eq!(cx.debug_bounds("handoff-stop"), Some(stop), "it stays put");
+    super::click(cx, "handoff-page");
     shell.read_with(cx, |s, _| {
         assert_eq!(s.page, Page::Title);
         assert!(!s.handoff && !s.starting());

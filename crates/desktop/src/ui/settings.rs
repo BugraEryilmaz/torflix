@@ -382,8 +382,13 @@ pub(crate) fn setting(name: &'static str, control: impl IntoElement) -> gpui::St
                 .pt(px(9.))
                 .child(name),
         )
-        .child(div().flex_1().min_w(px(280.)).child(control))
+        // In a narrow window the control goes under its name, with the whole
+        // line to itself.
+        .child(div().flex_1().min_w(px(BESIDE)).child(control))
 }
+
+/// The least a setting's controls need to stand beside its name.
+const BESIDE: f32 = 480.;
 
 /// A named line of text, in the same two columns as [`setting`].
 pub(crate) fn fact(name: &'static str, text: impl IntoElement) -> gpui::Stateful<gpui::Div> {
@@ -737,7 +742,8 @@ impl Shell {
         let kept = match self.credentials.set(TMDB, &key) {
             Storage::Os => String::new(),
             Storage::Session { reason } => {
-                format!(" Kept until Torflix quits: the credential store refused it ({reason}).")
+                log::warn!("The credential store refused the TMDB token: {reason}");
+                " This computer would not keep it, so it lasts until Torflix quits.".to_owned()
             }
         };
         self.settings_page.key_unchecked = checked.is_err();
@@ -779,7 +785,11 @@ impl Shell {
     fn remove_key(&mut self, cx: &mut Context<Self>) {
         self.settings_page.key_status = match self.credentials.delete(TMDB) {
             Ok(()) => "Removed".into(),
-            Err(e) => format!("Cannot remove the key: {e}").into(),
+            Err(e) => {
+                log::warn!("Cannot remove the TMDB token: {e}");
+                "It could not be removed. Unlock this computer's credential store, then try again."
+                    .into()
+            }
         };
         self.settings_page.tmdb_saved = self.credentials.get(TMDB).is_some();
         self.settings_page.connected = false;
@@ -977,10 +987,10 @@ impl Shell {
     fn stored(&self, what: &str, storage: Storage) -> SharedString {
         match storage {
             Storage::Os => format!("{what} saved in the system credential store").into(),
-            Storage::Session { reason } => format!(
-                "{what} kept until Torflix quits. The credential store refused it: {reason}"
-            )
-            .into(),
+            Storage::Session { reason } => {
+                log::warn!("The credential store refused {what}: {reason}");
+                format!("{what} kept until Torflix quits: this computer would not store it.").into()
+            }
         }
     }
 
@@ -1018,7 +1028,11 @@ impl Shell {
     fn forget_credential(&mut self, name: &'static str, cx: &mut Context<Self>) {
         self.settings_page.subtitle_status = match self.credentials.delete(name) {
             Ok(()) => "Removed".into(),
-            Err(e) => format!("Cannot remove it: {e}").into(),
+            Err(e) => {
+                log::warn!("Cannot remove {name}: {e}");
+                "It could not be removed. Unlock this computer's credential store, then try again."
+                    .into()
+            }
         };
         self.settings_page.subdl_saved = self.credentials.get(SUBDL).is_some();
         self.settings_page.os_saved = self.credentials.get(OPENSUBTITLES_LOGIN).is_some();
@@ -1771,9 +1785,9 @@ impl Shell {
         let page = &self.settings_page;
         let storage = match self.credentials.storage() {
             Storage::Os => "Keys are kept in the system credential store.".to_owned(),
-            Storage::Session { reason } => format!(
-                "The system credential store is unavailable ({reason}). Keys are kept until Torflix quits."
-            ),
+            Storage::Session { .. } => "This computer's credential store does not answer, so keys \
+                                        are kept until Torflix quits."
+                .to_owned(),
         };
         let field = page
             .tmdb

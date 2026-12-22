@@ -61,6 +61,9 @@ pub struct ImportPage {
     pub cancel: Option<Cancel>,
     /// The link or file last opened, for Try again.
     pub asked: String,
+    /// What had the keys when it was opened: they move to what was found
+    /// only if they are still there.
+    from: Option<FocusHandle>,
 }
 
 impl ImportPage {
@@ -75,8 +78,14 @@ impl ImportPage {
             stage: Stage::Idle,
             status: SharedString::default(),
             asked: String::new(),
+            from: None,
             cancel: None,
         }
+    }
+
+    /// The keys are here as a torrent is opened.
+    pub(crate) fn asked_from(&mut self, window: &Window, cx: &App) {
+        self.from = window.focused(cx);
     }
 
     /// Stop any resolution and forget the page's state.
@@ -173,6 +182,7 @@ impl Shell {
         let cancel = Cancel::new();
         self.import.cancel = Some(cancel.clone());
         self.import.asked = input.clone();
+        self.import.asked_from(window, cx);
         self.import.stage = Stage::Resolving;
         self.import.status =
             "Finding the torrent's file list. A magnet link can take up to a minute.".into();
@@ -214,6 +224,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.import.from.take();
         match result {
             Ok(metainfo) => {
                 let found = videos(&metainfo.files);
@@ -230,7 +241,9 @@ impl Shell {
                     chosen,
                 };
                 self.choose_file(chosen, cx);
-                self.import.focus.focus(window, cx);
+                if from.is_none() || window.focused(cx) == from {
+                    self.import.focus.focus(window, cx);
+                }
             }
             Err(error) => {
                 self.import.stage = Stage::Idle;
