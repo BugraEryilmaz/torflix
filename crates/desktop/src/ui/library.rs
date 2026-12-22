@@ -78,6 +78,8 @@ pub struct Work {
     pub suggestion: bool,
     /// Its state, shown over the poster.
     pub badge: Option<Badge>,
+    /// The finished download whose own file is to play, and nothing else.
+    pub copy: Option<i64>,
 }
 
 impl Work {
@@ -183,6 +185,7 @@ impl Work {
             open: Some(open),
             suggestion: false,
             badge: None,
+            copy: None,
         }
     }
 
@@ -212,6 +215,7 @@ impl Work {
             artwork: None,
             suggestion: false,
             badge: None,
+            copy: None,
         }
     }
 }
@@ -273,6 +277,7 @@ fn sample(id: u64, title: &str, detail: String) -> Work {
         artwork: None,
         suggestion: false,
         badge: None,
+        copy: None,
     }
 }
 

@@ -372,12 +372,13 @@ impl Shell {
     /// Offer the episode after `finished` on the page playback returned to,
     /// counting down when it can play, unless the viewer chose to watch the
     /// credits (`stayed`). Nothing is offered over what was asked for since
-    /// `opening`.
+    /// `opening`, nor on a page gone to since `visit`.
     pub(crate) fn offer_next(
         &mut self,
         finished: WorkId,
         stayed: bool,
         opening: u64,
+        visit: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -394,6 +395,7 @@ impl Shell {
                 Ok(Some((card, line))) => {
                     if shell.session.is_some()
                         || shell.openings != opening
+                        || shell.discover.open_epoch != visit
                         || shell.handoff
                         || !shell.page.takes_offer()
                         || shell.profile.as_ref().map(|p| p.id) != Some(profile)

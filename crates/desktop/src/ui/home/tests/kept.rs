@@ -398,6 +398,11 @@ fn a_cards_dots_open_its_menu(cx: &mut TestAppContext) {
     cx.simulate_accessibility_activation();
     cx.run_until_parked();
     assert!(a11y(cx).contains("\"More for Coastline"), "{}", a11y(cx));
+    // Offered to a screen reader as something to press.
+    let tree = a11y(cx);
+    let dots = &tree[..tree.find("More for Coastline").unwrap()];
+    let dots = &dots[dots.rfind("accesskit_id").unwrap()..];
+    assert!(dots.contains("Click"), "{dots}");
     super::click(cx, "card-more-0");
     shell.read_with(cx, |s, _| {
         assert!(s.menu.is_some());

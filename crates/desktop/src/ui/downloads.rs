@@ -240,6 +240,16 @@ impl Shell {
         cx.notify();
     }
 
+    /// A finished download was to play, and its file is not where it was: its
+    /// row says so, with the ways to find it.
+    pub(crate) fn copy_gone(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.downloads.list.iter_mut().find(|d| d.id == id) {
+            d.state = State::Missing;
+            d.error = Some(downloads::GONE.into());
+        }
+        self.show_download(id, window, cx);
+    }
+
     /// The finished download `work` was asked to play from, when the library
     /// has its title on another source.
     pub(crate) fn copy_of(&self, work: &crate::ui::library::Work) -> Option<i64> {
@@ -272,6 +282,7 @@ impl Shell {
             info_hash: d.info_hash.clone(),
             file: d.file,
         });
+        card.copy = Some(id);
         let elsewhere = self.session.as_ref().is_some_and(|session| {
             session.card == card.id
                 && !matches!(&session.switcher.origin,

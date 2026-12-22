@@ -265,6 +265,9 @@ pub fn found_root(download: &Download, picked: &Path) -> Option<PathBuf> {
     None
 }
 
+/// What a finished download whose files are gone says.
+pub const GONE: &str = "Its drive or folder is missing. Reconnect it or choose where it moved.";
+
 /// Completed downloads whose files are gone are marked missing, or
 /// recovered when their drive is back. At startup (`requeue`), work that
 /// was running is queued again.
@@ -273,10 +276,7 @@ pub fn recover(store: &Store, requeue: bool) -> anyhow::Result<()> {
     for d in downloads {
         let next = match d.state {
             State::Running | State::Verifying if requeue => Some((State::Queued, None)),
-            State::Complete if !present(&d) => Some((
-                State::Missing,
-                Some("Its drive or folder is missing. Reconnect it or choose where it moved."),
-            )),
+            State::Complete if !present(&d) => Some((State::Missing, Some(GONE))),
             State::Missing if present(&d) => Some((State::Complete, None)),
             _ => None,
         };

@@ -381,6 +381,7 @@ impl Shell {
         self.autoplay = None;
         self.discover.replace = None;
         self.copy_played = self.copy_of(work);
+        self.copy_asked = work.copy;
         let Some(source) = work.source.clone() else {
             self.notice = format!("“{}” is a sample card with no source", work.title).into();
             cx.notify();
@@ -411,6 +412,7 @@ impl Shell {
         let mut options = self.options();
         let from_start = self.from_start;
         let (card, title) = (work.id, work.title.clone());
+        let own_file = work.copy.is_some();
         log::info!("Playing {}", Sensitive(&title));
         let (actions, receive) = mpsc::channel();
         let (switches, switch_requests) = mpsc::channel();
@@ -454,6 +456,10 @@ impl Shell {
                 }
             }
             let notice = |text: &str| {
+                // Nothing takes the place of a copy that was asked for.
+                if own_file {
+                    return;
+                }
                 let _ = send.try_send(Event::Snapshot(Box::new(Snapshot {
                     notice: text.into(),
                     ..Default::default()
@@ -462,6 +468,10 @@ impl Shell {
             // A completed download plays from disk, without the network.
             let (prepared, source, mut subtitle_files) =
                 prepare(&store, saving, source, &subtitle_cache, &notice);
+            if own_file && !prepared.offline {
+                let _ = send.send_blocking(Event::Ended(Err(COPY_GONE.into())));
+                return;
+            }
             let rules = settings.with_rule(&prepared.rule.clone().unwrap_or_default());
             options.audio_languages =
                 audio_tags(&rules, prepared.context.original_language.as_deref());
@@ -973,7 +983,14 @@ impl Shell {
                 {
                     self.navigate(Page::Home);
                 }
-                if let Err(error) = &result {
+                // The offline copy was asked for, and is gone: Downloads says
+                // so and finds it. Streaming instead is another choice.
+                let gone = self
+                    .copy_asked
+                    .filter(|_| matches!(&result, Err(e) if e == COPY_GONE));
+                if let Err(error) = &result
+                    && gone.is_none()
+                {
                     // Told in the words of the page it lands on: Enter and E
                     // act on Home's selected card, Play and the sources on a
                     // title's page.
@@ -1015,7 +1032,9 @@ impl Shell {
                     self.restore_focus(window, cx);
                 }
                 let card = session.card;
-                if let Err(error) = &result
+                if let Some(id) = gone {
+                    self.copy_gone(id, window, cx);
+                } else if let Err(error) = &result
                     && (unplayed || sources::gave_up(error))
                     && after == AfterStop::Return
                     // A download's own file: its title's source is well.
@@ -1042,6 +1061,7 @@ impl Shell {
                 // is offered at the end, not counted down to.
                 let stayed = session.credits.dismissed;
                 let opening = self.openings;
+                let visit = self.discover.open_epoch;
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(saved) = last {
                         saved.await;
@@ -1082,7 +1102,7 @@ impl Shell {
                             }
                             if let Some(work) = finished {
                                 if !asks {
-                                    shell.offer_next(work, stayed, opening, window, cx);
+                                    shell.offer_next(work, stayed, opening, visit, window, cx);
                                 }
                                 // A finished title seeds suggestions.
                                 shell.refresh_suggestions(window, cx);
@@ -1114,6 +1134,9 @@ fn release(metainfo: &[u8], file: usize) -> Option<String> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     Some(name.to_owned())
 }
+
+/// How a play of a download's own file ends when the file is gone.
+pub(crate) const COPY_GONE: &str = "the downloaded copy is not where it was";
 
 /// Read what the library knows about the work: its catalog entry, this
 /// series' rule, subtitles kept for it and a completed download, which
@@ -1230,11 +1253,7 @@ pub(crate) fn prepare(
             log::warn!("A completed download is missing its files");
             let id = download.id;
             let _ = store.run_blocking(move |r| {
-                r.set_download_state(
-                    id,
-                    State::Missing,
-                    Some("Its drive or folder is missing. Reconnect it or choose where it moved."),
-                )
+                r.set_download_state(id, State::Missing, Some(crate::downloads::GONE))
             });
             prepared.notice =
                 Some("The downloaded copy is missing, so this streams. Check Downloads.".into());

@@ -609,6 +609,10 @@ impl Shell {
     ) {
         self.panel = (self.panel != Some(panel)).then_some(panel);
         self.chrome.panel_on = None;
+        // A panel just opened has the arrows for its list.
+        if self.panel.is_some() && self.volume_focus.is_focused(window) {
+            self.player_focus.focus(window, cx);
+        }
         if self.panel == Some(Panel::Sources) {
             self.load_sources(window, cx);
         }
@@ -852,7 +856,11 @@ impl Shell {
         if event.keystroke.key == "escape" && self.close_topmost(cx) {
             return;
         }
+        // The volume slider's arrows are its own while it has the keys.
+        let sliding = matches!(event.keystroke.key.as_str(), "up" | "down")
+            && self.volume_focus.is_focused(window);
         if self.panel.is_some()
+            && !sliding
             && !event.keystroke.modifiers.modified()
             && self.panel_key(event.keystroke.key.as_str(), window, cx)
         {

@@ -1,8 +1,8 @@
 //! The reusable poster card used by every shelf.
 
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Pixels, Role,
-    SharedString, Window, div, img, prelude::*, px, rgb,
+    App, Bounds, ClickEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Pixels,
+    Role, SharedString, Window, div, img, prelude::*, px, rgb,
 };
 
 use crate::ui::library::Work;
@@ -386,9 +386,35 @@ impl RenderOnce for PosterCard {
                             }),
                     )
                     .when_some(self.on_menu.clone(), |frame, menu| {
+                        // A reader's press opens it where the dots are.
+                        let place = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+                        let (at, press) = (place.clone(), menu.clone());
                         frame.child(
                             div()
                                 .id("card-more")
+                                .on_a11y_action(gpui::accesskit::Action::Click, {
+                                    move |_, window, cx| {
+                                        let Some(at) = at.get() else { return };
+                                        let event = MouseDownEvent {
+                                            button: MouseButton::Left,
+                                            position: at.center(),
+                                            modifiers: Default::default(),
+                                            click_count: 1,
+                                            first_mouse: false,
+                                        };
+                                        press(&event, window, cx)
+                                    }
+                                })
+                                .child(
+                                    gpui::canvas(
+                                        move |bounds, _, _| place.set(Some(bounds)),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full(),
+                                )
                                 .debug_selector({
                                     let place = self.position;
                                     move || format!("card-more-{place}")

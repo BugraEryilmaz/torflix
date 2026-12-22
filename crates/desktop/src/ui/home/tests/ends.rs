@@ -136,6 +136,112 @@ fn a_late_offer_gives_way_to_what_was_asked_for_since(cx: &mut TestAppContext) {
     });
 }
 
+/// The viewer goes to another page before the next episode is known: the
+/// offer was for the page it was played from, and does not follow.
+#[gpui::test]
+fn an_offer_does_not_follow_to_another_page(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 562.);
+    super::click(cx, "credits-stay");
+    play_through(&shell, cx, &mut clock, 562.5, 600.);
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(End::Natural)), window, cx);
+        assert_eq!(s.page, Page::Home);
+        s.show_downloads(window, cx);
+    });
+    settle(&store, cx);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Downloads);
+        assert!(s.autoplay.is_none());
+    });
+}
+
+/// The volume slider's arrows change the volume, also beside an open list;
+/// a panel opened from it by its letter takes them for the list.
+#[gpui::test]
+fn the_volume_slider_keeps_its_arrows_beside_a_panel(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    shell.update_in(cx, |s, window, cx| {
+        s.volume_focus.focus(window, cx);
+        s.handle(
+            super::tracks_snapshot(&super::bilingual(1, None)),
+            window,
+            cx,
+        );
+    });
+    let volumes = |cx: &mut VisualTestContext, key| {
+        let _ = sent.try_iter().count();
+        press(cx, key);
+        let turned = |a: &Action| matches!(a, Action::Volume(_));
+        sent.try_iter().filter(turned).count()
+    };
+    press(cx, "l");
+    shell.read_with(cx, |s, _| assert!(s.panel.is_some()));
+    assert_eq!(volumes(cx, "down"), 0, "the list just opened has them");
+    shell.update_in(cx, |s, window, cx| s.volume_focus.focus(window, cx));
+    assert_eq!(volumes(cx, "down"), 1);
+    assert_eq!(volumes(cx, "up"), 1);
+}
+
+/// Play on a finished download whose file went missing since leads to its
+/// row, with the keys on Locate: nothing is streamed in its place.
+#[gpui::test]
+fn a_copy_that_is_gone_is_looked_for(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_owned();
+    let id = store
+        .run_blocking(move |r| {
+            let ada = r.profiles()?[0].id;
+            let (download, _) = r.start_download(ada, first, &path)?;
+            Ok(r.complete_download(download.id, &[])?.id)
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.show_downloads(window, cx));
+    settle(&store, cx);
+    // As it was when the page was read: its drive was there.
+    shell.update_in(cx, |s, window, cx| {
+        let row = &mut s.downloads.list[0];
+        row.state = torflix_core::policy::download::State::Complete;
+        row.error = None;
+        s.play_download(id, window, cx);
+        assert_eq!(s.copy_asked, Some(id));
+    });
+    cx.run_until_parked();
+    assert_eq!(playing(&shell, cx), Some(first));
+    shell.update_in(cx, |s, window, cx| {
+        let gone = crate::ui::playback::COPY_GONE;
+        s.handle(Event::Ended(Err(gone.into())), window, cx)
+    });
+    settle(&store, cx);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Downloads);
+        assert!(s.session.is_none() && s.failure.is_none() && !s.handoff);
+    });
+    let tree = a11y(cx);
+    assert!(tree.contains("Its files are not where they were"), "{tree}");
+    assert!(
+        focused_label(cx).contains("Show where"),
+        "{}",
+        focused_label(cx)
+    );
+    // From its card on Home the title plays from wherever it can.
+    play_work(&shell, cx, first);
+    shell.read_with(cx, |s, _| assert_eq!(s.copy_asked, None));
+}
+
 /// What is typed for another indexer while the first is being asked stays.
 #[gpui::test]
 fn an_indexers_answer_leaves_newer_words_alone(cx: &mut TestAppContext) {

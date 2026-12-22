@@ -478,6 +478,8 @@ pub struct Shell {
     /// The finished download whose own file was asked for, where its title
     /// plays from another source by now.
     pub(crate) copy_played: Option<i64>,
+    /// The finished download whose own file what plays was asked to be.
+    pub(crate) copy_asked: Option<i64>,
     pub(crate) notice_height: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
     /// Where cards, results and episodes were last laid out, so a menu
     /// opened from the keyboard appears beside the selected one.
@@ -672,6 +674,7 @@ impl Shell {
             notice_was: None,
             notice_gone: None,
             copy_played: None,
+            copy_asked: None,
             notice_height: Default::default(),
             card_bounds: Default::default(),
             page_scroll: ScrollHandle::new(),
