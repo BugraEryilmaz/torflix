@@ -50,6 +50,16 @@ pub enum Panel {
     Sources,
 }
 
+impl Panel {
+    fn width(self) -> f32 {
+        match self {
+            Panel::Details => DETAILS_WIDTH,
+            Panel::Sources => SOURCES_WIDTH,
+            Panel::Audio | Panel::Subtitles => TRACKS_WIDTH,
+        }
+    }
+}
+
 /// The pointer and the seek bar on the player page.
 #[derive(Default)]
 pub struct Chrome {
@@ -78,7 +88,7 @@ pub struct Chrome {
     pub cursor_task: Option<Task<()>>,
     /// The panel option Up and Down last moved to. None until they are
     /// used, when the current option is the starting point.
-    pub panel_cursor: Option<usize>,
+    pub panel_on: Option<PanelRow>,
     /// How many times the pointer was hidden, for tests.
     pub cursor_hides: usize,
     /// The open panel's scroll, so the keyed option stays in view.
@@ -93,6 +103,15 @@ pub struct Chrome {
     /// A panel that was closed: drawn fading, out of the pointer's way,
     /// until this is done.
     pub panel_leaving: Option<(Panel, Task<()>)>,
+}
+
+/// What a row of a panel is, however the rows move about it: the keys stay
+/// on it, and Enter chooses that and nothing that came in its place.
+#[derive(Clone)]
+pub enum PanelRow {
+    Track(Action),
+    Saved(String, usize),
+    Found(Box<torflix_core::policy::release::Candidate>),
 }
 
 /// What choosing a panel option does.
@@ -585,7 +604,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.panel = (self.panel != Some(panel)).then_some(panel);
-        self.chrome.panel_cursor = None;
+        self.chrome.panel_on = None;
         if self.panel == Some(Panel::Sources) {
             self.load_sources(window, cx);
         }
@@ -648,6 +667,42 @@ impl Shell {
         }
     }
 
+    /// What option `at` of the open panel is.
+    fn panel_row(&self, option: PanelOption) -> Option<PanelRow> {
+        Some(match option {
+            PanelOption::Track(action) => PanelRow::Track(action),
+            PanelOption::Source(at) => {
+                let source = self.session.as_ref()?.switcher.sources.get(at)?;
+                PanelRow::Saved(source.info_hash.clone(), source.file)
+            }
+            PanelOption::Found(at) => PanelRow::Found(Box::new(self.found(at)?.clone())),
+        })
+    }
+
+    /// Where the row the keys are on stands in the open panel now. None once
+    /// it is not there any more.
+    pub(crate) fn panel_at(&self) -> Option<usize> {
+        let on = self.chrome.panel_on.as_ref()?;
+        self.panel_options().iter().position(|(option, _)| {
+            match (on, option) {
+                (PanelRow::Track(a), PanelOption::Track(b)) => a == b,
+                (PanelRow::Saved(hash, file), PanelOption::Source(_)) => {
+                    matches!(self.panel_row(*option), Some(PanelRow::Saved(h, f))
+                        if h.eq_ignore_ascii_case(hash) && f == *file)
+                }
+                // One that was found and is saved since is still that one.
+                (PanelRow::Found(on), PanelOption::Source(_)) => {
+                    matches!(self.panel_row(*option), Some(PanelRow::Saved(h, _))
+                        if on.info_hash.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&h)))
+                }
+                (PanelRow::Found(on), PanelOption::Found(at)) => {
+                    self.found(*at).is_some_and(|c| c.same_release(on))
+                }
+                _ => false,
+            }
+        })
+    }
+
     /// Up, Down and Enter in a panel with options. False when the key is
     /// not the panel's.
     fn panel_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -671,12 +726,11 @@ impl Shell {
         }
         let last = options.len() - 1;
         let at = self
-            .chrome
-            .panel_cursor
+            .panel_at()
             .unwrap_or_else(|| options.iter().position(|(_, on)| *on).unwrap_or(0))
             .min(last);
         let reveal = |this: &mut Self, to: usize, window: &mut Window| {
-            this.chrome.panel_cursor = Some(to);
+            this.chrome.panel_on = this.panel_row(options[to].0);
             if to == 0 {
                 // The first option: the panel's heading shows with it.
                 this.chrome.panel_scroll.set_offset(Point::default());
@@ -694,7 +748,7 @@ impl Shell {
             // Space chooses too, as in every list: it is not Pause while
             // the list has the keys.
             "enter" | "space" => {
-                self.chrome.panel_cursor = Some(at);
+                self.chrome.panel_on = self.panel_row(options[at].0);
                 match options[at] {
                     (PanelOption::Track(action), _) => self.choose_track(action, window, cx),
                     (PanelOption::Found(index), _) => self.take_found(index, window, cx),
@@ -1426,7 +1480,7 @@ impl Shell {
                             div().id("Pause").border_2().border_color(rgba(0)),
                         )
                         // A white ring would vanish on the white button.
-                        .focus_visible(|s| s.border_color(rgb(crate::ui::card::ACCENT)))
+                        .focus_visible(|s| s.border_color(rgb(style::FOCUS)))
                         .debug_selector(|| "Pause".into())
                         .role(Role::Button)
                         .aria_label(if paused {
@@ -2025,6 +2079,12 @@ impl Shell {
         };
         div()
             .id("player-handoff")
+            // With the keys on it a reader follows the list it asks from.
+            .role(Role::Group)
+            .aria_label(match &what {
+                Some(what) => SharedString::from(format!("{heading} {what}")),
+                None => heading.into(),
+            })
             .track_focus(&self.player_focus)
             .key_context("Player")
             .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
@@ -2332,21 +2392,22 @@ impl Shell {
         };
         let bar = self.bar_layer(window, cx);
         let zone = bar_zone(window);
-        let panel_open = self.panel.is_some();
+        // While it opens, a panel that would reach the card in the middle
+        // stands under the card's Stop instead.
+        let opening = self.opening();
+        let middle = window.viewport_size().width / 2. - px(CARD_WIDTH / 2. - 12.);
+        let under = |panel: Panel| opening && px(panel.width() + 12.) > middle;
+        let gone = self.chrome.panel_leaving.as_ref().map(|(panel, _)| *panel);
         let more_below = more_below(&self.chrome.panel_scroll);
         let stage = self.opening_stage(cx);
-        let panel_width = self.panel.map(|panel| match panel {
-            Panel::Details => DETAILS_WIDTH,
-            Panel::Sources => SOURCES_WIDTH,
-            Panel::Audio | Panel::Subtitles => TRACKS_WIDTH,
-        });
+        let panel_width = self.panel.map(Panel::width);
         // The ring in a panel is the keys' place: gone while a control
         // outside it has them.
         let keyed = self
-            .chrome
-            .panel_cursor
+            .panel_at()
             .filter(|_| self.player_focus.is_focused(window));
-        let panel = self.panel.map(|panel| self.panel_content(panel, keyed, cx));
+        let shown = self.panel;
+        let panel = shown.map(|panel| self.panel_content(panel, keyed, cx));
         let leaving = self
             .leaving_panel(cx)
             .map(|panel| style::picture(|| self.panel_content(panel, None, cx)));
@@ -2407,7 +2468,7 @@ impl Shell {
                     // A closed panel fades where it was, under what takes
                     // the mouse: a click there is on the picture already.
                     .children(leaving.map(|panel| {
-                        panel_place(zone).child(
+                        panel_place(zone, gone.is_some_and(under)).child(
                             div()
                                 .debug_selector(|| "panel-leaving".into())
                                 .max_h_full()
@@ -2532,13 +2593,13 @@ impl Shell {
                         .top_0()
                         .left_0()
                         .bottom_0()
-                        // Beside an open panel, never under it.
-                        .right(px(panel_width.map_or(0., |width| width + 12.)))
+                        .right_0()
                         .flex()
                         .items_center()
                         .justify_center()
                         // Where the card before it had Stop: one place to
-                        // give up through the whole opening.
+                        // give up through the whole opening. A panel opens
+                        // under it, as the sources do on that card.
                         .child(opening_card(
                             "player-opening",
                             "Opening",
@@ -2562,8 +2623,8 @@ impl Shell {
                         )),
                 )
             })
-            // The next episode, over the end credits: at the right, or at
-            // the left while a panel takes the right.
+            // The next episode, over the end credits: at the left, clear of
+            // the panels, so it stays where it is when one opens.
             .children(self.credits_view(window, cx).map(|card| {
                 div()
                     .absolute()
@@ -2571,15 +2632,20 @@ impl Shell {
                     .bottom(zone + px(12.))
                     .left(px(24.))
                     .flex()
-                    .when(panel_open, |row| row.justify_start())
-                    .when(!panel_open, |row| row.justify_end())
+                    .justify_start()
                     .child(card)
             }))
             .children(panel.map(|panel| {
                 // As tall as what it holds, above the bar: a short panel
                 // leaves the picture in sight, a long one scrolls.
-                panel_place(zone).child(motion::appear(
-                    "panel-in",
+                panel_place(zone, shown.is_some_and(under)).child(motion::appear(
+                    // Each its own, so changing from one to another eases.
+                    match shown {
+                        Some(Panel::Audio) => "audio-in",
+                        Some(Panel::Subtitles) => "subtitles-in",
+                        Some(Panel::Sources) => "sources-in",
+                        _ => "details-in",
+                    },
                     div()
                         .id("panel-layer")
                         .debug_selector(|| "panel-layer".into())
@@ -2628,16 +2694,25 @@ impl Shell {
     }
 }
 
-/// Where a panel stands: at the right, above the bar.
-fn panel_place(zone: Pixels) -> gpui::Div {
-    div()
-        .absolute()
-        .top_3()
-        .right_3()
-        .bottom(zone + px(4.))
-        .flex()
-        .flex_col()
-        .justify_end()
+const CARD_WIDTH: f32 = 560.;
+/// The share of the opening screen that is left under Stop.
+const UNDER_STOP: f32 = 0.41;
+
+/// Where a panel stands: at the right, above the bar, or under the Stop of
+/// an opening, which keeps its place in the middle.
+fn panel_place(zone: Pixels, under_stop: bool) -> gpui::Div {
+    let place = div().absolute().flex().flex_col();
+    if under_stop {
+        return place
+            .top(gpui::relative(1. - UNDER_STOP))
+            // The bar itself is lower than the zone that shows it, and
+            // there is little room here.
+            .bottom(zone * 0.75 + px(4.))
+            .left_0()
+            .right_0()
+            .items_center();
+    }
+    place.top_3().right_3().bottom(zone + px(4.)).justify_end()
 }
 
 /// A ring and a line over the picture, while it waits.
@@ -2678,7 +2753,7 @@ fn opening_card(
         .debug_selector(move || selector.into())
         .role(Role::Status)
         .aria_label(said)
-        .w(px(560.))
+        .w(px(CARD_WIDTH))
         .max_w_full()
         .h_full()
         .px_8()
@@ -2727,7 +2802,7 @@ fn opening_card(
         .child(
             div()
                 .flex_none()
-                .h(gpui::relative(0.41))
+                .h(gpui::relative(UNDER_STOP))
                 .min_h_0()
                 .w_full()
                 .flex()

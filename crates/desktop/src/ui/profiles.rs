@@ -7,7 +7,7 @@ use gpui::{
 };
 use torflix_core::model::PROFILE_NAME_MAX;
 
-use crate::ui::card::{ACCENT, MUTED, SURFACE};
+use crate::ui::card::{MUTED, SURFACE};
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Shell, button_style, load_active};
 
@@ -23,6 +23,9 @@ pub struct Picker {
     pub detail_open: bool,
     /// The new profile is being saved.
     pub saving: bool,
+    /// Many profiles, or large text: the page scrolls to the chosen one.
+    scroll: gpui::ScrollHandle,
+    tiles: crate::ui::discover::Rows,
 }
 
 impl Picker {
@@ -35,6 +38,8 @@ impl Picker {
             detail: None,
             detail_open: false,
             saving: false,
+            scroll: gpui::ScrollHandle::new(),
+            tiles: Default::default(),
         }
     }
 
@@ -165,6 +170,8 @@ impl Shell {
             "escape" if self.profile.is_some() => self.go_back(window, cx),
             _ => return,
         }
+        let picker = &self.picker;
+        picker.tiles.show(&picker.scroll, picker.selected);
         cx.notify();
     }
 
@@ -205,6 +212,7 @@ impl Shell {
         let tile = |id: usize, selected: bool| {
             div()
                 .id(("profile", id))
+                .debug_selector(move || format!("profile-tile-{id}"))
                 .role(Role::ListBoxOption)
                 .aria_selected(selected)
                 // The list keeps the keys; the chosen tile is what a screen
@@ -225,7 +233,7 @@ impl Shell {
                 .bg(rgb(SURFACE))
                 .border_2()
                 .border_color(rgb(if selected && focused {
-                    ACCENT
+                    crate::ui::style::FOCUS
                 } else if selected {
                     0x6b6a80
                 } else {
@@ -407,35 +415,42 @@ impl Shell {
             .track_focus(&self.picker.focus)
             .on_key_down(cx.listener(Self::picker_key))
             .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_6()
-            .p_6()
+            .overflow_y_scroll()
+            .track_scroll(&self.picker.scroll)
             .child(
                 div()
-                    .id("profiles-heading")
-                    .role(Role::Heading)
-                    .aria_level(1)
-                    .aria_label("Who's watching?")
-                    .text_3xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Who's watching?"),
-            )
-            .child(
-                div()
-                    .id("profile-list")
-                    .role(Role::ListBox)
-                    .aria_label("Profiles")
+                    .min_h_full()
                     .flex()
-                    .flex_wrap()
+                    .flex_col()
+                    .items_center()
                     .justify_center()
-                    .gap_4()
-                    .children(tiles),
+                    .gap_6()
+                    .p_6()
+                    .child(
+                        div()
+                            .id("profiles-heading")
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .aria_label("Who's watching?")
+                            .text_3xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Who's watching?"),
+                    )
+                    .child(
+                        div()
+                            .on_children_prepainted(self.picker.tiles.record())
+                            .id("profile-list")
+                            .role(Role::ListBox)
+                            .aria_label("Profiles")
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap_4()
+                            .children(tiles),
+                    )
+                    .children(form)
+                    .child(div().text_sm().text_color(rgb(MUTED)).child(hint)),
             )
-            .children(form)
-            .child(div().text_sm().text_color(rgb(MUTED)).child(hint))
             .into_any_element()
     }
 }

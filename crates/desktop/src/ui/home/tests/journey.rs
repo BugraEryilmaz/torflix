@@ -2949,6 +2949,18 @@ fn text_fields_take_accents_emoji_and_input_methods(cx: &mut TestAppContext) {
     // The commit is one edit, the composition no step of its own.
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(text(cx), "Ame\u{301}lie ");
+    // Dismissed over a selection, the text is back and still selected, and
+    // there is nothing to undo for it.
+    cx.simulate_keystrokes("ctrl-a");
+    shell.update_in(cx, |s, window, cx| {
+        s.replace_and_mark_text_in_range(None, "か", None, window, cx);
+        s.replace_and_mark_text_in_range(None, "", None, window, cx);
+    });
+    assert_eq!(text(cx), "Ame\u{301}lie ");
+    commit("z", cx);
+    assert_eq!(text(cx), "z", "it was still selected");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(cx), "Ame\u{301}lie ");
     // Composed over a selection, the commit is one edit too: Undo gives
     // back the text it replaced.
     cx.simulate_keystrokes("ctrl-a");
@@ -3473,16 +3485,17 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
     // while the news of it is listed as new.
     assert!(!tree.contains("\"label\": \"Coastline"), "{tree}");
     assert!(!tree.contains("Play New episode"), "{tree}");
-    // What is gone does not play; its row leads to the downloads instead.
+    // What is gone does not play and leads nowhere: its row says so.
     assert!(!tree.contains("Play Downloaded: Gone"), "{tree}");
-    assert!(tree.contains("Open Downloads. Downloaded: Gone"), "{tree}");
+    assert!(!tree.contains("Open Downloads. Downloaded"), "{tree}");
+    assert!(tree.contains("Removed since"), "{tree}");
     let buttons = (0..3)
         .filter(|i| {
             cx.debug_bounds(format!("notification-play-{i}").leak())
                 .is_some()
         })
         .count();
-    assert_eq!(buttons, 2, "one row for the episode, one for the download");
+    assert_eq!(buttons, 1, "one row for the episode, none for what is gone");
     // Newer news pushes the row down while its Play has the keys: Enter
     // still plays this episode.
     let id = "Play Ready to play: Coastline S1 E2";
@@ -3600,7 +3613,7 @@ fn the_player_finds_another_source_while_it_plays(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| {
         assert_eq!(s.found_in_player(), [index]);
         let saved = s.session.as_ref().unwrap().switcher.sources.len();
-        assert_eq!(s.chrome.panel_cursor, Some(saved), "past the saved ones");
+        assert_eq!(s.panel_at(), Some(saved), "past the saved ones");
     });
     // The switch stops short of opening the target on a worker, which a
     // deterministic test cannot run: as if playback had not opened yet.
@@ -3993,7 +4006,7 @@ fn a_subtitle_file_that_fails_is_said_in_its_panel(cx: &mut TestAppContext) {
         tree.contains("did not deliver them. Try again, or load a file."),
         "{tree}"
     );
-    assert!(!tree.contains("503"), "{tree}");
+    assert!(!tree.contains("answered 503"), "{tree}");
     assert!(!tree.contains("choose others below"), "{tree}");
     assert!(cx.debug_bounds("subtitles-retry").is_some());
     let details = cx

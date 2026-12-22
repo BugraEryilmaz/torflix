@@ -128,6 +128,8 @@ pub struct SettingsPage {
     /// It scrolls to the chosen part where they do not all fit.
     pub(crate) tabs_scroll: ScrollHandle,
     tab_rows: crate::ui::discover::Rows,
+    /// The steps to an indexer: they are shown from the first.
+    pub(crate) steps: crate::ui::discover::Rows,
     pub focus: FocusHandle,
     pub(crate) scroll: ScrollHandle,
     /// The Torznab rows, to keep the focused one in view.
@@ -261,6 +263,7 @@ impl SettingsPage {
             tabs: cx.focus_handle().tab_stop(true).tab_index(0),
             tabs_scroll: ScrollHandle::new(),
             tab_rows: Default::default(),
+            steps: Default::default(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             order_rows: Default::default(),
@@ -532,6 +535,7 @@ impl Shell {
     /// The steps to an indexer and the form for it, ready to be typed in.
     pub(crate) fn add_an_indexer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_page.unfolded.insert("add-indexer");
+        self.settings_page.steps.show(&self.settings_page.scroll, 0);
         self.settings_page
             .sources
             .torznab_label
@@ -1153,6 +1157,10 @@ impl Shell {
             let unfolded = &mut this.settings_page.unfolded;
             if !unfolded.remove(id) {
                 unfolded.insert(id);
+                if id == "add-indexer" {
+                    let page = &this.settings_page;
+                    page.steps.show(&page.scroll, 0);
+                }
             }
             cx.notify();
         }))

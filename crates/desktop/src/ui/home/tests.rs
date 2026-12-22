@@ -5537,6 +5537,7 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
 }
 
 mod exact;
+mod held;
 mod journey;
 mod kept;
 mod motion;

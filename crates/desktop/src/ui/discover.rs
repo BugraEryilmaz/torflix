@@ -304,6 +304,16 @@ const RELATED: usize = 12;
 /// Sources the player's own panel lists; a title's page has them all.
 const FOUND: usize = 6;
 
+/// The best of the sources `ranked`, and `on`, the one the keys are on, after
+/// them when it is not among them.
+fn best_and(ranked: impl Iterator<Item = usize>, on: Option<usize>) -> Vec<usize> {
+    ranked
+        .enumerate()
+        .filter(|(place, index)| *place < FOUND || Some(*index) == on)
+        .map(|(_, index)| index)
+        .collect()
+}
+
 impl TitleView {
     pub fn link(&self) -> CatalogLink {
         CatalogLink {
@@ -361,6 +371,11 @@ pub struct DiscoverPage {
     /// The pages of it shown, whether there may be another, and how the
     /// next one is going.
     pub browse: Browse,
+    /// The same for the filters the viewer left, for this search: movies,
+    /// series and all are read apart.
+    aside: Vec<(Option<TitleKind>, Browse)>,
+    /// The kinds whose first titles did not come yet.
+    missing: Vec<torflix_providers::Kind>,
     /// Every genre is offered, not only the common ones.
     pub more_genres: bool,
     /// The highlighted result, or suggestion before a search.
@@ -537,6 +552,8 @@ impl DiscoverPage {
             genre: None,
             browsing: None,
             browse: Browse::default(),
+            aside: Vec::new(),
+            missing: Vec::new(),
             more_genres: false,
             selected: 0,
             searching: false,
@@ -844,6 +861,8 @@ impl Shell {
         self.discover.generation += 1;
         let generation = self.discover.generation;
         self.discover.searching = true;
+        // A page of the results before is not waited for any more.
+        self.discover.browse.asking = false;
         self.discover.browsing = None;
         self.discover.asking = query.clone();
         self.discover.status = "Searching TMDB".into();
@@ -856,11 +875,12 @@ impl Shell {
                 if shell.discover.generation != generation {
                     return;
                 }
-                let partial = found.as_ref().is_ok_and(|found| found.partial);
+                let missing = found.as_ref().ok().map(|found| found.missing.clone());
                 let found = found.map(|found| found.hits).map_err(|e| e.to_string());
                 shell.titles_found(generation, found, window, cx);
-                if partial {
-                    shell.discover.browse = Browse::partial();
+                if let Some(missing) = missing {
+                    shell.discover.missing = missing;
+                    shell.discover.browse = shell.first_read(shell.discover.kind);
                 }
             });
         })
@@ -908,7 +928,8 @@ impl Shell {
                     return;
                 }
                 shell.discover.asking = String::new();
-                let partial = found.as_ref().is_ok_and(|found| found.partial);
+                let missing = found.as_ref().map(|found| found.missing.clone());
+                let missing = missing.unwrap_or_default();
                 match found.map(|found| found.hits) {
                     // Nothing of it: that is said in its place, and not
                     // hidden under suggestions.
@@ -924,14 +945,15 @@ impl Shell {
                         shell.titles_found(generation, found, window, cx);
                         if !shell.discover.all_hits.is_empty() {
                             shell.discover.browsing = Some(genre);
-                            shell.discover.browse = match partial {
-                                true => Browse::partial(),
-                                false => Browse {
+                            shell.discover.browse = match missing.is_empty() {
+                                false => Browse::partial(),
+                                true => Browse {
                                     page: 1,
                                     more: true,
                                     ..Default::default()
                                 },
                             };
+                            shell.discover.missing = missing;
                         }
                     }
                 }
@@ -948,6 +970,30 @@ impl Shell {
         })
     }
 
+    /// Whether some of the first titles of `kind`, or of either, are missing.
+    fn lacks(&self, kind: Option<TitleKind>) -> bool {
+        use torflix_providers::Kind;
+        let missing = &self.discover.missing;
+        match kind {
+            None => !missing.is_empty(),
+            Some(TitleKind::Movie) => missing.contains(&Kind::Movie),
+            Some(TitleKind::Series) => missing.contains(&Kind::Series),
+        }
+    }
+
+    /// How far a search is read for `kind` when only its first page is: that
+    /// one holds the first of either.
+    fn first_read(&self, kind: Option<TitleKind>) -> Browse {
+        match self.lacks(kind) {
+            true => Browse::partial(),
+            false => Browse {
+                page: 1,
+                more: self.discover.hits.len() >= FULL_PAGE,
+                ..Default::default()
+            },
+        }
+    }
+
     /// Show movies, series or both. A genre being browsed is read again for
     /// the kind chosen, so its first page is full of them.
     pub(crate) fn choose_kind(
@@ -959,7 +1005,7 @@ impl Shell {
         if self.discover.kind == kind {
             return;
         }
-        self.discover.kind = kind;
+        let left = std::mem::replace(&mut self.discover.kind, kind);
         self.discover.selected = 0;
         let genre = self.discover.genre.clone();
         if genre.is_some() && self.discover.query.text.trim().is_empty() {
@@ -968,20 +1014,21 @@ impl Shell {
         }
         self.filter_results();
         if !self.discover.searched.is_empty() {
-            // The search's own first page holds the first of either kind.
-            // What follows is read for the kind chosen, from there on.
-            if self.discover.browse.asking {
+            // Each filter is read on from where it was left: what one of
+            // them brought says nothing of what another still lacks.
+            let mut before = std::mem::take(&mut self.discover.browse);
+            if before.asking {
                 self.discover.generation += 1;
+                before.asking = false;
+                before.failed = before.page == 0;
             }
-            let first_missing = self.discover.browse.page == 0 && self.discover.browse.failed;
-            self.discover.browse = match first_missing {
-                true => Browse::partial(),
-                false => Browse {
-                    page: 1,
-                    more: self.discover.hits.len() >= FULL_PAGE,
-                    ..Default::default()
-                },
-            };
+            self.discover.aside.push((left, before));
+            let place = self.discover.aside.iter().position(|(k, _)| *k == kind);
+            let kept = place.map(|at| self.discover.aside.remove(at).1);
+            self.discover.browse = kept
+                // Its missing titles came with another filter's.
+                .filter(|browse| browse.page > 0 || self.lacks(kind))
+                .unwrap_or_else(|| self.first_read(kind));
         }
         cx.notify();
     }
@@ -1019,6 +1066,7 @@ impl Shell {
         let generation = self.discover.generation;
         let http = self.http.clone();
         let (browse, search) = (self.browse_catalog, self.search_catalog);
+        let filter = self.discover.kind;
         let kind = self.kind_asked();
         let asking = cx.background_spawn(async move {
             match genre {
@@ -1035,7 +1083,18 @@ impl Shell {
                 let state = &mut shell.discover.browse;
                 state.asking = false;
                 match found {
-                    Ok(Found { hits, partial }) => {
+                    Ok(Found { hits, missing }) => {
+                        // The first titles of a kind came, now or before.
+                        if page == 1 {
+                            shell.discover.missing.retain(|lacking| {
+                                missing.contains(lacking) || kind.is_some_and(|k| k != *lacking)
+                            });
+                        }
+                        let partial = match page {
+                            1 => shell.lacks(filter),
+                            _ => !missing.is_empty(),
+                        };
+                        let state = &mut shell.discover.browse;
                         // A page part of which did not come is asked for
                         // again, and what did come is shown.
                         state.page = if partial { page - 1 } else { page };
@@ -1119,11 +1178,9 @@ impl Shell {
                     .flatten();
                 self.discover.all_hits = hits;
                 self.filter_results();
-                self.discover.browse = Browse {
-                    page: 1,
-                    more: self.discover.hits.len() >= FULL_PAGE,
-                    ..Default::default()
-                };
+                self.discover.missing.clear();
+                self.discover.aside.clear();
+                self.discover.browse = self.first_read(self.discover.kind);
                 let kept = held.and_then(|id| {
                     (0..self.discover.hits.len()).find(|i| self.result_identity(*i) == Some(id))
                 });
@@ -1895,26 +1952,36 @@ impl Shell {
         }
     }
 
-    fn rerank(&mut self, capability: Capability) {
-        let first = self
-            .session
-            .as_ref()
-            .map_or(0, |s| s.switcher.sources.len());
-        let keyed = self
-            .chrome
-            .panel_cursor
-            .and_then(|at| at.checked_sub(first))
-            .and_then(|at| self.found_in_player().get(at).copied());
-        self.rank_again(capability);
-        // The row the keys are on keeps them as rows move.
-        if let Some(index) = keyed
-            && let Some(at) = self.found_in_player().iter().position(|i| *i == index)
-        {
-            self.chrome.panel_cursor = Some(first + at);
+    /// The sources found so far and `more`, each once. The rows the keys are
+    /// on, here and on the opening screen, stay the releases they were.
+    fn merge_found(&mut self, more: Vec<Candidate>, first: bool) {
+        let picking = self.discover.picking;
+        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+            return;
+        };
+        let on =
+            [search.cursor, picking].map(|at| at.and_then(|at| search.candidates.get(at)).cloned());
+        let mut all = std::mem::take(&mut search.candidates);
+        match first {
+            true => drop(all.splice(0..0, more)),
+            false => all.extend(more),
         }
+        search.candidates = merge(all);
+        let [cursor, picked] = on.map(|on| {
+            let on = on?;
+            search.candidates.iter().position(|c| c.same_release(&on))
+        });
+        search.cursor = cursor.or(search.cursor);
+        self.discover.picking = picked.or(picking);
     }
 
-    fn rank_again(&mut self, capability: Capability) {
+    /// Source `at` of those found for the title.
+    pub(crate) fn found(&self, at: usize) -> Option<&Candidate> {
+        let search = self.discover.title.as_ref()?.search.as_ref()?;
+        search.candidates.get(at)
+    }
+
+    fn rerank(&mut self, capability: Capability) {
         let mut prefs = sources::preferences(&self.settings);
         let Some(view) = self.discover.title.as_mut() else {
             return;
@@ -2213,10 +2280,8 @@ impl Shell {
                             seconds: elapsed.as_secs_f64(),
                         },
                     );
-                    let mut all = std::mem::take(&mut search.candidates);
-                    all.extend(candidates);
-                    search.candidates = merge(all);
                 }
+                self.merge_found(candidates, false);
                 self.rerank(capability);
             }
             SearchEvent::Failed {
@@ -2271,11 +2336,9 @@ impl Shell {
         }
         match search::manual(&text) {
             Some(candidate) => {
-                let mut all = std::mem::take(&mut search.candidates);
-                all.insert(0, candidate);
-                search.candidates = merge(all);
                 search.status = "Added. Choose it below to check and play it.".into();
                 self.discover.manual.text.clear();
+                self.merge_found(vec![candidate], true);
                 self.rerank(capability);
             }
             None => search.status = "Paste a magnet link or an http(s) .torrent address".into(),
@@ -4615,7 +4678,7 @@ impl Shell {
         };
         self.discover.in_player = Some(card);
         self.panel = Some(crate::ui::controls::Panel::Sources);
-        self.chrome.panel_cursor = None;
+        self.chrome.panel_on = None;
         // Its page may be open under the player already, sources and all.
         let ready = self.discover.title.as_ref().is_some_and(|view| {
             Some(view.catalog.id) == open.catalog
@@ -4642,7 +4705,14 @@ impl Shell {
         };
         let saved = self.session.iter().flat_map(|s| &s.switcher.sources);
         let saved: Vec<&str> = saved.map(|s| s.info_hash.as_str()).collect();
-        search
+        // The one the keys are on stays listed when better ones come.
+        let on = match &self.chrome.panel_on {
+            Some(crate::ui::controls::PanelRow::Found(on)) => {
+                search.candidates.iter().position(|c| c.same_release(on))
+            }
+            _ => None,
+        };
+        let playable = search
             .ranked
             .iter()
             .filter(|r| !matches!(r.tier, Tier::Rejected(_)))
@@ -4650,9 +4720,8 @@ impl Shell {
                 let hash = search.candidates[r.index].info_hash.as_deref();
                 !hash.is_some_and(|h| saved.iter().any(|s| s.eq_ignore_ascii_case(h)))
             })
-            .take(FOUND)
-            .map(|r| r.index)
-            .collect()
+            .map(|r| r.index);
+        best_and(playable, on)
     }
 
     /// The sources of the title being opened, best first, that can play.
@@ -4660,13 +4729,12 @@ impl Shell {
         let Some(search) = self.discover.title.as_ref().and_then(|t| t.search.as_ref()) else {
             return Vec::new();
         };
-        search
+        let playable = search
             .ranked
             .iter()
             .filter(|r| !matches!(r.tier, Tier::Rejected(_)))
-            .take(FOUND)
-            .map(|r| r.index)
-            .collect()
+            .map(|r| r.index);
+        best_and(playable, self.discover.picking)
     }
 
     /// Whether the opening screen asks which source to play.
@@ -4855,7 +4923,7 @@ impl Shell {
             }
             (None, _) => "Looking for sources".into(),
             (Some(_), false) if found.is_empty() => {
-                match self.session.as_ref().is_some_and(|s| s.stuck()) {
+                match self.opening() || self.session.as_ref().is_some_and(|s| s.stuck()) {
                     true => {
                         "No other source was found. This one goes on by itself if it sends \
                              again."
@@ -5744,6 +5812,7 @@ impl Shell {
         let view = self.discover.title.as_ref().expect("a title");
         // The keys are on the episodes unless the source list has them.
         let focused = self.discover.focus.is_focused(_window)
+            && !self.asking_file()
             && view.search.as_ref().is_none_or(|s| s.cursor.is_none());
         let mut seasons: Vec<u32> = view.catalog.episodes.iter().map(|e| e.season).collect();
         seasons.sort_by_key(|s| (*s == 0, *s));
@@ -5890,7 +5959,7 @@ impl Shell {
                     .bg(rgb(if selected { 0x2f2d4a } else { style::ROW }))
                     .border_1()
                     .border_color(rgb(match (selected, focused) {
-                        (true, true) => ACCENT,
+                        (true, true) => style::FOCUS,
                         (true, false) => 0x8a88a6,
                         _ => style::ROW,
                     }))
@@ -6399,7 +6468,9 @@ impl Shell {
                         false,
                     )
                     .aria_selected(keyed)
-                    .when(keyed && focused_page, |c| c.border_color(rgb(style::FOCUS)))
+                    .when(keyed && focused_page, |c| {
+                        c.border_color(rgb(style::FOCUS)).aria_active_descendant()
+                    })
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.choose_candidate_file(index, w, cx)),
                     ),
@@ -6407,7 +6478,8 @@ impl Shell {
             }
             group = group.child(setting("Which file?", files).items_start());
         }
-        let focused = focused_page;
+        // The files asked about have the keys while they are shown.
+        let focused = focused_page && !self.asking_file();
         let mut rows = div()
             .on_children_prepainted(self.discover.source_rows.record())
             .id("source-list")

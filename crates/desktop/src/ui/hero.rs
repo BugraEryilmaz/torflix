@@ -146,7 +146,7 @@ impl Shell {
             .bg(rgb(SURFACE))
             .border_2()
             .border_color(if focused {
-                rgb(ACCENT)
+                rgb(style::FOCUS)
             } else {
                 rgba(0xffffff1f)
             })

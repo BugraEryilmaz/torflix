@@ -338,6 +338,16 @@ fn news_of_a_lost_download_leads_to_downloads(cx: &mut TestAppContext) {
     assert!(!tree.contains("Play Downloaded: Coastline"), "{tree}");
     super::click(cx, "notification-play-0");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
+    // Off the list since: there is no row to lead to, and its title plays
+    // from the library if it is there.
+    shell.update_in(cx, |s, window, cx| {
+        s.show_activity(window, cx);
+        s.downloads.list.clear();
+        cx.notify();
+    });
+    let tree = a11y(cx);
+    assert!(tree.contains("Removed since"), "{tree}");
+    assert!(!tree.contains("Open Downloads. Downloaded"), "{tree}");
 }
 
 /// At its limit a field keeps what is selected when nothing of what would

@@ -63,6 +63,8 @@ pub struct Field {
     /// The text an input method is composing, in bytes: shown underlined,
     /// replaced by what it commits.
     marked: Option<Range<usize>>,
+    /// The text, caret and selection before that composition.
+    before: Option<(String, (usize, Option<usize>))>,
     /// A dead key was left to the platform: the key after it is too, so
     /// the two make one letter.
     dead: bool,
@@ -73,8 +75,8 @@ pub struct Field {
     drawn: Rc<RefCell<Vec<(usize, TextLayout)>>>,
     /// Where its caret was last drawn: candidates are listed there.
     pub(crate) caret_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The button went down in this field and is still held: moving selects.
-    /// Where the press was made a drag selects from, until it is let go.
+    /// Where the button went down in this field, while it is held: a drag
+    /// selects from there.
     dragging: Rc<Cell<Option<usize>>>,
 }
 
@@ -188,6 +190,7 @@ impl Field {
             cursor: Rc::default(),
             history: History::default(),
             marked: None,
+            before: None,
             dead: false,
             bounds: Rc::default(),
             drawn: Rc::default(),
@@ -301,6 +304,7 @@ impl Field {
 
     pub fn unmark(&mut self) {
         self.marked = None;
+        self.before = None;
     }
 
     /// The input method shows `text` as composed so far, in place of what
@@ -323,8 +327,12 @@ impl Field {
         // The text before the composition, selection and all, is what
         // Undo gives back once it is committed.
         if self.marked.is_none() && !self.history.composed {
+            self.before = Some((self.text.clone(), self.ends()));
             self.remember(false, false);
             self.history.composed = true;
+        }
+        if text.is_empty() && self.give_up() {
+            return;
         }
         self.text.replace_range(range.clone(), text);
         self.edited();
@@ -338,10 +346,26 @@ impl Field {
         self.settle(range.start + chosen.end, Some(range.start + chosen.start));
     }
 
+    /// The composition was dismissed: the text and selection are what they
+    /// were before it, and there is nothing to undo. False without one.
+    fn give_up(&mut self) -> bool {
+        let Some((text, (caret, anchor))) = self.before.take() else {
+            return false;
+        };
+        self.marked = None;
+        self.text = text;
+        self.history.undo.pop();
+        self.history.composed = false;
+        self.edited();
+        self.settle(caret, anchor);
+        true
+    }
+
     /// Before committed text arrives through the key path: what it
     /// composed goes, as if never typed, and the committed text replaces
     /// `range16` or the selection.
     pub fn commit_target(&mut self, range16: Option<Range<usize>>) {
+        self.before = None;
         let range = if let Some(marked) = self.marked.take() {
             let marked = marked.start.min(self.text.len())..marked.end.min(self.text.len());
             self.text.replace_range(marked.clone(), "");

@@ -475,6 +475,17 @@ impl Shell {
             }
             ("download", id) => {
                 let id: i64 = id.parse().ok()?;
+                // Taken off the list since: its title may still play from
+                // elsewhere, and there is no row to lead to.
+                if self.download_removed(n) {
+                    let title = n.title.strip_prefix("Downloaded: ")?;
+                    let shelves = self.shelves.iter();
+                    return shelves
+                        .flat_map(|shelf| shelf.works.iter().chain(&shelf.folded))
+                        .find(|card| card.work.is_some() && card.title == title)
+                        .and_then(|card| card.work)
+                        .map(Act::Work);
+                }
                 // Its file moved or was deleted since: Downloads says so,
                 // and has the way on.
                 let plays = self.downloads.list.iter().any(|d| {
@@ -515,9 +526,23 @@ impl Shell {
         })
     }
 
+    /// The download a notice told of is not on the list any more.
+    fn download_removed(&self, n: &Notification) -> bool {
+        let id = n
+            .key
+            .strip_prefix("download:")
+            .and_then(|id| id.parse().ok());
+        id.is_some_and(|id: i64| {
+            self.downloads.loaded && !self.downloads.list.iter().any(|d| d.id == id)
+        })
+    }
+
     /// Where the episode a notice told of stands now, when the notice no
     /// longer says it: news is history, and its Play is for today.
     fn notice_now(&self, n: &Notification) -> Option<(String, style::Tone)> {
+        if self.download_removed(n) {
+            return Some(("Removed since".into(), style::Tone::Quiet));
+        }
         let mut parts = n.key.split(':');
         let told_ready = match parts.next()? {
             "ready" => true,

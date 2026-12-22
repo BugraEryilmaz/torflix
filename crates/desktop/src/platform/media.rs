@@ -31,6 +31,8 @@ pub struct NowPlaying {
     pub paused: bool,
     /// Nothing plays yet: only Stop acts.
     pub opening: bool,
+    /// It is over, and the next one is asked about: Play and Next say yes.
+    pub asks: bool,
     /// It waits for data: the position stands still.
     pub waiting: bool,
     /// A next episode can be played.
@@ -107,6 +109,7 @@ fn same(shown: Option<&(NowPlaying, std::time::Instant)>, now: Option<&NowPlayin
                 && a.subtitle == b.subtitle
                 && a.paused == b.paused
                 && a.opening == b.opening
+                && a.asks == b.asks
                 && a.waiting == b.waiting
                 && a.next == b.next
                 && a.duration == b.duration
@@ -228,13 +231,15 @@ mod windows_media {
                 return controls.SetIsEnabled(false).map_err(error);
             };
             controls.SetIsEnabled(true).map_err(error)?;
-            let plays = !now.opening;
-            controls.SetIsPlayEnabled(plays).map_err(error)?;
+            let plays = !now.opening && !now.asks;
+            controls
+                .SetIsPlayEnabled(plays || now.asks)
+                .map_err(error)?;
             controls.SetIsPauseEnabled(plays).map_err(error)?;
             controls.SetIsStopEnabled(true).map_err(error)?;
             controls.SetIsPreviousEnabled(plays).map_err(error)?;
             controls
-                .SetIsNextEnabled(now.next && plays)
+                .SetIsNextEnabled(now.next && !now.opening)
                 .map_err(error)?;
             controls.SetIsFastForwardEnabled(plays).map_err(error)?;
             controls.SetIsRewindEnabled(plays).map_err(error)?;
@@ -312,6 +317,7 @@ mod tests {
         let title = format!("Torflix check {}", std::process::id());
         let now = NowPlaying {
             opening: false,
+            asks: false,
             waiting: false,
             title: title.clone(),
             subtitle: "S1 E3 · The Pier".into(),
@@ -471,6 +477,7 @@ mod tests {
     fn playing(position: f64) -> NowPlaying {
         NowPlaying {
             opening: false,
+            asks: false,
             waiting: false,
             title: "Coastline".into(),
             subtitle: "S1 E3 · The Pier".into(),

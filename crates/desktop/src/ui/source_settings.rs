@@ -938,6 +938,7 @@ impl Shell {
         let indexer_step = |number: usize, said: &'static str| {
             div()
                 .id(("indexer-step", number))
+                .debug_selector(move || format!("indexer-step-{number}"))
                 .role(Role::Paragraph)
                 .aria_label(SharedString::from(format!("Step {number}. {said}")))
                 .flex()
@@ -960,21 +961,28 @@ impl Shell {
             ))
             .child(ways)
             .child(
-                // The form it unfolds to has the whole line.
-                folding_setting(
-                    indexer_open || count > 0,
-                    "Torrent indexers",
-                    // Takes the rest of the line, so the note wraps inside it.
-                    div()
-                        .flex_1()
-                        .min_w(px(280.))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(torznab)
-                        .child(choices().child(self.fold("add-indexer", "Add an indexer", cx)))
-                        .children(indexer_open.then(|| {
+                div()
+                    .on_children_prepainted(self.settings_page.steps.record())
+                    .child(
+                        // The form it unfolds to has the whole line.
+                        folding_setting(
+                            indexer_open || count > 0,
+                            "Torrent indexers",
+                            // Takes the rest of the line, so the note wraps inside it.
                             div()
+                                .flex_1()
+                                .min_w(px(280.))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(torznab)
+                                .child(choices().child(self.fold(
+                                    "add-indexer",
+                                    "Add an indexer",
+                                    cx,
+                                )))
+                                .children(indexer_open.then(|| {
+                                    div()
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
@@ -1013,9 +1021,10 @@ impl Shell {
                                         cx.listener(|this, _, _, cx| this.add_torznab(cx)),
                                     ),
                                 )
-                        })),
-                )
-                .items_start(),
+                                })),
+                        )
+                        .items_start(),
+                    ),
             )
             .child(folding_setting(
                 feed_open,

@@ -214,7 +214,7 @@ impl RenderOnce for PosterCard {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let rem = window.rem_size();
         let ring = match (self.selected, self.focused) {
-            (true, true) => rgb(ACCENT),
+            (true, true) => rgb(crate::ui::style::FOCUS),
             // Remembered on a shelf the keys are not on: a quiet edge, so
             // the only strong outline is where the keys are.
             (true, false) => rgb(0x45435c),
@@ -229,8 +229,10 @@ impl RenderOnce for PosterCard {
         let width = self.width;
         let poster_height = poster_height(width);
         let room = px(width);
+        let whole = (title.clone(), caption.clone());
         let title = fit(title, rem * 0.875, FontWeight::MEDIUM, room, window);
         let caption = fit(caption, rem * 0.75, FontWeight::NORMAL, room, window);
+        let full = (whole != (title.clone(), caption.clone())).then_some(whole);
         let badge = self.work.badge.clone();
         let art = match self.poster {
             Poster::Ready(image, fresh) => {
@@ -287,50 +289,25 @@ impl RenderOnce for PosterCard {
                     // A card that plays says so on every card of its shelf,
                     // small in a corner, and large where the pointer is.
                     .when(self.plays, |frame| {
-                        frame
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_2()
-                                    .right_2()
-                                    .size(px(26.))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(gpui::rgba(0x100f1cc7))
-                                    .opacity(if lit { 0. } else { 1. })
-                                    .group_hover(group.clone(), |s| s.opacity(0.))
-                                    .child(crate::ui::icons::icon(
-                                        crate::ui::icons::Icon::Play,
-                                        12.,
-                                        0xffffff,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(if lit { 1. } else { 0. })
-                                    .group_hover(group.clone(), |s| s.opacity(1.))
-                                    .child(
-                                        div()
-                                            .size(px(44.))
-                                            .rounded_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .bg(gpui::rgba(0x100f1cb3))
-                                            .child(crate::ui::icons::icon(
-                                                crate::ui::icons::Icon::Play,
-                                                20.,
-                                                0xffffff,
-                                            )),
-                                    ),
-                            )
+                        frame.child(
+                            div()
+                                .absolute()
+                                .bottom_2()
+                                .right_2()
+                                .size(px(26.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::rgba(0x100f1cc7))
+                                .opacity(if lit { 0. } else { 1. })
+                                .group_hover(group.clone(), |s| s.opacity(0.))
+                                .child(crate::ui::icons::icon(
+                                    crate::ui::icons::Icon::Play,
+                                    12.,
+                                    0xffffff,
+                                )),
+                        )
                     })
                     .when_some(badge, |frame, badge| {
                         frame.child(
@@ -344,6 +321,70 @@ impl RenderOnce for PosterCard {
                                 ),
                         )
                     })
+                    // Under the keys or the pointer: the way to play, and the
+                    // words cut short under the poster, whole, above the
+                    // buttons in its corners.
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .opacity(if lit { 1. } else { 0. })
+                            .group_hover(group.clone(), |s| s.opacity(1.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(self.plays, |middle| {
+                                        middle.child(
+                                            div()
+                                                .size(px(44.))
+                                                .rounded_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(gpui::rgba(0x100f1cb3))
+                                                .child(crate::ui::icons::icon(
+                                                    crate::ui::icons::Icon::Play,
+                                                    20.,
+                                                    0xffffff,
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .when_some(full, |layer, (title, caption)| {
+                                layer.child(
+                                    div()
+                                        .debug_selector({
+                                            let place = self.position;
+                                            move || format!("card-full-{place}")
+                                        })
+                                        .flex_none()
+                                        .px_2()
+                                        .pt_2()
+                                        .pb(px(40.))
+                                        .bg(gpui::rgba(0x100f1ce6))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .line_clamp(4)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .line_clamp(3)
+                                                .child(caption),
+                                        ),
+                                )
+                            }),
+                    )
                     .when_some(self.on_menu.clone(), |frame, menu| {
                         frame.child(
                             div()

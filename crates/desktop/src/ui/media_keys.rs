@@ -79,6 +79,7 @@ impl Shell {
         // Between two titles the overlay stays, with the one being opened.
         let Some(session) = self.session.as_ref() else {
             return self.handoff.then(|| {
+                let asks = self.next_asks.is_some();
                 let (title, subtitle) = match self.handoff_title() {
                     Some(name) => split_title(&name),
                     None => ("Opening the next episode".to_owned(), String::new()),
@@ -86,7 +87,11 @@ impl Shell {
                 NowPlaying {
                     title,
                     subtitle,
-                    opening: true,
+                    opening: !asks,
+                    // Nothing moves until the viewer says so.
+                    asks,
+                    paused: asks,
+                    next: asks,
                     ..Default::default()
                 }
             });
@@ -98,6 +103,7 @@ impl Shell {
             // Its source may still be connecting: nothing plays yet.
             opening: self.opening(),
             paused: session.state.paused,
+            asks: false,
             waiting: session.state.starving,
             next: session.next.is_some(),
             position: session.state.time,

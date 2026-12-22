@@ -280,7 +280,10 @@ fn missing_titles_are_told_at_the_heading(cx: &mut TestAppContext) {
             };
             Ok(Found {
                 hits: (1..=20).map(film).collect(),
-                partial: kind.is_none(),
+                missing: match kind {
+                    None => vec![Kind::Series],
+                    _ => Vec::new(),
+                },
             })
         };
         s.show_discover(window, cx);

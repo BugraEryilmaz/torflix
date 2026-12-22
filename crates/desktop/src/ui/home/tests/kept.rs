@@ -45,12 +45,12 @@ fn part_of_a_search_is_kept_and_the_rest_asked_again(cx: &mut TestAppContext) {
             Ok(match (kind, page, ASKED.fetch_add(1, Ordering::SeqCst)) {
                 (None, 1, _) => Found {
                     hits: films(1..=17).chain(shows(1..=3)).collect(),
-                    partial: true,
+                    missing: vec![Kind::Series],
                 },
                 // Asked again for series alone: still none, then all.
                 (Some(Kind::Series), 1, 1) => Found {
                     hits: shows(1..=3).collect(),
-                    partial: true,
+                    missing: vec![Kind::Series],
                 },
                 (Some(Kind::Series), 1, _) => shows(1..=20).collect::<Vec<_>>().into(),
                 (Some(Kind::Series), 2, _) => shows(21..=22).collect::<Vec<_>>().into(),
@@ -317,6 +317,11 @@ fn the_end_of_the_credits_keeps_the_screen(cx: &mut TestAppContext) {
         assert!(tree.contains("Go on to the next one?"), "{tree}");
         assert!(tree.contains("S1 E2 · Lies"), "{tree}");
         assert!(cx.debug_bounds("next-play").is_some());
+        // The system's own controls answer it too.
+        shell.read_with(cx, |s, _| {
+            let now = s.now_playing().expect("still shown");
+            assert!(now.asks && now.next && now.paused && !now.opening);
+        });
         press(cx, if on { "enter" } else { "escape" });
         for _ in 0..3 {
             store.run_blocking(|_| Ok(())).unwrap();

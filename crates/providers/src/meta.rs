@@ -17,41 +17,43 @@ const SEASONS_MAX: usize = 40;
 #[derive(Clone, Debug, Default)]
 pub struct Found {
     pub hits: Vec<Hit>,
-    /// A list did not come, so there may be titles this page lacks: asked
-    /// again, it may have them.
-    pub partial: bool,
+    /// The kinds whose own list did not come, so there may be titles of them
+    /// this page lacks: asked again, it may have them.
+    pub missing: Vec<Kind>,
 }
 
 impl From<Vec<Hit>> for Found {
     fn from(hits: Vec<Hit>) -> Self {
         Self {
             hits,
-            partial: false,
+            missing: Vec::new(),
         }
     }
 }
 
 impl Found {
-    /// What `lists` brought, put together by `merge`. Nothing at all from
-    /// lists of which one failed is that failure, not an empty page.
-    fn of<const N: usize>(
-        lists: [Result<Vec<Hit>>; N],
-        merge: impl FnOnce([Vec<Hit>; N]) -> Vec<Hit>,
+    /// What the lists of movies and of series brought, put together by
+    /// `merge`. Nothing at all from lists of which one failed is that
+    /// failure, not an empty page.
+    fn of(
+        movies: Result<Vec<Hit>>,
+        series: Result<Vec<Hit>>,
+        merge: impl FnOnce(Vec<Hit>, Vec<Hit>) -> Vec<Hit>,
     ) -> Result<Self> {
+        let mut missing = Vec::new();
         let mut failed = None;
-        let lists = lists.map(|list| {
+        let mut came = |kind, list: Result<Vec<Hit>>| {
             list.unwrap_or_else(|e| {
+                missing.push(kind);
                 failed.get_or_insert(e);
                 Vec::new()
             })
-        });
-        let hits = merge(lists);
+        };
+        let (movies, series) = (came(Kind::Movie, movies), came(Kind::Series, series));
+        let hits = merge(movies, series);
         match failed {
             Some(e) if hits.is_empty() => Err(e),
-            failed => Ok(Self {
-                hits,
-                partial: failed.is_some(),
-            }),
+            _ => Ok(Self { hits, missing }),
         }
     }
 }
@@ -59,26 +61,45 @@ impl Found {
 /// Movies and series matching `query`: TMDB's mixed list first, in its
 /// order, then the movies and the series it left out, so narrowing to one
 /// kind still finds what the mixed list's 20 had no room for. The three
-/// are asked at once, and what came is kept when one of them fails. `page`
-/// counts from 1; one with nothing in it is past the last.
+/// are asked at once, and what came is kept when one of them fails: without
+/// the mixed list, the first of each kind lead in turn. `page` counts from
+/// 1; one with nothing in it is past the last.
 pub fn search(http: &Http, key: &str, query: &str, kind: Option<Kind>, page: u32) -> Result<Found> {
     let tmdb = Tmdb::new(http, key.to_owned());
     if let Some(kind) = kind {
         return tmdb.search_kind(kind, query, page).map(Found::from);
     }
-    let lists = std::thread::scope(|scope| {
+    let (mixed, movies, series) = std::thread::scope(|scope| {
         let movies = scope.spawn(|| tmdb.search_kind(Kind::Movie, query, page));
         let series = scope.spawn(|| tmdb.search_kind(Kind::Series, query, page));
         let mixed = tmdb.search_titles(query, page);
-        [
+        (
             mixed,
             movies.join().unwrap_or_else(|_| Ok(Vec::new())),
             series.join().unwrap_or_else(|_| Ok(Vec::new())),
-        ]
+        )
     });
-    Found::of(lists, |[mixed, movies, series]| {
-        merge_hits(mixed, movies, series)
-    })
+    searched(mixed, movies, series)
+}
+
+fn searched(
+    mixed: Result<Vec<Hit>>,
+    movies: Result<Vec<Hit>>,
+    series: Result<Vec<Hit>>,
+) -> Result<Found> {
+    match mixed {
+        Ok(mixed) => Found::of(movies, series, |movies, series| {
+            merge_hits(mixed, movies, series)
+        }),
+        // Nothing of either kind and no mixed list: that is its failure.
+        Err(e) => {
+            let found = Found::of(movies, series, in_turn)?;
+            match found.hits.is_empty() {
+                true => Err(e),
+                false => Ok(found),
+            }
+        }
+    }
 }
 
 /// `first` as it is, then the hits of `more` and `others` it lacks.
@@ -109,9 +130,7 @@ pub fn browse_genre(
             .map(|found| found.into_iter().map(|s| s.hit).collect()),
         false => Ok(Vec::new()),
     };
-    Found::of([of(Kind::Movie), of(Kind::Series)], |[movies, series]| {
-        in_turn(movies, series)
-    })
+    Found::of(of(Kind::Movie), of(Kind::Series), in_turn)
 }
 
 /// The first of each, the second of each, and so on.
@@ -263,17 +282,20 @@ mod tests {
     fn what_came_is_kept_when_another_list_did_not() {
         let movies = || vec![hit(1, Kind::Movie), hit(2, Kind::Movie)];
         let series = || vec![hit(1, Kind::Series)];
-        let merged = |lists| Found::of(lists, |[a, b, c]| merge_hits(a, b, c));
-        // The mixed list failed: the lists of each kind stand in for it.
-        let found = merged([Err(down()), Ok(movies()), Ok(series())]).unwrap();
-        assert_eq!((found.hits.len(), found.partial), (3, true));
-        let found = merged([Ok(movies()), Ok(movies()), Err(down())]).unwrap();
-        assert_eq!((found.hits.len(), found.partial), (2, true));
-        let found = merged([Ok(movies()), Ok(movies()), Ok(series())]).unwrap();
-        assert_eq!((found.hits.len(), found.partial), (3, false));
+        // The mixed list failed: the lists of each kind stand in for it, and
+        // hold all it would.
+        let found = searched(Err(down()), Ok(movies()), Ok(series())).unwrap();
+        assert_eq!((found.hits.len(), found.missing), (3, vec![]));
+        // One kind's failed: it is said which.
+        let found = searched(Ok(movies()), Ok(movies()), Err(down())).unwrap();
+        assert_eq!((found.hits.len(), found.missing), (2, vec![Kind::Series]));
+        let found = searched(Ok(movies()), Ok(movies()), Ok(series())).unwrap();
+        assert_eq!((found.hits.len(), found.missing), (3, vec![]));
         // Nothing came of what answered: that is no end of the list.
-        assert!(merged([Ok(Vec::new()), Ok(Vec::new()), Err(down())]).is_err());
-        assert!(merged([Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())]).is_ok());
+        let none = || Ok(Vec::new());
+        assert!(searched(none(), none(), Err(down())).is_err());
+        assert!(searched(Err(down()), none(), none()).is_err());
+        assert!(searched(none(), none(), none()).is_ok());
         let turns = in_turn(movies(), series());
         assert_eq!(
             turns.iter().map(|h| (h.id, h.kind)).collect::<Vec<_>>(),

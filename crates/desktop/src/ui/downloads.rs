@@ -73,6 +73,17 @@ impl Holding {
     }
 }
 
+/// Which copy of a title a download is, by what a viewer tells them apart by.
+fn copy_said(d: &Download) -> String {
+    let traits = torflix_core::policy::release::traits(&d.file_name);
+    let (head, made) = crate::ui::discover::plain_traits(&traits);
+    match (traits.height, made.is_empty()) {
+        (None, _) => d.file_name.clone(),
+        (_, true) => head,
+        (_, false) => format!("{head} · {made}"),
+    }
+}
+
 /// What a running download is doing, in a few plain words, and whether it
 /// is trouble. `rate` is in bytes a second, `left` the bytes still to come,
 /// `peers` the connected peers (a web seed has none) and `status` the
@@ -146,7 +157,7 @@ pub struct DownloadsPage {
     replaced: HashSet<i64>,
     job: Option<Job>,
     /// The library was read at least once.
-    loaded: bool,
+    pub(crate) loaded: bool,
     /// A download whose Cancel or Delete would delete what it saved: its
     /// row asks first.
     pub(crate) confirm: Option<i64>,
@@ -774,8 +785,8 @@ impl Shell {
         &self,
         d: &Download,
         art: Poster,
-        // Another row is of the same title: which copy this is, is said.
-        twin: bool,
+        // Another row is of the same title: which copy this is.
+        copy: Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let me = self.profile.as_ref().map(|p| p.id);
@@ -1109,15 +1120,6 @@ impl Shell {
             (false, n) => format!("{n} other profiles keep it too"),
         };
         let percent = (fraction * 100.).floor();
-        let copy = twin.then(|| {
-            let traits = torflix_core::policy::release::traits(&d.file_name);
-            let (head, made) = crate::ui::discover::plain_traits(&traits);
-            match (traits.height, made.is_empty()) {
-                (None, _) => d.file_name.clone(),
-                (_, true) => head,
-                (_, false) => format!("{head} · {made}"),
-            }
-        });
         let amount = match d.state {
             State::Complete => style::size(d.size),
             _ => format!("{} of {}", style::size(done), style::size(d.size)),
@@ -1285,8 +1287,18 @@ impl Shell {
                 (THUMB_HEIGHT * scale).round() as u32,
                 cx,
             );
-            let twin = shown.iter().any(|o| o.id != d.id && o.title == d.title);
-            rows = rows.child(self.download_row(d, art, twin, cx));
+            let mut twins = shown
+                .iter()
+                .filter(|o| o.id != d.id && o.title == d.title)
+                .peekable();
+            let copy = twins.peek().is_some().then(|| {
+                let looks = |o: &Download| (copy_said(o), style::size(o.size));
+                match twins.any(|o| looks(o) == looks(d)) {
+                    true => d.file_name.clone(),
+                    false => copy_said(d),
+                }
+            });
+            rows = rows.child(self.download_row(d, art, copy, cx));
         }
         if !shown.is_empty() {
             list = list.child(rows);

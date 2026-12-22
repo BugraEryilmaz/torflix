@@ -616,7 +616,7 @@ impl Shell {
                     switcher.confirm = Some((index, reason.clone()));
                     switcher.status = SharedString::default();
                     self.panel = Some(crate::ui::controls::Panel::Sources);
-                    self.chrome.panel_cursor = None;
+                    self.chrome.panel_on = None;
                 } else {
                     self.switch_came(not_switched(reason), Some(reason.clone()), cx);
                 }
@@ -793,9 +793,9 @@ impl Shell {
             &self.chrome.panel_scroll,
         )
         .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
-        // What a switch does, until sources are looked for here: their own
+        // What a switch does to what plays, until sources are looked for here: their own
         // line says it then.
-        .when(!finding, |panel| {
+        .when(!finding && !self.opening(), |panel| {
             panel.child(div().text_color(rgb(MUTED)).child(
                 "Another encode of the same cut continues at this moment, paused or playing as \
                  now.",

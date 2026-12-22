@@ -78,6 +78,8 @@ impl Session {
             let enabled = match button {
                 Button::Stop => true,
                 Button::Next => now.next && !now.opening,
+                Button::Play | Button::Toggle if now.asks => true,
+                _ if now.asks => false,
                 // Nothing plays yet: only Stop acts.
                 _ => !now.opening,
             };
