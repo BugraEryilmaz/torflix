@@ -3,8 +3,8 @@
 //!
 //! A pass sends the profile's queued changes, applies the answers, then
 //! reads the space's records if they changed and merges them. Nothing is
-//! sent for a profile without an enabled link. Only work keys and watch
-//! state cross the network; the credential is sent as a bearer token and
+//! sent for a profile without an enabled link. Only work keys, watch state
+//! and marks such as ratings cross the network; the credential is sent as a bearer token and
 //! never logged.
 
 use std::fmt;
@@ -16,7 +16,8 @@ use serde::de::DeserializeOwned;
 use torflix_core::ProfileId;
 use torflix_store::Store;
 use torflix_sync_protocol::{
-    self as protocol, Change, DeleteSpace, Device, Invitation, Pair, Paired, Results, State,
+    self as protocol, Change, DeleteSpace, Device, Invitation, Mark, Marks, Pair, Paired, Results,
+    State,
 };
 
 /// How a request to the sync service failed.
@@ -192,6 +193,25 @@ impl Client {
         Self::json(Self::send(request)?)
     }
 
+    /// The marks changed since `after`, or `None` from a service that does
+    /// not keep marks yet.
+    pub fn marks(&self, after: u64) -> Result<Option<Marks>, Error> {
+        let request = self.request(Method::GET, &format!("/v1/marks?after={after}"));
+        match Self::send(request) {
+            Ok(response) => Self::json(response).map(Some),
+            Err(Error::Refused { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn send_marks(&self, marks: &[Mark]) -> Result<(), Error> {
+        let request = self.request(Method::POST, "/v1/marks").json(&Marks {
+            marks: marks.to_vec(),
+            revision: 0,
+        });
+        Self::send(request).map(|_| ())
+    }
+
     /// A single-use invitation for another device.
     pub fn invite(&self) -> Result<Invitation, Error> {
         Self::json(Self::send(self.request(Method::POST, "/v1/invitations"))?)
@@ -281,6 +301,40 @@ fn pass(
     if let Some((state, etag)) = client.state(etag.as_deref())? {
         changed |= store
             .run_blocking(move |r| r.sync_merge(profile, &state, etag.as_deref()))
+            .map_err(local)?;
+    }
+    changed |= pass_marks(store, profile, client)?;
+    Ok(changed)
+}
+
+/// Read the space's marks, then send this device's. Until the first merge
+/// is reviewed the viewer has not agreed to either.
+fn pass_marks(store: &Store, profile: ProfileId, client: &Client) -> Result<bool, Error> {
+    let after = store
+        .run_blocking(move |r| {
+            let ready = r.sync_link(profile)?.is_some_and(|l| !l.reviewing);
+            Ok(ready.then_some(r.marks_revision(profile)?))
+        })
+        .map_err(local)?;
+    let Some(after) = after else {
+        return Ok(false);
+    };
+    let Some(marks) = client.marks(after)? else {
+        return Ok(false);
+    };
+    let changed = store
+        .run_blocking(move |r| r.receive_marks(profile, &marks))
+        .map_err(local)?;
+    for _ in 0..MAX_BATCHES {
+        let marks = store
+            .run_blocking(move |r| r.unsent_marks(profile, protocol::MAX_CHANGES))
+            .map_err(local)?;
+        if marks.is_empty() {
+            break;
+        }
+        client.send_marks(&marks)?;
+        store
+            .run_blocking(move |r| r.marks_sent(profile, &marks))
             .map_err(local)?;
     }
     Ok(changed)

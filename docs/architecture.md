@@ -88,10 +88,13 @@ torflix/
     sync-protocol/src/         versioned watch-state messages shared by client and server
     sync-client/src/           pairing, queued changes, retries and reconciliation
     sync-server/               optional VPS binary, API, device access and migrations
+    recommend/                 reads the recommendation model file, runs it, and reads
+                               histories exported by other services
     updater/                   release discovery, verification, staging and install helpers
   deploy/sync/                 service, reverse proxy and backup examples
   tests/fixtures/              small licensed media, torrent manifests, API responses
   crates/desktop/tests/        end-to-end scenarios using fake providers and peers
+  tools/recommender/           trains the model file, which is not in the repository
   packaging/                   windows/, macos/, third-party notices
   .github/workflows/           CI checks and tagged desktop release pipeline
 ```

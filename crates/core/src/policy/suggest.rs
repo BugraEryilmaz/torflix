@@ -1,64 +1,43 @@
-//! Recommendations, built on the device from a profile's own history: what
-//! it finished, liked and follows, and the genres it chose. Related titles
-//! of a few recent seeds lead, genre overlap and popularity follow. Titles
-//! the profile dismissed, finished or already likes are left out, a few
-//! seeds never fill the whole shelf, and every suggestion says why.
+//! Suggestions without a recommendation model, built on the device from a
+//! profile's whole history: every title it watched speaks for the titles
+//! TMDB lists as related, as much as it was liked and as lately as it was
+//! watched, and the ones it turned away from speak against theirs. Genres
+//! and popularity follow. Every suggestion names the titles that speak for
+//! it, and no single one of them fills the shelf.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::catalog::TitleKind;
+use crate::policy::taste::Says;
 
 /// A TMDB title: its kind and number.
 pub type Key = (TitleKind, u64);
 
-/// At most this many seeds are asked for related titles.
-pub const SEEDS_MAX: usize = 6;
+/// Titles of the history named as the reason.
+const NAMES: usize = 3;
 
-const DAY_MS: f64 = 86_400_000.;
-
-/// Why a title seeds suggestions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SeedKind {
-    /// The profile marked it a favorite.
-    Favorite,
-    /// The profile finished the movie, or an episode of the series.
-    Finished,
-    /// The profile follows the series.
-    Following,
-}
-
-impl SeedKind {
-    fn weight(self) -> f64 {
-        match self {
-            Self::Favorite => 1.5,
-            Self::Finished => 1.0,
-            Self::Following => 0.8,
-        }
-    }
-
-    fn reason(self, name: &str) -> String {
-        match self {
-            Self::Favorite => format!("Because you like {name}"),
-            Self::Finished => format!("Because you finished {name}"),
-            Self::Following => format!("Because you follow {name}"),
-        }
-    }
-
-    /// The same in the few words that fit under a poster.
-    fn short(self, name: &str) -> String {
-        format!("Like {name}")
-    }
-}
-
-/// A title of the profile's own that suggestions start from.
+/// A title of the profile's history, and how it counts.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Seed {
+pub struct Past {
     pub key: Key,
     pub name: String,
     pub genres: Vec<String>,
-    pub kind: SeedKind,
-    /// When it was finished, liked or followed.
-    pub at_ms: i64,
+    pub says: Says,
+}
+
+impl Past {
+    /// How much it speaks for the titles related to it: 1 for one given the
+    /// usual rating long ago, up to three times that for one watched today,
+    /// and less than nothing for one that was disliked.
+    /// `tools/recommender/baselines.py` measures it.
+    fn weight(&self) -> f64 {
+        let Says {
+            watched,
+            away,
+            lately,
+        } = self.says;
+        f64::from((watched + away) * (1. + 2. * lately))
+    }
 }
 
 /// A title that could be suggested.
@@ -66,117 +45,85 @@ pub struct Seed {
 pub struct Candidate {
     pub key: Key,
     pub genres: Vec<String>,
-    /// Seeds that listed it as related, with its place in their lists,
-    /// best first from 0.
+    /// Titles of the history that listed it as related, with its place in
+    /// their lists, best first from 0.
     pub related: Vec<(Key, usize)>,
     /// Its place in the popular list, if listed.
     pub popular: Option<usize>,
 }
 
-/// What the profile likes and what it should not be shown again.
+/// What the profile watched and what it should not be shown.
 #[derive(Clone, Debug, Default)]
 pub struct Taste {
-    pub seeds: Vec<Seed>,
+    pub history: Vec<Past>,
     /// Genres the profile chose.
     pub genres: Vec<String>,
-    /// Dismissed, finished or favorite titles.
+    /// Titles it has watched, turned down, likes already or keeps for later.
     pub exclude: HashSet<Key>,
-    pub now_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Suggestion {
     pub key: Key,
-    pub reason: String,
-    /// The reason in the few words that fit under a poster.
-    pub short: String,
+    /// The titles of the history that speak for it most, strongest first.
+    pub because: Vec<String>,
+    /// How many of them there are in all.
+    pub speak: usize,
+    /// Why, for one that no title of the history speaks for.
+    pub note: Option<String>,
     pub score: f64,
 }
 
-/// Choose the seeds: favorites, then finished titles, then follows, most
-/// recent first within each, one per title, at most [`SEEDS_MAX`].
-pub fn seeds(mut all: Vec<Seed>) -> Vec<Seed> {
-    let order = |k: SeedKind| match k {
-        SeedKind::Favorite => 0,
-        SeedKind::Finished => 1,
-        SeedKind::Following => 2,
-    };
-    all.sort_by(|a, b| {
-        order(a.kind)
-            .cmp(&order(b.kind))
-            .then(b.at_ms.cmp(&a.at_ms))
-            .then(a.key.1.cmp(&b.key.1))
-    });
-    let mut seen = HashSet::new();
-    all.retain(|s| seen.insert(s.key));
-    all.truncate(SEEDS_MAX);
-    all
-}
-
-impl Taste {
-    /// A seed's weight: its kind, halving every 60 days, never below a fifth.
-    fn weight(&self, seed: &Seed) -> f64 {
-        let age = (self.now_ms - seed.at_ms).max(0) as f64 / DAY_MS;
-        seed.kind.weight() * 0.5f64.powf(age / 60.).max(0.2)
+/// How much of what the profile likes each genre is, all of them 1 together.
+fn genre_shares(taste: &Taste) -> HashMap<&str, f64> {
+    let mut shares: HashMap<&str, f64> = HashMap::new();
+    for genre in &taste.genres {
+        *shares.entry(genre).or_default() += 1.;
     }
-
-    /// How much each genre is liked.
-    fn genre_weights(&self) -> HashMap<&str, f64> {
-        let mut weights: HashMap<&str, f64> = HashMap::new();
-        for genre in &self.genres {
-            *weights.entry(genre).or_default() += 1.;
+    for past in &taste.history {
+        for genre in &past.genres {
+            *shares.entry(genre).or_default() += past.weight() * 0.5;
         }
-        for seed in &self.seeds {
-            let w = self.weight(seed) * 0.5;
-            for genre in &seed.genres {
-                *weights.entry(genre).or_default() += w;
-            }
-        }
-        weights
     }
+    shares.retain(|_, share| *share > 0.);
+    let total: f64 = shares.values().sum();
+    shares.values_mut().for_each(|share| *share /= total);
+    shares
 }
 
 /// Rank `candidates` for `taste`, best first, at most `limit`.
 pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<Suggestion> {
-    let seeds: HashMap<Key, &Seed> = taste.seeds.iter().map(|s| (s.key, s)).collect();
-    let genres = taste.genre_weights();
-    let total: f64 = genres.values().sum();
+    let past: HashMap<Key, &Past> = taste.history.iter().map(|p| (p.key, p)).collect();
+    let genres = genre_shares(taste);
     let mut scored: Vec<(Suggestion, Option<Key>, Option<String>)> = Vec::new();
     let mut seen = HashSet::new();
     for candidate in candidates {
         if taste.exclude.contains(&candidate.key)
-            || seeds.contains_key(&candidate.key)
+            || past.contains_key(&candidate.key)
             || !seen.insert(candidate.key)
         {
             continue;
         }
-        // The seed that contributes most explains the suggestion.
-        let mut best: Option<(f64, &Seed)> = None;
-        let mut related = 0.;
-        for (key, rank) in &candidate.related {
-            let Some(seed) = seeds.get(key) else {
-                continue;
-            };
-            let part = taste.weight(seed) / (1. + *rank as f64 / 5.);
-            related += part;
-            if best.is_none_or(|(b, s)| part > b || (part == b && seed.at_ms > s.at_ms)) {
-                best = Some((part, seed));
-            }
-        }
+        let mut speak: Vec<(f64, &Past)> = candidate
+            .related
+            .iter()
+            .filter_map(|(key, rank)| {
+                let past = past.get(key)?;
+                Some((past.weight() / (1. + *rank as f64 / 5.), *past))
+            })
+            .collect();
+        let related: f64 = speak.iter().map(|(part, _)| part).sum();
+        speak.retain(|(part, _)| *part > 0.);
+        speak.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.key.1.cmp(&b.1.key.1)));
         let liked: f64 = candidate
             .genres
             .iter()
             .filter_map(|g| genres.get(g.as_str()))
             .sum();
-        let genre = if total > 0. {
-            (liked / total * 2.).min(1.)
-        } else {
-            0.
-        };
         let popular = candidate
             .popular
             .map_or(0., |r| 0.3 / (1. + r as f64 / 10.));
-        let score = related + 0.8 * genre + popular;
+        let score = related + 0.8 * (liked * 2.).min(1.) + popular;
         if score <= 0. {
             continue;
         }
@@ -186,37 +133,38 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
             .iter()
             .find(|g| candidate.genres.contains(g))
             .cloned();
-        let reason = match (best, &chosen) {
-            (Some((_, seed)), _) => seed.kind.reason(&seed.name),
-            (None, Some(genre)) => format!("Popular in {genre}"),
-            (None, None) if candidate.popular.is_some() => "Popular now".into(),
-            (None, None) => "Matches genres you watch".into(),
-        };
-        let short = match best {
-            Some((_, seed)) => seed.kind.short(&seed.name),
-            None if chosen.is_none() && candidate.popular.is_none() => "Your genres".into(),
-            None => reason.clone(),
+        // What another device sent may have no name here.
+        let named = speak.iter().filter(|(_, p)| !p.name.is_empty());
+        let because: Vec<String> = named.take(NAMES).map(|(_, p)| p.name.clone()).collect();
+        let note = match (speak.is_empty(), chosen) {
+            (false, _) => because
+                .is_empty()
+                .then(|| "Goes with what you watched".into()),
+            (true, Some(genre)) => Some(format!("Popular in {genre}")),
+            (true, None) if candidate.popular.is_some() => Some("Popular now".into()),
+            (true, None) => Some("Matches genres you watch".into()),
         };
         scored.push((
             Suggestion {
                 key: candidate.key,
-                reason,
-                short,
+                because,
+                speak: speak.len(),
+                note,
                 score,
             },
-            best.map(|(_, s)| s.key),
+            speak.first().map(|(_, p)| p.key),
             candidate.genres.first().cloned(),
         ));
     }
-    // Pick greedily, each pick making others from the same seed or with the
-    // same main genre a little less likely, so a few seeds or one genre
-    // never fill the shelf.
-    let mut by_seed: HashMap<Key, u32> = HashMap::new();
+    // Pick greedily, each pick making others with the same strongest reason
+    // or the same main genre a little less likely, so that no one title or
+    // genre ever fills the shelf.
+    let mut by_past: HashMap<Key, u32> = HashMap::new();
     let mut by_genre: HashMap<String, u32> = HashMap::new();
     let mut chosen = Vec::new();
     while chosen.len() < limit && !scored.is_empty() {
-        let adjusted = |(s, seed, genre): &(Suggestion, Option<Key>, Option<String>)| {
-            let a = seed.map_or(0, |k| by_seed.get(&k).copied().unwrap_or(0));
+        let adjusted = |(s, past, genre): &(Suggestion, Option<Key>, Option<String>)| {
+            let a = past.map_or(0, |k| by_past.get(&k).copied().unwrap_or(0));
             let b = genre
                 .as_ref()
                 .map_or(0, |g| by_genre.get(g).copied().unwrap_or(0));
@@ -232,9 +180,9 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
                     .then(scored[*ib].0.key.1.cmp(&scored[*ia].0.key.1))
             })
             .expect("not empty");
-        let (suggestion, seed, genre) = scored.swap_remove(index);
-        if let Some(seed) = seed {
-            *by_seed.entry(seed).or_default() += 1;
+        let (suggestion, past, genre) = scored.swap_remove(index);
+        if let Some(past) = past {
+            *by_past.entry(past).or_default() += 1;
         }
         if let Some(genre) = genre {
             *by_genre.entry(genre).or_default() += 1;
@@ -248,19 +196,20 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
 mod tests {
     use super::*;
 
-    const NOW: i64 = 1_800_000_000_000;
-
     fn movie(id: u64) -> Key {
         (TitleKind::Movie, id)
     }
 
-    fn seed(id: u64, name: &str, kind: SeedKind, days_ago: i64, genres: &[&str]) -> Seed {
-        Seed {
+    fn past(id: u64, name: &str, away: f32, lately: f32, genres: &[&str]) -> Past {
+        Past {
             key: movie(id),
             name: name.into(),
             genres: genres.iter().map(|g| (*g).into()).collect(),
-            kind,
-            at_ms: NOW - days_ago * 86_400_000,
+            says: Says {
+                watched: if away > -0.75 { 1. } else { 0. },
+                away,
+                lately,
+            },
         }
     }
 
@@ -273,43 +222,87 @@ mod tests {
         Candidate {
             key: movie(id),
             genres: genres.iter().map(|g| (*g).into()).collect(),
-            related: related.iter().map(|(s, r)| (movie(*s), *r)).collect(),
+            related: related
+                .iter()
+                .map(|(id, rank)| (movie(*id), *rank))
+                .collect(),
             popular,
         }
     }
 
-    #[test]
-    fn related_titles_of_recent_seeds_lead_with_a_reason() {
-        let taste = Taste {
-            seeds: vec![
-                seed(1, "Night Train", SeedKind::Finished, 2, &["Thriller"]),
-                seed(2, "Coastline", SeedKind::Finished, 400, &["Drama"]),
-            ],
-            now_ms: NOW,
-            ..Default::default()
-        };
-        let candidates = [
-            candidate(10, &["Drama"], &[(2, 0)], None),
-            candidate(11, &["Thriller"], &[(1, 0)], None),
-            candidate(12, &["Comedy"], &[], Some(0)),
-        ];
-        let picked = recommend(&candidates, &taste, 10);
-        let keys: Vec<u64> = picked.iter().map(|s| s.key.1).collect();
-        assert_eq!(keys, [11, 10, 12], "a recent seed outweighs an old one");
-        assert_eq!(picked[0].reason, "Because you finished Night Train");
-        assert_eq!(picked[0].short, "Like Night Train");
-        assert_eq!(picked[2].short, "Popular now");
-        assert_eq!(picked[2].reason, "Popular now");
+    fn ids(picked: &[Suggestion]) -> Vec<u64> {
+        picked.iter().map(|s| s.key.1).collect()
     }
 
     #[test]
-    fn dismissed_finished_and_seed_titles_are_left_out() {
-        let mut taste = Taste {
-            seeds: vec![seed(1, "Night Train", SeedKind::Favorite, 1, &["Drama"])],
-            now_ms: NOW,
+    fn what_many_titles_agree_on_leads() {
+        let taste = Taste {
+            history: (1..=30)
+                .map(|id| past(id, &format!("Film {id}"), 0., 0., &["Drama"]))
+                .collect(),
             ..Default::default()
         };
-        taste.exclude.insert(movie(10));
+        // One is first on a single list, the other midway down ten.
+        let ten: Vec<(u64, usize)> = (1..=10).map(|id| (id, 9)).collect();
+        let candidates = [
+            candidate(100, &["Drama"], &[(30, 0)], None),
+            candidate(101, &["Drama"], &ten, None),
+        ];
+        let picked = recommend(&candidates, &taste, 10);
+        assert_eq!(ids(&picked), [101, 100]);
+        assert_eq!(picked[0].speak, 10);
+        assert_eq!(picked[0].because, ["Film 1", "Film 2", "Film 3"]);
+        assert_eq!(picked[0].note, None);
+    }
+
+    #[test]
+    fn a_title_without_a_name_speaks_and_is_not_named() {
+        let taste = Taste {
+            history: vec![past(1, "", 0., 1., &[]), past(2, "Named", 0., 0., &[])],
+            ..Default::default()
+        };
+        let candidates = [
+            candidate(100, &[], &[(1, 0), (2, 0)], None),
+            candidate(101, &[], &[(1, 5)], None),
+        ];
+        let picked = recommend(&candidates, &taste, 10);
+        assert_eq!((picked[0].because.len(), picked[0].speak), (1, 2));
+        assert_eq!(picked[0].because, ["Named"]);
+        assert!(picked[1].because.is_empty() && picked[1].note.is_some());
+    }
+
+    #[test]
+    fn a_rating_and_a_recent_watch_count_and_a_dislike_counts_against() {
+        let taste = Taste {
+            history: vec![
+                past(1, "Usual", 0., 0., &[]),
+                past(2, "Loved", 1.2, 0., &[]),
+                past(3, "Today", 0., 1., &[]),
+                past(4, "Hated", -1.5, 0., &[]),
+            ],
+            ..Default::default()
+        };
+        let candidates = [
+            candidate(10, &[], &[(1, 0)], None),
+            candidate(20, &[], &[(2, 0)], None),
+            candidate(30, &[], &[(3, 0)], None),
+            candidate(40, &[], &[(1, 0), (4, 0)], None),
+        ];
+        let picked = recommend(&candidates, &taste, 10);
+        assert_eq!(
+            ids(&picked),
+            [30, 20, 10],
+            "the one a hated title is like drops out"
+        );
+    }
+
+    #[test]
+    fn watched_dismissed_and_repeated_titles_are_never_suggested() {
+        let taste = Taste {
+            history: vec![past(1, "Night Train", 0., 0., &["Drama"])],
+            exclude: HashSet::from([movie(10)]),
+            ..Default::default()
+        };
         let candidates = [
             candidate(10, &["Drama"], &[(1, 0)], Some(0)),
             candidate(1, &["Drama"], &[], Some(1)),
@@ -317,16 +310,14 @@ mod tests {
             candidate(11, &["Drama"], &[(1, 3)], None),
         ];
         let picked = recommend(&candidates, &taste, 10);
-        assert_eq!(picked.len(), 1, "{picked:?}");
-        assert_eq!(picked[0].key, movie(11));
-        assert_eq!(picked[0].reason, "Because you like Night Train");
+        assert_eq!(ids(&picked), [11], "{picked:?}");
+        assert_eq!(picked[0].because, ["Night Train"]);
     }
 
     #[test]
     fn a_new_profile_gets_popular_titles_in_its_genres() {
         let taste = Taste {
             genres: vec!["Horror".into(), "Comedy".into()],
-            now_ms: NOW,
             ..Default::default()
         };
         let candidates = [
@@ -336,18 +327,15 @@ mod tests {
         ];
         let picked = recommend(&candidates, &taste, 10);
         assert_eq!(picked[0].key, movie(2));
-        assert_eq!(picked[0].reason, "Popular in Comedy");
+        assert_eq!(picked[0].note.as_deref(), Some("Popular in Comedy"));
+        assert_eq!(picked[1].note.as_deref(), Some("Popular now"));
         assert_eq!(picked.len(), 3, "other popular titles still follow");
     }
 
     #[test]
-    fn one_seed_does_not_fill_the_shelf() {
+    fn one_title_does_not_fill_the_shelf() {
         let taste = Taste {
-            seeds: vec![
-                seed(1, "A", SeedKind::Finished, 1, &[]),
-                seed(2, "B", SeedKind::Finished, 1, &[]),
-            ],
-            now_ms: NOW,
+            history: vec![past(1, "A", 0., 0., &[]), past(2, "B", 0., 0., &[])],
             ..Default::default()
         };
         let mut candidates: Vec<Candidate> = (0..6)
@@ -357,25 +345,9 @@ mod tests {
         let picked = recommend(&candidates, &taste, 4);
         assert!(
             picked.iter().any(|s| s.key == movie(200)),
-            "the second seed gets a place: {picked:?}"
+            "the second title gets a place: {picked:?}"
         );
         // Deterministic.
         assert_eq!(picked, recommend(&candidates, &taste, 4));
-    }
-
-    #[test]
-    fn seeds_prefer_favorites_then_recent_finishes() {
-        let picked = seeds(vec![
-            seed(1, "Old", SeedKind::Finished, 100, &[]),
-            seed(2, "Recent", SeedKind::Finished, 1, &[]),
-            seed(3, "Liked", SeedKind::Favorite, 300, &[]),
-            seed(2, "Recent", SeedKind::Following, 0, &[]),
-            seed(4, "F1", SeedKind::Following, 0, &[]),
-            seed(5, "F2", SeedKind::Following, 0, &[]),
-            seed(6, "F3", SeedKind::Following, 0, &[]),
-            seed(7, "F4", SeedKind::Following, 0, &[]),
-        ]);
-        let ids: Vec<u64> = picked.iter().map(|s| s.key.1).collect();
-        assert_eq!(ids, [3, 2, 1, 4, 5, 6]);
     }
 }

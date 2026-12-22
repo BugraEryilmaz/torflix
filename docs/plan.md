@@ -66,7 +66,7 @@ The numbers below are proposals for testing. Every default affecting bandwidth o
 
 ### Suggestions
 
-Build recommendations locally. Continue Watching uses incomplete progress sorted by recent activity. Up Next follows episode order, skipping completed entries. For discovery, start with related titles for a few recently completed favorites, then score genre overlap, follows, explicit likes and recency. Exclude dismissed and completed works, diversify across series and provide a short reason such as “Because you finished …”. New profiles can choose genres or browse popular titles. Keep raw viewing history on the device. Individual searches can reveal a title to its provider.
+Build recommendations locally. Continue Watching uses incomplete progress sorted by recent activity. Up Next follows episode order, skipping completed entries. For discovery, read the whole history at once: everything watched, how it was rated, what was given up on and how lately. Every suggestion answers to all of it, never to one title, and says which titles speak for it. A [recommendation model](recommendations.md) that the viewer chooses does this best; without one, the related titles of the whole history are weighed together. Exclude dismissed and completed works and diversify. New profiles can choose genres or browse popular titles. Keep raw viewing history on the device. Individual searches can reveal a title to its provider.
 
 ## Provider plan
 

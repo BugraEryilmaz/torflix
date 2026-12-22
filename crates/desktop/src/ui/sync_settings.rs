@@ -268,7 +268,7 @@ fn summary(link: &SyncLink) -> String {
         Some(at) => format!("Last synced {}.", ago(at)),
         None => "Not synced yet.".into(),
     });
-    match link.pending {
+    match link.pending + link.marks {
         0 => {}
         1 => parts.push("1 change waiting.".into()),
         n => parts.push(format!("{n} changes waiting.")),
@@ -552,6 +552,7 @@ impl Shell {
                     shell.sync_and_say("Linked. Syncing…", window, cx);
                     shell.reload_sync(window, cx);
                     shell.refresh(None, window, cx);
+                    shell.refresh_suggestions(window, cx);
                 }
                 Err(e) => shell.report(format!("Cannot finish linking: {e:#}"), cx),
             });
@@ -955,12 +956,19 @@ impl Shell {
                     "sync-note",
                     "Optional. Continue on another computer where you left off. A sync space \
                      shares, for each movie and episode with a TMDB match, its position, length, \
-                     watched state and when it changed. Files, sources, searches, follows, settings \
-                     and keys stay here. The space's operator can see what this profile watches.",
+                     watched state and when it changed, and your ratings and which titles you saw \
+                     elsewhere or stopped, with a history you brought in. Files, sources, \
+                     searches, follows, settings and keys stay here. The space's operator can see \
+                     what this profile watches and how it is rated.",
                 ))
                 .child(setting(
                     "Server",
-                    field(SyncField::Server, "sync-server", "Sync server address", DEFAULT_SERVER),
+                    field(
+                        SyncField::Server,
+                        "sync-server",
+                        "Sync server address",
+                        DEFAULT_SERVER,
+                    ),
                 ))
                 .child(setting(
                     "Invitation",
@@ -975,10 +983,17 @@ impl Shell {
                     "This device's name",
                     field(SyncField::Name, "sync-name", "This device's name", "Laptop"),
                 ))
-                .child(choices().child(
-                    button("sync-link", "Link this profile", "Link this profile to the sync space", true)
+                .child(
+                    choices().child(
+                        button(
+                            "sync-link",
+                            "Link this profile",
+                            "Link this profile to the sync space",
+                            true,
+                        )
                         .on_click(cx.listener(|this, _, w, cx| this.link_sync(w, cx))),
-                ))
+                    ),
+                )
                 .child(status);
         };
 
@@ -986,7 +1001,8 @@ impl Shell {
             part = part.child(note(
                 "sync-review-note",
                 "Nothing is uploaded until you finish linking. Titles on only one side are added \
-                 to the other. For titles both sides have differently, choose which to keep.",
+                 to the other. For titles both sides have differently, choose which to keep. Of \
+                 two ratings of one title, the later one stays.",
             ));
             match &panel.preview {
                 // How reading it goes is told under this.
@@ -1000,12 +1016,18 @@ impl Shell {
                     )
                 }
                 Some(preview) => {
-                    let text = SharedString::from(format!(
+                    let mut text = format!(
                         "{} from this device will be shared. {} from the space will be added here. {} differ.",
                         preview.upload,
                         preview.download,
                         preview.conflicts.len()
-                    ));
+                    );
+                    match link.marks {
+                        0 => {}
+                        1 => text += " 1 rating or other mark is shared with it.",
+                        n => text += &format!(" {n} ratings and other marks are shared with it."),
+                    }
+                    let text = SharedString::from(text);
                     part = part.child(
                         div()
                             .id("sync-preview")

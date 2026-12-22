@@ -5549,6 +5549,7 @@ mod matching;
 mod motion;
 mod pictures;
 mod seasons;
+mod taste;
 mod ways_on;
 
 /// The accessibility tree of every part of Settings, one after another.

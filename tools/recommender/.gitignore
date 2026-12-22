@@ -1,0 +1,8 @@
+# Data and models stay out of the repository: see README.md.
+__pycache__/
+*.gz
+*.npy
+*.npz
+*.parquet
+*.pt
+*.safetensors

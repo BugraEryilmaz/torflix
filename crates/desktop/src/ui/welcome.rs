@@ -288,8 +288,9 @@ impl Shell {
                     1,
                     picked > 0,
                     "Genres you like",
-                    "Recommended starts from them, then learns from what you finish, follow \
-                         and mark as a favorite."
+                    "Recommended starts from them, then goes by everything you watch and rate. \
+                     A history from Trakt, Letterboxd or IMDb can be brought in under Settings, \
+                     Recommendations."
                         .into(),
                 ))
                 .child(div().pl(gpui::rems(2.25)).child(genres))

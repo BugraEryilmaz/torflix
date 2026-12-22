@@ -5,8 +5,10 @@
 mod catalog;
 mod follow;
 mod home;
+mod marks;
 mod migrate;
 mod offline;
+mod picks;
 mod repo;
 mod sync;
 
@@ -20,10 +22,12 @@ use rusqlite::Connection;
 pub use catalog::{CatalogId, CatalogImported, CatalogLink, NewSource, SavedCatalog, SavedSource};
 pub use follow::{Find, Follow, Notification, PlanState, PrefetchPlan, QueuedJob};
 pub use home::{Feedback, POPULAR, Suggested, TitleRef, seed_key, seed_name};
+pub use marks::{Mark, What};
 pub use migrate::SCHEMA_VERSION;
 pub use offline::{
     Download, DownloadFile, PARTIAL, Released, SubtitleMatch, WantedDownload, WorkContext,
 };
+pub use picks::{Because, Card, MarkCount, Picked};
 pub use repo::{Applied, Imported, NewTorrent, Repo, now_ms};
 pub use sync::{Conflict, Pending, Preview, SyncLink};
 

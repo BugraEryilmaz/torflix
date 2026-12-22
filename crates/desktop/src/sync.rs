@@ -138,7 +138,7 @@ fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::S
             let forced = now_for == Some(profile);
             let scheduled = due.get(&profile).is_none_or(|at| *at <= now);
             // A nudge does not cut a failure backoff short.
-            let nudged = nudge && link.failures == 0 && link.pending > 0;
+            let nudged = nudge && link.failures == 0 && link.pending + link.marks > 0;
             if !(forced || scheduled || nudged) {
                 continue;
             }

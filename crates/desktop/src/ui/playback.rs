@@ -1076,6 +1076,7 @@ impl Shell {
                     _ => None,
                 };
                 let stopped = session.saving.as_ref().map(|s| (s.profile, s.work));
+                let last_of_it = session.next.is_none();
                 // The viewer chose to watch the credits: the next episode
                 // is offered at the end, not counted down to.
                 let stayed = session.credits.dismissed;
@@ -1122,6 +1123,9 @@ impl Shell {
                             if let Some(work) = finished {
                                 if !asks {
                                     shell.offer_next(work, stayed, opening, visit, window, cx);
+                                }
+                                if last_of_it {
+                                    shell.ask_rating(work, window, cx);
                                 }
                                 // A finished title seeds suggestions.
                                 shell.refresh_suggestions(window, cx);

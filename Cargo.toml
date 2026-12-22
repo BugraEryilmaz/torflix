@@ -4,6 +4,7 @@ members = [
     "crates/desktop",
     "crates/player",
     "crates/providers",
+    "crates/recommend",
     "crates/store",
     "crates/sync-client",
     "crates/sync-protocol",

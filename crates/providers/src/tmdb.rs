@@ -359,6 +359,48 @@ impl<'a> Tmdb<'a> {
         Ok(suggested(found, Some(kind)))
     }
 
+    /// Titles that came out between two days (YYYY-MM-DD), most popular
+    /// first: movies that could first be watched at home then and were new
+    /// in theaters since `premiered`, and series that began then. `page`
+    /// counts from 1, 20 titles each.
+    pub fn released(
+        &self,
+        kind: Kind,
+        premiered: &str,
+        since: &str,
+        until: &str,
+        page: u32,
+    ) -> Result<Vec<Suggested>> {
+        let page = page.to_string();
+        let found: Listed = match kind {
+            // 4 is a digital release, 5 a disc and 6 television.
+            Kind::Movie => self.get(
+                "/discover/movie",
+                &[
+                    ("with_release_type", "4|5|6"),
+                    ("release_date.gte", since),
+                    ("release_date.lte", until),
+                    ("primary_release_date.gte", premiered),
+                    ("sort_by", "popularity.desc"),
+                    ("page", &page),
+                ],
+            )?,
+            // Not news and talk shows, which lead every list of what is
+            // on television.
+            Kind::Series => self.get(
+                "/discover/tv",
+                &[
+                    ("first_air_date.gte", since),
+                    ("first_air_date.lte", until),
+                    ("without_genres", "10763,10767"),
+                    ("sort_by", "popularity.desc"),
+                    ("page", &page),
+                ],
+            )?,
+        };
+        Ok(suggested(found, Some(kind)))
+    }
+
     /// Movies and series popular this week.
     pub fn trending(&self) -> Result<Vec<Suggested>> {
         let found: Listed = self.get("/trending/all/week", &[])?;
@@ -556,6 +598,31 @@ fn credits(credits: Option<Credits>, created_by: Vec<Named>) -> Vec<Credit> {
     cast.chain(crew).collect()
 }
 
+impl Title {
+    /// Directors of a movie, creators of a series.
+    pub fn makers(&self) -> Vec<String> {
+        let job = match self.kind {
+            Kind::Movie => "Director",
+            Kind::Series => "Creator",
+        };
+        let of = |c: &&Credit| !c.cast && c.role == job;
+        self.credits
+            .iter()
+            .filter(of)
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    /// Who is in it, in billing order.
+    pub fn cast(&self) -> Vec<String> {
+        self.credits
+            .iter()
+            .filter(|c| c.cast)
+            .map(|c| c.name.clone())
+            .collect()
+    }
+}
+
 /// The title in catalog form.
 pub fn catalog_title(title: &Title) -> CatalogTitle {
     let kind = match title.kind {
@@ -719,6 +786,11 @@ mod tests {
             .map(|c| (c.name.as_str(), c.cast))
             .collect();
         assert_eq!(roles, [("Ada Actor", true), ("Dee Director", false)]);
+        let d: Details =
+            crate::parse(NAME, include_bytes!("../tests/fixtures/tmdb-movie.json")).unwrap();
+        let title = convert(Kind::Movie, d);
+        assert_eq!(title.makers(), ["Dee Director"]);
+        assert_eq!(title.cast(), ["Ada Actor"]);
     }
 
     #[test]

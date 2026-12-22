@@ -1,32 +1,41 @@
 //! Home beyond the library: Up Next, Newly Available, Coming Soon,
 //! Recommended, Watchlist and Favorites, the marks on titles, opening a card's
-//! title page, and fetching TMDB's suggestions in the background.
+//! title page, and having suggestions made in the background.
 //!
 //! Everything Home shows is read from the database, so it works offline.
-//! Suggestions are fetched when TMDB is set up and kept for later.
 
 use std::collections::{HashMap, HashSet};
 
 use gpui::{Context, SharedString, Window};
 use torflix_core::catalog::{TitleKind, ids};
 use torflix_core::policy::follow::{RECENT_MS, Readiness, available_from, find, next_episode};
-use torflix_core::policy::suggest::{self, Candidate, Key, Seed, SeedKind, Taste};
+use torflix_core::policy::suggest::Key;
 use torflix_core::{ProfileId, ProfileSettings};
-use torflix_store::{CatalogLink, POPULAR, Repo, TitleRef, seed_key, seed_name};
+use torflix_store::{CatalogLink, Repo, TitleRef};
 
 use crate::background::readiness::shows;
+use crate::recommend;
 use crate::ui::home::Shell;
 use crate::ui::library::{Badge, Open, Saved, TRANSIENT, Work};
 use crate::ui::settings::TMDB;
 use crate::ui::status::{day, of};
 use crate::ui::style::Tone;
 
-/// Recommended holds at most this many cards.
-const RECOMMENDED: usize = 40;
-/// A seed's related titles are fetched again after this long.
-const RELATED_EVERY_MS: i64 = 3 * 86_400_000;
-/// Popular titles are fetched again after this long.
-const POPULAR_EVERY_MS: i64 = 86_400_000;
+/// What the shell knows of the suggestions it makes.
+#[derive(Default)]
+pub(crate) struct Tasting {
+    /// What they were last made from.
+    pub stamp: Option<u64>,
+    /// They were made with the recommendation model.
+    pub model: bool,
+    /// Titles of the history that TMDB has yet to describe to it.
+    pub unknown: Vec<Key>,
+    /// Why the chosen model could not be used.
+    pub failed: Option<SharedString>,
+    /// What TMDB said it does not have, not asked for again until Torflix
+    /// starts anew.
+    pub gone: HashSet<recommend::Fetch>,
+}
 
 /// A stable card ID for a title on one shelf.
 pub(crate) fn card_id(shelf: u64, key: Key, episode: Option<(u32, u32)>) -> u64 {
@@ -59,50 +68,6 @@ fn episode_name(number: (u32, u32), name: &str) -> String {
     }
 }
 
-/// The seeds of a profile's suggestions: favorites, finished titles and
-/// follows.
-fn taste_seeds(r: &Repo, profile: ProfileId) -> anyhow::Result<Vec<Seed>> {
-    let mut all = Vec::new();
-    for feedback in r.feedback(profile)? {
-        if feedback.favorite {
-            all.push(Seed {
-                key: feedback.title.key(),
-                name: feedback.title.name.clone(),
-                genres: feedback.title.genres.clone(),
-                kind: SeedKind::Favorite,
-                at_ms: feedback.updated_ms,
-            });
-        }
-    }
-    for (catalog, at) in r.finished_titles(profile)? {
-        if let Some(saved) = r.catalog(catalog)?
-            && let Some(title) = TitleRef::of_catalog(&saved.title)
-        {
-            all.push(Seed {
-                key: title.key(),
-                name: title.name,
-                genres: title.genres,
-                kind: SeedKind::Finished,
-                at_ms: at,
-            });
-        }
-    }
-    for follow in r.follows(profile)? {
-        if let Some(saved) = r.catalog(follow.catalog)?
-            && let Some(title) = TitleRef::of_catalog(&saved.title)
-        {
-            all.push(Seed {
-                key: title.key(),
-                name: title.name,
-                genres: title.genres,
-                kind: SeedKind::Following,
-                at_ms: follow.added_ms,
-            });
-        }
-    }
-    Ok(suggest::seeds(all))
-}
-
 /// Fill Home's suggested shelves for `profile` from the database.
 pub(crate) fn load(
     r: &Repo,
@@ -111,6 +76,18 @@ pub(crate) fn load(
     saved: &mut Saved,
     now: i64,
 ) -> anyhow::Result<()> {
+    let history = r.history(profile, now)?;
+    // What the viewer stopped is not offered again until they go back to it.
+    let stopped: HashSet<Key> = history
+        .iter()
+        .filter(|t| t.stopped)
+        .map(|t| t.key)
+        .collect();
+    let titles = &saved.titles;
+    saved.continuing.retain(|(work, _)| {
+        let title = titles.get(&work.id);
+        title.is_none_or(|(_, title)| !stopped.contains(&title.key()))
+    });
     let device = r.device_settings()?;
     let allowed = device.torrents_allowed;
     let followed: HashMap<i64, crate::background::readiness::Show> =
@@ -135,6 +112,9 @@ pub(crate) fn load(
         let Some(title) = TitleRef::of_catalog(&catalog.title) else {
             continue;
         };
+        if stopped.contains(&title.key()) {
+            continue;
+        }
         let watched = r.watched_episodes(profile, id)?;
         let next = next_episode(&catalog.episodes, &watched);
         let open = |episode| Open {
@@ -291,67 +271,59 @@ pub(crate) fn load(
     for (_, title) in watchlist {
         saved.watchlist.push(marked(7, title)?);
     }
-    let seeds = taste_seeds(r, profile)?;
-    let mut names: Vec<String> = seeds.iter().map(|s| seed_name(s.key)).collect();
-    names.push(POPULAR.into());
-    let mut titles: HashMap<Key, TitleRef> = HashMap::new();
-    let mut candidates: Vec<Candidate> = Vec::new();
-    let mut index: HashMap<Key, usize> = HashMap::new();
-    for row in r.suggestions(&names)? {
-        let key = row.title.key();
-        let at = *index.entry(key).or_insert_with(|| {
-            candidates.push(Candidate {
-                key,
-                genres: row.title.genres.clone(),
-                related: Vec::new(),
-                popular: None,
+    // What was made in the background, without what has been watched, liked
+    // or turned down since.
+    let mut left_out = recommend::left_out(r, profile, &history)?;
+    for (number, shelf, shown) in [
+        (4, recommend::FOR_YOU, recommend::SHOWN),
+        (8, recommend::NEW, recommend::SHOWN_NEW),
+        (9, recommend::LESSER_KNOWN, recommend::SHOWN),
+    ] {
+        let mut cards = Vec::new();
+        for pick in r.picks(profile, shelf)? {
+            // Nor on two shelves.
+            if !left_out.insert(pick.key) {
+                continue;
+            }
+            // TMDB may not have been asked about it yet.
+            let title = r.suggested_title(pick.key)?.unwrap_or(TitleRef {
+                kind: pick.key.0,
+                tmdb_id: pick.key.1,
+                name: pick.name,
+                year: pick.year,
+                overview: String::new(),
+                poster: None,
+                genres: Vec::new(),
             });
-            candidates.len() - 1
-        });
-        match seed_key(&row.seed) {
-            Some(seed) => candidates[at].related.push((seed, row.position)),
-            None => candidates[at].popular = Some(row.position),
+            let year = title.year.map(|y| format!(" · {y}")).unwrap_or_default();
+            let mut card = Work::opening(
+                card_id(number, title.key(), None),
+                &title.name.clone(),
+                format!(
+                    "{}{year} · {}",
+                    kind_name(title.kind),
+                    recommend::reason(&pick.because, 3)
+                ),
+                Open {
+                    catalog: catalog_of(&title)?,
+                    title,
+                    episode: None,
+                },
+            );
+            card.suggestion = true;
+            card.caption = Some(recommend::reason(&pick.because, 1).into());
+            cards.push(card);
+            if cards.len() == shown {
+                break;
+            }
         }
-        titles.entry(key).or_insert(row.title);
-    }
-    let mut exclude: HashSet<Key> = feedback
-        .iter()
-        .filter(|f| f.favorite || f.dismissed || f.watchlist.is_some())
-        .map(|f| f.title.key())
-        .collect();
-    for (catalog, _) in r.finished_titles(profile)? {
-        if let Some(saved) = r.catalog(catalog)?
-            && let Some(title) = TitleRef::of_catalog(&saved.title)
-        {
-            exclude.insert(title.key());
+        match number {
+            4 => saved.recommended = cards,
+            8 => saved.new = cards,
+            _ => saved.lesser = cards,
         }
     }
-    let taste = Taste {
-        seeds,
-        genres: settings.genres.clone(),
-        exclude,
-        now_ms: now,
-    };
-    for suggestion in suggest::recommend(&candidates, &taste, RECOMMENDED) {
-        let Some(title) = titles.remove(&suggestion.key) else {
-            continue;
-        };
-        let year = title.year.map(|y| format!(" · {y}")).unwrap_or_default();
-        let name = title.name.clone();
-        let mut card = Work::opening(
-            card_id(4, title.key(), None),
-            &name,
-            format!("{}{year} · {}", kind_name(title.kind), suggestion.reason),
-            Open {
-                catalog: catalog_of(&title)?,
-                title,
-                episode: None,
-            },
-        );
-        card.suggestion = true;
-        card.caption = Some(suggestion.short.into());
-        saved.recommended.push(card);
-    }
+    saved.stopped = stopped;
     saved.fresh = !settings.started && !r.has_history(profile)?;
     Ok(())
 }
@@ -375,41 +347,6 @@ fn order(readiness: &Readiness) -> u8 {
 /// see [`order`].
 const UNFOLLOWED: u8 = 2;
 
-/// Which suggestion lists are due, for the profile's seeds.
-fn due(r: &Repo, profile: ProfileId, now: i64) -> anyhow::Result<Vec<(String, Option<Key>)>> {
-    let mut due = Vec::new();
-    for seed in taste_seeds(r, profile)? {
-        let name = seed_name(seed.key);
-        if r.suggestions_fetched(&name)?
-            .is_none_or(|at| now - at > RELATED_EVERY_MS)
-        {
-            due.push((name, Some(seed.key)));
-        }
-    }
-    if r.suggestions_fetched(POPULAR)?
-        .is_none_or(|at| now - at > POPULAR_EVERY_MS)
-    {
-        due.push((POPULAR.into(), None));
-    }
-    Ok(due)
-}
-
-fn title_ref(suggested: torflix_providers::tmdb::Suggested) -> TitleRef {
-    let hit = suggested.hit;
-    TitleRef {
-        kind: match hit.kind {
-            torflix_providers::Kind::Movie => TitleKind::Movie,
-            torflix_providers::Kind::Series => TitleKind::Series,
-        },
-        tmdb_id: hit.id,
-        name: hit.name,
-        year: hit.year,
-        overview: hit.overview,
-        poster: hit.poster,
-        genres: suggested.genres,
-    }
-}
-
 /// The cached copy of a TMDB poster, without fetching it.
 pub(crate) fn cached_artwork(folder: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
     let file = folder.join(format!("w342-{}", crate::ui::discover::artwork_name(path)?));
@@ -417,77 +354,121 @@ pub(crate) fn cached_artwork(folder: &std::path::Path, path: &str) -> Option<std
 }
 
 impl Shell {
-    /// Fetch the suggestion lists that are due, then show them. Nothing is
-    /// asked without a TMDB token, and a failure keeps the saved lists.
+    /// Make the profile's suggestions again if anything they are made from
+    /// changed, ask TMDB for what is missing, and show them. Nothing is
+    /// asked without a TMDB token, and what cannot be fetched is tried again
+    /// the next time.
     pub(crate) fn refresh_suggestions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
+        // Generated sample shelves are for layout checks, not a profile.
+        if self.samples > 0 {
+            return;
+        }
         if self.suggesting {
             self.suggest_again = true;
             return;
         }
-        let Some(key) = self.credentials.get(TMDB).filter(|k| !k.trim().is_empty()) else {
-            return;
-        };
         self.suggesting = true;
-        let (store, http) = (self.store.clone(), self.http.clone());
-        let (send, receive) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let now = torflix_store::now_ms();
-            let lists = match store.run_blocking(move |r| due(r, profile, now)) {
-                Ok(lists) => lists,
-                Err(e) => {
-                    let _ = send.send_blocking(Err(format!("{e:#}")));
-                    return;
-                }
-            };
-            let mut fetched = 0;
-            let mut failure = None;
-            for (name, seed) in lists {
-                let listed = match seed {
-                    Some((kind, id)) => torflix_providers::meta::related(&http, &key, kind, id),
-                    None => torflix_providers::meta::popular(&http, &key),
-                };
-                match listed {
-                    Ok(listed) => {
-                        let titles: Vec<TitleRef> = listed.into_iter().map(title_ref).collect();
-                        if store
-                            .run_blocking(move |r| r.save_suggestions(&name, &titles))
-                            .is_ok()
-                        {
-                            fetched += 1;
-                        }
-                    }
-                    // The saved list stays; the others are still tried.
-                    Err(e) => failure = Some(e.to_string()),
-                }
-            }
-            let _ = send.send_blocking(Ok((fetched, failure)));
-        });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = receive.recv().await else {
-                return;
-            };
+            let made = Self::suggest(&this, profile, cx).await;
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.suggesting = false;
+                if let Err(e) = made {
+                    log::warn!("Suggestions could not be made: {e:#}");
+                }
                 if std::mem::take(&mut shell.suggest_again) {
                     shell.refresh_suggestions(window, cx);
                 }
-                match result {
-                    Ok((fetched, failure)) => {
-                        if let Some(why) = failure {
-                            log::info!("Suggestions not refreshed: {why}");
-                        }
-                        if fetched > 0 {
-                            shell.refresh(None, window, cx);
-                        }
-                    }
-                    Err(e) => log::warn!("Cannot read the suggestion seeds: {e}"),
-                }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Make and fetch in turn until nothing is missing.
+    async fn suggest(
+        this: &gpui::WeakEntity<Self>,
+        profile: ProfileId,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        let mut waiting = false;
+        // Nothing is asked for twice, so this comes to an end.
+        let mut asked: HashSet<recommend::Fetch> = HashSet::new();
+        let mut last_round = false;
+        loop {
+            let (store, file, last, key, http, mut apart) = this.update(cx, |shell, _| {
+                (
+                    shell.store.clone(),
+                    recommend::model_file(&shell.paths.data),
+                    shell.taste.stamp,
+                    shell.credentials.get(TMDB).filter(|k| !k.trim().is_empty()),
+                    shell.http.clone(),
+                    shell.taste.gone.clone(),
+                )
+            })?;
+            let executor = cx.background_executor().clone();
+            if let Some(made) = recommend::make(&store, &executor, file, profile, last).await? {
+                waiting |= made.changed;
+                this.update_in(cx, |shell, window, cx| {
+                    shell.taste.stamp = Some(made.stamp);
+                    shell.taste.model = made.model;
+                    shell.taste.unknown = made.unknown;
+                    if let Some(why) = &made.failed {
+                        log::warn!("The recommendation model was not used: {why}");
+                    }
+                    shell.taste.failed = made.failed.map(SharedString::from);
+                    // Shelves do not shift again and again while a long
+                    // history is looked up: the first and the last show.
+                    if shell.all_suggested.is_empty() && std::mem::take(&mut waiting) {
+                        shell.refresh(None, window, cx);
+                    }
+                })?;
+            }
+            let (model, unknown) = this.update(cx, |shell, _| {
+                (shell.taste.model, shell.taste.unknown.clone())
+            })?;
+            let Some(key) = key.filter(|_| !last_round) else {
+                break;
+            };
+            apart.extend(&asked);
+            let now = torflix_store::now_ms();
+            let batch = store
+                .run(move |r| recommend::due(r, profile, model, &unknown, &apart, now))
+                .await?;
+            if batch.is_empty() {
+                break;
+            }
+            asked.extend(&batch);
+            // Their posters are all that Home lacks.
+            let faces = batch.iter().all(|f| matches!(f, recommend::Fetch::Card(_)));
+            let (send, receive) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = send.send_blocking(recommend::fetch(&http, &key, &store, &batch));
+            });
+            let fetched = receive.recv().await?;
+            let active = this.update_in(cx, |shell, window, cx| {
+                shell.taste.gone.extend(fetched.gone);
+                waiting |= faces && fetched.saved > 0;
+                if faces && std::mem::take(&mut waiting) {
+                    shell.refresh(None, window, cx);
+                }
+                shell.profile.as_ref().is_some_and(|p| p.id == profile)
+            })?;
+            if let Some(why) = fetched.failure {
+                log::info!("Suggestions not refreshed: {why}");
+                // What did come is put to use.
+                last_round = true;
+            }
+            if !active {
+                break;
+            }
+        }
+        if waiting {
+            this.update_in(cx, |shell, window, cx| shell.refresh(None, window, cx))?;
+        }
+        Ok(())
     }
 
     /// Play from anywhere but its page: the player's opening card answers
@@ -798,20 +779,27 @@ impl Shell {
         self.feedback(title, None, Some(false), done, window, cx);
     }
 
-    /// Read which titles the active profile likes, and keeps for later.
+    /// Read what the active profile says of titles: which it likes, keeps
+    /// for later, rated, saw elsewhere and stopped.
     pub(crate) fn load_marks(&mut self, cx: &mut Context<Self>) {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
-        let reply = self.store.run(move |r| r.feedback(profile));
+        let reply = self.store.run(move |r| {
+            let history = r.history(profile, torflix_store::now_ms())?;
+            let stopped = history.iter().filter(|t| t.stopped).map(|t| t.key);
+            let marks = crate::ui::taste::Marks::of(r.marks(profile)?, stopped.collect());
+            Ok((r.feedback(profile)?, marks))
+        });
         cx.spawn(async move |this, cx| {
-            let Ok(feedback) = reply.await else {
+            let Ok((feedback, marks)) = reply.await else {
                 return;
             };
             let _ = this.update(cx, |shell, cx| {
                 if shell.profile.as_ref().map(|p| p.id) != Some(profile) {
                     return;
                 }
+                shell.marks = marks;
                 shell.favorites = feedback
                     .iter()
                     .filter(|f| f.favorite)

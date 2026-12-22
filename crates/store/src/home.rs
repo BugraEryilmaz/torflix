@@ -84,11 +84,11 @@ pub fn seed_key(seed: &str) -> Option<Key> {
 
 pub const POPULAR: &str = "popular";
 
-fn genres(text: &str) -> Vec<String> {
+pub(crate) fn genres(text: &str) -> Vec<String> {
     serde_json::from_str(text).unwrap_or_default()
 }
 
-fn kind(text: &str) -> rusqlite::Result<TitleKind> {
+pub(crate) fn kind(text: &str) -> rusqlite::Result<TitleKind> {
     TitleKind::parse(text).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
             0,
@@ -268,6 +268,15 @@ impl Repo<'_> {
             .optional()?)
     }
 
+    /// When any seed's suggestions were last fetched, or 0.
+    pub fn suggestions_changed(&self) -> Result<i64> {
+        Ok(self.tx.query_row(
+            "SELECT ifnull(max(fetched_ms), 0) FROM suggestion_seeds",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Every saved suggestion of `seeds`.
     pub fn suggestions(&self, seeds: &[String]) -> Result<Vec<Suggested>> {
         let mut query = self.tx.prepare_cached(
@@ -410,7 +419,8 @@ impl Repo<'_> {
                                 AND (last_played_ms IS NOT NULL OR watched = 1))
                  OR EXISTS (SELECT 1 FROM follows WHERE profile_id = ?1)
                  OR EXISTS (SELECT 1 FROM episode_marks WHERE profile_id = ?1)
-                 OR EXISTS (SELECT 1 FROM title_feedback WHERE profile_id = ?1)",
+                 OR EXISTS (SELECT 1 FROM title_feedback WHERE profile_id = ?1)
+                 OR EXISTS (SELECT 1 FROM title_marks WHERE profile_id = ?1 AND value > 0)",
             [profile.0],
             |r| r.get(0),
         )?)

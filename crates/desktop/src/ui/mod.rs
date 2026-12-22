@@ -34,6 +34,7 @@ pub mod style;
 pub mod suggestions;
 pub mod switching;
 pub mod sync_settings;
+pub mod taste;
 pub mod update_settings;
 pub mod video;
 pub mod welcome;

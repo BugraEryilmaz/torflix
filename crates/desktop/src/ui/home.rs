@@ -64,6 +64,7 @@ actions!(
         ShowDetails,
         ToggleFavorite,
         ToggleWatchlist,
+        RateSelected,
         DismissSelected,
         UndoDismiss,
         ShowShortcuts,
@@ -116,6 +117,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("t", ShowDetails, home),
         KeyBinding::new("f", ToggleFavorite, home),
         KeyBinding::new("v", ToggleWatchlist, home),
+        KeyBinding::new("y", RateSelected, home),
         KeyBinding::new("x", DismissSelected, home),
         KeyBinding::new("u", UndoDismiss, home),
         KeyBinding::new("escape", CancelAutoplay, home),
@@ -591,10 +593,19 @@ pub struct Shell {
     pub(crate) take_picture: crate::ui::preview::TakePicture,
     /// The pictures it has of what plays.
     pub(crate) previews: crate::ui::preview::Previews,
-    /// Suggestions are being fetched.
+    /// Suggestions are being made.
     pub(crate) suggesting: bool,
-    /// Seeds changed while suggestions were being fetched.
+    /// The history changed while they were being made.
     pub(crate) suggest_again: bool,
+    /// What they were made from, and with what.
+    pub(crate) taste: crate::ui::suggestions::Tasting,
+    /// The active profile's ratings, and what it saw elsewhere or stopped.
+    pub(crate) marks: crate::ui::taste::Marks,
+    /// What the open rating menu is about.
+    pub(crate) rating: Option<crate::ui::taste::Rated>,
+    /// A title just finished, and the words that asked how it was: Y rates
+    /// it while they show.
+    pub(crate) rating_asked: Option<(crate::ui::taste::Rated, SharedString)>,
     /// The active profile's favorites.
     pub(crate) favorites: std::collections::HashSet<torflix_core::policy::suggest::Key>,
     /// The titles it keeps for later.
@@ -752,6 +763,10 @@ impl Shell {
             previews: Default::default(),
             suggesting: false,
             suggest_again: false,
+            taste: Default::default(),
+            marks: Default::default(),
+            rating: None,
+            rating_asked: None,
             favorites: Default::default(),
             watchlist: Default::default(),
             dismissed: Vec::new(),
@@ -898,11 +913,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if synced.changed {
+            // A series stopped on another device is no longer followed, and
+            // what was watched there need not be made ready here.
+            self.background(crate::background::Command::Reconcile);
+        }
         if self.profile.as_ref().map(|p| p.id) != Some(synced.profile) {
             return;
         }
         if synced.changed {
             self.refresh(None, window, cx);
+            self.load_marks(cx);
+            self.refresh_suggestions(window, cx);
+            self.load_following(cx);
         }
         self.sync_over();
         if self.page == Page::Settings {
@@ -1149,6 +1172,7 @@ impl Shell {
             self.discover.searching = false;
             self.discover.status = SharedString::default();
             self.settings_page.sync.reset();
+            self.settings_page.taste.reset();
         }
         self.apply_saved(&active.saved, select, window, cx);
         self.focus_shelf(window, cx);
@@ -1175,6 +1199,7 @@ impl Shell {
             .iter()
             .filter_map(|card| Some(card.open.as_ref()?.title.key()))
             .collect();
+        self.marks.stopped = saved.stopped.clone();
         self.all_suggested = saved.recommended.clone();
         self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.
@@ -2058,6 +2083,7 @@ impl Shell {
             .on_action(
                 cx.listener(|this, _: &ToggleWatchlist, w, cx| this.watchlist_selected(w, cx)),
             )
+            .on_action(cx.listener(|this, _: &RateSelected, w, cx| this.rate_selected(w, cx)))
             .on_action(cx.listener(|this, _: &DismissSelected, w, cx| this.dismiss_selected(w, cx)))
             .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &CancelAutoplay, w, cx| {

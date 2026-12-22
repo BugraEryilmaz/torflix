@@ -16,6 +16,7 @@ pub mod prefetch;
 pub mod release;
 pub mod suggest;
 pub mod switch;
+pub mod taste;
 pub mod torrent;
 pub mod tracks;
 pub mod watch;

@@ -64,6 +64,7 @@ pub enum Category {
     #[default]
     Playback,
     Home,
+    Recommendations,
     Sources,
     Accounts,
     Following,
@@ -72,9 +73,10 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 7] = [
+    pub const ALL: [Category; 8] = [
         Category::Playback,
         Category::Home,
+        Category::Recommendations,
         Category::Sources,
         Category::Accounts,
         Category::Following,
@@ -86,6 +88,7 @@ impl Category {
         match self {
             Category::Playback => "Playback",
             Category::Home => "Home and display",
+            Category::Recommendations => "Recommendations",
             Category::Sources => "Sources",
             Category::Accounts => "Accounts and keys",
             Category::Following => "Following",
@@ -99,6 +102,7 @@ impl Category {
         match self {
             Category::Playback => "Languages, subtitles, volume",
             Category::Home => "Genres, next episode, text size",
+            Category::Recommendations => "Model, your history, import",
             Category::Sources => "Providers, quality, torrents",
             Category::Accounts => "TMDB, subtitle sites",
             Category::Following => "New episodes, saving ahead",
@@ -111,6 +115,7 @@ impl Category {
         match self {
             Category::Playback => "settings-tab-playback",
             Category::Home => "settings-tab-home",
+            Category::Recommendations => "settings-tab-recommendations",
             Category::Sources => "settings-tab-sources",
             Category::Accounts => "settings-tab-accounts",
             Category::Following => "settings-tab-following",
@@ -159,6 +164,7 @@ pub struct SettingsPage {
     pub subtitle_status: SharedString,
     pub sources: SourceFields,
     pub sync: crate::ui::sync_settings::SyncPanel,
+    pub(crate) taste: crate::ui::taste::TastePanel,
     /// The limit being typed in, beside its presets.
     pub(crate) custom: Option<Custom>,
     pub(crate) custom_field: Field,
@@ -284,6 +290,7 @@ impl SettingsPage {
             subtitle_status: SharedString::default(),
             sources: SourceFields::new(cx),
             sync: crate::ui::sync_settings::SyncPanel::new(cx),
+            taste: Default::default(),
             custom: None,
             custom_field: Field::new(cx.focus_handle(), 8, false),
             custom_status: SharedString::default(),
@@ -507,6 +514,7 @@ impl Shell {
         self.navigate(Page::Settings);
         self.reload_sources();
         self.reload_sync(window, cx);
+        self.load_taste(cx);
         self.settings_page.focus.focus(window, cx);
         cx.notify();
     }
@@ -1499,6 +1507,7 @@ impl Shell {
                         cx,
                     );
                     this.refresh(None, w, cx);
+                    this.refresh_suggestions(w, cx);
                 })),
             );
         }
@@ -1542,9 +1551,8 @@ impl Shell {
             .child(setting("Genres I like", genres))
             .child(note(
                 "genres-note",
-                "Recommended favors these, along with what you finish, follow and mark as a \
-                 favorite (F on Home). Suggestions are worked out on this computer from TMDB's \
-                 lists; your history is not sent anywhere.",
+                "Recommended starts from these, until there is a history to go by. See \
+                 Recommendations for what else counts.",
             ))
             .child(setting("Next episode", autoplay))
             .child(note(
@@ -2270,6 +2278,7 @@ impl Shell {
         let sections: Vec<AnyElement> = match self.settings_page.category {
             Category::Playback => vec![self.playback_section(cx).into_any_element()],
             Category::Home => vec![self.home_section(cx).into_any_element()],
+            Category::Recommendations => self.taste_section(cx),
             // Where titles come from first, and adding to it: what Set up
             // sources opens to. Then what few change.
             Category::Sources => vec![

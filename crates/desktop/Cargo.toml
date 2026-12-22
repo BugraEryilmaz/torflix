@@ -14,6 +14,7 @@ gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"]
 torflix-core = { path = "../core" }
 torflix-player = { path = "../player" }
 torflix-providers = { path = "../providers" }
+torflix-recommend = { path = "../recommend" }
 torflix-store = { path = "../store" }
 torflix-sync-client = { path = "../sync-client" }
 torflix-sync-protocol = { path = "../sync-protocol" }
