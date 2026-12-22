@@ -209,6 +209,20 @@ impl<'a> Torznab<'a> {
         )
     }
 
+    /// Whether it answers a search at all, with this address and key: what
+    /// it lists newest, whatever that is.
+    pub fn check(&self) -> Result<()> {
+        match self.get(&[("t", "search".into())], MOVIES) {
+            Ok(_) => Ok(()),
+            // It is there and took the key, and wants words to search for.
+            Err(Error {
+                failure: Failure::Status(400),
+                ..
+            }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn get(&self, params: &[(&str, String)], category: &str) -> Result<Vec<Item>> {
         parse(NAME, &self.http.send(NAME, self.request(params, category))?)
     }
@@ -521,6 +535,36 @@ mod tests {
             .unwrap();
         assert_eq!(request.timeout(), Some(&INDEXER_TIMEOUT));
         assert!(INDEXER_TIMEOUT > crate::TIMEOUT);
+    }
+
+    /// An indexer that wants words to search for is there, and took the
+    /// key; one that refuses the key is not one to add as it is.
+    #[test]
+    fn a_check_tells_an_answer_from_a_refusal() {
+        use std::io::{Read, Write};
+        let ask = |line: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let served = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0; 2048];
+                let read = stream.read(&mut buffer).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                String::from_utf8_lossy(&buffer[..read]).into_owned()
+            });
+            let http = Http::new(None).unwrap();
+            let answer =
+                Torznab::new(&http, &format!("http://{address}/api"), Some("k".into())).check();
+            assert!(served.join().unwrap().contains("t=search"));
+            answer.map_err(|e| e.failure)
+        };
+        assert_eq!(ask("400 Bad Request"), Ok(()));
+        assert_eq!(ask("401 Unauthorized"), Err(Failure::Unauthorized));
+        assert_eq!(ask("500 Internal Server Error"), Err(Failure::Status(500)));
     }
 
     #[test]

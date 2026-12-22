@@ -7,11 +7,13 @@
 //! if anything fails. This side never marks progress during a switch: the
 //! player reports no time until it settles.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use gpui::{Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, rgb};
+use gpui::{
+    AnyElement, Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, rgb,
+};
 use torflix_core::WorkId;
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
 use torflix_player::{Request, Switch, SwitchStatus};
@@ -21,6 +23,7 @@ use torflix_torrent::Cancel;
 use crate::sources::{self, Keep, Origin};
 use crate::ui::card::MUTED;
 use crate::ui::home::{Shell, button_style};
+use crate::ui::style;
 
 /// The target is warmed for at most this long before the switch starts.
 const WARM_BUDGET: Duration = Duration::from_secs(12);
@@ -42,6 +45,46 @@ pub struct Pending {
     pub file: usize,
     /// Known once the target's metainfo is read.
     pub origin: Option<Origin>,
+    /// Stops opening it, and leaves what plays alone.
+    pub cancel: Cancel,
+    /// Set by whichever comes first: the viewer calling it off, or the
+    /// player being handed the source. The other then does nothing.
+    pub settled: Arc<AtomicBool>,
+}
+
+/// How a switch came out, said where the viewer is: over the picture, or
+/// in the Sources panel while it is open.
+pub struct Came {
+    pub said: SharedString,
+    pub failed: bool,
+    /// What the engine or the player said, behind Details.
+    pub detail: Option<SharedString>,
+    pub open: bool,
+    /// Takes it off the picture after a while.
+    _gone: gpui::Task<()>,
+}
+
+/// A switch that worked is said this long, and one that did not this long.
+const SAID: Duration = Duration::from_secs(4);
+const FAILED: Duration = Duration::from_secs(15);
+
+/// Why a switch did not happen, in a viewer's words.
+fn not_switched(why: &str) -> String {
+    let plain = sources::plain(why);
+    let plain = plain.split(": ").next().unwrap_or(&plain);
+    format!(
+        "Could not switch: {}. This one plays on.",
+        plain.trim_end_matches('.')
+    )
+}
+
+/// Where reading the title's saved sources stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Read {
+    #[default]
+    Asked,
+    Done,
+    Failed,
 }
 
 /// A session's sources and switch state.
@@ -51,6 +94,7 @@ pub struct Switcher {
     /// What plays now. Known once the session has opened it.
     pub origin: Option<Origin>,
     pub sources: Vec<SavedSource>,
+    pub read: Read,
     /// A source waiting for the viewer to confirm a different cut.
     pub confirm: Option<(usize, String)>,
     pub pending: Option<Pending>,
@@ -59,6 +103,7 @@ pub struct Switcher {
     /// The runtime of the current source was saved.
     pub recorded: bool,
     pub status: SharedString,
+    pub came: Option<Came>,
     /// Stops opening or warming a target.
     pub cancel: Cancel,
     /// A source just found for this title, by info hash and file: the
@@ -73,11 +118,13 @@ impl Switcher {
             keep: Keep::default(),
             origin: None,
             sources: Vec::new(),
+            read: Read::default(),
             confirm: None,
             pending: None,
             generation: 0,
             recorded: false,
             status: SharedString::default(),
+            came: None,
             cancel: Cancel::new(),
             want: None,
         }
@@ -145,9 +192,138 @@ pub fn describe(source: &SavedSource) -> String {
     parts.join(" · ")
 }
 
+/// The words of how a switch came out, and what is behind Details.
+fn came_said(came: &Came) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("switch-came")
+        .debug_selector(|| "switch-came".into())
+        .role(match came.failed {
+            true => Role::Alert,
+            false => Role::Status,
+        })
+        .aria_label(came.said.clone())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .when(came.failed, |said| said.text_color(rgb(style::WARNING)))
+                .child(came.said.clone()),
+        )
+        .when_some(came.detail.clone().filter(|_| came.open), |said, detail| {
+            said.child(
+                div()
+                    .id("switch-came-detail")
+                    .role(Role::Paragraph)
+                    .aria_label(detail.clone())
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(detail),
+            )
+        })
+}
+
 impl Shell {
     fn session_work(&self) -> Option<WorkId> {
         self.session.as_ref()?.saving.as_ref().map(|s| s.work)
+    }
+
+    /// Say how a switch came out, for a while.
+    pub(crate) fn switch_came(
+        &mut self,
+        said: String,
+        why: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let failed = why.is_some();
+        let gone = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(if failed { FAILED } else { SAID })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(session) = shell.session.as_mut() {
+                    // Being read, it stays.
+                    if session.switcher.came.as_ref().is_some_and(|c| !c.open) {
+                        session.switcher.came = None;
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if let Some(session) = self.session.as_mut() {
+            session.switcher.status = SharedString::default();
+            session.switcher.came = Some(Came {
+                said: said.into(),
+                failed,
+                detail: why.map(Into::into),
+                open: false,
+                _gone: gone,
+            });
+        }
+        cx.notify();
+    }
+
+    /// How a switch came out, over the picture: in the Sources panel while
+    /// that is open.
+    pub(crate) fn switch_came_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.panel == Some(crate::ui::controls::Panel::Sources) || self.switching().is_some() {
+            return None;
+        }
+        let came = self.session.as_ref()?.switcher.came.as_ref()?;
+        let actions = came.failed.then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_2()
+                .child(
+                    style::tab_button("switch-other", "Try another source", false)
+                        .debug_selector(|| "switch-other".into())
+                        .text_sm()
+                        .aria_keyshortcuts("O")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_panel(crate::ui::controls::Panel::Sources, window, cx)
+                        })),
+                )
+                .children(self.came_details(cx))
+        });
+        Some(
+            crate::ui::motion::fade(
+                "switch-came-in",
+                came_said(came)
+                    .max_w(gpui::px(520.))
+                    .px_5()
+                    .py_3()
+                    .rounded_xl()
+                    .bg(gpui::rgba(0x100f1cf0))
+                    .occlude()
+                    .items_center()
+                    .children(actions),
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// The button that shows what was said of a failed switch.
+    fn came_details(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let came = self.session.as_ref()?.switcher.came.as_ref()?;
+        came.detail.as_ref()?;
+        Some(
+            style::tab_button(
+                "switch-details",
+                if came.open { "Hide details" } else { "Details" },
+                false,
+            )
+            .text_sm()
+            .aria_expanded(came.open)
+            .on_click(cx.listener(|this, _, _, cx| {
+                let came = this.session.as_mut().and_then(|s| s.switcher.came.as_mut());
+                if let Some(came) = came {
+                    came.open = !came.open;
+                }
+                cx.notify();
+            })),
+        )
     }
 
     /// Read the playing title's saved sources for the panel.
@@ -156,6 +332,11 @@ impl Shell {
         else {
             return;
         };
+        if let Some(session) = self.session.as_mut()
+            && session.switcher.read == Read::Failed
+        {
+            session.switcher.read = Read::Asked;
+        }
         let reply = self.store.run(move |r| r.sources(work));
         cx.spawn_in(window, async move |this, cx| {
             let found = reply.await;
@@ -166,6 +347,7 @@ impl Shell {
                 match found {
                     Ok(sources) => {
                         session.switcher.sources = sources;
+                        session.switcher.read = Read::Done;
                         // A source found for it from its page: switch now.
                         let wanted = session.switcher.want.take().and_then(|(hash, file)| {
                             session.switcher.sources.iter().position(|s| {
@@ -177,7 +359,8 @@ impl Shell {
                         }
                     }
                     Err(e) => {
-                        session.switcher.status = format!("Cannot read the sources: {e:#}").into()
+                        log::warn!("Cannot read the saved sources: {e:#}");
+                        session.switcher.read = Read::Failed;
                     }
                 }
                 cx.notify();
@@ -198,6 +381,7 @@ impl Shell {
         let limit = self.config.limit.unwrap_or(self.device.cache_limit_mib);
         let (config, device, store) =
             (self.config.clone(), self.device.clone(), self.store.clone());
+        let opening = self.opening();
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -208,6 +392,13 @@ impl Shell {
         if switcher.pending.is_some() {
             switcher.status = "A switch is already in progress".into();
             cx.notify();
+            return;
+        }
+        // Nothing was shown yet, whatever position is known by now, so there
+        // is no moment to carry over: the title opens again from the other
+        // source.
+        if !target.current && (opening || session.state.time.is_none()) {
+            self.open_from(target, window, cx);
             return;
         }
         let Some(current_origin) = switcher.origin.clone() else {
@@ -242,26 +433,35 @@ impl Shell {
             Plan::FromStart => false,
             Plan::Ask(why) => {
                 switcher.confirm = Some((index, why));
+                // Asked in the panel, which may be closed: the source was
+                // chosen on the title's page.
+                self.panel = Some(crate::ui::controls::Panel::Sources);
                 cx.notify();
                 return;
             }
         };
         switcher.confirm = None;
+        switcher.came = None;
         let label = describe(&target);
         let token = format!("switch-{}", REQUESTS.fetch_add(1, Ordering::Relaxed));
-        switcher.status = format!("Opening {label}").into();
+        switcher.status = format!("Switching to {label}").into();
         let info_hash = target.info_hash.clone();
         let file = target.file;
+        let (cancel, settled) = (Cancel::new(), Arc::new(AtomicBool::new(false)));
         switcher.pending = Some(Pending {
             token: token.clone(),
             label: label.clone(),
             info_hash: info_hash.clone(),
             file,
             origin: None,
+            cancel: cancel.clone(),
+            settled: settled.clone(),
         });
         let keep = switcher.keep.clone();
         let sender = switcher.sender.clone();
-        let cancel = switcher.cancel.clone();
+        // What takes the picture back if the switch fails lasts as long as
+        // the session, not as the switch.
+        let session_cancel = switcher.cancel.clone();
         let duration = session.state.duration;
         let id = session.id;
         let (send, receive) = async_channel::bounded(1);
@@ -284,7 +484,9 @@ impl Shell {
                     Ok((origin, source))
                 });
             let (origin, source) = match opened {
-                Ok(opened) if !cancel.is_cancelled() => opened,
+                Ok(opened) if !cancel.is_cancelled() && !settled.swap(true, Ordering::AcqRel) => {
+                    opened
+                }
                 Ok(_) => return,
                 Err(e) => {
                     let _ = send.send_blocking(Err(e));
@@ -294,7 +496,7 @@ impl Shell {
             // Before the player has it, so the commit knows what plays.
             let _ = send.send_blocking(Ok(origin));
             let rollback = {
-                let (keep, cancel) = (keep.clone(), cancel.clone());
+                let (keep, cancel) = (keep.clone(), session_cancel);
                 Box::new(move || {
                     sources::open_origin(&current_origin, &config, &device, limit, &keep, &cancel)
                 })
@@ -331,10 +533,82 @@ impl Shell {
                     }
                     Err(e) => {
                         switcher.pending = None;
-                        switcher.status = format!("Not switched: {e}").into();
+                        shell.switch_came(not_switched(&e), Some(e), cx);
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Whether the switch under way can still be called off: the player has
+    /// not been handed the other source yet.
+    pub(crate) fn switch_waits(&self) -> bool {
+        let pending = self
+            .session
+            .as_ref()
+            .and_then(|s| s.switcher.pending.as_ref());
+        pending.is_some_and(|p| p.origin.is_none())
+    }
+
+    /// Call the switch off: what plays goes on, and another can be chosen.
+    pub(crate) fn cancel_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(switcher) = self.session.as_mut().map(|s| &mut s.switcher) else {
+            return;
+        };
+        let Some(pending) = switcher
+            .pending
+            .take_if(|p| !p.settled.swap(true, Ordering::AcqRel))
+        else {
+            return;
+        };
+        pending.cancel.cancel();
+        switcher.status = SharedString::default();
+        self.player_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The way to call it off, beside what says it is under way.
+    pub(crate) fn switch_cancel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.switch_waits().then(|| {
+            crate::ui::style::tabbable(crate::ui::style::button("switch-cancel", "Cancel", false))
+                .debug_selector(|| "switch-cancel".into())
+                .aria_label("Cancel the switch and keep the current source")
+                .text_sm()
+                .py_1()
+                .on_click(cx.listener(|this, _, window, cx| this.cancel_switch(window, cx)))
+        })
+    }
+
+    /// The title still opening opens from `target` instead: this source is
+    /// given up, and the player stays, saying so.
+    fn open_from(&mut self, target: SavedSource, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(work), Some(id)) = (self.session_work(), self.session.as_ref().map(|s| s.id))
+        else {
+            return;
+        };
+        if let Some(session) = self.session.as_mut() {
+            session.switcher.status = format!("Opening {}", describe(&target)).into();
+        }
+        let reply = self
+            .store
+            .run(move |r| r.use_source(work, &target.info_hash, target.file));
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.session.as_ref().map(|s| s.id) != Some(id) {
+                    return;
+                }
+                match saved {
+                    Ok(_) => {
+                        shell.panel = None;
+                        shell.after_stop = crate::ui::home::AfterStop::Again;
+                        shell.perform(torflix_player::Action::Quit, window, cx);
+                    }
+                    Err(e) => shell.report(format!("Cannot save the new source: {e:#}"), cx),
+                }
             });
         })
         .detach();
@@ -379,8 +653,8 @@ impl Shell {
                         self.device.free_space_floor_mib.saturating_mul(1 << 20),
                     ));
                 }
-                switcher.status = format!("Now playing {}", pending.label).into();
-                self.notice = format!("Switched to {}", pending.label).into();
+                let said = format!("Now playing {}", pending.label);
+                self.switch_came(said, None, cx);
                 if let Some(work) = work {
                     let (hash, file) = (pending.info_hash, pending.file);
                     let reply = self.store.run(move |r| r.use_source(work, &hash, file));
@@ -398,8 +672,6 @@ impl Shell {
             }
             SwitchStatus::RolledBack { label, reason } if ours(label) => {
                 let pending = switcher.pending.take().expect("checked above");
-                switcher.status = format!("Kept the current source: {reason}").into();
-                self.notice = format!("Kept the current source: {reason}").into();
                 // The player found another runtime once the file opened. Ask,
                 // as for a runtime known up front, instead of failing again.
                 if is_runtime_gap(reason)
@@ -409,6 +681,11 @@ impl Shell {
                         .position(|s| s.info_hash == pending.info_hash && s.file == pending.file)
                 {
                     switcher.confirm = Some((index, reason.clone()));
+                    switcher.status = SharedString::default();
+                    self.panel = Some(crate::ui::controls::Panel::Sources);
+                    self.chrome.panel_on = None;
+                } else {
+                    self.switch_came(not_switched(reason), Some(reason.clone()), cx);
                 }
             }
             _ => {}
@@ -440,11 +717,15 @@ impl Shell {
         }
     }
 
-    pub(crate) fn sources_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn sources_panel(
+        &mut self,
+        cursor: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let keys = self.panel_keys(true);
         let session = self.session.as_ref().expect("a session");
         let switcher = &session.switcher;
         let busy = switcher.pending.is_some();
-        let cursor = self.chrome.panel_cursor;
         let mut list = div()
             .on_children_prepainted(self.chrome.panel_rows.record())
             .id("sources-list")
@@ -462,12 +743,19 @@ impl Shell {
                     .role(Role::RadioButton)
                     .aria_label(SharedString::from(format!(
                         "{text}{}",
-                        if on { ", playing" } else { "" }
+                        match (on, busy) {
+                            (true, _) => ", playing",
+                            (_, true) => ", not until the switch under way is done",
+                            _ => "",
+                        }
                     )))
+                    // Not to be chosen while a switch is under way.
+                    .when(busy && !on, |b| b.opacity(0.55).cursor_default())
                     .aria_toggled(if on { Toggled::True } else { Toggled::False })
                     .aria_selected(cursor == Some(index))
                     .when(cursor == Some(index), |b| {
                         b.border_color(rgb(crate::ui::style::FOCUS))
+                            .aria_active_descendant()
                     })
                     .when(!busy && !on, |b| {
                         b.on_click(cx.listener(move |this, _, window, cx| {
@@ -488,35 +776,78 @@ impl Shell {
                     ),
             );
         }
-        if switcher.sources.is_empty() {
-            list = list.child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child("This title has one source so far."),
-            );
+        match switcher.read {
+            Read::Done if switcher.sources.is_empty() => {
+                list = list.child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child("This title has one source so far."),
+                );
+            }
+            Read::Asked if switcher.sources.is_empty() => {
+                list = list.child(
+                    crate::ui::motion::waiting(
+                        "sources-reading-ring",
+                        "Reading its saved sources…",
+                        0xffffff,
+                    )
+                    .id("sources-reading")
+                    .debug_selector(|| "sources-reading".into())
+                    .role(Role::Status)
+                    .aria_label("Reading its saved sources")
+                    .text_color(rgb(MUTED)),
+                );
+            }
+            Read::Failed => {
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("sources-unread")
+                                .role(Role::Alert)
+                                .aria_label("Its saved sources could not be read.")
+                                .text_color(rgb(style::CAUTION))
+                                .child("Its saved sources could not be read."),
+                        )
+                        .child(
+                            style::tab_button("sources-again", "Try again", false)
+                                .debug_selector(|| "sources-again".into())
+                                .aria_label("Read its saved sources again")
+                                .text_sm()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.load_sources(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            Read::Asked | Read::Done => {}
         }
-        // Its page looks for more while this one plays on; one chosen
-        // there takes over here at the same moment.
-        let findable = self.card(session.card).and_then(|card| card.open).is_some();
-        if findable {
-            list = list.child(
+        // More are looked for here, over the picture, while this one plays
+        // on; one chosen takes over at the same moment.
+        let first = switcher.sources.len();
+        let open = self.card(session.card).and_then(|card| card.open);
+        let more = match self.found_view(first, cursor, cx) {
+            Some(found) => Some(found),
+            None => open.map(|open| {
                 crate::ui::style::tab_button("find-sources", "Find another source…", false)
                     .debug_selector(|| "find-sources".into())
-                    .aria_label("Find another source on its page while this one plays")
+                    .aria_label("Find another source while this one plays")
                     .text_sm()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let open = this
-                            .session
-                            .as_ref()
-                            .and_then(|s| this.card(s.card))
-                            .and_then(|card| card.open);
-                        if let Some(open) = open {
-                            this.panel = None;
-                            this.choose_card_source(open, window, cx);
-                        }
-                    })),
-            );
-        }
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.find_in_player(open.clone(), window, cx)
+                    }))
+                    .into_any_element()
+            }),
+        };
+        let finding = self.finding_in_player();
+        let session = self.session.as_ref().expect("a session");
+        let switcher = &session.switcher;
+        let options = !switcher.sources.is_empty() || !self.found_in_player().is_empty();
         let confirm = switcher.confirm.clone().map(|(index, why)| {
             div()
                 .id("confirm-cut")
@@ -535,7 +866,7 @@ impl Shell {
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child("Enter plays it from the beginning · Esc keeps this one"),
+                        .child("Enter or Space plays it from the beginning · Esc keeps this one"),
                 )
                 .child(
                     div()
@@ -569,30 +900,52 @@ impl Shell {
         crate::ui::controls::panel_frame(
             "sources-panel",
             "Sources",
-            360.,
+            crate::ui::controls::SOURCES_WIDTH,
             &self.chrome.panel_scroll,
         )
         .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
-        .child(div().text_color(rgb(MUTED)).child(
-            "Another encode of the same cut continues at this moment, paused or playing as now.",
-        ))
+        // What a switch does to what plays, until sources are looked for
+        // here: their own line says it then.
+        .when(!finding && !self.opening(), |panel| {
+            panel.child(div().text_color(rgb(MUTED)).child(
+                "Another encode of the same cut continues at this moment, paused or playing as \
+                 now.",
+            ))
+        })
         .child(list)
-        .when(!switcher.sources.is_empty(), |panel| {
-            panel.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(crate::ui::controls::PANEL_KEYS),
-            )
+        .children(more)
+        .when(options, |panel| {
+            panel.child(div().text_xs().text_color(rgb(MUTED)).child(keys))
         })
         .children(confirm)
-        .child(
-            div()
-                .id("switch-status")
-                .role(Role::Status)
-                .aria_label(switcher.status.clone())
-                .text_color(rgb(0xff956b))
-                .child(switcher.status.clone()),
+        .when_some(switcher.came.as_ref(), |panel, came| {
+            panel.child(
+                came_said(came).children(
+                    self.came_details(cx)
+                        .map(|button| div().flex().child(button)),
+                ),
+            )
+        })
+        .when(!switcher.status.is_empty(), |panel| {
+            panel.child(
+                div()
+                    .id("switch-status")
+                    .role(Role::Status)
+                    .aria_label(switcher.status.clone())
+                    .text_color(rgb(0xff956b))
+                    .map(|line| match busy {
+                        true => line.child(crate::ui::motion::waiting(
+                            "switch-ring",
+                            switcher.status.clone(),
+                            0xff956b,
+                        )),
+                        false => line.child(switcher.status.clone()),
+                    }),
+            )
+        })
+        .children(
+            self.switch_cancel(cx)
+                .map(|button| div().flex().child(button)),
         )
     }
 }

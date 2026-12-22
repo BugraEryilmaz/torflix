@@ -12,28 +12,94 @@ use crate::{Http, Kind, Result};
 /// TMDB season requests per lookup, at most.
 const SEASONS_MAX: usize = 40;
 
+/// One page of titles. TMDB answers a page in several lists: what came is
+/// kept when one of them did not.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    /// The kinds whose own list did not come, so there may be titles of them
+    /// this page lacks: asked again, it may have them.
+    pub missing: Vec<Kind>,
+}
+
+impl From<Vec<Hit>> for Found {
+    fn from(hits: Vec<Hit>) -> Self {
+        Self {
+            hits,
+            missing: Vec::new(),
+        }
+    }
+}
+
+impl Found {
+    /// What the lists of movies and of series brought, put together by
+    /// `merge`. Nothing at all from lists of which one failed is that
+    /// failure, not an empty page.
+    fn of(
+        movies: Result<Vec<Hit>>,
+        series: Result<Vec<Hit>>,
+        merge: impl FnOnce(Vec<Hit>, Vec<Hit>) -> Vec<Hit>,
+    ) -> Result<Self> {
+        let mut missing = Vec::new();
+        let mut failed = None;
+        let mut came = |kind, list: Result<Vec<Hit>>| {
+            list.unwrap_or_else(|e| {
+                missing.push(kind);
+                failed.get_or_insert(e);
+                Vec::new()
+            })
+        };
+        let (movies, series) = (came(Kind::Movie, movies), came(Kind::Series, series));
+        let hits = merge(movies, series);
+        match failed {
+            Some(e) if hits.is_empty() => Err(e),
+            _ => Ok(Self { hits, missing }),
+        }
+    }
+}
+
 /// Movies and series matching `query`: TMDB's mixed list first, in its
 /// order, then the movies and the series it left out, so narrowing to one
 /// kind still finds what the mixed list's 20 had no room for. The three
-/// are asked at once; the kinds' lists are a bonus, and a failure of one
-/// of them leaves the mixed list as it is.
-pub fn search(http: &Http, key: &str, query: &str) -> Result<Vec<Hit>> {
+/// are asked at once, and what came is kept when one of them fails: without
+/// the mixed list, the first of each kind lead in turn. `page` counts from
+/// 1; one with nothing in it is past the last.
+pub fn search(http: &Http, key: &str, query: &str, kind: Option<Kind>, page: u32) -> Result<Found> {
     let tmdb = Tmdb::new(http, key.to_owned());
+    if let Some(kind) = kind {
+        return tmdb.search_kind(kind, query, page).map(Found::from);
+    }
     let (mixed, movies, series) = std::thread::scope(|scope| {
-        let movies = scope.spawn(|| tmdb.search_kind(Kind::Movie, query));
-        let series = scope.spawn(|| tmdb.search_kind(Kind::Series, query));
-        let mixed = tmdb.search_titles(query);
+        let movies = scope.spawn(|| tmdb.search_kind(Kind::Movie, query, page));
+        let series = scope.spawn(|| tmdb.search_kind(Kind::Series, query, page));
+        let mixed = tmdb.search_titles(query, page);
         (
             mixed,
             movies.join().unwrap_or_else(|_| Ok(Vec::new())),
             series.join().unwrap_or_else(|_| Ok(Vec::new())),
         )
     });
-    Ok(merge_hits(
-        mixed?,
-        movies.unwrap_or_default(),
-        series.unwrap_or_default(),
-    ))
+    searched(mixed, movies, series)
+}
+
+fn searched(
+    mixed: Result<Vec<Hit>>,
+    movies: Result<Vec<Hit>>,
+    series: Result<Vec<Hit>>,
+) -> Result<Found> {
+    match mixed {
+        Ok(mixed) => Found::of(movies, series, |movies, series| {
+            merge_hits(mixed, movies, series)
+        }),
+        // Nothing of either kind and no mixed list: that is its failure.
+        Err(e) => {
+            let found = Found::of(movies, series, in_turn)?;
+            match found.hits.is_empty() {
+                true => Err(e),
+                false => Ok(found),
+            }
+        }
+    }
 }
 
 /// `first` as it is, then the hits of `more` and `others` it lacks.
@@ -47,12 +113,28 @@ fn merge_hits(first: Vec<Hit>, more: Vec<Hit>, others: Vec<Hit>) -> Vec<Hit> {
     hits
 }
 
-/// Popular movies and series of one genre, from the whole catalog: the
-/// two lists taken in turn, at most 20.
-pub fn browse_genre(http: &Http, key: &str, genre: &str) -> Result<Vec<Hit>> {
+/// Popular movies and series of one genre, or only `kind` of them, from the
+/// whole catalog: the two lists taken in turn, or the one that came. `page`
+/// counts from 1; one with nothing in it is past the last.
+pub fn browse_genre(
+    http: &Http,
+    key: &str,
+    genre: &str,
+    kind: Option<Kind>,
+    page: u32,
+) -> Result<Found> {
     let tmdb = Tmdb::new(http, key.to_owned());
-    let movies = tmdb.by_genre(Kind::Movie, genre)?;
-    let series = tmdb.by_genre(Kind::Series, genre)?;
+    let of = |wanted: Kind| match kind.is_none_or(|kind| kind == wanted) {
+        true => tmdb
+            .by_genre(wanted, genre, page)
+            .map(|found| found.into_iter().map(|s| s.hit).collect()),
+        false => Ok(Vec::new()),
+    };
+    Found::of(of(Kind::Movie), of(Kind::Series), in_turn)
+}
+
+/// The first of each, the second of each, and so on.
+fn in_turn(movies: Vec<Hit>, series: Vec<Hit>) -> Vec<Hit> {
     let mut movies = movies.into_iter();
     let mut series = series.into_iter();
     let mut hits = Vec::new();
@@ -61,10 +143,9 @@ pub fn browse_genre(http: &Http, key: &str, genre: &str) -> Result<Vec<Hit>> {
         if a.is_none() && b.is_none() {
             break;
         }
-        hits.extend(a.into_iter().chain(b).map(|s| s.hit));
+        hits.extend(a.into_iter().chain(b));
     }
-    hits.truncate(20);
-    Ok(hits)
+    hits
 }
 
 /// What each episode of a series' season is about, and its length.
@@ -170,6 +251,55 @@ mod search_tests {
                 (3, Kind::Movie),
                 (3, Kind::Series)
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(id: u64, kind: Kind) -> Hit {
+        Hit {
+            id,
+            kind,
+            name: String::new(),
+            year: None,
+            overview: String::new(),
+            poster: None,
+        }
+    }
+
+    fn down() -> crate::Error {
+        crate::Error {
+            provider: "tmdb",
+            failure: crate::Failure::Unauthorized,
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn what_came_is_kept_when_another_list_did_not() {
+        let movies = || vec![hit(1, Kind::Movie), hit(2, Kind::Movie)];
+        let series = || vec![hit(1, Kind::Series)];
+        // The mixed list failed: the lists of each kind stand in for it, and
+        // hold all it would.
+        let found = searched(Err(down()), Ok(movies()), Ok(series())).unwrap();
+        assert_eq!((found.hits.len(), found.missing), (3, vec![]));
+        // One kind's failed: it is said which.
+        let found = searched(Ok(movies()), Ok(movies()), Err(down())).unwrap();
+        assert_eq!((found.hits.len(), found.missing), (2, vec![Kind::Series]));
+        let found = searched(Ok(movies()), Ok(movies()), Ok(series())).unwrap();
+        assert_eq!((found.hits.len(), found.missing), (3, vec![]));
+        // Nothing came of what answered: that is no end of the list.
+        let none = || Ok(Vec::new());
+        assert!(searched(none(), none(), Err(down())).is_err());
+        assert!(searched(Err(down()), none(), none()).is_err());
+        assert!(searched(none(), none(), none()).is_ok());
+        let turns = in_turn(movies(), series());
+        assert_eq!(
+            turns.iter().map(|h| (h.id, h.kind)).collect::<Vec<_>>(),
+            [(1, Kind::Movie), (1, Kind::Series), (2, Kind::Movie)]
         );
     }
 }

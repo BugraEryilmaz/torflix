@@ -199,21 +199,27 @@ impl EntityInputHandler for Shell {
 
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // The candidate window opens under the field.
-        Some(bounds)
+        // Candidates are listed where the text asked about stands, else at
+        // the caret, or under the field until it was drawn.
+        let (_, field) = self.typing(window)?;
+        let place = field
+            .ime_bounds(range)
+            .or_else(|| field.caret_drawn.get())
+            .filter(|place| bounds.contains(&place.center()));
+        Some(place.unwrap_or(bounds))
     }
 
     fn character_index_for_point(
         &mut self,
-        _: Point<Pixels>,
-        _: &mut Window,
+        position: Point<Pixels>,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        self.typing(window)?.1.ime_index(position)
     }
 }

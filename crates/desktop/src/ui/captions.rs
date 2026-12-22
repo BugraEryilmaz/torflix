@@ -22,6 +22,7 @@ use torflix_store::{SubtitleMatch, WorkContext};
 use crate::subtitles::{self, Auto};
 use crate::ui::card::MUTED;
 use crate::ui::home::{Shell, button_style};
+use crate::ui::motion;
 
 /// Subtitle files larger than this are not subtitles.
 const MAX_LOCAL: u64 = 4 << 20;
@@ -176,6 +177,15 @@ fn selected_audio(tracks: &[Track]) -> Option<i64> {
         .iter()
         .find(|t| t.kind == TrackKind::Audio && t.selected)
         .map(|t| t.id)
+}
+
+/// The subtitle size after `size`, or before it; none past the ends.
+fn next_size(size: u8, larger: bool) -> Option<u8> {
+    let mut sizes = torflix_core::settings::SUBTITLE_SIZES.iter().copied();
+    match larger {
+        true => sizes.find(|s| *s > size),
+        false => sizes.rfind(|s| *s < size),
+    }
 }
 
 impl Shell {
@@ -418,7 +428,10 @@ impl Shell {
                 if m.len() > MAX_LOCAL {
                     Err("That file is too large for subtitles".to_owned())
                 } else {
-                    std::fs::read(&path).map_err(|e| e.to_string())
+                    std::fs::read(&path).map_err(|e| {
+                        log::warn!("Cannot read the subtitle file: {e}");
+                        "It could not be read".to_owned()
+                    })
                 }
             })
             .and_then(|bytes| {
@@ -524,7 +537,11 @@ impl Shell {
                 };
                 session.captions.online = if found.candidates.is_empty() {
                     Online::Failed(match found.failures.first() {
-                        Some(e) => format!("Nothing found ({e})"),
+                        Some(e) => {
+                            log::warn!("Subtitle search: {e}");
+                            "Nothing found: not every subtitle site answered. Search again later."
+                                .into()
+                        }
                         None => "Nothing found".into(),
                     })
                 } else {
@@ -691,10 +708,10 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = reply.await;
             let _ = this.update(cx, |shell, cx| {
-                shell.notice = match result {
-                    Ok(()) => "Saved for every episode of this series".into(),
-                    Err(e) => format!("Cannot save the series choice: {e:#}").into(),
-                };
+                match result {
+                    Ok(()) => shell.notice = "Saved for every episode of this series".into(),
+                    Err(e) => shell.report(format!("Cannot save the series choice: {e:#}"), cx),
+                }
                 cx.notify();
             });
         })
@@ -753,6 +770,12 @@ impl Shell {
     }
 
     /// Delay, local files and online results, below the subtitle tracks.
+    /// Draw subtitles at `size` percent, now and from here on.
+    fn size_subtitles(&mut self, size: u8, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_profile(move |s| s.subtitle_size = size, window, cx);
+        self.perform(Action::SubtitleSize(size), window, cx);
+    }
+
     pub(crate) fn captions_section(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let Some(session) = &self.session else {
             return div();
@@ -765,6 +788,8 @@ impl Shell {
                 .aria_label(description)
                 .child(text)
         };
+        // Less and more of one thing stay side by side at any text size.
+        let pair = || div().flex().flex_none().gap_2();
         let delay = div()
             .flex()
             .flex_wrap()
@@ -776,20 +801,73 @@ impl Shell {
                     .child(format!("Delay  {:+.1} s", captions.delay_ms as f64 / 1000.)),
             )
             .child(
-                small("delay-earlier", "−0.1 s", "Show subtitles earlier (Z)").on_click(
-                    cx.listener(|this, _, w, cx| this.perform(Action::SubtitleDelay(-100), w, cx)),
-                ),
-            )
-            .child(
-                small("delay-later", "+0.1 s", "Show subtitles later (X)").on_click(
-                    cx.listener(|this, _, w, cx| this.perform(Action::SubtitleDelay(100), w, cx)),
-                ),
+                pair()
+                    .child(
+                        small("delay-earlier", "−0.1 s", "Show subtitles earlier (Z)").on_click(
+                            cx.listener(|this, _, w, cx| {
+                                this.perform(Action::SubtitleDelay(-100), w, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        small("delay-later", "+0.1 s", "Show subtitles later (X)").on_click(
+                            cx.listener(|this, _, w, cx| {
+                                this.perform(Action::SubtitleDelay(100), w, cx)
+                            }),
+                        ),
+                    ),
             )
             .child(
                 small("delay-reset", "Reset", "Reset the subtitle delay").on_click(
                     cx.listener(|this, _, w, cx| this.perform(Action::SubtitleDelayTo(0), w, cx)),
                 ),
             );
+        // Its size is the profile's, so the next title has it too.
+        let size = self.settings.subtitle_size;
+        let sized =
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("subtitle-size")
+                        .debug_selector(|| "subtitle-size".into())
+                        .role(Role::Status)
+                        .aria_label(SharedString::from(format!("Subtitle size {size}%")))
+                        .text_color(rgb(MUTED))
+                        .child(format!("Size  {size}%")),
+                )
+                .child(
+                    pair().children(
+                        [
+                            ("subtitles-smaller", "Smaller", "Smaller subtitles", false),
+                            ("subtitles-larger", "Larger", "Larger subtitles", true),
+                        ]
+                        .into_iter()
+                        .map(|(id, text, said, larger)| {
+                            match next_size(size, larger) {
+                                Some(to) => small(id, text, said)
+                                    .debug_selector(move || id.into())
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.size_subtitles(to, w, cx)
+                                    }))
+                                    .into_any_element(),
+                                None => crate::ui::style::unavailable(
+                                    id,
+                                    text,
+                                    if larger {
+                                        "Already the largest"
+                                    } else {
+                                        "Already the smallest"
+                                    },
+                                )
+                                .into_any_element(),
+                            }
+                        }),
+                    ),
+                );
         let offline = captions.prepared.as_ref().is_some_and(|p| p.offline);
         let mut sources = div().flex().flex_wrap().gap_2().child(
             small("load-subtitles", "Load file…", "Load subtitles from a file")
@@ -802,6 +880,8 @@ impl Shell {
             );
         }
         let mut online = div().flex().flex_col().gap_2();
+        // What went wrong and its way out come first, in sight.
+        let mut trouble = None;
         if let Some(problem) = &captions.problem {
             // Others to choose from are named only when they are listed.
             let others = matches!(&captions.online, Online::Found(c) if c.len() > 1);
@@ -846,7 +926,7 @@ impl Shell {
                     })),
                 );
             }
-            online = online.child(
+            trouble = Some(
                 div()
                     .flex()
                     .flex_col()
@@ -886,8 +966,20 @@ impl Shell {
         };
         match &captions.online {
             Online::Idle => {}
-            Online::Searching => online = online.child(said("Searching…".into(), MUTED)),
-            Online::Fetching => online = online.child(said("Downloading…".into(), MUTED)),
+            Online::Searching => {
+                online = online.child(motion::waiting(
+                    "online-ring",
+                    said("Searching…".into(), MUTED),
+                    0xffffff,
+                ))
+            }
+            Online::Fetching => {
+                online = online.child(motion::waiting(
+                    "online-ring",
+                    said("Downloading…".into(), MUTED),
+                    0xffffff,
+                ))
+            }
             Online::Failed(reason) => online = online.child(said(reason.clone().into(), 0xff956b)),
             Online::Found(candidates) => {
                 let shown = candidates.len().min(12);
@@ -950,6 +1042,8 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(div().h_px().bg(rgb(0x333142)))
+            .children(trouble)
+            .child(sized)
             .child(delay)
             .child(
                 div()

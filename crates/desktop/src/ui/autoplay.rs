@@ -1,14 +1,16 @@
 //! The next episode. Over an episode's end credits the player offers it in
 //! a card, which with autoplay on counts down to the episode's end and then
 //! plays it in place, in the same window or fullscreen: nothing of this one
-//! is cut short unless the viewer chooses Play now. A viewer who chose to watch the credits, or
-//! has autoplay off, is offered it again where playback returns: Home, or
-//! the series' page, where Enter opens its page to find a source when it
-//! has none. Stopping early never offers anything.
+//! is cut short unless the viewer chooses Play now. A viewer who chose to
+//! watch the credits, or has autoplay off, is offered it again on the page
+//! it was played from, where it opens the episode's page to find a source
+//! when it has none. Stopping early never offers anything.
 
 use std::time::{Duration, Instant};
 
-use gpui::{Context, FontWeight, Role, SharedString, Task, Window, div, prelude::*, rgb};
+use gpui::{
+    AnimationExt, Context, FontWeight, Role, SharedString, Task, Window, div, prelude::*, rgb,
+};
 use torflix_core::policy::follow::{available_from, episode_after, find, next_episode};
 use torflix_core::{ProfileId, WorkId};
 use torflix_player::Action;
@@ -36,6 +38,7 @@ pub struct Credits {
 }
 
 /// What the credits card shows.
+#[derive(Clone)]
 pub(crate) struct CreditsCard {
     /// "Coastline · S1 E3 · The Pier".
     pub line: String,
@@ -50,6 +53,8 @@ pub struct Countdown {
     pub line: String,
     /// When it plays on its own. None when it only waits to be chosen.
     pub until: Option<Instant>,
+    /// The page it is offered on.
+    page: Page,
     _ticks: Option<Task<()>>,
 }
 
@@ -95,7 +100,20 @@ fn next_card(
     let Some(episode) = find(&catalog.episodes, number) else {
         return Ok(None);
     };
-    if available_from(episode).is_none_or(|at| at > now) {
+    let link = CatalogLink {
+        id: catalog.id,
+        episode: Some(number),
+    };
+    let saved = match r.work_for(&link)? {
+        Some(work) => {
+            let progress = r.progress(profile, work.id)?;
+            Some(Work::saved(&work, &progress))
+        }
+        None => None,
+    };
+    // One that is here plays, whatever is known of when it aired.
+    let here = saved.as_ref().is_some_and(|card| card.source.is_some());
+    if !here && available_from(episode).is_none_or(|at| at > now) {
         return Ok(None);
     }
     let Some(title) = TitleRef::of_catalog(&catalog.title) else {
@@ -112,13 +130,8 @@ fn next_card(
         catalog: Some(catalog.id),
         episode: Some(number),
     };
-    let card = match r.work_for(&CatalogLink {
-        id: catalog.id,
-        episode: Some(number),
-    })? {
-        Some(work) => {
-            let progress = r.progress(profile, work.id)?;
-            let mut card = Work::saved(&work, &progress);
+    let card = match saved {
+        Some(mut card) => {
             card.open = Some(open);
             card.artwork = title.poster.clone();
             card
@@ -159,7 +172,12 @@ impl Shell {
             return;
         }
         // A short episode's credits are short too: its last quarter.
-        let window = CREDITS.min(duration / 4.);
+        let short = CREDITS.min(duration / 4.);
+        // The file's own chapter for them, in its second half, knows best.
+        let marked = session.state.credits.map(|at| duration - at);
+        let window = marked
+            .filter(|left| *left > 5. && *left < duration / 2.)
+            .unwrap_or(short);
         let left = duration - time;
         let credits = &mut session.credits;
         if left > window + 5. {
@@ -203,88 +221,127 @@ impl Shell {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let card = self.credits_card()?;
         // Enter is the card's only while no panel is open and no bar
         // control has the keys; the card says so only then.
         let enter = self.panel.is_none() && !self.control_focused(window, cx);
+        if let Some(card) = self.credits_card() {
+            self.chrome.credits_was = Some(card.clone());
+            self.chrome.credits_leaving = None;
+            let card = Self::credits_drawn(card, enter, cx);
+            return Some(crate::ui::motion::appear("credits-in", card).into_any_element());
+        }
+        // Sent away over the same picture, it fades where it stood.
+        let here = self.session.as_ref().is_some_and(|s| s.credits.dismissed);
+        if let Some(was) = self.chrome.credits_was.take()
+            && here
+            && !cx.reduce_motion()
+        {
+            let gone = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::ui::motion::LEAVE)
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.chrome.credits_leaving = None;
+                    cx.notify();
+                });
+            });
+            self.chrome.credits_leaving = Some((was, gone));
+        }
+        let (was, _) = self.chrome.credits_leaving.as_ref().filter(|_| here)?;
+        let was = was.clone();
+        let picture =
+            crate::ui::style::picture(|| Self::credits_drawn(was, enter, cx).into_any_element());
+        Some(
+            div()
+                .debug_selector(|| "credits-leaving".into())
+                .child(picture)
+                .with_animation(
+                    "credits-out",
+                    gpui::Animation::new(crate::ui::motion::LEAVE),
+                    |card, gone| card.opacity((1. - gone).clamp(0., 1.)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn credits_drawn(
+        card: CreditsCard,
+        enter: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let status = match card.left {
             Some(left) => format!("Next episode in {left} s"),
             None => "Next episode".to_owned(),
         };
-        Some(
-            div()
-                .id("credits-card")
-                .debug_selector(|| "credits-card".into())
-                .role(Role::Alert)
-                .aria_label(SharedString::from(format!(
-                    "{status}: {}. {} Escape watches the credits.",
-                    card.line,
-                    if enter {
-                        "Enter plays it now;"
-                    } else {
-                        "Play now plays it;"
-                    }
-                )))
-                .w(gpui::rems(22.))
-                .max_w_full()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_lg()
-                .bg(gpui::rgba(0x100f1ceb))
-                .border_1()
-                .border_color(gpui::rgba(0xffffff26))
-                .occlude()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_sm().text_color(rgb(MUTED)).child(status))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .line_clamp(2)
-                                .child(card.line),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            crate::ui::style::tab_button_style(true)
-                                .id("credits-next")
-                                .debug_selector(|| "credits-next".into())
-                                .role(Role::Button)
-                                .aria_label("Play the next episode now")
-                                .when(enter, |b| b.aria_keyshortcuts("Enter"))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .on_click(cx.listener(|this, _, w, cx| this.play_next(w, cx)))
-                                .flex()
-                                .child("▶ Play now")
-                                // The key's hint keeps its room when Enter is
-                                // another control's, so a click that focuses
-                                // the button lands where it was aimed.
-                                .child(
-                                    div().when(!enter, |d| d.opacity(0.)).child("\u{a0}· Enter"),
-                                ),
-                        )
-                        .child(
-                            crate::ui::style::tab_button_style(false)
-                                .id("credits-stay")
-                                .debug_selector(|| "credits-stay".into())
-                                .role(Role::Button)
-                                .aria_keyshortcuts("Escape")
-                                .aria_label("Watch the credits")
-                                .on_click(cx.listener(|this, _, _, cx| this.watch_credits(cx)))
-                                .child("Watch credits · Esc"),
-                        ),
-                )
-                .into_any_element(),
-        )
+        div()
+            .id("credits-card")
+            .debug_selector(|| "credits-card".into())
+            .role(Role::Alert)
+            .aria_label(SharedString::from(format!(
+                "{status}: {}. {} Escape watches the credits.",
+                card.line,
+                if enter {
+                    "Enter plays it now;"
+                } else {
+                    "Play now plays it;"
+                }
+            )))
+            .w(gpui::rems(22.))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(gpui::rgba(0x100f1ceb))
+            .border_1()
+            .border_color(gpui::rgba(0xffffff26))
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().text_color(rgb(MUTED)).child(status))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_clamp(2)
+                            .child(card.line),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        crate::ui::style::tab_button_style(true)
+                            .id("credits-next")
+                            .debug_selector(|| "credits-next".into())
+                            .role(Role::Button)
+                            .aria_label("Play the next episode now")
+                            .when(enter, |b| b.aria_keyshortcuts("Enter"))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .on_click(cx.listener(|this, _, w, cx| this.play_next(w, cx)))
+                            .flex()
+                            .child("▶ Play now")
+                            // The key's hint keeps its room when Enter is
+                            // another control's, so a click that focuses
+                            // the button lands where it was aimed.
+                            .child(div().when(!enter, |d| d.opacity(0.)).child("\u{a0}· Enter")),
+                    )
+                    .child(
+                        crate::ui::style::tab_button_style(false)
+                            .id("credits-stay")
+                            .debug_selector(|| "credits-stay".into())
+                            .role(Role::Button)
+                            .aria_keyshortcuts("Escape")
+                            .aria_label("Watch the credits")
+                            .on_click(cx.listener(|this, _, _, cx| this.watch_credits(cx)))
+                            .child("Watch credits · Esc"),
+                    ),
+            )
     }
 
     /// Home, or the page of the series whose next episode is offered.
@@ -300,16 +357,28 @@ impl Shell {
                     .and_then(|o| o.catalog);
                 shown.is_some() && shown == offered
             }
+            page if page.takes_offer() => self.autoplay.as_ref().is_some_and(|c| c.page == page),
             _ => false,
         }
     }
 
-    /// Offer the episode after `finished`, counting down when it can play,
-    /// unless the viewer chose to watch the credits (`stayed`).
+    /// The offer, a line under the page's bar: in sight wherever the page
+    /// is scrolled to when it comes.
+    pub(crate) fn offer_line(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let offer = self.autoplay_view(cx)?;
+        Some(div().flex_none().px_6().pt_2().pb_4().child(offer))
+    }
+
+    /// Offer the episode after `finished` on the page playback returned to,
+    /// counting down when it can play, unless the viewer chose to watch the
+    /// credits (`stayed`). Nothing is offered over what was asked for since
+    /// `opening`, nor on a page gone to since `visit`.
     pub(crate) fn offer_next(
         &mut self,
         finished: WorkId,
         stayed: bool,
+        opening: u64,
+        visit: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -324,10 +393,11 @@ impl Shell {
             let next = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match next {
                 Ok(Some((card, line))) => {
-                    // Offered where playback returned: Home, or the
-                    // series' page it was started from.
                     if shell.session.is_some()
-                        || !matches!(shell.page, Page::Home | Page::Title)
+                        || shell.openings != opening
+                        || shell.discover.open_epoch != visit
+                        || shell.handoff
+                        || !shell.page.takes_offer()
                         || shell.profile.as_ref().map(|p| p.id) != Some(profile)
                     {
                         return;
@@ -380,15 +450,13 @@ impl Shell {
                 }
             })
         });
-        self.notice = if counts {
-            format!("Up next: {line}").into()
-        } else {
-            format!("Up next: {line}. Enter opens it.").into()
-        };
+        // The offer says it, in sight on every page that has it.
+        self.notice = SharedString::default();
         self.autoplay = Some(Countdown {
             card,
             line,
             until,
+            page: self.page,
             _ticks: ticks,
         });
         cx.notify();
@@ -437,11 +505,13 @@ impl Shell {
     }
 
     /// Play the episode after `work`, which just stopped: from its saved
-    /// source, or from its page, which finds one.
+    /// source, or from its page, which finds one. `opening` is the wait it
+    /// belongs to: given up, or another title chosen, nothing starts.
     pub(crate) fn play_following(
         &mut self,
         profile: ProfileId,
         work: WorkId,
+        opening: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -460,6 +530,7 @@ impl Shell {
                 // for another page or profile.
                 let here = shell.session.is_none()
                     && shell.handoff
+                    && shell.openings == opening
                     && shell.profile.as_ref().map(|p| p.id) == Some(profile);
                 match next.filter(|_| here) {
                     // One without a source yet opens its page, which finds
@@ -488,13 +559,66 @@ impl Shell {
         .detach();
     }
 
+    /// The next episode, offered on the whole screen, is taken.
+    pub(crate) fn take_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((profile, work)) = self.next_asks.take() else {
+            return;
+        };
+        self.ask(window, cx);
+        self.player_focus.focus(window, cx);
+        self.play_following(profile, work, self.openings, window, cx);
+        cx.notify();
+    }
+
+    /// Open library title `card` again, from the source it was just given,
+    /// while `opening` is still what the viewer waits for.
+    pub(crate) fn play_again(
+        &mut self,
+        card: u64,
+        opening: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let reply = self
+            .store
+            .run(move |r| crate::ui::home::load_saved(r, profile));
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                // Given up with Escape, or left, meanwhile.
+                let wanted = shell.handoff && shell.openings == opening && shell.session.is_none();
+                match saved {
+                    Ok(saved) => {
+                        let data = crate::ui::library::shelves(&saved, shell.samples);
+                        shell.set_shelves(data, wanted.then_some(card), window, cx);
+                    }
+                    Err(e) if !wanted => log::warn!("Cannot load the library: {e:#}"),
+                    Err(e) => shell.report(format!("Cannot load the library: {e:#}"), cx),
+                }
+                if !wanted {
+                    return;
+                }
+                if let Some(found) = shell.card(card).filter(|c| c.source.is_some()) {
+                    shell.play_card(&found, window, cx);
+                }
+                if shell.session.is_none() {
+                    shell.end_handoff(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The next episode's page is finding its source under the player's
     /// Up next card: the viewer sees the player, not the page.
     pub(crate) fn finding_next(&self) -> bool {
         self.handoff
             && self.session.is_none()
             && self.page == Page::Title
-            && (self.starting() || self.discover.loading_saved)
+            && (self.starting() || self.discover.loading_saved || self.discover.picking.is_some())
     }
 
     /// No next episode after all, or the viewer gave up waiting for it:
@@ -505,6 +629,12 @@ impl Shell {
         }
         self.handoff = false;
         self.holding = None;
+        self.next_asks = None;
+        self.discover.picking = None;
+        if self.play_after.take().is_some() {
+            // What was playing stops all the same: its page comes back.
+            self.after_stop = crate::ui::home::AfterStop::Return;
+        }
         if std::mem::take(&mut self.hold_here) {
             // Play was pressed on this page: stopping stays on it, at its
             // sources.
@@ -520,6 +650,7 @@ impl Shell {
             self.page = self.previous();
             self.restore_focus(window, cx);
         } else if self.session.is_none() && self.page == Page::Player {
+            self.drop_opening();
             self.page = self.previous();
             self.restore_focus(window, cx);
         }
@@ -540,10 +671,14 @@ impl Shell {
             return;
         }
         let opening = self.discover.status.starts_with("Opening");
+        // The Up next card stands for as long as this does: a saved episode
+        // being read from the library is still on its way to playing.
         let finding = self.page == Page::Title
-            && self.discover.title.as_ref().is_some_and(|view| {
-                view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some())
-            });
+            && (self.discover.loading_saved
+                || self.discover.picking.is_some()
+                || self.discover.title.as_ref().is_some_and(|view| {
+                    view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some())
+                }));
         if !opening && !finding {
             self.next_fullscreen = false;
             window.toggle_fullscreen();
@@ -581,13 +716,19 @@ impl Shell {
             (None, false) => ("Next episode · no source yet".to_owned(), "Find sources"),
         };
         let line = countdown.line.clone();
-        Some(
+        // On Discover Enter opens the result chosen there.
+        let enter = self.page != Page::Discover;
+        Some(crate::ui::motion::appear(
+            "autoplay-in",
             div()
                 .id("autoplay")
                 .role(Role::Alert)
                 .aria_label(SharedString::from(format!(
-                    "{status}: {line}. Enter: {}. Escape cancels.",
-                    action.trim_start_matches("▶ ")
+                    "{status}: {line}. {}Escape cancels.",
+                    match enter {
+                        true => format!("Enter: {}. ", action.trim_start_matches("▶ ")),
+                        false => String::new(),
+                    }
                 )))
                 .flex()
                 .flex_wrap()
@@ -617,7 +758,8 @@ impl Shell {
                         .id("autoplay-now")
                         .role(Role::Button)
                         .aria_label(action.trim_start_matches("▶ "))
-                        .aria_keyshortcuts("Enter")
+                        .when(enter, |b| b.aria_keyshortcuts("Enter"))
+                        .debug_selector(|| "autoplay-now".into())
                         .on_click(cx.listener(|this, _, w, cx| this.autoplay_now(w, cx)))
                         .child(action),
                 )
@@ -627,9 +769,14 @@ impl Shell {
                         .role(Role::Button)
                         .aria_label("Cancel the next episode")
                         .aria_keyshortcuts("Escape")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_autoplay(cx)))
+                        .debug_selector(|| "autoplay-cancel".into())
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.cancel_autoplay(cx);
+                            // The button that had the keys is gone.
+                            this.restore_focus(w, cx);
+                        }))
                         .child("Cancel"),
                 ),
-        )
+        ))
     }
 }

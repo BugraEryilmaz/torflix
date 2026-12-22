@@ -12,7 +12,7 @@ use gpui::{Context, KeyDownEvent, Role, SharedString, Window, div, prelude::*, p
 use torflix_core::ProfileId;
 use torflix_store::{Conflict, Preview, SyncLink, now_ms};
 use torflix_sync_client::{Client, Error};
-use torflix_sync_protocol::{Device, MAX_NAME, Record};
+use torflix_sync_protocol::{Device, Key, MAX_NAME, Record};
 
 use crate::platform::credentials::Storage;
 use crate::sync::{Command, credential_name};
@@ -45,9 +45,106 @@ pub struct SyncPanel {
     /// Delete was pressed once.
     pub confirm_delete: bool,
     pub busy: bool,
+    /// A sync the viewer asked for is under way, counted so that a late
+    /// check never ends a newer one.
+    pub(crate) syncing: Option<u64>,
+    syncs: u64,
+    /// What went wrong with the last request, until the next.
+    pub(crate) trouble: Option<Trouble>,
+    /// What the service said of the last failed sync is unfolded.
+    pub(crate) error_open: bool,
     /// Bumped when the profile changes, so late answers are dropped.
     generation: u64,
 }
+
+/// A request that failed: one plain sentence, what to press, and what was
+/// said behind Details.
+#[derive(Clone, Debug)]
+pub(crate) struct Trouble {
+    pub said: SharedString,
+    pub again: Option<Ask>,
+    pub detail: String,
+    pub open: bool,
+}
+
+/// What a press asks of the sync service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+    Link,
+    Invite,
+    Devices,
+    Revoke(u64),
+    Unlink,
+    Delete,
+    Now,
+}
+
+/// What went wrong, in plain words, and what helps: the same again, or
+/// unlinking when this device is no longer in the space.
+pub(crate) fn trouble(error: &Error, ask: Ask) -> Trouble {
+    let (said, again, detail) = match error {
+        Error::Address(why) => (format!("{}.", why.trim_end_matches('.')), None, ""),
+        Error::Offline(why) => (
+            "The sync service cannot be reached. Check the connection and try again.".into(),
+            Some(ask),
+            why.as_str(),
+        ),
+        Error::Revoked => (
+            "This device was removed from the sync space, or the space was deleted. Unlink it \
+             here; your history stays."
+                .into(),
+            Some(Ask::Unlink),
+            "",
+        ),
+        Error::Refused {
+            status: 429,
+            message,
+        } => (
+            "The sync service was asked too often. Wait a minute, then try again.".into(),
+            Some(ask),
+            message.as_str(),
+        ),
+        Error::Refused { message, .. } if ask == Ask::Link => (
+            "That did not link. An invitation works once and only for a few minutes: ask for a \
+             new one, and check that the whole code is here."
+                .into(),
+            None,
+            message.as_str(),
+        ),
+        Error::Refused { message, .. } => (
+            "The sync service did not accept that. Try again in a moment.".into(),
+            Some(ask),
+            message.as_str(),
+        ),
+        Error::Local(why) => (
+            "This computer could not do its part. Try again.".into(),
+            Some(ask),
+            why.as_str(),
+        ),
+    };
+    Trouble {
+        said: said.into(),
+        again,
+        detail: detail.to_owned(),
+        open: false,
+    }
+}
+
+/// How the last sync failed, in plain words, from what was saved of it.
+fn plain_failure(error: &str) -> &'static str {
+    if error.starts_with("The sync service is unreachable") {
+        "The sync service cannot be reached."
+    } else if error.starts_with("This device is no longer") {
+        "This device was removed from the sync space, or the space was deleted: unlink it here."
+    } else if error.starts_with("The sync service refused") {
+        "The sync service did not accept the last changes."
+    } else {
+        "The last sync did not work."
+    }
+}
+
+/// A sync that has said nothing for this long is not waited for.
+const SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
 fn device_name() -> String {
     let name = std::env::var(if cfg!(windows) {
@@ -85,6 +182,10 @@ impl SyncPanel {
             devices: None,
             confirm_delete: false,
             busy: false,
+            syncing: None,
+            syncs: 0,
+            trouble: None,
+            error_open: false,
             generation: 0,
         }
     }
@@ -102,6 +203,9 @@ impl SyncPanel {
         self.devices = None;
         self.confirm_delete = false;
         self.busy = false;
+        self.syncing = None;
+        self.trouble = None;
+        self.error_open = false;
         self.invitation.text.clear();
     }
 
@@ -175,7 +279,7 @@ fn summary(link: &SyncLink) -> String {
         } else {
             ""
         };
-        parts.push(format!("{error}{retry}"));
+        parts.push(format!("{}{retry}", plain_failure(error)));
     }
     parts.join(" ")
 }
@@ -188,6 +292,73 @@ impl Shell {
     pub(crate) fn sync_command(&self, command: Command) {
         if let Some(syncer) = &self.syncer {
             syncer.send(command);
+        }
+    }
+
+    /// Sync now, saying `said` until the pass is over.
+    fn sync_and_say(&mut self, said: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.active_profile() else {
+            return;
+        };
+        let panel = &mut self.settings_page.sync;
+        panel.syncs += 1;
+        let this_one = panel.syncs;
+        panel.syncing = Some(this_one);
+        panel.trouble = None;
+        panel.status = said.into();
+        self.sync_command(Command::Now(profile));
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(SYNC_WAIT).await;
+            let _ = this.update(cx, |shell, cx| {
+                let panel = &mut shell.settings_page.sync;
+                if panel.syncing == Some(this_one) {
+                    panel.syncing = None;
+                    panel.status = SharedString::default();
+                    let error = Error::Offline("no answer in 90 s".into());
+                    panel.trouble = Some(trouble(&error, Ask::Now));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The pass of the profile shown is over: how it went is in the link's
+    /// own sentence.
+    pub(crate) fn sync_over(&mut self) {
+        let panel = &mut self.settings_page.sync;
+        if panel.syncing.take().is_some() {
+            panel.status = SharedString::default();
+        }
+    }
+
+    /// Say why the request did not work, with the way on beside it.
+    fn sync_failed(&mut self, error: &Error, ask: Ask, cx: &mut Context<Self>) {
+        log::warn!("Watch sync: {error}");
+        let panel = &mut self.settings_page.sync;
+        panel.status = SharedString::default();
+        panel.trouble = Some(trouble(error, ask));
+        cx.notify();
+    }
+
+    /// The action beside what went wrong.
+    pub(crate) fn sync_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page.sync.trouble = None;
+        // The button that was pressed goes with the trouble.
+        self.settings_page.focus.focus(window, cx);
+        match ask {
+            Ask::Link => self.link_sync(window, cx),
+            Ask::Invite => self.invite_device(window, cx),
+            Ask::Devices => self.list_sync_devices(window, cx),
+            Ask::Revoke(id) => self.revoke_sync_device(id, window, cx),
+            Ask::Unlink => self.unlink_sync(window, cx),
+            Ask::Delete => {
+                // It was confirmed already.
+                self.settings_page.sync.confirm_delete = true;
+                self.delete_sync_space(window, cx)
+            }
+            Ask::Now => self.sync_now(window, cx),
         }
     }
 
@@ -225,7 +396,7 @@ impl Shell {
                         panel.conflicts = conflicts;
                         panel.preview = preview;
                     }
-                    Err(e) => panel.status = format!("Cannot read sync status: {e:#}").into(),
+                    Err(e) => shell.report(format!("Cannot read how sync is doing: {e:#}"), cx),
                 }
                 cx.notify();
             });
@@ -234,18 +405,19 @@ impl Shell {
     }
 
     /// The active profile's client, with its credential.
-    fn sync_client(&self) -> Result<Client, String> {
+    fn sync_client(&self) -> Result<Client, Error> {
         let link = self
             .settings_page
             .sync
             .link
             .as_ref()
-            .ok_or("This profile is not linked")?;
+            .ok_or_else(|| Error::Address("This profile is not linked".into()))?;
         let credential = self
             .credentials
             .get(&credential_name(&link.space, link.device))
-            .ok_or("This device's sync credential is missing. Unlink and link again.")?;
-        Client::new(&link.server, Some(credential)).map_err(|e| e.to_string())
+            // Without its key the service no longer knows this device.
+            .ok_or(Error::Revoked)?;
+        Client::new(&link.server, Some(credential))
     }
 
     /// Run `request` on its own thread, then `done` with its answer. If the
@@ -265,6 +437,7 @@ impl Shell {
             return;
         }
         panel.busy = true;
+        panel.trouble = None;
         panel.status = busy.to_owned().into();
         let generation = panel.generation;
         let (send, receive) = async_channel::bounded(1);
@@ -312,11 +485,7 @@ impl Shell {
         }
         let client = match Client::new(&server, None) {
             Ok(client) => client,
-            Err(e) => {
-                panel.status = e.to_string().into();
-                cx.notify();
-                return;
-            }
+            Err(e) => return self.sync_failed(&e, Ask::Link, cx),
         };
         let store = self.store.clone();
         self.sync_request(
@@ -336,7 +505,7 @@ impl Shell {
                     Ok(paired) => paired,
                     Err(e) => {
                         if active {
-                            shell.settings_page.sync.status = e.to_string().into();
+                            shell.sync_failed(&e, Ask::Link, cx);
                         }
                         return;
                     }
@@ -348,18 +517,20 @@ impl Shell {
                     &paired.credential,
                 );
                 shell.sync_command(Command::Credential(profile, Some(paired.credential)));
-                shell.sync_command(Command::Now(profile));
                 if !active {
+                    shell.sync_command(Command::Now(profile));
                     return;
                 }
                 shell.settings_page.sync.invitation.text.clear();
-                shell.settings_page.sync.status = match storage {
-                    Storage::Os => "Linked. Reading the space…".into(),
-                    Storage::Session { reason } => format!(
-                        "Linked until Torflix quits: the credential store refused the credential ({reason})."
-                    )
-                    .into(),
-                };
+                shell.sync_and_say("Linked. Reading the space…", window, cx);
+                if let Storage::Session { reason } = storage {
+                    shell.fail(
+                        "Linked until Torflix quits: this computer would not keep the key.".into(),
+                        crate::ui::home::Retry::Nothing,
+                        reason,
+                        cx,
+                    );
+                }
                 shell.reload_sync(window, cx);
             },
             window,
@@ -378,8 +549,7 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match finished {
                 Ok(()) => {
                     shell.settings_page.sync.preview = None;
-                    shell.settings_page.sync.status = "Linked. Syncing…".into();
-                    shell.sync_command(Command::Now(profile));
+                    shell.sync_and_say("Linked. Syncing…", window, cx);
                     shell.reload_sync(window, cx);
                     shell.refresh(None, window, cx);
                 }
@@ -406,7 +576,7 @@ impl Shell {
             let resolved = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match resolved {
                 Ok(()) => {
-                    shell.sync_command(Command::Now(profile));
+                    shell.sync_and_say("Syncing…", window, cx);
                     shell.reload_sync(window, cx);
                     shell.refresh(None, window, cx);
                 }
@@ -428,7 +598,7 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match saved {
                 Ok(()) => {
                     if enabled {
-                        shell.sync_command(Command::Now(profile));
+                        shell.sync_and_say("Syncing…", window, cx);
                     }
                     shell.reload_sync(window, cx);
                 }
@@ -439,24 +609,26 @@ impl Shell {
     }
 
     pub(crate) fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(profile) = self.active_profile() else {
+        if self.settings_page.sync.syncing.is_some() {
             return;
-        };
-        self.settings_page.sync.status = "Syncing…".into();
-        self.sync_command(Command::Now(profile));
+        }
+        if let Err(e) = self.sync_client() {
+            return self.sync_failed(&e, Ask::Now, cx);
+        }
+        self.sync_and_say("Syncing…", window, cx);
         self.reload_sync(window, cx);
     }
 
     pub(crate) fn invite_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let client = match self.sync_client() {
             Ok(client) => client,
-            Err(e) => return self.report(e, cx),
+            Err(e) => return self.sync_failed(&e, Ask::Invite, cx),
         };
         self.sync_request(
             "Asking for an invitation…",
             false,
             move || client.invite(),
-            |shell, invitation, _, _| match invitation {
+            |shell, invitation, _, cx| match invitation {
                 Ok(invitation) => {
                     let minutes = ((invitation.expires_ms - now_ms()) / 60_000).max(1);
                     shell.settings_page.sync.invitation_code = Some(
@@ -468,7 +640,7 @@ impl Shell {
                     );
                     shell.settings_page.sync.invitation_value = Some(invitation.code.clone());
                 }
-                Err(e) => shell.settings_page.sync.status = e.to_string().into(),
+                Err(e) => shell.sync_failed(&e, Ask::Invite, cx),
             },
             window,
             cx,
@@ -478,15 +650,15 @@ impl Shell {
     pub(crate) fn list_sync_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let client = match self.sync_client() {
             Ok(client) => client,
-            Err(e) => return self.report(e, cx),
+            Err(e) => return self.sync_failed(&e, Ask::Devices, cx),
         };
         self.sync_request(
             "Listing devices…",
             false,
             move || client.devices(),
-            |shell, devices, _, _| match devices {
+            |shell, devices, _, cx| match devices {
                 Ok(devices) => shell.settings_page.sync.devices = Some(devices),
-                Err(e) => shell.settings_page.sync.status = e.to_string().into(),
+                Err(e) => shell.sync_failed(&e, Ask::Devices, cx),
             },
             window,
             cx,
@@ -496,19 +668,19 @@ impl Shell {
     fn revoke_sync_device(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let client = match self.sync_client() {
             Ok(client) => client,
-            Err(e) => return self.report(e, cx),
+            Err(e) => return self.sync_failed(&e, Ask::Revoke(id), cx),
         };
         self.sync_request(
             "Removing the device…",
             false,
             move || client.revoke(id).and_then(|()| client.devices()),
-            |shell, devices, _, _| match devices {
+            move |shell, devices, _, cx| match devices {
                 Ok(devices) => {
                     shell.settings_page.sync.devices = Some(devices);
                     shell.settings_page.sync.status =
                         "Removed. It can no longer read or change this space.".into();
                 }
-                Err(e) => shell.settings_page.sync.status = e.to_string().into(),
+                Err(e) => shell.sync_failed(&e, Ask::Revoke(id), cx),
             },
             window,
             cx,
@@ -527,14 +699,14 @@ impl Shell {
             true,
             move || match client {
                 Ok(client) => client.revoke(link.device),
-                Err(e) => Err(Error::Local(e)),
+                Err(e) => Err(e),
             },
             move |shell, revoked, window, cx| {
                 let note = match revoked {
                     Ok(()) | Err(Error::Revoked) => "Unlinked. Your history here is kept.".into(),
-                    Err(e) => format!(
-                        "Unlinked here, and your history is kept. The space could not be told ({e}), \
-                         so remove “{name}” from another linked device's list."
+                    Err(_) => format!(
+                        "Unlinked here, and your history is kept. The space could not be told, so \
+                         remove “{name}” from another linked device's list."
                     ),
                 };
                 shell.forget_sync_link(&link, note, window, cx);
@@ -556,7 +728,7 @@ impl Shell {
         };
         let client = match self.sync_client() {
             Ok(client) => client,
-            Err(e) => return self.report(e, cx),
+            Err(e) => return self.sync_failed(&e, Ask::Delete, cx),
         };
         let space = link.space.clone();
         self.sync_request(
@@ -573,7 +745,7 @@ impl Shell {
                 ),
                 Err(e) => {
                     if shell.active_profile() == Some(link.profile) {
-                        shell.settings_page.sync.status = e.to_string().into();
+                        shell.sync_failed(&e, Ask::Delete, cx);
                     }
                 }
             },
@@ -652,7 +824,10 @@ impl Shell {
                 SyncField::Name => self.link_sync(window, cx),
             },
             Outcome::Cancel => self.settings_page.focus.focus(window, cx),
-            Outcome::Changed => self.settings_page.sync.status = SharedString::default(),
+            Outcome::Changed => {
+                self.settings_page.sync.status = SharedString::default();
+                self.settings_page.sync.trouble = None;
+            }
             Outcome::Ignored => {}
         }
         cx.notify();
@@ -672,6 +847,74 @@ impl Shell {
                 .aria_label(SharedString::from(description.to_owned()))
                 .child(text.to_owned())
         };
+        let waits = panel.busy || panel.syncing.is_some();
+        let failed = panel.trouble.clone().map(|trouble| {
+            let open = trouble.open;
+            let detail = trouble.detail.clone();
+            div()
+                .id("sync-trouble")
+                .debug_selector(|| "sync-trouble".into())
+                .role(Role::Alert)
+                .aria_label(trouble.said.clone())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(crate::ui::style::ROW))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(260.))
+                                .text_color(rgb(crate::ui::style::CAUTION))
+                                .child(trouble.said),
+                        )
+                        .when_some(trouble.again, |row, ask| {
+                            let (text, said) = match ask {
+                                Ask::Unlink => ("Unlink", "Unlink this profile"),
+                                _ => ("Try again", "Try that again"),
+                            };
+                            row.child(button("sync-again", text, said, true).text_sm().on_click(
+                                cx.listener(move |this, _, w, cx| this.sync_ask(ask, w, cx)),
+                            ))
+                        })
+                        .when(!detail.is_empty(), |row| {
+                            row.child(
+                                button(
+                                    "sync-trouble-details",
+                                    if open { "Hide details" } else { "Details" },
+                                    "What the sync service said",
+                                    false,
+                                )
+                                .aria_expanded(open)
+                                .text_sm()
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if let Some(t) = this.settings_page.sync.trouble.as_mut() {
+                                            t.open = !t.open;
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        }),
+                )
+                .when(open, |part| {
+                    part.child(note("sync-trouble-detail", detail.clone()))
+                })
+        });
+        let on_button = panel.syncing.is_some()
+            && !panel.busy
+            && panel
+                .link
+                .as_ref()
+                .is_some_and(|l| l.enabled && !l.reviewing);
         let status = div()
             .id("sync-status")
             .debug_selector(|| "sync-status".into())
@@ -679,7 +922,15 @@ impl Shell {
             .aria_label(panel.status.clone())
             .text_sm()
             .text_color(rgb(MUTED))
-            .child(panel.status.clone());
+            // Sync now turns by itself: it is not said twice.
+            .children(
+                (!on_button).then(|| match waits && !panel.status.is_empty() {
+                    true => crate::ui::motion::waiting("sync-ring", panel.status.clone(), 0xffffff),
+                    false => div().child(panel.status.clone()),
+                }),
+            );
+        // Said first, where the eyes are, and not under every button.
+        let status = div().flex().flex_col().child(status).children(failed);
         let mut part = section("Watch sync");
         let Some(link) = &panel.link else {
             let field = |which: SyncField, id: &'static str, name: &str, hint: &str| {
@@ -738,7 +989,16 @@ impl Shell {
                  to the other. For titles both sides have differently, choose which to keep.",
             ));
             match &panel.preview {
-                None => part = part.child(label("Reading the space…")),
+                // How reading it goes is told under this.
+                None if waits || panel.trouble.is_some() || link.last_success_ms.is_some() => {}
+                None => {
+                    part = part.child(
+                        choices().child(
+                            button("sync-read", "Read the space", "Read the space again", true)
+                                .on_click(cx.listener(|this, _, w, cx| this.sync_now(w, cx))),
+                        ),
+                    )
+                }
                 Some(preview) => {
                     let text = SharedString::from(format!(
                         "{} from this device will be shared. {} from the space will be added here. {} differ.",
@@ -755,10 +1015,7 @@ impl Shell {
                     );
                     for (i, conflict) in preview.conflicts.iter().enumerate() {
                         let keep = panel.keep_local.contains(&conflict.key);
-                        let title = conflict
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| conflict.key.clone());
+                        let (title, known_as) = conflict_said(conflict);
                         let (here, there) = (conflict.key.clone(), conflict.key.clone());
                         let choice = |id: String, text: String, on: bool| {
                             crate::ui::settings::chip(id, text, Role::RadioButton, on)
@@ -766,6 +1023,7 @@ impl Shell {
                         part = part.child(setting_row(
                             i,
                             &title,
+                            known_as,
                             choices()
                                 .child(
                                     choice(
@@ -824,15 +1082,35 @@ impl Shell {
                 .aria_label(SharedString::from(summary(link)))
                 .child(summary(link)),
         );
+        if let Some(error) = link.last_error.clone() {
+            let open = panel.error_open;
+            part = part
+                .child(
+                    choices().child(
+                        button(
+                            "sync-error-details",
+                            if open { "Hide details" } else { "Details" },
+                            "What the last sync said",
+                            false,
+                        )
+                        .aria_expanded(open)
+                        .text_sm()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let panel = &mut this.settings_page.sync;
+                            panel.error_open = !panel.error_open;
+                            cx.notify();
+                        })),
+                    ),
+                )
+                .when(open, |part| part.child(note("sync-error-detail", error)));
+        }
         for (i, conflict) in panel.conflicts.iter().enumerate() {
-            let title = conflict
-                .title
-                .clone()
-                .unwrap_or_else(|| conflict.key.clone());
+            let (title, known_as) = conflict_said(conflict);
             let (here, there) = (conflict.key.clone(), conflict.key.clone());
             part = part.child(setting_row(
                 i,
                 &title,
+                known_as,
                 choices()
                     .child(label(format!(
                         "Here {}, on another device {}",
@@ -868,10 +1146,20 @@ impl Shell {
         let enabled = link.enabled;
         part = part.child(
             choices()
-                .child(
-                    button("sync-now", "Sync now", "Sync now", true)
-                        .on_click(cx.listener(|this, _, w, cx| this.sync_now(w, cx))),
-                )
+                .child(if !enabled {
+                    crate::ui::style::unavailable(
+                        "sync-now",
+                        "Sync now",
+                        "Turn on Sync this profile first",
+                    )
+                    .debug_selector(|| "sync-now".into())
+                } else if panel.syncing.is_some() {
+                    crate::ui::style::busy("sync-now", "Syncing…", "A sync is under way")
+                        .debug_selector(|| "sync-now".into())
+                } else {
+                    button("sync-now", "Sync now", "Sync now", panel.trouble.is_none())
+                        .on_click(cx.listener(|this, _, w, cx| this.sync_now(w, cx)))
+                })
                 .child(
                     crate::ui::settings::chip(
                         "sync-enabled".into(),
@@ -999,7 +1287,14 @@ impl Shell {
 }
 
 /// A conflict's row: the title, then its choices.
-fn setting_row(i: usize, title: &str, control: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+/// `known_as` tells a title without a name here from another, for whoever
+/// looks closer.
+fn setting_row(
+    i: usize,
+    title: &str,
+    known_as: Option<String>,
+    control: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(format!("sync-item-{i}")))
         .role(Role::Group)
@@ -1008,13 +1303,81 @@ fn setting_row(i: usize, title: &str, control: impl IntoElement) -> gpui::Statef
         .flex_wrap()
         .items_center()
         .gap_3()
-        .child(div().min_w(px(190.)).child(title.to_owned()))
+        .child(
+            div()
+                .id(SharedString::from(format!("sync-title-{i}")))
+                .min_w(px(190.))
+                .child(title.to_owned())
+                .when_some(known_as, |name, known| {
+                    name.role(Role::Label)
+                        .aria_label(SharedString::from(format!("{title}, {known}")))
+                        .tooltip(crate::ui::style::tip(known))
+                }),
+        )
         .child(control)
+}
+
+/// What a conflict is about. A title this computer has no name for is said
+/// by what it is, and which one it is on TMDB comes beside it.
+fn conflict_said(conflict: &Conflict) -> (String, Option<String>) {
+    if let Some(title) = &conflict.title {
+        return (title.clone(), None);
+    }
+    match Key::parse(&conflict.key) {
+        Some(Key::Movie(id)) => (
+            "A movie not in this library".into(),
+            Some(format!("TMDB movie {id}")),
+        ),
+        Some(Key::Episode {
+            series,
+            season,
+            number,
+        }) => (
+            format!("S{season} E{number} of a series not in this library"),
+            Some(format!("TMDB series {series}")),
+        ),
+        None => (
+            "A title not in this library".into(),
+            Some(conflict.key.clone()),
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A title without a name here is said by what it is.
+    #[test]
+    fn a_conflict_without_a_name_is_said_in_words() {
+        let of = |key: Key| {
+            let key = key.to_string();
+            conflict_said(&Conflict {
+                key: key.clone(),
+                title: None,
+                local: (60_000, false),
+                remote: Record {
+                    key,
+                    revision: 1,
+                    generation: 1,
+                    position_ms: 0,
+                    duration_ms: None,
+                    watched: true,
+                    activity_ms: 0,
+                },
+            })
+        };
+        let (said, known) = of(Key::Episode {
+            series: 1396,
+            season: 1,
+            number: 2,
+        });
+        assert_eq!(said, "S1 E2 of a series not in this library");
+        assert_eq!(known.as_deref(), Some("TMDB series 1396"));
+        let (said, known) = of(Key::Movie(77));
+        assert_eq!(said, "A movie not in this library");
+        assert_eq!(known.as_deref(), Some("TMDB movie 77"));
+    }
 
     #[test]
     fn positions_read_naturally() {
@@ -1022,5 +1385,30 @@ mod tests {
         assert_eq!(position(65 * 60_000), "1 h 05 min");
         assert_eq!(describe((0, true)), "watched");
         assert_eq!(describe((12 * 60_000, false)), "at 12 min");
+    }
+
+    /// What the service or a library said is never the sentence shown.
+    #[test]
+    fn a_failure_is_plain_and_has_a_way_on() {
+        let offline = trouble(
+            &Error::Offline("dns error: no such host".into()),
+            Ask::Devices,
+        );
+        assert!(!offline.said.contains("dns"), "{}", offline.said);
+        assert_eq!(offline.again, Some(Ask::Devices));
+        assert!(offline.detail.contains("dns"));
+        let gone = trouble(&Error::Revoked, Ask::Invite);
+        assert_eq!(gone.again, Some(Ask::Unlink));
+        let refused = |status, ask| {
+            let message = "credential revoked or unknown".to_owned();
+            trouble(&Error::Refused { status, message }, ask)
+        };
+        let code = refused(404, Ask::Link);
+        assert!(code.said.contains("invitation") && code.again.is_none());
+        assert_eq!(refused(429, Ask::Link).again, Some(Ask::Link));
+        assert!(!refused(400, Ask::Invite).said.contains("credential"));
+        let saved = Error::Offline("timed out".into()).to_string();
+        assert_eq!(plain_failure(&saved), "The sync service cannot be reached.");
+        assert!(plain_failure(&Error::Revoked.to_string()).contains("unlink"));
     }
 }

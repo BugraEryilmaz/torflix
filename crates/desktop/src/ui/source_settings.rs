@@ -14,7 +14,7 @@ use crate::sources::{self, Saved, SavedEndpoint, SavedFeed};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::Shell;
-use crate::ui::settings::{chip, choices, label, note, section, setting};
+use crate::ui::settings::{chip, choices, folding_setting, note, section, short_setting};
 use crate::ui::style;
 use crate::ui::style::tab_button_style as button_style;
 
@@ -46,12 +46,22 @@ pub enum Input {
 
 pub struct SourceFields {
     pub peertube: Field,
+    /// The first of the ways to something to play, where setup leads.
+    pub choice: FocusHandle,
     pub torznab_label: Field,
     pub torznab_url: Field,
     pub torznab_key: Field,
     pub feed_label: Field,
     pub feed_url: Field,
     pub status: SharedString,
+    /// The indexer being asked whether it answers, before it is added.
+    pub checking: Option<SavedEndpoint>,
+    /// The one that did not: it can be added all the same.
+    pub silent: Option<SavedEndpoint>,
+    /// The form the status is about: it is said under that one.
+    said_at: &'static str,
+    /// Brings what is said into sight.
+    said_rows: crate::ui::discover::Rows,
     /// What the credential store holds, read when Settings opens.
     pub saved: Saved,
     /// Why the store could not be read. Saving then would replace sources
@@ -62,16 +72,69 @@ pub struct SourceFields {
     pub order: Vec<FocusHandle>,
 }
 
+/// Asks an indexer whether it answers. Tests answer without the network.
+pub type CheckIndexer =
+    fn(&torflix_providers::Http, &str, Option<String>) -> torflix_providers::Result<()>;
+
+#[cfg(not(test))]
+pub fn check_indexer(
+    http: &torflix_providers::Http,
+    url: &str,
+    key: Option<String>,
+) -> torflix_providers::Result<()> {
+    torflix_providers::torznab::Torznab::new(http, url, key).check()
+}
+
+#[cfg(test)]
+pub fn check_indexer(
+    _: &torflix_providers::Http,
+    _: &str,
+    _: Option<String>,
+) -> torflix_providers::Result<()> {
+    Ok(())
+}
+
+/// Why an indexer did not answer, and what to look at.
+fn indexer_said(failure: &torflix_providers::Failure) -> &'static str {
+    use torflix_providers::Failure;
+    match failure {
+        Failure::Unauthorized => "it refused the API key.",
+        Failure::RateLimited(_) => "it has had too many requests for now.",
+        Failure::NotFound => "there is no indexer at that address.",
+        Failure::Network(_) => "nothing answers at that address. Is Prowlarr or Jackett running?",
+        Failure::Timeout(_) => "it took too long to answer.",
+        Failure::Status(_) => "it answered with an error.",
+        Failure::Parse(_) => "what answers at that address is not an indexer.",
+    }
+}
+
 impl SourceFields {
+    /// The indexer that did not answer, while the form still holds it.
+    fn silent_here(&self) -> Option<SavedEndpoint> {
+        self.silent.clone().filter(|one| self.holds(one))
+    }
+
+    /// Whether the indexer form reads as it did when `one` was asked for.
+    fn holds(&self, one: &SavedEndpoint) -> bool {
+        self.torznab_label.text.trim() == one.label
+            && self.torznab_url.text.trim() == one.url
+            && self.torznab_key.text.trim() == one.key.as_deref().unwrap_or_default()
+    }
+
     pub fn new(cx: &mut App) -> Self {
         Self {
             peertube: Field::new(cx.focus_handle(), 253, false),
+            choice: cx.focus_handle(),
             torznab_label: Field::new(cx.focus_handle(), 40, false),
             torznab_url: Field::new(cx.focus_handle(), 2048, true),
             torznab_key: Field::new(cx.focus_handle(), 256, true),
             feed_label: Field::new(cx.focus_handle(), 40, false),
             feed_url: Field::new(cx.focus_handle(), 2048, true),
             status: SharedString::default(),
+            checking: None,
+            silent: None,
+            said_at: "",
+            said_rows: Default::default(),
             saved: Saved::default(),
             unreadable: None,
             order: Vec::new(),
@@ -106,18 +169,18 @@ impl Shell {
     /// Save the sources. False if the store cannot be read, so the viewer's
     /// typing stays.
     fn save_sources(&mut self, saved: Saved) -> bool {
-        if let Some(reason) = &self.settings_page.sources.unreadable {
-            self.settings_page.sources.status = format!(
-                "Nothing was changed: the credential store cannot read your saved sources now ({reason}). Open Settings again once it is unlocked."
-            )
-            .into();
+        if self.settings_page.sources.unreadable.is_some() {
+            self.settings_page.sources.status =
+                "Nothing was changed: your saved sources cannot be \
+                 read now. Unlock this computer's credential store, then open Settings again."
+                    .into();
             return false;
         }
         self.settings_page.sources.status = match saved.save(&mut self.credentials) {
             Storage::Os => "Saved in the system credential store".into(),
             Storage::Session { reason } => {
-                format!("Kept until Torflix quits. The credential store refused it: {reason}")
-                    .into()
+                log::warn!("The credential store refused the sources: {reason}");
+                "Kept until Torflix quits: this computer would not store it.".into()
             }
         };
         self.settings_page.sources.saved = saved;
@@ -194,6 +257,7 @@ impl Shell {
         if index >= saved.torznab.len() {
             return;
         }
+        self.settings_page.sources.said_at = "";
         saved.torznab.swap(index, to);
         // The moved row keeps the keys, in view.
         self.settings_page.sources.order.swap(index, to);
@@ -224,15 +288,16 @@ impl Shell {
             Err(reason) => {
                 log::warn!("Cannot read the saved sources: {reason}");
                 fields.saved = Saved::default();
-                fields.status =
-                    format!("The credential store cannot read your saved sources now: {reason}")
-                        .into();
+                fields.status = "Your saved sources cannot be read now. Unlock this computer's \
+                                 credential store, then open Settings again."
+                    .into();
                 fields.unreadable = Some(reason);
             }
         }
     }
 
     fn add_peertube(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.said_under("add-site");
         let host = self
             .settings_page
             .sources
@@ -258,7 +323,100 @@ impl Shell {
         cx.notify();
     }
 
-    fn add_torznab(&mut self, cx: &mut Context<Self>) {
+    /// What is said next is about the form folded under `form`, and is
+    /// brought into sight there.
+    fn said_under(&mut self, form: &'static str) {
+        let page = &mut self.settings_page;
+        page.sources.said_at = form;
+        page.sources.said_rows.show(&page.scroll, 0);
+    }
+
+    /// What came of the last change to the sources, under the form `form`,
+    /// or at the end of them for "".
+    fn sources_said(
+        &self,
+        form: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let page = &self.settings_page;
+        let fields = &page.sources;
+        let at = match page.unfolded.contains(fields.said_at) {
+            true => fields.said_at,
+            false => "",
+        };
+        if fields.status.is_empty() || at != form {
+            return None;
+        }
+        let anyway = fields.silent_here().filter(|_| form == "add-indexer");
+        let anyway = anyway.map(|one| {
+            crate::ui::style::tabbable(button_style(false).id("add-torznab-anyway"))
+                .debug_selector(|| "add-torznab-anyway".into())
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "Add {} without an answer",
+                    one.label
+                )))
+                .text_sm()
+                .py_1()
+                .child("Add anyway")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.keep_torznab(one.clone(), false);
+                    cx.notify();
+                }))
+        });
+        let said = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_3()
+            .gap_y_2()
+            .pb_2()
+            .child(
+                div()
+                    .id("sources-settings-status")
+                    .debug_selector(|| "sources-settings-status".into())
+                    .role(Role::Status)
+                    .aria_label(fields.status.clone())
+                    .text_sm()
+                    .text_color(rgb(0xff956b))
+                    .child(fields.status.clone()),
+            )
+            .children(anyway);
+        Some(
+            div()
+                .w_full()
+                .on_children_prepainted(fields.said_rows.record())
+                .child(said),
+        )
+    }
+
+    /// A source was added: how to tell that titles play from it, after
+    /// where it is kept when that is not for good.
+    /// `answers`: it was asked, and did.
+    fn say_added(&mut self, label: &str, answers: bool) {
+        let fields = &mut self.settings_page.sources;
+        let kept = match fields.status.starts_with("Kept until") {
+            true => format!(" {}", fields.status),
+            false => String::new(),
+        };
+        let tried = match answers {
+            true => "is added, and it answers. Titles are looked for there from now on.",
+            false => {
+                "is added. Play any title to try it: “Working now” above then says whether it \
+                 answers."
+            }
+        };
+        fields.status = format!("{label} {tried}{kept}").into();
+    }
+
+    /// Add the indexer typed in, once it has answered: one that does not is
+    /// said here, with what was typed still there to correct.
+    pub(crate) fn add_torznab(&mut self, cx: &mut Context<Self>) {
+        let fields = &self.settings_page.sources;
+        if fields.checking.is_some() {
+            return;
+        }
+        self.said_under("add-indexer");
         let fields = &self.settings_page.sources;
         let taken: Vec<&str> = fields
             .saved
@@ -281,20 +439,62 @@ impl Shell {
             return;
         }
         let key = Some(fields.torznab_key.text.trim().to_owned()).filter(|k| !k.is_empty());
-        let mut saved = fields.saved.clone();
-        saved.torznab.push(SavedEndpoint { label, url, key });
-        if !self.save_sources(saved) {
-            cx.notify();
-            return;
-        }
+        let endpoint = SavedEndpoint { label, url, key };
         let fields = &mut self.settings_page.sources;
-        fields.torznab_label.text.clear();
-        fields.torznab_url.text.clear();
-        fields.torznab_key.text.clear();
+        fields.silent = None;
+        fields.status = format!("Asking {} whether it answers…", endpoint.label).into();
+        fields.checking = Some(endpoint.clone());
+        let (http, check) = (self.http.clone(), self.check_indexer);
+        let (url, key) = (endpoint.url.clone(), endpoint.key.clone());
+        let asked = cx.background_spawn(async move { check(&http, &url, key) });
+        cx.spawn(async move |this, cx| {
+            let answer = asked.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.said_under("add-indexer");
+                let fields = &mut shell.settings_page.sources;
+                fields.checking = None;
+                match answer {
+                    Ok(()) => shell.keep_torznab(endpoint, true),
+                    Err(e) => {
+                        fields.status = format!(
+                            "{} was not added: {} Correct it and press Add again.",
+                            endpoint.label,
+                            indexer_said(&e.failure)
+                        )
+                        .into();
+                        fields.silent = Some(endpoint);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
+    /// Save indexer `endpoint`, and clear the form if it still holds it.
+    fn keep_torznab(&mut self, endpoint: SavedEndpoint, answers: bool) {
+        let fields = &mut self.settings_page.sources;
+        fields.silent = None;
+        let mut saved = fields.saved.clone();
+        if saved.torznab.iter().any(|e| e.label == endpoint.label) {
+            return;
+        }
+        saved.torznab.push(endpoint.clone());
+        if !self.save_sources(saved) {
+            return;
+        }
+        self.say_added(&endpoint.label, answers);
+        let fields = &mut self.settings_page.sources;
+        if fields.holds(&endpoint) {
+            fields.torznab_label.text.clear();
+            fields.torznab_url.text.clear();
+            fields.torznab_key.text.clear();
+        }
+    }
+
     fn add_feed(&mut self, cx: &mut Context<Self>) {
+        self.said_under("add-rss");
         let fields = &self.settings_page.sources;
         let taken: Vec<&str> = fields
             .saved
@@ -317,11 +517,13 @@ impl Shell {
             return;
         }
         let mut saved = fields.saved.clone();
+        let added = label.clone();
         saved.feeds.push(SavedFeed { label, url });
         if !self.save_sources(saved) {
             cx.notify();
             return;
         }
+        self.say_added(&added, false);
         let fields = &mut self.settings_page.sources;
         fields.feed_label.text.clear();
         fields.feed_url.text.clear();
@@ -364,7 +566,7 @@ impl Shell {
         placeholder: &str,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Stateful<gpui::Div> {
         self.settings_page
             .sources
             .field(input)
@@ -433,7 +635,11 @@ impl Shell {
                 cx.listener(|this, _, w, cx| this.change_profile(|s| s.region = None, w, cx)),
             ),
         );
-        for (code, name) in REGIONS {
+        let all = self.settings_page.unfolded.contains("regions");
+        for (code, name) in REGIONS
+            .iter()
+            .filter(|(code, _)| all || s.region.as_deref() == Some(*code))
+        {
             region = region.child(
                 chip(
                     format!("region-{code}"),
@@ -446,20 +652,23 @@ impl Shell {
                 })),
             );
         }
-        section("Sources and quality")
+        region = region.child(self.fold("regions", "Other countries", cx));
+        section("Quality")
             .child(note(
                 "quality-note",
                 "Automatic picks the best this display shows. Without “Only this quality”, a \
                  better-seeded or checked source of another quality can still rank first.",
             ))
-            .child(setting("Quality", quality.child(insist)))
-            .child(setting("HDR", hdr))
-            .child(setting("Release dates for", region))
+            .child(short_setting("Quality", quality.child(insist)))
+            .child(short_setting("HDR", hdr))
+            .child(short_setting("Release dates for", region))
     }
 
+    /// Where titles play from, as far as most need: the free films, torrents
+    /// and how what is searched answers.
     pub(crate) fn providers_section(
         &mut self,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let d = self.device.clone();
@@ -472,6 +681,120 @@ impl Shell {
         .on_click(cx.listener(|this, _, w, cx| {
             this.change_device(|d| d.archive_search = !d.archive_search, w, cx)
         }));
+        let allow = chip(
+            "torrents-allowed".into(),
+            "Allow torrent transfers".into(),
+            Role::CheckBox,
+            d.torrents_allowed,
+        )
+        .on_click(cx.listener(|this, _, w, cx| {
+            this.change_device(|d| d.torrents_allowed = !d.torrents_allowed, w, cx)
+        }));
+        let now = torflix_store::now_ms();
+        let mut health: Vec<_> = self.health.values().cloned().collect();
+        // Those with something wrong first.
+        health.sort_by(|a, b| (a.failures == 0, &a.provider).cmp(&(b.failures == 0, &b.provider)));
+        let mut status = div().flex().flex_col().gap_1().text_sm();
+        let failing = health.iter().filter(|h| h.failures > 0).count();
+        let summary: SharedString = match (health.len(), failing) {
+            (0, _) => "Nothing asked yet. Play any title, and what answers shows here.".into(),
+            (1, 0) => "The one asked is answering".into(),
+            (all, 0) => format!("All {all} are answering").into(),
+            (all, failing) => format!("{} of {all} are answering", all - failing).into(),
+        };
+        let unfolded = self.settings_page.health_open;
+        for h in &health {
+            let kind = match h.provider.split_once(':') {
+                Some(("peertube", _)) => " (PeerTube)",
+                Some(("feed", _)) => " (feed)",
+                _ => "",
+            };
+            let line = format!(
+                "{}{kind}: {}",
+                crate::ui::discover::provider_name(&h.provider),
+                h.describe(now)
+            );
+            status = status.child(
+                div()
+                    .id(SharedString::from(format!("health-{}", h.provider)))
+                    .role(Role::Paragraph)
+                    .aria_label(SharedString::from(line.clone()))
+                    .text_color(rgb(if h.failures > 0 { 0xff956b } else { MUTED }))
+                    .child(line),
+            );
+        }
+        let health = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("health-summary")
+                            .debug_selector(|| "health-summary".into())
+                            .role(Role::Status)
+                            .aria_label(summary.clone())
+                            .text_sm()
+                            .text_color(rgb(if failing > 0 { style::CAUTION } else { MUTED }))
+                            .child(summary),
+                    )
+                    .when(!health.is_empty(), |row| {
+                        row.child(
+                            button_style(false)
+                                .id("health-details")
+                                .debug_selector(|| "health-details".into())
+                                .role(Role::Button)
+                                .aria_label("How each provider has answered")
+                                .aria_expanded(unfolded)
+                                .text_sm()
+                                .child(if unfolded { "Hide details" } else { "Details" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_page.health_open =
+                                        !this.settings_page.health_open;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(unfolded, |part| part.child(status));
+        section("Where titles play from")
+            .child(note(
+                "providers-note",
+                "The free films work as they are. Most other titles come as torrents, from the \
+                 sources you add below.",
+            ))
+            .child(short_setting("Free films", choices().child(archive)))
+            .child(short_setting(
+                "Torrents",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(choices().child(allow))
+                    .child(note(
+                        "torrents-note",
+                        "Other people's computers and the trackers see this computer's IP address \
+                         and what it plays, and it uploads the pieces it has while a title plays. \
+                         Nothing connects until you allow it, and transfers stop when playback \
+                         stops and when Torflix quits.",
+                    )),
+            ))
+            .child(short_setting("Working now", health))
+    }
+
+    /// The viewer's own sources: what is added in sight, and each form for
+    /// another behind its button.
+    pub(crate) fn own_sources_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let d = self.device.clone();
         let mut hosts = choices();
         for host in &d.peertube_hosts {
             let gone = host.clone();
@@ -613,6 +936,7 @@ impl Shell {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut saved = this.settings_page.sources.saved.clone();
                                 if i < saved.torznab.len() {
+                                    this.settings_page.sources.said_at = "";
                                     saved.torznab.remove(i);
                                 }
                                 let _ = this.save_sources(saved);
@@ -640,6 +964,7 @@ impl Shell {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut saved = this.settings_page.sources.saved.clone();
                                 if i < saved.feeds.len() {
+                                    this.settings_page.sources.said_at = "";
                                     saved.feeds.remove(i);
                                 }
                                 let _ = this.save_sources(saved);
@@ -689,33 +1014,6 @@ impl Shell {
             window,
             cx,
         );
-        let now = torflix_store::now_ms();
-        let mut health: Vec<_> = self.health.values().cloned().collect();
-        health.sort_by(|a, b| a.provider.cmp(&b.provider));
-        let mut status = div().flex().flex_col().gap_1().text_sm();
-        for h in &health {
-            let kind = match h.provider.split_once(':') {
-                Some(("peertube", _)) => " (PeerTube)",
-                Some(("feed", _)) => " (feed)",
-                _ => "",
-            };
-            let line = format!(
-                "{}{kind}: {}",
-                crate::ui::discover::provider_name(&h.provider),
-                h.describe(now)
-            );
-            status = status.child(
-                div()
-                    .id(SharedString::from(format!("health-{}", h.provider)))
-                    .role(Role::Paragraph)
-                    .aria_label(SharedString::from(line.clone()))
-                    .text_color(rgb(if h.cooling(now) { 0xff956b } else { MUTED }))
-                    .child(line),
-            );
-        }
-        if health.is_empty() {
-            status = status.child(label("No searches yet"));
-        }
         let add = |id: &'static str, text: &'static str| {
             button_style(false)
                 .id(id)
@@ -723,75 +1021,247 @@ impl Shell {
                 .aria_label(text)
                 .child("Add")
         };
-        section("Source providers")
-            .child(note(
-                "providers-note",
-                "Searches ask these directly from this computer. Torznab addresses, keys and feed \
-                 addresses are kept in the system credential store and never written to logs.",
-            ))
-            .child(setting("Internet Archive", archive))
-            .child(setting(
-                "PeerTube",
-                div().flex().flex_col().gap_2().child(hosts).child(
-                    div().flex().flex_wrap().gap_2().child(add_host).child(
-                        add("add-peertube", "Add PeerTube instance")
-                            .on_click(cx.listener(|this, _, w, cx| this.add_peertube(w, cx))),
-                    ),
-                ),
-            ))
-            .child(
-                setting(
-                    "Torznab",
-                    // Takes the rest of the line, so the note wraps inside it.
+        let open = |id: &str| self.settings_page.unfolded.contains(id);
+        let (host_open, indexer_open, feed_open) =
+            (open("add-site"), open("add-indexer"), open("add-rss"));
+        // What each kind of viewer needs, before any form.
+        let way = |id: &'static str, what: &'static str, needs: &'static str| {
+            div()
+                .id(id)
+                .role(Role::ListItem)
+                .aria_label(SharedString::from(format!("{what}. {needs}")))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(style::ROW))
+                .child(
                     div()
                         .flex_1()
-                        .min_w(px(280.))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(torznab)
-                        .child(
+                        .min_w(px(260.))
+                        .child(div().child(what))
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(needs)),
+                )
+        };
+        let does = |id: &'static str, text: &'static str, said: &'static str| {
+            button_style(false)
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Button)
+                .aria_label(said)
+                .flex_none()
+                .text_sm()
+                .child(text)
+        };
+        let ways = div()
+            .id("source-ways")
+            .role(Role::List)
+            .aria_label("What you can play")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                way(
+                    "way-files",
+                    "Free films, and videos on this computer",
+                    "Nothing to set up.",
+                )
+                .child(
+                    does(
+                        "way-files-add",
+                        "Add files…",
+                        "Add video files from this computer",
+                    )
+                    .track_focus(&self.settings_page.sources.choice)
+                    .on_click(cx.listener(|this, _, w, cx| this.open_file(w, cx))),
+                ),
+            )
+            .child(
+                way(
+                    "way-torrent",
+                    "A magnet link or .torrent file you have",
+                    "Nothing to set up.",
+                )
+                .child(
+                    does(
+                        "way-torrent-add",
+                        "Add a torrent…",
+                        "Add a magnet link or torrent file",
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.show_import(w, cx))),
+                ),
+            )
+            .child(
+                way(
+                    "way-indexer",
+                    "Any title, found by its name",
+                    match count {
+                        0 => {
+                            "Needs an indexer: a free program on this computer that searches \
+                              torrent sites for you."
+                        }
+                        _ => "Your indexers below are asked for it.",
+                    },
+                )
+                .when(count == 0, |row| {
+                    row.child(
+                        does(
+                            "way-indexer-add",
+                            "Show me how",
+                            "Show how to add an indexer",
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.add_an_indexer(w, cx))),
+                    )
+                }),
+            );
+        let indexer_step = |number: usize, said: &'static str| {
+            div()
+                .id(("indexer-step", number))
+                .debug_selector(move || format!("indexer-step-{number}"))
+                .role(Role::Paragraph)
+                .aria_label(SharedString::from(format!("Step {number}. {said}")))
+                .flex()
+                .gap_2()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(gpui::rems(1.))
+                        .child(format!("{number}.")),
+                )
+                .child(div().flex_1().min_w_0().child(said))
+        };
+        section("Your own sources")
+            .child(note(
+                "own-sources-note",
+                "What do you want to play? Only finding other titles by name needs a source of \
+                 your own.",
+            ))
+            .child(ways)
+            .child(
+                div()
+                    .on_children_prepainted(self.settings_page.steps.record())
+                    .child(
+                        // The form it unfolds to has the whole line.
+                        folding_setting(
+                            indexer_open || count > 0,
+                            "Torrent indexers",
+                            // Takes the rest of the line, so the note wraps inside it.
                             div()
+                                .flex_1()
+                                .min_w(px(280.))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(torznab)
+                                .child(choices().child(self.fold(
+                                    "add-indexer",
+                                    "Add an indexer",
+                                    cx,
+                                )))
+                                .children(indexer_open.then(|| {
+                                    div()
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
-                                .child(torznab_label)
-                                .child(torznab_url)
-                                .child(torznab_key)
                                 .child(
-                                    add("add-torznab", "Add Torznab endpoint").on_click(
-                                        cx.listener(|this, _, _, cx| this.add_torznab(cx)),
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(indexer_step(
+                                            1,
+                                            "Install Prowlarr or Jackett, both free, and add the \
+                                             sites it should search.",
+                                        ))
+                                        .child(indexer_step(
+                                            2,
+                                            "Copy its address. Jackett: Copy Torznab Feed beside \
+                                             the site. Prowlarr: the Torznab address in the \
+                                             site's details.",
+                                        ))
+                                        .child(indexer_step(
+                                            3,
+                                            "Copy its API key. Jackett: at the top of the same \
+                                             page. Prowlarr: under Settings, General.",
+                                        ))
+                                        .child(indexer_step(
+                                            4,
+                                            "Paste both here, with a name to know it by. Add asks it \
+                                             for an answer first.",
+                                        )),
+                                )
+                                .child(torznab_label.min_w(px(120.)).w(px(130.)))
+                                .child(torznab_url.min_w(px(190.)).flex_1())
+                                .child(torznab_key.min_w(px(190.)).flex_1())
+                                .child(match &self.settings_page.sources.checking {
+                                    Some(_) => crate::ui::style::busy(
+                                        "add-torznab",
+                                        "Checking…",
+                                        "Unavailable while the indexer is asked",
                                     ),
-                                ),
-                        ),
-                )
-                .items_start(),
+                                    None => add("add-torznab", "Add Torznab endpoint")
+                                        .debug_selector(|| "add-torznab".into())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.add_torznab(cx)),
+                                        ),
+                                })
+                                .children(self.sources_said("add-indexer", cx))
+                                })),
+                        )
+                        .items_start(),
+                    ),
             )
-            .child(setting(
-                "Feeds",
-                div().flex().flex_col().gap_2().child(feeds).child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(feed_label)
-                        .child(feed_url)
-                        .child(
-                            add("add-feed", "Add feed")
-                                .on_click(cx.listener(|this, _, _, cx| this.add_feed(cx))),
-                        ),
-                ),
-            ))
-            .child(
+            .child(folding_setting(
+                feed_open,
+                "RSS feeds",
                 div()
-                    .id("sources-settings-status")
-                    .role(Role::Status)
-                    .aria_label(self.settings_page.sources.status.clone())
-                    .text_sm()
-                    .text_color(rgb(0xff956b))
-                    .child(self.settings_page.sources.status.clone()),
-            )
-            .child(setting("Provider health", status))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(feeds)
+                    .child(choices().child(self.fold("add-rss", "Add a feed", cx)))
+                    .children(feed_open.then(|| {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(feed_label.min_w(px(120.)).w(px(130.)))
+                            .child(feed_url.min_w(px(150.)).flex_1())
+                            .child(
+                                add("add-feed", "Add feed")
+                                    .on_click(cx.listener(|this, _, _, cx| this.add_feed(cx))),
+                            )
+                            .children(self.sources_said("add-rss", cx))
+                    })),
+            ))
+            .child(folding_setting(
+                host_open,
+                "PeerTube",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(hosts.child(self.fold("add-site", "Add a site", cx)))
+                    .children(host_open.then(|| {
+                        div().flex().flex_wrap().gap_2().child(add_host).child(
+                            add("add-peertube", "Add PeerTube instance")
+                                .on_click(cx.listener(|this, _, w, cx| this.add_peertube(w, cx))),
+                        )
+                        .children(self.sources_said("add-site", cx))
+                    })),
+            ))
+            .children(self.sources_said("", cx))
+            .child(note(
+                "providers-private",
+                "Addresses and keys are kept in the system credential store and never written to \
+                 logs.",
+            ))
     }
 }
 

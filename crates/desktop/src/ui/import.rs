@@ -18,7 +18,7 @@ use torflix_torrent::{Cancel, Metainfo};
 use crate::torrents;
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{Page, Retry, Shell, button_style};
 use crate::ui::settings::{choices, note, plain_chip as chip, section, setting};
 
 /// What the page is for.
@@ -61,6 +61,11 @@ pub struct ImportPage {
     pub cancel: Option<Cancel>,
     /// The link or file last opened, for Try again.
     pub asked: String,
+    /// What was chosen before transfers were allowed: it opens once they are.
+    pub(crate) waiting: Option<String>,
+    /// What had the keys when it was opened: they move to what was found
+    /// only if they are still there.
+    from: Option<FocusHandle>,
 }
 
 impl ImportPage {
@@ -75,8 +80,15 @@ impl ImportPage {
             stage: Stage::Idle,
             status: SharedString::default(),
             asked: String::new(),
+            waiting: None,
+            from: None,
             cancel: None,
         }
+    }
+
+    /// The keys are here as a torrent is opened.
+    pub(crate) fn asked_from(&mut self, window: &Window, cx: &App) {
+        self.from = window.focused(cx);
     }
 
     /// Stop any resolution and forget the page's state.
@@ -146,6 +158,7 @@ impl Shell {
         if let Some(cancel) = self.import.cancel.take() {
             cancel.cancel();
         }
+        self.import.waiting = None;
         self.go_back(window, cx);
     }
 
@@ -163,16 +176,21 @@ impl Shell {
             return;
         }
         if self.config.peers.is_empty() && !self.device.torrents_allowed {
-            self.import.status = format!("{}. See below.", torrents::NOT_ALLOWED).into();
+            self.import.status = "Torrents are not allowed yet. Allow them below, and this one \
+                                  opens."
+                .into();
+            self.import.waiting = Some(input);
             cx.notify();
             return;
         }
+        self.import.waiting = None;
         if let Some(previous) = self.import.cancel.take() {
             previous.cancel();
         }
         let cancel = Cancel::new();
         self.import.cancel = Some(cancel.clone());
         self.import.asked = input.clone();
+        self.import.asked_from(window, cx);
         self.import.stage = Stage::Resolving;
         self.import.status =
             "Finding the torrent's file list. A magnet link can take up to a minute.".into();
@@ -214,12 +232,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.import.from.take();
         match result {
             Ok(metainfo) => {
                 let found = videos(&metainfo.files);
                 let Some(&chosen) = found.first() else {
                     self.import.stage = Stage::Idle;
-                    self.import.status = "This torrent has no .mkv or .mp4 file".into();
+                    self.import.status = "This torrent has no video Torflix can play.".into();
                     cx.notify();
                     return;
                 };
@@ -230,7 +249,9 @@ impl Shell {
                     chosen,
                 };
                 self.choose_file(chosen, cx);
-                self.import.focus.focus(window, cx);
+                if from.is_none() || window.focused(cx) == from {
+                    self.import.focus.focus(window, cx);
+                }
             }
             Err(error) => {
                 self.import.stage = Stage::Idle;
@@ -254,12 +275,7 @@ impl Shell {
                     "The torrent could not be opened. Try again, or choose a .torrent file."
                 };
                 let asked = self.import.asked.clone();
-                self.fail(
-                    said.into(),
-                    crate::ui::home::Retry::Import(asked),
-                    error,
-                    cx,
-                );
+                self.fail(said.into(), Retry::Import(asked), error, cx);
             }
         }
         cx.notify();
@@ -319,8 +335,13 @@ impl Shell {
                             shell.refresh(Some(card), window, cx);
                         }
                         Err(e) => {
-                            shell.import.status = format!("Not added: {e:#}").into();
-                            cx.notify();
+                            shell.import.status = SharedString::default();
+                            shell.fail(
+                                "It could not be added to the library. Try again.".into(),
+                                Retry::SaveImport,
+                                format!("{e:#}"),
+                                cx,
+                            );
                         }
                     });
                 })
@@ -347,8 +368,15 @@ impl Shell {
                             shell.refresh(Some(card), window, cx);
                         }
                         Err(e) => {
-                            shell.import.status = format!("Not replaced: {e:#}").into();
-                            cx.notify();
+                            shell.import.status = SharedString::default();
+                            shell.fail(
+                                "The new source could not be saved, so the title keeps the one \
+                                 it has. Try again."
+                                    .into(),
+                                Retry::SaveImport,
+                                format!("{e:#}"),
+                                cx,
+                            );
                         }
                     });
                 })
@@ -381,8 +409,13 @@ impl Shell {
                     shell.refresh(Some(card), window, cx);
                 }
                 Err(e) => {
-                    shell.import.status = format!("Not renamed: {e:#}").into();
-                    cx.notify();
+                    shell.import.status = SharedString::default();
+                    shell.fail(
+                        "The new title could not be saved. Try again.".into(),
+                        Retry::SaveTitle,
+                        format!("{e:#}"),
+                        cx,
+                    );
                 }
             });
         })
@@ -600,12 +633,12 @@ impl Shell {
                     button_style(false)
                         .id("resolve")
                         .role(Role::Button)
-                        .aria_label("Find the files of this magnet link")
+                        .aria_label("Open this link and list its videos")
                         .on_click(cx.listener(|this, _, w, cx| {
                             let input = this.import.link.text.clone();
                             this.resolve_input(input, w, cx)
                         }))
-                        .child("Find files"),
+                        .child("Open link"),
                 )
                 .child(
                     button_style(false)
@@ -636,7 +669,11 @@ impl Shell {
                 .aria_label(self.import.status.clone())
                 .text_sm()
                 .text_color(rgb(0xff956b))
-                .child(self.import.status.clone()),
+                .child(if resolving {
+                    crate::ui::motion::waiting("import-ring", self.import.status.clone(), 0xffffff)
+                } else {
+                    div().child(self.import.status.clone())
+                }),
         )
         .child(found)
     }

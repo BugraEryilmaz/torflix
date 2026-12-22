@@ -9,7 +9,7 @@ use torflix_update::now_ms;
 
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::Shell;
-use crate::ui::settings::{chip, choices, note, section, setting};
+use crate::ui::settings::{chip, choices, fact, note, section, setting};
 use crate::ui::style::tab_button_style as button_style;
 use crate::updates::{Status, VERSION};
 
@@ -41,7 +41,7 @@ pub(crate) fn describe(status: &Status) -> String {
         } => format!("Up to date. Last checked {}.", ago(*at)),
         Status::Idle { checked_ms: None } => "Not checked yet.".into(),
         Status::Checking => "Checking for a new version…".into(),
-        Status::Failed(why) => format!("{why}. Torflix tries again later."),
+        Status::Failed { why, .. } => (*why).to_owned(),
         Status::Available(available) => format!("Torflix {} is available.", available.version),
         Status::Downloading {
             version,
@@ -58,7 +58,10 @@ pub(crate) fn describe(status: &Status) -> String {
     }
 }
 
-actions!(update_offer, [InstallOffer, SkipOffer, LeaveOffer]);
+actions!(
+    update_offer,
+    [InstallOffer, SkipOffer, NextInOffer, PreviousInOffer]
+);
 
 /// The update offer's keys, while it has focus.
 pub fn bind_keys(cx: &mut App) {
@@ -66,7 +69,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", InstallOffer, context),
         KeyBinding::new("escape", SkipOffer, context),
-        KeyBinding::new("tab", LeaveOffer, context),
+        KeyBinding::new("tab", NextInOffer, context),
+        KeyBinding::new("shift-tab", PreviousInOffer, context),
     ]);
 }
 
@@ -76,8 +80,31 @@ impl Shell {
         self.quit(cx);
     }
 
+    /// Which part of the offer has the keys: itself, or one of its buttons.
+    fn offer_part(&self, window: &Window) -> Option<usize> {
+        let [install, skip] = &self.update_offer_buttons;
+        [&self.update_offer_focus, install, skip]
+            .iter()
+            .position(|part| part.is_focused(window))
+    }
+
+    /// Tab goes through the offer's buttons, then on to the shelves; back
+    /// from them it leads to the offer, and on to the bar above.
+    fn step_offer(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let [install, skip] = &self.update_offer_buttons;
+        match (self.offer_part(window), back) {
+            (Some(0), false) => install.focus(window, cx),
+            (Some(1), false) => skip.focus(window, cx),
+            (Some(2), true) => install.focus(window, cx),
+            (Some(1), true) => self.update_offer_focus.focus(window, cx),
+            (_, false) => self.focus_shelf(window, cx),
+            (_, true) => cx.propagate(),
+        }
+        cx.notify();
+    }
+
     fn skip_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.update_offer_focus.is_focused(window);
+        let focused = self.offer_part(window).is_some();
         self.update_offer = None;
         if focused {
             self.focus_shelf(window, cx);
@@ -103,9 +130,20 @@ impl Shell {
                 .aria_label(SharedString::from(format!(
                     "{line}. Installing restarts Torflix. Enter installs, Escape skips."
                 )))
-                .on_action(cx.listener(|this, _: &InstallOffer, _, cx| this.install_offer(cx)))
+                .on_action(cx.listener(|this, _: &InstallOffer, w, cx| {
+                    // A button with the keys takes Enter itself.
+                    match this.update_offer_focus.is_focused(w) {
+                        true => this.install_offer(cx),
+                        false => cx.propagate(),
+                    }
+                }))
                 .on_action(cx.listener(|this, _: &SkipOffer, w, cx| this.skip_offer(w, cx)))
-                .on_action(cx.listener(|this, _: &LeaveOffer, w, cx| this.focus_shelf(w, cx)))
+                .on_action(
+                    cx.listener(|this, _: &NextInOffer, w, cx| this.step_offer(false, w, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &PreviousInOffer, w, cx| this.step_offer(true, w, cx)),
+                )
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -132,6 +170,7 @@ impl Shell {
                 .child(
                     button_style(true)
                         .id("update-offer-install")
+                        .track_focus(&self.update_offer_buttons[0])
                         .debug_selector(|| "update-offer-install".into())
                         .role(Role::Button)
                         .aria_label("Install and restart")
@@ -141,6 +180,7 @@ impl Shell {
                 .child(
                     button_style(false)
                         .id("update-offer-skip")
+                        .track_focus(&self.update_offer_buttons[1])
                         .debug_selector(|| "update-offer-skip".into())
                         .role(Role::Button)
                         .aria_label("Skip this update for now")
@@ -224,13 +264,33 @@ impl Shell {
         }
         .filter(|n| !n.trim().is_empty())
         .map(|n| n.chars().take(NOTES_MAX).collect::<String>());
+        let detail = match &self.update {
+            Status::Failed { detail, .. } => Some(SharedString::from(detail.clone())),
+            _ => None,
+        };
+        let unfolded = self.settings_page.update_detail;
+        if detail.is_some() {
+            actions = actions.child(
+                button_style(false)
+                    .id("update-details")
+                    .debug_selector(|| "update-details".into())
+                    .role(Role::Button)
+                    .aria_label("What the update said, in detail")
+                    .aria_expanded(unfolded)
+                    .child(if unfolded { "Hide details" } else { "Details" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_page.update_detail = !this.settings_page.update_detail;
+                        cx.notify();
+                    })),
+            );
+        }
         let mut section = section("Updates")
-            .child(setting(
+            .child(fact(
                 "Version",
                 note("update-version", format!("Torflix {VERSION}")),
             ))
             .child(setting("New versions", modes))
-            .child(setting(
+            .child(fact(
                 "Status",
                 div()
                     .flex()
@@ -242,12 +302,26 @@ impl Shell {
                             .role(Role::Status)
                             .aria_label(status.clone())
                             .text_sm()
-                            .child(status),
+                            .child(if busy {
+                                crate::ui::motion::waiting("update-ring", status, 0xffffff)
+                            } else {
+                                div().child(status)
+                            }),
                     )
-                    .child(actions),
+                    .child(actions)
+                    .children(detail.filter(|_| unfolded).map(|detail| {
+                        div()
+                            .id("update-detail")
+                            .debug_selector(|| "update-detail".into())
+                            .role(Role::Paragraph)
+                            .aria_label(detail.clone())
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(detail)
+                    })),
             ));
         if let Some(notes) = notes {
-            section = section.child(setting("What changed", note("update-notes", notes)));
+            section = section.child(fact("What changed", note("update-notes", notes)));
         }
         section.child(note(
             "updates-note",

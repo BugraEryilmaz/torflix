@@ -1,8 +1,8 @@
 //! The reusable poster card used by every shelf.
 
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Pixels, Role,
-    SharedString, Window, div, img, prelude::*, px, rgb,
+    App, Bounds, ClickEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Pixels,
+    Role, SharedString, Window, div, img, prelude::*, px, rgb,
 };
 
 use crate::ui::library::Work;
@@ -10,21 +10,33 @@ use crate::ui::poster::Poster;
 
 pub const CARD_WIDTH: f32 = 168.;
 pub const POSTER_HEIGHT: f32 = 252.;
-/// The poster keeps its size; the title and the line under it grow with
-/// the interface text size.
-pub fn card_height(rem: gpui::Pixels) -> gpui::Pixels {
-    px(POSTER_HEIGHT) + rem * (54. / 16.)
-}
 pub const GAP: f32 = 16.;
-pub const STRIDE: f32 = CARD_WIDTH + GAP;
+
+/// How wide a card on a shelf is. Larger text makes it wider by half as
+/// much, so the names and labels on it still fit and a row still holds
+/// several.
+pub fn card_width(rem: Pixels) -> f32 {
+    let text = f32::from(rem) / 16.;
+    (CARD_WIDTH * (1. + (text - 1.).max(0.) / 2.)).round()
+}
+
+fn poster_height(width: f32) -> f32 {
+    (width * POSTER_HEIGHT / CARD_WIDTH).round()
+}
+
+/// The poster and, growing with the text size, the two lines under it.
+pub fn card_height(width: f32, rem: Pixels) -> Pixels {
+    px(poster_height(width)) + rem * (54. / 16.)
+}
 
 /// A grid of cards in a row `room` wide: how many fit, and how wide each is
 /// so that they fill the row to its end. A card is never narrower than on a
 /// shelf, and a lone one in a narrow window does not grow out of proportion.
-pub fn fill(room: f32) -> (usize, f32) {
-    let per_row = (((room + GAP) / STRIDE).floor() as usize).max(1);
+pub fn fill(room: f32, rem: Pixels) -> (usize, f32) {
+    let least = card_width(rem);
+    let per_row = (((room + GAP) / (least + GAP)).floor() as usize).max(1);
     let width = ((room - GAP * (per_row as f32 - 1.)) / per_row as f32).floor();
-    (per_row, width.clamp(CARD_WIDTH, CARD_WIDTH * 1.35))
+    (per_row, width.clamp(least, least * 1.35))
 }
 
 /// The size a poster is decoded at for a card `width` wide at `scale`. It
@@ -41,7 +53,7 @@ pub const MUTED: u32 = 0xb2b1c6;
 pub const SURFACE: u32 = 0x1d1c2b;
 
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-type MenuHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+type MenuHandler = std::rc::Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
 pub struct PosterCard {
@@ -95,12 +107,13 @@ impl PosterCard {
         self
     }
 
-    /// Right click: the card's menu.
+    /// The card's menu: a right click, or the dots on it under the pointer
+    /// and while the keys are on it.
     pub fn on_menu(
         mut self,
         handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_menu = Some(Box::new(handler));
+        self.on_menu = Some(std::rc::Rc::new(handler));
         self
     }
 
@@ -171,7 +184,7 @@ pub fn fit(
 
 /// A poster with no artwork: the title's name on a quiet ground, as a
 /// title card reads, rather than a picture that says nothing of it.
-fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
+pub(crate) fn placeholder(title: &SharedString, note: &'static str) -> gpui::Div {
     div()
         .size_full()
         .flex()
@@ -201,7 +214,7 @@ impl RenderOnce for PosterCard {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let rem = window.rem_size();
         let ring = match (self.selected, self.focused) {
-            (true, true) => rgb(ACCENT),
+            (true, true) => rgb(crate::ui::style::FOCUS),
             // Remembered on a shelf the keys are not on: a quiet edge, so
             // the only strong outline is where the keys are.
             (true, false) => rgb(0x45435c),
@@ -214,16 +227,25 @@ impl RenderOnce for PosterCard {
         let progress = self.work.progress();
         let (title, caption) = self.work.lines();
         let width = self.width;
-        let poster_height = (width * POSTER_HEIGHT / CARD_WIDTH).round();
+        let poster_height = poster_height(width);
         let room = px(width);
+        let whole = (title.clone(), caption.clone());
         let title = fit(title, rem * 0.875, FontWeight::MEDIUM, room, window);
         let caption = fit(caption, rem * 0.75, FontWeight::NORMAL, room, window);
+        let full = (whole != (title.clone(), caption.clone())).then_some(whole);
         let badge = self.work.badge.clone();
         let art = match self.poster {
-            Poster::Ready(image) => img(image)
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
+            Poster::Ready(image, fresh) => {
+                let art = img(image).size_full().object_fit(ObjectFit::Cover);
+                match fresh {
+                    true => div()
+                        .size_full()
+                        .bg(rgb(SURFACE))
+                        .child(crate::ui::motion::fade("art-in", art))
+                        .into_any_element(),
+                    false => art.into_any_element(),
+                }
+            }
             Poster::Pending => placeholder(&self.work.title, "").into_any_element(),
             Poster::Missing => placeholder(&self.work.title, "No artwork").into_any_element(),
         };
@@ -240,7 +262,7 @@ impl RenderOnce for PosterCard {
             .aria_size_of_set(self.count)
             .when(self.selected, |card| card.aria_active_descendant())
             .w(px(width))
-            .h(card_height(rem) + px(poster_height - POSTER_HEIGHT))
+            .h(card_height(width, rem))
             .flex()
             .flex_col()
             .gap_2()
@@ -267,50 +289,25 @@ impl RenderOnce for PosterCard {
                     // A card that plays says so on every card of its shelf,
                     // small in a corner, and large where the pointer is.
                     .when(self.plays, |frame| {
-                        frame
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_2()
-                                    .right_2()
-                                    .size(px(26.))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(gpui::rgba(0x100f1cc7))
-                                    .opacity(if lit { 0. } else { 1. })
-                                    .group_hover(group.clone(), |s| s.opacity(0.))
-                                    .child(crate::ui::icons::icon(
-                                        crate::ui::icons::Icon::Play,
-                                        12.,
-                                        0xffffff,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(if lit { 1. } else { 0. })
-                                    .group_hover(group.clone(), |s| s.opacity(1.))
-                                    .child(
-                                        div()
-                                            .size(px(44.))
-                                            .rounded_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .bg(gpui::rgba(0x100f1cb3))
-                                            .child(crate::ui::icons::icon(
-                                                crate::ui::icons::Icon::Play,
-                                                20.,
-                                                0xffffff,
-                                            )),
-                                    ),
-                            )
+                        frame.child(
+                            div()
+                                .absolute()
+                                .bottom_2()
+                                .right_2()
+                                .size(px(26.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::rgba(0x100f1cc7))
+                                .opacity(if lit { 0. } else { 1. })
+                                .group_hover(group.clone(), |s| s.opacity(0.))
+                                .child(crate::ui::icons::icon(
+                                    crate::ui::icons::Icon::Play,
+                                    12.,
+                                    0xffffff,
+                                )),
+                        )
                     })
                     .when_some(badge, |frame, badge| {
                         frame.child(
@@ -322,6 +319,133 @@ impl RenderOnce for PosterCard {
                                 .child(
                                     crate::ui::style::pill_over(badge.text, badge.tone).truncate(),
                                 ),
+                        )
+                    })
+                    // Under the keys or the pointer: the way to play, and the
+                    // words cut short under the poster, whole, above the
+                    // buttons in its corners.
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .opacity(if lit { 1. } else { 0. })
+                            .group_hover(group.clone(), |s| s.opacity(1.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(self.plays, |middle| {
+                                        middle.child(
+                                            div()
+                                                .size(px(44.))
+                                                .rounded_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(gpui::rgba(0x100f1cb3))
+                                                .child(crate::ui::icons::icon(
+                                                    crate::ui::icons::Icon::Play,
+                                                    20.,
+                                                    0xffffff,
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .when_some(full, |layer, (title, caption)| {
+                                layer.child(
+                                    div()
+                                        .debug_selector({
+                                            let place = self.position;
+                                            move || format!("card-full-{place}")
+                                        })
+                                        .flex_none()
+                                        .px_2()
+                                        .pt_2()
+                                        .pb(px(40.))
+                                        .bg(gpui::rgba(0x100f1ce6))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .line_clamp(4)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .line_clamp(3)
+                                                .child(caption),
+                                        ),
+                                )
+                            }),
+                    )
+                    .when_some(self.on_menu.clone(), |frame, menu| {
+                        // A reader's press opens it where the dots are.
+                        let place = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+                        let (at, press) = (place.clone(), menu.clone());
+                        frame.child(
+                            div()
+                                .id("card-more")
+                                .on_a11y_action(gpui::accesskit::Action::Click, {
+                                    move |_, window, cx| {
+                                        let Some(at) = at.get() else { return };
+                                        let event = MouseDownEvent {
+                                            button: MouseButton::Left,
+                                            position: at.center(),
+                                            modifiers: Default::default(),
+                                            click_count: 1,
+                                            first_mouse: false,
+                                        };
+                                        press(&event, window, cx)
+                                    }
+                                })
+                                .child(
+                                    gpui::canvas(
+                                        move |bounds, _, _| place.set(Some(bounds)),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full(),
+                                )
+                                .debug_selector({
+                                    let place = self.position;
+                                    move || format!("card-more-{place}")
+                                })
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(format!(
+                                    "More for {}",
+                                    self.work.title
+                                )))
+                                .absolute()
+                                .bottom_2()
+                                .left_2()
+                                .size(px(26.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::rgba(0x100f1cd9))
+                                .hover(|s| s.bg(rgb(crate::ui::style::HOVER)))
+                                .opacity(if lit { 1. } else { 0. })
+                                .group_hover(group.clone(), |s| s.opacity(1.))
+                                // Its press is not the card's.
+                                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                                    cx.stop_propagation();
+                                    menu(event, window, cx)
+                                })
+                                .child(crate::ui::icons::icon(
+                                    crate::ui::icons::Icon::More,
+                                    14.,
+                                    0xffffff,
+                                )),
                         )
                     })
                     .when(self.work.watched, |frame| {
@@ -380,7 +504,9 @@ impl RenderOnce for PosterCard {
             card = card.on_click(handler);
         }
         if let Some(handler) = self.on_menu {
-            card = card.on_mouse_down(MouseButton::Right, handler);
+            card = card.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                handler(event, window, cx)
+            });
         }
         card.children(self.extra)
     }

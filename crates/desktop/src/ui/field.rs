@@ -17,16 +17,28 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ElementId, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, Role, SharedString, StyledText, TextLayout, UTF16Selection,
-    Window, canvas, div, prelude::*, px, rgb, rgba,
+    App, Bounds, ClipboardItem, DispatchPhase, ElementId, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, SharedString, StyledText,
+    TextLayout, UTF16Selection, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::ui::card::{ACCENT, MUTED};
 
-fn caret() -> gpui::Div {
-    div().flex_none().w(px(2.)).h(px(18.)).bg(rgb(ACCENT))
+/// The caret, which notes where it was drawn for the input method's window.
+fn caret(at: &Rc<Cell<Option<Bounds<Pixels>>>>) -> gpui::Div {
+    let at = at.clone();
+    div()
+        .flex_none()
+        .relative()
+        .w(px(2.))
+        .h(px(18.))
+        .bg(rgb(ACCENT))
+        .child(
+            canvas(move |bounds, _, _| at.set(Some(bounds)), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
 }
 
 pub enum Outcome {
@@ -51,24 +63,37 @@ pub struct Field {
     /// The text an input method is composing, in bytes: shown underlined,
     /// replaced by what it commits.
     marked: Option<Range<usize>>,
+    /// The text, caret and selection before that composition.
+    before: Option<(String, (usize, Option<usize>))>,
     /// A dead key was left to the platform: the key after it is too, so
     /// the two make one letter.
     dead: bool,
     /// Where the field was last drawn, for the input method's window.
     pub(crate) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The runs of text last drawn, each with where it starts in what is
+    /// shown: input methods ask what stands where.
+    drawn: Rc<RefCell<Vec<(usize, TextLayout)>>>,
+    /// Where its caret was last drawn: candidates are listed there.
+    pub(crate) caret_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the button went down in this field, while it is held: a drag
+    /// selects from there.
+    dragging: Rc<Cell<Option<usize>>>,
 }
 
 /// What Undo and Redo go back and forth through: the text and caret
 /// before each edit, for the text as this field last left it.
 #[derive(Default)]
 struct History {
-    undo: Vec<(String, usize)>,
-    redo: Vec<(String, usize)>,
+    undo: Vec<(String, (usize, Option<usize>))>,
+    redo: Vec<(String, (usize, Option<usize>))>,
     /// The text after the last edit here. Text set from outside starts
     /// a new history.
     after: String,
-    /// The last edit typed a letter: the next one joins it.
+    /// The last edit typed a letter: the next one joins it, unless the
+    /// caret was moved between them.
     typing: bool,
+    /// Where that edit left the caret.
+    at: usize,
     /// An input method is composing: the text before it is noted, and its
     /// commit joins that note, so one Undo gives back what it replaced.
     composed: bool,
@@ -101,6 +126,15 @@ fn from16(text: &str, unit: usize) -> usize {
     text.len()
 }
 
+/// `at`, or the end of the character it fell inside of: what is typed or
+/// taken out can join its neighbours into one, as a joiner does two emoji.
+fn whole(text: &str, at: usize) -> usize {
+    text.grapheme_indices(true)
+        .map(|(start, _)| start)
+        .find(|start| *start >= at)
+        .unwrap_or(text.len())
+}
+
 /// Where a word starts, before `at`: words as Unicode bounds them, so an
 /// accent typed as its own code point stays with its letter.
 fn word_start(text: &str, at: usize) -> usize {
@@ -117,6 +151,23 @@ fn word_end(text: &str, at: usize) -> usize {
         .map(|(i, word)| i + word.len())
         .find(|end| *end > at)
         .unwrap_or(text.len())
+}
+
+/// The word at `at`, for a double click: the one it is in or touches, else
+/// the gap between two.
+fn word_at(text: &str, at: usize) -> (usize, usize) {
+    let words = || {
+        text.unicode_word_indices()
+            .map(|(i, word)| (i, i + word.len()))
+    };
+    words()
+        .find(|(start, end)| *start <= at && at < *end)
+        .or_else(|| words().find(|(_, end)| *end == at))
+        .unwrap_or_else(|| {
+            let before = words().map(|(_, end)| end).rfind(|end| *end < at);
+            let after = words().map(|(start, _)| start).find(|start| *start > at);
+            (before.unwrap_or(0), after.unwrap_or(text.len()))
+        })
 }
 
 /// The text's byte offset under `position`, from the drawn pieces: each is
@@ -148,9 +199,61 @@ impl Field {
             cursor: Rc::default(),
             history: History::default(),
             marked: None,
+            before: None,
             dead: false,
             bounds: Rc::default(),
+            drawn: Rc::default(),
+            caret_drawn: Rc::default(),
+            dragging: Rc::default(),
         }
+    }
+
+    /// Byte `at` of the text as a byte of what is shown: a secret shows a
+    /// dot for each character.
+    fn shown_byte(&self, at: usize) -> usize {
+        match self.secret {
+            true => self.text[..at].chars().count() * '•'.len_utf8(),
+            false => at,
+        }
+    }
+
+    /// Where `range16` of the text was drawn, as much of it as is in sight.
+    /// None when it was not drawn yet.
+    pub fn ime_bounds(&self, range16: Range<usize>) -> Option<Bounds<Pixels>> {
+        let field = self.bounds.get()?;
+        let drawn = self.drawn.borrow();
+        let place = |unit: usize| {
+            let at = self.shown_byte(from16(&self.text, unit));
+            drawn.iter().rev().find_map(|(from, layout)| {
+                let inside = at.checked_sub(*from).filter(|i| *i <= layout.len())?;
+                layout.position_for_index(inside)
+            })
+        };
+        let (start, end) = (place(range16.start)?, place(range16.end)?);
+        let height = drawn.first()?.1.line_height();
+        let clip = |x: Pixels| x.max(field.left()).min(field.right());
+        let (left, right) = (clip(start.x), clip(end.x));
+        Some(Bounds::new(
+            gpui::point(left, start.y),
+            gpui::size((right - left).max(px(2.)), height),
+        ))
+    }
+
+    /// The character under `position`, in UTF-16 units. None off the field.
+    pub fn ime_index(&self, position: Point<Pixels>) -> Option<usize> {
+        self.bounds.get().filter(|b| b.contains(&position))?;
+        let drawn = self.drawn.borrow();
+        let end = self.shown_byte(self.text.len());
+        let shown = shown_at(&drawn, end, position);
+        let at = match self.secret {
+            true => self
+                .text
+                .char_indices()
+                .nth(shown / '•'.len_utf8())
+                .map_or(self.text.len(), |(i, _)| i),
+            false => shown.min(self.text.len()),
+        };
+        Some(to16(&self.text, at))
     }
 
     /// A key the platform turns into text itself, which the field leaves
@@ -210,6 +313,7 @@ impl Field {
 
     pub fn unmark(&mut self) {
         self.marked = None;
+        self.before = None;
     }
 
     /// The input method shows `text` as composed so far, in place of what
@@ -232,20 +336,45 @@ impl Field {
         // The text before the composition, selection and all, is what
         // Undo gives back once it is committed.
         if self.marked.is_none() && !self.history.composed {
+            self.before = Some((self.text.clone(), self.ends()));
             self.remember(false, false);
             self.history.composed = true;
+        }
+        if text.is_empty() && self.give_up() {
+            return;
         }
         self.text.replace_range(range.clone(), text);
         self.edited();
         self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
-        let caret = selected16.map_or(text.len(), |s| from16(text, s.end));
-        self.settle(range.start + caret, None);
+        // The clause the input method marks as chosen, or its caret, which
+        // may stand anywhere in what is composed.
+        let chosen = selected16.map_or(text.len()..text.len(), |s| {
+            let end = from16(text, s.end);
+            from16(text, s.start).min(end)..end
+        });
+        self.settle(range.start + chosen.end, Some(range.start + chosen.start));
+    }
+
+    /// The composition was dismissed: the text and selection are what they
+    /// were before it, and there is nothing to undo. False without one.
+    fn give_up(&mut self) -> bool {
+        let Some((text, (caret, anchor))) = self.before.take() else {
+            return false;
+        };
+        self.marked = None;
+        self.text = text;
+        self.history.undo.pop();
+        self.history.composed = false;
+        self.edited();
+        self.settle(caret, anchor);
+        true
     }
 
     /// Before committed text arrives through the key path: what it
     /// composed goes, as if never typed, and the committed text replaces
     /// `range16` or the selection.
     pub fn commit_target(&mut self, range16: Option<Range<usize>>) {
+        self.before = None;
         let range = if let Some(marked) = self.marked.take() {
             let marked = marked.start.min(self.text.len())..marked.end.min(self.text.len());
             self.text.replace_range(marked.clone(), "");
@@ -301,12 +430,14 @@ impl Field {
         if self.history.after != self.text {
             self.history = History::default();
         }
-        let joins = ((typing && joinable && self.history.typing) || self.history.composed)
+        let stayed = self.ends() == (self.history.at, None);
+        let joins = ((typing && joinable && stayed && self.history.typing)
+            || self.history.composed)
             && !self.history.undo.is_empty();
         self.history.composed = false;
         if !joins {
-            let (caret, _) = self.ends();
-            self.history.undo.push((self.text.clone(), caret));
+            let ends = self.ends();
+            self.history.undo.push((self.text.clone(), ends));
             if self.history.undo.len() > 100 {
                 self.history.undo.remove(0);
             }
@@ -325,18 +456,20 @@ impl Field {
         if self.history.after != self.text {
             self.history = History::default();
         }
-        let (now, _) = self.ends();
+        let now = self.ends();
         let (from, to) = if back {
             (&mut self.history.undo, &mut self.history.redo)
         } else {
             (&mut self.history.redo, &mut self.history.undo)
         };
-        let Some((text, caret)) = from.pop() else {
+        let Some((text, (caret, anchor))) = from.pop() else {
             return Outcome::Ignored;
         };
         to.push((std::mem::replace(&mut self.text, text), now));
         self.history.typing = false;
-        self.settle(caret.min(self.text.len()), None);
+        let end = self.text.len();
+        // What an edit replaced is selected again, as it was before it.
+        self.settle(caret.min(end), anchor.map(|a| a.min(end)));
         self.edited();
         Outcome::Changed
     }
@@ -347,6 +480,7 @@ impl Field {
         let range = self.selection().unwrap_or(caret..caret);
         let kept = self.text.chars().count() - self.text[range.clone()].chars().count();
         let mut room = self.max.saturating_sub(kept);
+        let asked = typed;
         // What fits, never half an accented letter or emoji.
         let typed: String = typed
             .graphemes(true)
@@ -358,7 +492,8 @@ impl Field {
                 fits
             })
             .collect();
-        if typed.is_empty() && range.is_empty() {
+        // None of it fits, even in place of the selection: that stays.
+        if typed.is_empty() && (range.is_empty() || !asked.is_empty()) {
             return false;
         }
         // Letters typed in a row are one edit; one typed over a
@@ -366,7 +501,9 @@ impl Field {
         let letter = typed.chars().all(|c| c.is_alphanumeric());
         self.remember(letter, range.is_empty());
         self.text.replace_range(range.clone(), &typed);
-        self.settle(range.start + typed.len(), None);
+        let at = whole(&self.text, range.start + typed.len());
+        self.settle(at, None);
+        self.history.at = at;
         self.edited();
         true
     }
@@ -377,7 +514,7 @@ impl Field {
         }
         self.remember(false, false);
         self.text.replace_range(range.clone(), "");
-        self.settle(range.start, None);
+        self.settle(whole(&self.text, range.start), None);
         self.edited();
         true
     }
@@ -404,6 +541,8 @@ impl Field {
     fn go(&mut self, to: usize, extend: bool) -> Outcome {
         let (caret, anchor) = self.ends();
         let anchor = if extend { anchor.or(Some(caret)) } else { None };
+        // What is typed after a move is an edit of its own.
+        self.history.typing = false;
         self.settle(to, anchor);
         Outcome::Changed
     }
@@ -492,7 +631,10 @@ impl Field {
                     .chars()
                     .filter(|c| !matches!(c, '\r' | '\n'))
                     .collect();
-                if self.insert(&line) {
+                // Nothing to put in (an image, say) takes nothing out.
+                if line.is_empty() {
+                    Outcome::Ignored
+                } else if self.insert(&line) {
                     Outcome::Changed
                 } else {
                     Outcome::Ignored
@@ -525,19 +667,14 @@ impl Field {
         window: &Window,
     ) -> gpui::Stateful<gpui::Div> {
         let focused = self.focus.is_focused(window);
+        let caret = || caret(&self.caret_drawn);
         // What is shown, and where the caret and selection fall in it.
         let shown: String = if self.secret {
             "•".repeat(self.text.chars().count())
         } else {
             self.text.clone()
         };
-        let at = |byte: usize| -> usize {
-            if self.secret {
-                self.text[..byte].chars().count() * '•'.len_utf8()
-            } else {
-                byte
-            }
-        };
+        let at = |byte: usize| self.shown_byte(byte);
         let (caret_at, _) = self.ends();
         let caret_at = at(caret_at);
         let selected = self.selection().map(|r| at(r.start)..at(r.end));
@@ -574,22 +711,34 @@ impl Field {
             .clone()
             .filter(|m| focused && !self.secret && m.end <= shown.len());
         if let Some(m) = marked {
-            // What an input method is composing: underlined, the caret
-            // after it.
-            let head = before(piece(0, &shown[..m.start]));
-            let composing = piece(m.start, &shown[m.clone()]);
-            let tail = after(piece(m.end, &shown[m.end..]));
-            line = line
-                .child(head)
-                .child(
-                    div()
-                        .flex_none()
-                        .border_b_1()
-                        .border_color(rgb(ACCENT))
-                        .child(composing),
-                )
-                .child(caret())
-                .child(tail);
+            // What an input method is composing: underlined, with the caret
+            // where the method has it and the clause it chose marked.
+            let inside = |at: usize| at.clamp(m.start, m.end);
+            let caret_at = inside(caret_at);
+            let chosen = selected
+                .clone()
+                .map_or(caret_at..caret_at, |s| inside(s.start)..inside(s.end));
+            let run = || div().flex().flex_none().items_center();
+            let composed = |part: gpui::Div| part.border_b_1().border_color(rgb(ACCENT));
+            // However long it gets, the clause it chose and the caret stay
+            // in sight: what is before them gives way on the left, and what
+            // comes after on the right.
+            let head = run()
+                .child(piece(0, &shown[..m.start]))
+                .child(composed(piece(m.start, &shown[m.start..chosen.start])))
+                .when(caret_at == chosen.start, |run| run.child(caret()))
+                .when(!chosen.is_empty(), |run| {
+                    run.child(composed(
+                        div()
+                            .bg(rgba(0xff602d66))
+                            .child(piece(chosen.start, &shown[chosen.clone()])),
+                    ))
+                    .when(caret_at == chosen.end, |run| run.child(caret()))
+                });
+            let tail = run()
+                .child(composed(piece(chosen.end, &shown[chosen.end..m.end])))
+                .child(piece(m.end, &shown[m.end..]));
+            line = line.child(before(head)).child(after(tail));
         } else if empty {
             line = line
                 .when(focused, |line| line.child(caret()))
@@ -635,20 +784,26 @@ impl Field {
                 .map_or(text.len(), |(i, _)| i)
         };
         let pieces = Rc::new(pieces);
+        let (drawn, laid) = (self.drawn.clone(), pieces.clone());
         let press = {
             let (pieces, cursor, focus) = (pieces.clone(), self.cursor.clone(), self.focus.clone());
             let text = self.text.clone();
             let to_text = to_text.clone();
+            let dragging = self.dragging.clone();
             move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                 let at = to_text(shown_at(&pieces, end, event.position));
                 let mut cursor = cursor.borrow_mut();
                 let kept = (cursor.edited == text).then_some(cursor.caret);
                 let (caret, anchor) = match event.click_count {
-                    2 => (word_end(&text, at), Some(word_start(&text, at))),
+                    2 => {
+                        let (start, end) = word_at(&text, at);
+                        (end, Some(start))
+                    }
                     n if n >= 3 => (text.len(), Some(0)),
                     _ if event.modifiers.shift => (at, cursor.anchor.or(kept)),
                     _ => (at, None),
                 };
+                dragging.set(Some(anchor.unwrap_or(caret)));
                 *cursor = Cursor {
                     caret,
                     anchor: anchor.filter(|a| *a != caret),
@@ -662,16 +817,21 @@ impl Field {
         let drag = {
             let (cursor, focus) = (self.cursor.clone(), self.focus.clone());
             let text = self.text.clone();
-            move |event: &MouseMoveEvent, window: &mut Window, _: &mut App| {
-                if event.pressed_button != Some(MouseButton::Left) || !focus.is_focused(window) {
-                    return;
+            let dragging = self.dragging.clone();
+            move |event: &MouseMoveEvent, window: &mut Window| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    // Let go where the field did not hear of it.
+                    dragging.set(None);
                 }
+                // It stays put, also as the drag goes back over it.
+                let Some(anchor) = dragging.get().filter(|_| focus.is_focused(window)) else {
+                    return;
+                };
                 let at = to_text(shown_at(&pieces, end, event.position));
                 let mut cursor = cursor.borrow_mut();
                 if cursor.edited != text || cursor.caret == at {
                     return;
                 }
-                let anchor = cursor.anchor.unwrap_or(cursor.caret);
                 cursor.caret = at;
                 cursor.anchor = Some(anchor).filter(|a| *a != at);
                 window.refresh();
@@ -679,12 +839,16 @@ impl Field {
         };
         let selector = format!("field-{label}");
         let bounds = self.bounds.clone();
+        let dragging = self.dragging.clone();
         div()
             .id(id)
             .relative()
             .debug_selector(move || selector)
             .track_focus(&self.focus)
-            .role(Role::TextInput)
+            .role(match self.secret {
+                true => Role::PasswordInput,
+                false => Role::TextInput,
+            })
             .aria_label(SharedString::from(label.to_owned()))
             .aria_placeholder(SharedString::from(placeholder.to_owned()))
             .when(!self.secret && !self.private, |field| {
@@ -706,15 +870,77 @@ impl Field {
             .items_center()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, press)
-            .on_mouse_move(drag)
             .child(line)
             // Where it is, for the input method's candidate window.
             .child(
-                canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                canvas(
+                    move |area, _, _| {
+                        bounds.set(Some(area));
+                        // The text before it is laid out by now.
+                        drawn.replace(laid.to_vec());
+                    },
+                    // Heard of wherever the pointer is: a selection drawn
+                    // past an end of the field takes all up to that end,
+                    // and one press elsewhere never starts one here.
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                            if phase == DispatchPhase::Capture {
+                                drag(event, window);
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+                            if phase == DispatchPhase::Capture {
+                                dragging.set(None);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_double_click_takes_the_word_under_it_alone() {
+        let text = "the long night";
+        let word = |at: usize| {
+            let (start, end) = word_at(text, at);
+            &text[start..end]
+        };
+        assert_eq!(word(5), "long", "inside it");
+        assert_eq!(word(4), "long", "where it starts");
+        assert_eq!(word(8), "long", "where it ends");
+        assert_eq!(word(0), "the");
+        assert_eq!(word(text.len()), "night");
+        assert_eq!(word_at("a  - b", 3), (1, 5), "the gap between two");
+        assert_eq!(word_at("", 0), (0, 0));
+    }
+
+    /// A joiner typed or left between two emoji makes them one: the caret is
+    /// after it, never inside.
+    #[gpui::test]
+    fn the_caret_never_stands_inside_a_character(cx: &mut gpui::TestAppContext) {
+        let mut field = cx.update(|cx| Field::new(cx.focus_handle(), 50, false));
+        let (man, joiner, girl) = ("\u{1F468}", "\u{200D}", "\u{1F467}");
+        field.text = format!("{man}{girl}");
+        field.settle(man.len(), None);
+        assert!(field.insert(joiner));
+        assert_eq!(field.text.graphemes(true).count(), 1);
+        assert_eq!(field.ends().0, field.text.len());
+        // What stood between them is taken out.
+        field.text = format!("{man}{joiner}x{girl}");
+        let x = man.len() + joiner.len();
+        assert!(field.remove(x..x + 1));
+        assert_eq!(field.text.graphemes(true).count(), 1);
+        assert_eq!(field.ends().0, field.text.len());
+        assert_eq!(whole("ab", 1), 1);
+        assert_eq!(whole("", 0), 0);
     }
 }

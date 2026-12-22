@@ -57,7 +57,7 @@ A search that answers after a newer search started, or after a title was opened,
 
 ## The next episode
 
-When an episode plays to its end, Home offers the next one. If it is in the library and **Settings › Home and reading › Next episode** is on, it starts after a countdown of 10 seconds, or 5, 20 or 30. **Enter** starts it at once and **Escape** or **Cancel** stops the countdown, leaving the episode in Up Next. Without a source, the offer waits, and Enter opens the episode's page to find one. Stopping before the end offers nothing, and the offer lapses when the viewer leaves Home.
+When an episode plays to its end, the page it was played from (Home, a title page, Discover, Activity or Downloads) offers the next one in a line under the bar. If it is in the library and **Settings › Home and reading › Next episode** is on, it starts after a countdown of 10 seconds, or 5, 20 or 30. **Enter** starts it at once and **Escape** or **Cancel** stops the countdown, leaving the episode in Up Next. Without a source, the offer waits, and Enter opens the episode's page to find one. Stopping before the end offers nothing, and the offer lapses when the viewer leaves the page or asks for something else. On Discover, Enter opens the chosen result, so the offer is taken with its button.
 
 ## Reading and scaling
 

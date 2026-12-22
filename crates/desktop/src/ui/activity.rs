@@ -4,8 +4,8 @@
 //! background work and clear the media cache.
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, Role, ScrollHandle,
-    SharedString, Window, div, img, prelude::*, px, rgb,
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
+    SharedString, Window, div, prelude::*, px, rgb,
 };
 use torflix_core::policy::follow::Readiness;
 use torflix_core::policy::jobs::Job;
@@ -17,7 +17,6 @@ use crate::background::readiness::{Show, shows};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell};
 use crate::ui::library::Open;
-use crate::ui::poster::Poster;
 use crate::ui::status::{ago, of};
 use crate::ui::style;
 use crate::ui::style::tab_button_style as button_style;
@@ -53,6 +52,8 @@ pub struct Usage {
     pub prepared: u64,
     /// Downloads, kept apart from the cache.
     pub downloads: u64,
+    /// The cache was measured: on a slow disk that takes a while.
+    pub measured: bool,
 }
 
 /// The episode a notification is about, "12:1:3", when it is about one.
@@ -67,6 +68,14 @@ fn about(key: &str) -> Option<String> {
     }
 }
 
+/// The series an episode's notification is about.
+fn told_catalog(key: &str) -> Option<i64> {
+    let mut parts = key.split(':');
+    matches!(parts.next()?, "release" | "ready")
+        .then(|| parts.next()?.parse().ok())
+        .flatten()
+}
+
 /// What a notification's Play starts.
 #[derive(Clone, Debug)]
 enum Act {
@@ -74,6 +83,11 @@ enum Act {
     Work(torflix_core::WorkId),
     /// An episode found through its series' page.
     Open(Open),
+    /// A finished download, from its own file.
+    Download(i64),
+    /// Its download is gone: what there is to see is the list of them, at
+    /// this one while it is listed.
+    Downloads(i64),
 }
 
 pub struct ActivityPage {
@@ -83,6 +97,8 @@ pub struct ActivityPage {
     pub plans: Vec<PlanRow>,
     pub queue: Vec<QueueRow>,
     pub notifications: Vec<Notification>,
+    /// The series its notifications are about, followed still or not.
+    pub told_of: std::collections::HashMap<i64, torflix_store::TitleRef>,
     pub usage: Usage,
     /// The running preparation: info hash, done, total and rate.
     pub live: Option<(String, u64, u64, u64)>,
@@ -109,6 +125,7 @@ impl ActivityPage {
             plans: Vec::new(),
             queue: Vec::new(),
             notifications: Vec::new(),
+            told_of: Default::default(),
             usage: Usage::default(),
             live: None,
             loaded: false,
@@ -145,6 +162,7 @@ fn progress_said(done: u64, total: u64, rate_bps: u64) -> String {
 
 /// Everything the page shows, read on the store's worker.
 struct Read {
+    told_of: std::collections::HashMap<i64, torflix_store::TitleRef>,
     shows: Vec<Show>,
     plans: Vec<PlanRow>,
     queue: Vec<QueueRow>,
@@ -275,7 +293,20 @@ impl Shell {
                     error: queued.last_error,
                 });
             }
+            // An episode told of keeps its Play whatever is followed now.
+            let mut told_of = std::collections::HashMap::new();
+            for catalog in notifications.iter().filter_map(|n| told_catalog(&n.key)) {
+                if told_of.contains_key(&catalog) {
+                    continue;
+                }
+                if let Some(saved) = r.catalog(catalog)?
+                    && let Some(title) = torflix_store::TitleRef::of_catalog(&saved.title)
+                {
+                    told_of.insert(catalog, title);
+                }
+            }
             Ok(Read {
+                told_of,
                 shows: shows(r, profile, &device, allowed, now_ms())?,
                 plans,
                 queue,
@@ -289,11 +320,8 @@ impl Shell {
             .background_executor()
             .spawn(async move { Cache::usage_at(&folder) });
         cx.spawn(async move |this, cx| {
+            // The news first: how full the disk is comes when it is counted.
             let read = reply.await;
-            let (idle, active) = measured.await.unwrap_or_else(|e| {
-                log::warn!("Cannot measure the media cache: {e}");
-                (0, 0)
-            });
             let _ = this.update(cx, |shell, cx| match read {
                 Ok(read) if shell.profile.as_ref().map(|p| p.id) == Some(profile) => {
                     // Left before the rows came: nothing was read, and the
@@ -304,6 +332,7 @@ impl Shell {
                     let page = &mut shell.activity;
                     page.shows = read.shows;
                     page.plans = read.plans;
+                    page.told_of = read.told_of;
                     if !read.queue.iter().any(|q| q.running) {
                         page.live = None;
                     }
@@ -343,17 +372,22 @@ impl Shell {
                     notifications.extend(kept);
                     notifications.sort_by_key(|n| std::cmp::Reverse((n.created_ms, n.id)));
                     page.notifications = notifications;
-                    page.usage = Usage {
-                        idle,
-                        active,
-                        prepared: read.prepared,
-                        downloads: read.downloads,
-                    };
+                    page.usage.prepared = read.prepared;
+                    page.usage.downloads = read.downloads;
                     page.loaded = true;
                     cx.notify();
                 }
                 Ok(_) => {}
-                Err(e) => shell.report(format!("Cannot read activity: {e:#}"), cx),
+                Err(e) => shell.unread("Activity could not be read.", &e, cx),
+            });
+            let (idle, active) = measured.await.unwrap_or_else(|e| {
+                log::warn!("Cannot measure the media cache: {e}");
+                (0, 0)
+            });
+            let _ = this.update(cx, |shell, cx| {
+                let usage = &mut shell.activity.usage;
+                (usage.idle, usage.active, usage.measured) = (idle, active, true);
+                cx.notify();
             });
         })
         .detach();
@@ -410,35 +444,150 @@ impl Shell {
     }
 
     /// What a notification's Play does: the episode it announced, or the
-    /// download that finished. None when it is about something gone.
+    /// download that finished, or the Downloads page when that is gone.
     fn notification_act(&self, n: &Notification) -> Option<Act> {
         let mut parts = n.key.split(':');
         match (parts.next()?, parts.next()?) {
-            ("release" | "ready", catalog) => {
-                let catalog: i64 = catalog.parse().ok()?;
+            ("release" | "ready", _) => {
+                let catalog = told_catalog(&n.key)?;
                 let season: u32 = parts.next()?.parse().ok()?;
                 let number: u32 = parts.next()?.parse().ok()?;
                 let show = self
                     .activity
                     .shows
                     .iter()
-                    .find(|s| s.follow.catalog == catalog)?;
-                let saved = show
-                    .work
-                    .filter(|_| show.next == Some((season, number)) && show.readiness.playable());
+                    .find(|s| s.follow.catalog == catalog);
+                let saved = show.and_then(|show| {
+                    show.work.filter(|_| {
+                        show.next == Some((season, number)) && show.readiness.playable()
+                    })
+                });
                 Some(match saved {
                     Some(work) => Act::Work(work),
                     None => Act::Open(Open {
-                        title: show.title.clone()?,
-                        catalog: Some(show.follow.catalog),
+                        title: show
+                            .and_then(|show| show.title.clone())
+                            .or_else(|| self.activity.told_of.get(&catalog).cloned())?,
+                        catalog: Some(catalog),
                         episode: Some((season, number)),
                     }),
                 })
             }
             ("download", id) => {
                 let id: i64 = id.parse().ok()?;
-                let work = self.downloads.list.iter().find(|d| d.id == id)?.work?;
-                self.card(work.0 as u64).map(|_| Act::Work(work))
+                // Taken off the list since: its title may still play from
+                // elsewhere, and there is no row to lead to.
+                if self.download_removed(n) {
+                    // Known by what it is: names can be shared.
+                    let work: i64 = parts.next()?.parse().ok()?;
+                    return self.card(work as u64)?.work.map(Act::Work);
+                }
+                // Its file moved or was deleted since: Downloads says so,
+                // and has the way on.
+                let plays = self.downloads.list.iter().any(|d| {
+                    d.id == id
+                        && d.state == torflix_core::policy::download::State::Complete
+                        && d.work
+                            .is_some_and(|work| self.card(work.0 as u64).is_some())
+                });
+                Some(match plays {
+                    true => Act::Download(id),
+                    false => Act::Downloads(id),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The page of the episode a notice told of.
+    fn news_page(&self, n: &Notification) -> Option<Open> {
+        let mut parts = n.key.split(':');
+        if !matches!(parts.next()?, "ready" | "release") {
+            return None;
+        }
+        let catalog = told_catalog(&n.key)?;
+        let season: u32 = parts.nth(1)?.parse().ok()?;
+        let number: u32 = parts.next()?.parse().ok()?;
+        let title = self
+            .activity
+            .shows
+            .iter()
+            .find(|s| s.follow.catalog == catalog)
+            .and_then(|show| show.title.clone())
+            .or_else(|| self.activity.told_of.get(&catalog).cloned())?;
+        Some(Open {
+            title,
+            catalog: Some(catalog),
+            episode: Some((season, number)),
+        })
+    }
+
+    /// The download a notice told of is not on the list any more.
+    fn download_removed(&self, n: &Notification) -> bool {
+        told_download(n).is_some_and(|id| {
+            self.downloads.loaded && !self.downloads.list.iter().any(|d| d.id == id)
+        })
+    }
+
+    /// The files of the download a notice told of are not where they were.
+    fn download_missing(&self, n: &Notification) -> bool {
+        told_download(n).is_some_and(|id| {
+            self.downloads
+                .list
+                .iter()
+                .any(|d| d.id == id && d.state == torflix_core::policy::download::State::Missing)
+        })
+    }
+
+    /// What a notice says under its title: what it said then, unless that
+    /// is not so any more.
+    fn notice_body(&self, n: &Notification) -> SharedString {
+        if self.download_removed(n) {
+            // "Removed since" beside it says it.
+            SharedString::default()
+        } else if self.download_missing(n) {
+            "Its file is not where it was saved. Downloads can find it again.".into()
+        } else {
+            n.body.clone().into()
+        }
+    }
+
+    /// Where the episode a notice told of stands now, when the notice no
+    /// longer says it: news is history, and its Play is for today.
+    fn notice_now(&self, n: &Notification) -> Option<(String, style::Tone)> {
+        if self.download_removed(n) {
+            return Some(("Removed since".into(), style::Tone::Quiet));
+        }
+        if self.download_missing(n) {
+            return Some(("File missing".into(), style::Tone::Caution));
+        }
+        let mut parts = n.key.split(':');
+        let told_ready = match parts.next()? {
+            "ready" => true,
+            "release" => false,
+            _ => return None,
+        };
+        let catalog = told_catalog(&n.key)?;
+        let season: u32 = parts.nth(1)?.parse().ok()?;
+        let number: u32 = parts.next()?.parse().ok()?;
+        let show = self
+            .activity
+            .shows
+            .iter()
+            .find(|s| s.follow.catalog == catalog)?;
+        match show.next {
+            Some(next) if next == (season, number) => {
+                if told_ready && show.readiness.playable() {
+                    return None;
+                }
+                let said = of(show, now_ms());
+                Some((said.short, said.tone))
+            }
+            Some((s, e)) if (s, e) > (season, number) => {
+                Some((format!("You are at S{s} E{e}"), style::Tone::Quiet))
+            }
+            None if matches!(show.readiness, Readiness::CaughtUp) => {
+                Some(("Caught up".into(), style::Tone::Quiet))
             }
             _ => None,
         }
@@ -448,6 +597,8 @@ impl Shell {
         match act {
             Act::Work(work) => self.play_show(work, window, cx),
             Act::Open(open) => self.open_card(open, true, window, cx),
+            Act::Download(id) => self.play_download(id, window, cx),
+            Act::Downloads(id) => self.show_download(id, window, cx),
         }
     }
 
@@ -457,6 +608,14 @@ impl Shell {
                 self.activity.confirm_clear = false;
                 self.activity.focus.focus(window, cx);
                 cx.notify();
+            }
+            "escape" if self.autoplay.is_some() => {
+                self.cancel_autoplay(cx);
+                self.restore_focus(window, cx);
+            }
+            // A focused button takes Enter itself.
+            "enter" if self.autoplay.is_some() && self.activity.focus.is_focused(window) => {
+                self.autoplay_now(window, cx)
             }
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
@@ -494,6 +653,7 @@ impl Shell {
             format!("{name} · {episode}")
         };
         let arriving = live.clone().unwrap_or_default();
+        let saved_name = format!("{name}, start saved");
         let label = [
             heading.as_str(),
             said.short.as_str(),
@@ -550,8 +710,18 @@ impl Shell {
             _ => None,
         };
         let page = open.clone();
+        // Rows change places as the page is read again: a control that has
+        // the keys goes with its series, not with its place.
+        let which = show.follow.catalog as usize;
+        // What starts something goes with the episode it starts: once the
+        // series is at another, the keys on it are let go, and Enter never
+        // plays what was not under them.
+        let (season, number) = show.next.unwrap_or_default();
+        let starts = move |what: &str| {
+            SharedString::from(format!("activity-{what}-{which}-{season}-{number}"))
+        };
         div()
-            .id(("activity-show", index))
+            .id(("activity-show", which))
             .role(Role::ListItem)
             .aria_label(SharedString::from(label))
             .flex()
@@ -560,8 +730,13 @@ impl Shell {
             .p_3()
             .rounded_lg()
             .bg(rgb(style::ROW))
+            .border_1()
+            .border_color(rgb(style::ROW))
             .when_some(page, |row, open| {
-                row.cursor_pointer()
+                // Tab reaches the row as the pointer does: Enter opens the
+                // title's page.
+                style::tabbable(row)
+                    .cursor_pointer()
                     .hover(|s| s.bg(rgb(style::ROW_HOVER)))
                     .on_click(
                         cx.listener(move |this, _, w, cx| {
@@ -577,15 +752,7 @@ impl Shell {
                     .rounded_md()
                     .overflow_hidden()
                     .bg(rgb(SURFACE))
-                    .when_some(
-                        match art {
-                            Poster::Ready(image) => Some(image),
-                            _ => None,
-                        },
-                        |frame, image| {
-                            frame.child(img(image).size_full().object_fit(ObjectFit::Cover))
-                        },
-                    ),
+                    .children(art.filling()),
             )
             .child(
                 div()
@@ -622,13 +789,14 @@ impl Shell {
                         )
                     })
                     .when_some(preparing, |words, fraction| {
-                        words.child(
-                            div()
-                                .mt_1()
-                                .w(px(220.))
-                                .max_w_full()
-                                .child(style::progress(fraction, ACCENT)),
-                        )
+                        words.child(div().mt_1().w(px(220.)).max_w_full().child(
+                            style::progress_said(
+                                ("activity-progress", index),
+                                saved_name,
+                                fraction,
+                                ACCENT,
+                            ),
+                        ))
                     }),
             )
             .when_some(pill, |row, short| {
@@ -639,7 +807,7 @@ impl Shell {
             })
             .when(startable, |row| {
                 row.child(
-                    style::tab_button(("activity-play", index), play, true)
+                    style::tab_button(starts("play"), play, true)
                         .aria_label(SharedString::from(format!("{verb} {heading}")))
                         .text_sm()
                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -654,7 +822,7 @@ impl Shell {
             })
             .when(tryable, |row| {
                 row.child(
-                    style::tab_button(("activity-try", index), "Try now", false)
+                    style::tab_button(starts("try"), "Try now", false)
                         .aria_label(SharedString::from(format!(
                             "Try now: look for a source of {heading} and play it"
                         )))
@@ -769,7 +937,7 @@ impl Shell {
             let show = &shows[i];
             let part = group(&show.readiness);
             if part == Group::Done {
-                done.push(named(show));
+                done.push((named(show), show.title.clone(), show.follow.catalog));
                 continue;
             }
             let fetched = running
@@ -816,12 +984,38 @@ impl Shell {
             followed = followed.child(self.show_row(i, show, named(show), live, window, cx));
         }
         if !done.is_empty() {
+            // Nothing waits there, and each is still a press from its page.
+            let shows = done.into_iter().enumerate().map(|(i, (name, title, id))| {
+                let Some(title) = title else {
+                    return muted(format!("caught-up-{i}").into(), name).into_any_element();
+                };
+                button_style(false)
+                    .id(SharedString::from(format!("caught-up-{i}")))
+                    .debug_selector(move || format!("caught-up-{i}"))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("{name}, caught up")))
+                    .text_sm()
+                    .py_1()
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let open = Open {
+                            title: title.clone(),
+                            catalog: Some(id),
+                            episode: None,
+                        };
+                        this.open_card(open, false, window, cx)
+                    }))
+                    .into_any_element()
+            });
             followed = followed.child(
-                muted(
-                    "activity-caught-up".into(),
-                    format!("Caught up: {}", done.join(", ")),
-                )
-                .mt_2(),
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(muted("activity-caught-up".into(), "Caught up".into()))
+                    .children(shows),
             );
         }
         let page = &self.activity;
@@ -881,7 +1075,12 @@ impl Shell {
                 .border_color(rgb(if paused { style::CAUTION } else { SURFACE }))
                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
                 .when_some(fraction, |now, fraction| {
-                    now.child(style::progress(fraction, ACCENT))
+                    now.child(style::progress_said(
+                        "activity-now-progress",
+                        "Under way now",
+                        fraction,
+                        ACCENT,
+                    ))
                 })
                 .child(div().text_sm().text_color(rgb(MUTED)).child(line))
         });
@@ -918,10 +1117,16 @@ impl Shell {
                 None => rows.push((i, n.clone(), Vec::new())),
             }
         }
-        for (i, n, earlier) in rows {
+        // An episode with anything unread is new, its older news with it.
+        let (mut fresh, mut earlier) = (false, false);
+        for (i, n, before) in rows {
             let n = &n;
-            let read = n.read && earlier.iter().all(|e| e.read);
-            let before = earlier
+            let read = n.read && before.iter().all(|e| e.read);
+            match read {
+                true => earlier = true,
+                false => fresh = true,
+            }
+            let before = before
                 .iter()
                 .map(|e| {
                     let what = e.title.split(": ").next().unwrap_or(&e.title);
@@ -931,12 +1136,24 @@ impl Shell {
                 .join(" · ");
             let before = (!before.is_empty()).then(|| format!("Earlier: {before}"));
             let act = self.notification_act(n);
+            let now = self.notice_now(n);
+            let body = self.notice_body(n);
+            // The rest of the row leads to the episode's page.
+            let page = self.news_page(n);
+            // By what it is about, not its place: newer news moves it down.
+            let which = about(&n.key).unwrap_or_else(|| n.key.clone());
             let new = if read { "" } else { "New · " };
             let text = format!(
-                "{new}{} · {} · {}{}",
+                "{new}{} · {}{}{}{}",
                 when(n.created_ms, false),
                 n.title,
-                n.body,
+                match body.is_empty() {
+                    true => String::new(),
+                    false => format!(" · {body}"),
+                },
+                now.as_ref()
+                    .map(|(now, _)| format!(". Now: {now}"))
+                    .unwrap_or_default(),
                 before
                     .as_ref()
                     .map(|b| format!(". {b}"))
@@ -945,7 +1162,7 @@ impl Shell {
             let row = (
                 read,
                 div()
-                    .id(("notification", i))
+                    .id(SharedString::from(format!("notification-{which}")))
                     .role(Role::ListItem)
                     .aria_label(SharedString::from(text))
                     .flex()
@@ -955,6 +1172,17 @@ impl Shell {
                     .py_2()
                     .rounded_lg()
                     .bg(rgb(style::ROW))
+                    .border_1()
+                    .border_color(rgb(style::ROW))
+                    .when_some(page, |row, open| {
+                        style::tabbable(row)
+                            .debug_selector(move || format!("notification-row-{i}"))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(style::ROW_HOVER)))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.open_card(open.clone(), false, w, cx)
+                            }))
+                    })
                     // New since the page was last opened.
                     .child(
                         div()
@@ -975,13 +1203,22 @@ impl Shell {
                                     .when(!read, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .child(n.title.clone()),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(n.body.clone()))
+                            .when(!body.is_empty(), |words| {
+                                words.child(div().text_xs().text_color(rgb(MUTED)).child(body))
+                            })
                             .when_some(before, |words, before| {
                                 words.child(
                                     div().text_xs().text_color(rgb(style::FAINT)).child(before),
                                 )
                             }),
                     )
+                    .when_some(now, |row, (now, tone)| {
+                        row.child(
+                            style::pill(now, tone)
+                                .flex_none()
+                                .debug_selector(move || format!("notification-now-{i}")),
+                        )
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -990,9 +1227,16 @@ impl Shell {
                             .child(ago(n.created_ms, clock)),
                     )
                     .when_some(act, |row, act| {
-                        let said = format!("Play {}", n.title);
+                        let (text, said) = match act {
+                            Act::Downloads(_) => (
+                                "Open Downloads",
+                                format!("Open Downloads. {} is not there any more", n.title),
+                            ),
+                            _ => ("▶ Play", format!("Play {}", n.title)),
+                        };
+                        let id = SharedString::from(format!("notification-play-{which}"));
                         row.child(
-                            style::tab_button(("notification-play", i), "▶ Play", false)
+                            style::tab_button(id, text, false)
                                 .debug_selector(move || format!("notification-play-{i}"))
                                 .aria_label(SharedString::from(said))
                                 .text_sm()
@@ -1015,8 +1259,6 @@ impl Shell {
             ));
         }
 
-        let fresh = page.notifications.iter().any(|n| !n.read);
-        let earlier = page.notifications.iter().any(|n| n.read);
         // Nothing at all: the empty line sits where the news would.
         let (notifications_first, notifications_later) = if fresh {
             (notifications, earlier.then_some(older))
@@ -1041,7 +1283,9 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().w(px(320.)).max_w_full().child(style::progress(
+            .child(div().w(px(320.)).max_w_full().child(style::progress_said(
+                "activity-usage-share",
+                "Share of the space used",
                 if target == 0 {
                     0.
                 } else {
@@ -1051,12 +1295,15 @@ impl Shell {
             )))
             .child(muted(
                 "usage-cache".into(),
-                format!(
-                    "Media cache: {} of {}. Saved starts hold {} of it.",
-                    style::size(total),
-                    style::size(target),
-                    style::size(usage.prepared.min(total))
-                ),
+                match usage.measured {
+                    true => format!(
+                        "Media cache: {} of {}. Saved starts hold {} of it.",
+                        style::size(total),
+                        style::size(target),
+                        style::size(usage.prepared.min(total))
+                    ),
+                    false => format!("Media cache: counting, of {}.", style::size(target)),
+                },
             ));
         if usage.active > 0 && total > target {
             space = space.child(muted(
@@ -1096,8 +1343,8 @@ impl Shell {
                     style::size(idle)
                 ),
                 _ => format!(
-                    "Delete {} of cached video, {} of it saved starts? Episodes that started at once \
-                     take a few seconds to start until their starts are saved again.",
+                    "Delete {} of cached video, {} of it saved starts? Episodes that are ready to \
+                     play load from their sources until their starts are saved again.",
                     style::size(idle),
                     style::size(prepared)
                 ),
@@ -1249,6 +1496,7 @@ impl Shell {
             )
             .child(tasks);
 
+        let offer = self.offer_line(cx);
         let header = self.page_header("activity", "Activity".into(), SharedString::default(), cx);
         div()
             .id("activity")
@@ -1277,6 +1525,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_background(w, cx))),
                 ),
             )
+            .children(offer)
             .child(
                 div()
                     .id("activity-scroll")
@@ -1317,6 +1566,12 @@ impl Shell {
             )
             .into_any_element()
     }
+}
+
+/// The download a notice told of.
+fn told_download(n: &Notification) -> Option<i64> {
+    let id = n.key.strip_prefix("download:")?;
+    id.split(':').next()?.parse().ok()
 }
 
 /// The poster cache's ID space for the Activity page's thumbnails.

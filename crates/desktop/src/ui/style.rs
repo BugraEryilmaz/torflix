@@ -2,8 +2,8 @@
 //! pills and how sizes are written.
 
 use gpui::{
-    Bounds, ElementId, FontWeight, Pixels, Role, SharedString, Stateful, canvas, div, prelude::*,
-    px, rgb, rgba,
+    AnyElement, App, Bounds, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
+    LayoutId, Pixels, Role, SharedString, Stateful, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::ui::home::button_style;
@@ -13,9 +13,93 @@ use crate::ui::icons::{Icon, icon};
 /// the keys. For pages whose own keys leave Enter and Space to their
 /// controls.
 pub fn tabbable<E: InteractiveElement + Styled>(element: E) -> E {
+    if only_a_picture() {
+        return element;
+    }
     element
         .tab_index(0)
         .focus_visible(|s| s.border_color(rgb(FOCUS)))
+}
+
+thread_local! {
+    static PICTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What is being built now is a [`Picture`]: its controls take no Tab.
+pub fn only_a_picture() -> bool {
+    PICTURE.get()
+}
+
+/// What `build` makes, only to be looked at: something on its way out, whose
+/// controls Tab passes over and a screen reader never hears of. The caller
+/// covers it from the pointer.
+pub fn picture(build: impl FnOnce() -> AnyElement) -> Picture {
+    let before = PICTURE.replace(true);
+    let element = build();
+    PICTURE.set(before);
+    Picture(element)
+}
+
+pub struct Picture(AnyElement);
+
+impl Element for Picture {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some("picture".into())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let before = PICTURE.replace(true);
+        let layout = self.0.request_layout(window, cx);
+        PICTURE.set(before);
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.paint(window, cx);
+    }
+
+    fn a11y_role(&self) -> Option<Role> {
+        Some(Role::GenericContainer)
+    }
+
+    // Readers leave out a hidden node and all under it.
+    fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
+        node.set_hidden();
+    }
 }
 
 /// A choice among others: chosen ones are outlined in the accent on a
@@ -138,8 +222,7 @@ pub fn toggle(
     shown: &str,
     on: bool,
 ) -> Stateful<gpui::Div> {
-    div()
-        .id(id)
+    tabbable(div().id(id))
         .debug_selector(move || id.to_owned())
         .role(Role::CheckBox)
         .aria_label(SharedString::from(name.to_owned()))
@@ -181,6 +264,33 @@ pub fn unavailable(id: impl Into<ElementId>, text: &str, why: &'static str) -> S
         .text_color(rgb(DISABLED_TEXT))
         .border_1()
         .border_color(rgb(PRESSED))
+        .child(text.to_owned())
+}
+
+/// [`unavailable`] because what it starts is under way: a ring turns before
+/// its words.
+pub fn busy(id: &'static str, text: &str, why: &'static str) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(SharedString::from(text.to_owned()))
+        .aria_description(why)
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .cursor_default()
+        .bg(rgb(RAISED))
+        .text_color(rgb(0xcfcde6))
+        .border_1()
+        .border_color(rgb(RAISED))
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(crate::ui::motion::spinner(
+            SharedString::from(format!("{id}-ring")),
+            14.,
+            0xffffff,
+        ))
         .child(text.to_owned())
 }
 
@@ -226,6 +336,18 @@ pub fn pill(text: impl Into<SharedString>, tone: Tone) -> gpui::Div {
         .child(text.into())
 }
 
+/// A status pill for what is under way: a ring turns before its words.
+pub fn pill_busy(id: impl Into<ElementId>, text: impl Into<SharedString>, tone: Tone) -> gpui::Div {
+    pill("", tone).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(crate::ui::motion::spinner(id, 11., tone.color()))
+            .child(text.into()),
+    )
+}
+
 /// A status pill over artwork, where a tint alone would not read.
 pub fn pill_over(text: impl Into<SharedString>, tone: Tone) -> gpui::Div {
     div()
@@ -255,6 +377,24 @@ pub fn progress(fraction: f32, color: u32) -> gpui::Div {
                 .w(gpui::relative(fraction.clamp(0., 1.)))
                 .bg(rgb(color)),
         )
+}
+
+/// [`progress`] of `name`, which assistive technology reads as a percentage.
+pub fn progress_said(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    fraction: f32,
+    color: u32,
+) -> Stateful<gpui::Div> {
+    let percent = (fraction.clamp(0., 1.) * 100.).floor();
+    progress(fraction, color)
+        .id(id)
+        .role(Role::ProgressIndicator)
+        .aria_label(name.into())
+        .aria_value(SharedString::from(format!("{percent}%")))
+        .aria_numeric_value(f64::from(percent))
+        .aria_min_numeric_value(0.)
+        .aria_max_numeric_value(100.)
 }
 
 /// A size: "1.4 GB", "350 MB". Every size and rate the app shows is
@@ -359,6 +499,18 @@ pub fn tip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_hidden_from_readers() {
+        let picture = picture(|| {
+            assert!(only_a_picture());
+            div().into_any_element()
+        });
+        assert!(!only_a_picture());
+        let mut node = gpui::accesskit::Node::new(picture.a11y_role().expect("a role"));
+        picture.write_a11y_info(&mut node);
+        assert!(node.is_hidden());
+    }
 
     #[test]
     fn sizes_and_times_read_like_a_file_manager() {

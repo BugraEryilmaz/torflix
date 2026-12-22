@@ -29,6 +29,12 @@ pub struct NowPlaying {
     /// The episode, if any: "S1 E3 · The Pier".
     pub subtitle: String,
     pub paused: bool,
+    /// Nothing plays yet: only Stop acts.
+    pub opening: bool,
+    /// It is over, and the next one is asked about: Play and Next say yes.
+    pub asks: bool,
+    /// It waits for data: the position stands still.
+    pub waiting: bool,
     /// A next episode can be played.
     pub next: bool,
     /// Seconds.
@@ -94,7 +100,7 @@ fn same(shown: Option<&(NowPlaying, std::time::Instant)>, now: Option<&NowPlayin
     match (shown, now) {
         (None, None) => true,
         (Some((a, at)), Some(b)) => {
-            let moved = if a.paused {
+            let moved = if a.paused || a.waiting {
                 0.
             } else {
                 at.elapsed().as_secs_f64()
@@ -102,6 +108,9 @@ fn same(shown: Option<&(NowPlaying, std::time::Instant)>, now: Option<&NowPlayin
             a.title == b.title
                 && a.subtitle == b.subtitle
                 && a.paused == b.paused
+                && a.opening == b.opening
+                && a.asks == b.asks
+                && a.waiting == b.waiting
                 && a.next == b.next
                 && a.duration == b.duration
                 && match (a.position, b.position) {
@@ -117,9 +126,22 @@ fn same(shown: Option<&(NowPlaying, std::time::Instant)>, now: Option<&NowPlayin
 /// S1 E3 · The Pier" into the show and the episode, as the overlay shows
 /// them; a film keeps its whole title.
 pub fn split_title(title: &str) -> (String, String) {
-    match crate::ui::controls::episode_in(title) {
-        Some((show, episode)) => (show.to_owned(), episode),
-        None => (title.to_owned(), String::new()),
+    if let Some((show, episode)) = crate::ui::controls::episode_in(title) {
+        return (show.to_owned(), episode);
+    }
+    // "S1 E3 · The Pier" after the show's name.
+    let numbered = |rest: &str| {
+        let mut words = rest.split(' ');
+        [('S', words.next()), ('E', words.next())]
+            .into_iter()
+            .all(|(letter, word)| {
+                word.and_then(|w| w.strip_prefix(letter))
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+    };
+    match title.split_once(" · ") {
+        Some((show, rest)) if numbered(rest) => (show.to_owned(), rest.to_owned()),
+        _ => (title.to_owned(), String::new()),
     }
 }
 
@@ -209,13 +231,18 @@ mod windows_media {
                 return controls.SetIsEnabled(false).map_err(error);
             };
             controls.SetIsEnabled(true).map_err(error)?;
-            controls.SetIsPlayEnabled(true).map_err(error)?;
-            controls.SetIsPauseEnabled(true).map_err(error)?;
+            let plays = !now.opening && !now.asks;
+            controls
+                .SetIsPlayEnabled(plays || now.asks)
+                .map_err(error)?;
+            controls.SetIsPauseEnabled(plays).map_err(error)?;
             controls.SetIsStopEnabled(true).map_err(error)?;
-            controls.SetIsPreviousEnabled(true).map_err(error)?;
-            controls.SetIsNextEnabled(now.next).map_err(error)?;
-            controls.SetIsFastForwardEnabled(true).map_err(error)?;
-            controls.SetIsRewindEnabled(true).map_err(error)?;
+            controls.SetIsPreviousEnabled(plays).map_err(error)?;
+            controls
+                .SetIsNextEnabled(now.next && !now.opening)
+                .map_err(error)?;
+            controls.SetIsFastForwardEnabled(plays).map_err(error)?;
+            controls.SetIsRewindEnabled(plays).map_err(error)?;
             updater.SetType(MediaPlaybackType::Video).map_err(error)?;
             let video = updater.VideoProperties().map_err(error)?;
             video.SetTitle(&HSTRING::from(&now.title)).map_err(error)?;
@@ -224,7 +251,9 @@ mod windows_media {
                 .map_err(error)?;
             updater.Update().map_err(error)?;
             controls
-                .SetPlaybackStatus(if now.paused {
+                .SetPlaybackStatus(if now.opening {
+                    MediaPlaybackStatus::Changing
+                } else if now.paused {
                     MediaPlaybackStatus::Paused
                 } else {
                     MediaPlaybackStatus::Playing
@@ -287,6 +316,9 @@ mod tests {
         let session = windows_media::Session::for_window(hwnd, send).expect("a media session");
         let title = format!("Torflix check {}", std::process::id());
         let now = NowPlaying {
+            opening: false,
+            asks: false,
+            waiting: false,
             title: title.clone(),
             subtitle: "S1 E3 · The Pier".into(),
             paused: false,
@@ -389,6 +421,33 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(hidden, "no Next on the last episode");
+        // While the next one opens there is no going past it either.
+        session
+            .show(Some(&playing(10.).with_title(&title)))
+            .expect("playing");
+        for _ in 0..50 {
+            if next_enabled() == Some(true) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(next_enabled(), Some(true), "offered again");
+        session
+            .show(Some(
+                &NowPlaying {
+                    opening: true,
+                    ..playing(10.)
+                }
+                .with_title(&title),
+            ))
+            .expect("opening");
+        for _ in 0..50 {
+            if next_enabled() == Some(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(next_enabled(), Some(false), "no Next while it opens");
         // Playback over: the system lists the title no more.
         session.show(None).expect("closed");
         let mut gone = false;
@@ -417,6 +476,9 @@ mod tests {
 
     fn playing(position: f64) -> NowPlaying {
         NowPlaying {
+            opening: false,
+            asks: false,
+            waiting: false,
             title: "Coastline".into(),
             subtitle: "S1 E3 · The Pier".into(),
             paused: false,
@@ -456,6 +518,14 @@ mod tests {
         assert_eq!(
             split_title("Coastline S01E03 · The Pier"),
             ("Coastline".to_owned(), "S1 E3 · The Pier".to_owned())
+        );
+        assert_eq!(
+            split_title("Coastline · S1 E3 · The Pier"),
+            ("Coastline".into(), "S1 E3 · The Pier".into())
+        );
+        assert_eq!(
+            split_title("Coastline · Specials"),
+            ("Coastline · Specials".into(), String::new())
         );
         assert_eq!(
             split_title("The Lighthouse"),

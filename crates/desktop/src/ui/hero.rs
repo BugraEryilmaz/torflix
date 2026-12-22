@@ -72,16 +72,9 @@ impl Shell {
         Some((index, self.shelves[index].works.len() == 1))
     }
 
-    pub(crate) fn lead_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let (index, solo) = self.lead()?;
-        let shelf = &self.shelves[index];
-        let shelf_title = shelf.title;
-        let mut work = shelf.works[0].clone();
-        // It just failed to play: its pill says so, not that it is ready.
+    /// A title that just failed to play says so on every card it has, not
+    /// that it is ready.
+    pub(crate) fn mark_failed(&self, work: &mut crate::ui::library::Work) -> bool {
         let failed = self
             .failure
             .as_ref()
@@ -95,6 +88,21 @@ impl Shell {
                 crate::ui::style::Tone::Caution,
             ));
         }
+        failed
+    }
+
+    pub(crate) fn lead_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (index, solo) = self.lead()?;
+        let shelf = &self.shelves[index];
+        let shelf_title = shelf.title;
+        let mut work = shelf.works[0].clone();
+        // Its failure is told above with Try again, the same step: one
+        // button leads.
+        let failed = self.mark_failed(&mut work);
         let focused = solo && shelf.focus.is_focused(window);
         let focus = shelf.focus.clone();
         let scale = window.scale_factor();
@@ -138,18 +146,12 @@ impl Shell {
             .bg(rgb(SURFACE))
             .border_2()
             .border_color(if focused {
-                rgb(ACCENT)
+                rgb(style::FOCUS)
             } else {
                 rgba(0xffffff1f)
             })
             .shadow_lg()
-            .when_some(
-                match poster {
-                    Poster::Ready(image) => Some(image),
-                    _ => None,
-                },
-                |frame, image| frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
-            );
+            .children(poster.filling());
         let mut words = div()
             .flex_1()
             .min_w_0()
@@ -264,7 +266,7 @@ impl Shell {
             .items_center()
             .gap_3()
             .child(
-                style::button("lead-play", play, true)
+                style::button("lead-play", play, !failed)
                     .aria_label(SharedString::from(format!(
                         "{} {}",
                         play.trim_start_matches("▶  "),
@@ -275,6 +277,23 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .on_click(cx.listener(move |this, _, w, cx| this.play_at(index, 0, w, cx))),
             );
+        // Seen by someone else, or slept through: again from the start.
+        if left.is_some() && work.source.is_some() {
+            let again = work.clone();
+            actions = actions.child(
+                style::button("lead-restart", "From the beginning", false)
+                    .aria_label(SharedString::from(format!(
+                        "Play {} from the beginning",
+                        work.title
+                    )))
+                    .px_4()
+                    .py(px(if short { 8. } else { 10. }))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.select(index, 0, w, cx);
+                        this.play_from_start(&again, w, cx)
+                    })),
+            );
+        }
         if let Some(open) = work.open.clone() {
             actions = actions.child(
                 style::button("lead-details", "Episodes and details", false)
@@ -290,6 +309,30 @@ impl Shell {
                     })),
             );
         }
+        // What else its menu has, without knowing of the right click.
+        actions = actions.child(
+            style::button("lead-more", "", false)
+                .debug_selector(|| "lead-more".into())
+                .aria_label(SharedString::from(format!("More for {}", work.title)))
+                .px_3()
+                // As tall as the buttons beside it.
+                .self_stretch()
+                .flex()
+                .items_center()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.select(index, 0, window, cx);
+                        this.card_menu(id, event.position, window, cx)
+                    }),
+                )
+                .child(crate::ui::icons::icon(
+                    crate::ui::icons::Icon::More,
+                    18.,
+                    0xf4f3ff,
+                )),
+        );
         words = words.child(actions);
         let label = work.label();
         let card = div()
@@ -332,11 +375,12 @@ impl Shell {
             .bg(rgb(style::PANEL))
             .when_some(
                 match backdrop {
-                    Poster::Ready(image) => Some(image),
+                    Poster::Ready(image, _) => Some(image),
                     _ => None,
                 },
                 |lead, image| {
-                    lead.child(
+                    lead.child(crate::ui::motion::fade(
+                        ("lead-art", id as usize),
                         img(image)
                             .absolute()
                             .top_0()
@@ -344,7 +388,7 @@ impl Shell {
                             .size_full()
                             .rounded_xl()
                             .object_fit(ObjectFit::Cover),
-                    )
+                    ))
                 },
             )
             // The page's colour over the art: nearly solid under the words,

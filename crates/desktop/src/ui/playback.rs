@@ -102,9 +102,39 @@ pub struct Session {
     pub next: Option<String>,
     /// The next episode's card over the end credits.
     pub credits: crate::ui::autoplay::Credits,
+    /// When playback began to wait for data, on the session's clock. None
+    /// while it plays or is paused.
+    pub starved_at: Option<f64>,
+    /// It has shown its first picture: what comes after is not an opening.
+    pub opened: bool,
+}
+
+/// A press of Play still being answered.
+pub struct Asked {
+    at: Instant,
+    /// The title's other sources were read, for the way on.
+    late: bool,
+    /// Moves the count on, and the way on into sight, each second.
+    _tick: gpui::Task<()>,
+}
+
+/// A stall this long, in seconds, offers another source: a swarm that has
+/// only slowed down comes back sooner.
+pub const STUCK: f64 = 12.;
+
+/// A picture is up: the player put the file's first frame on the screen and
+/// waits for nothing. A position and a length are known before that.
+pub(crate) fn pictured(state: &Snapshot) -> bool {
+    state.presented && state.time.is_some() && !state.starving
 }
 
 impl Session {
+    /// Playback has waited so long that it may never go on by itself.
+    pub fn stuck(&self) -> bool {
+        self.starved_at
+            .is_some_and(|since| self.state.clock - since >= STUCK)
+    }
+
     /// A session with no player or history behind it, for tests.
     #[cfg(test)]
     pub fn fake(card: u64, title: &str, actions: mpsc::Sender<Action>) -> Self {
@@ -125,6 +155,8 @@ impl Session {
             captions,
             next: None,
             credits: Default::default(),
+            starved_at: None,
+            opened: false,
         }
     }
 }
@@ -189,11 +221,66 @@ fn read_late(
 }
 
 impl Shell {
+    /// Play was pressed: what the viewer waits is counted from here, over
+    /// finding a source, preparing it and connecting, to the first picture.
+    pub(crate) fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let going = this.update_in(cx, |shell, window, cx| {
+                    let finding =
+                        shell.handoff && (shell.session.is_none() || shell.play_after.is_some());
+                    if !finding && !shell.opening() {
+                        return false;
+                    }
+                    let late = shell.opening_wait(cx) >= STUCK && shell.session.is_some();
+                    if let Some(asked) = shell.asked.as_mut()
+                        && late
+                        && !asked.late
+                    {
+                        asked.late = true;
+                        shell.load_sources(window, cx);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !going.unwrap_or(false) {
+                    break;
+                }
+            }
+        });
+        self.openings += 1;
+        self.discover.picking = None;
+        self.asked = Some(Asked {
+            at: cx.background_executor().now(),
+            late: false,
+            _tick: tick,
+        });
+    }
+
+    /// How long ago Play was pressed for what opens now, in seconds.
+    pub(crate) fn opening_wait(&self, cx: &gpui::App) -> f64 {
+        let now = cx.background_executor().now();
+        self.asked
+            .as_ref()
+            .map_or(0., |a| now.saturating_duration_since(a.at).as_secs_f64())
+    }
+
+    /// A session has just begun: its opening goes on from the press that
+    /// found its source, or starts here, and the system hears of it.
+    fn begun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.handoff || self.asked.is_none() {
+            self.ask(window, cx);
+        }
+        self.sync_media();
+    }
+
     /// Settings that apply when the next session starts.
     fn options(&self) -> Options {
         Options {
             start: 0.,
             volume: self.settings.volume,
+            muted: self.muted,
             fill: self.settings.framing == torflix_core::Framing::Fill,
             subtitle_lift: self.settings.subtitle_lift,
             subtitle_size: self.settings.subtitle_size,
@@ -219,6 +306,52 @@ impl Shell {
         self.play_card(&work, window, cx);
     }
 
+    /// Play a card that was left partway from its beginning.
+    pub(crate) fn play_from_start(
+        &mut self,
+        work: &Work,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.from_start = true;
+        self.play_card(work, window, cx);
+        self.from_start = false;
+    }
+
+    /// Play `work` in place of what plays now: the player says at once what
+    /// is opening, while the other one stops and saves its place.
+    pub(crate) fn play_instead(
+        &mut self,
+        work: &Work,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.play_after = Some((work.clone(), self.from_start));
+        self.after_stop = AfterStop::Other;
+        self.panel = None;
+        self.navigate(Page::Player);
+        self.handoff = true;
+        self.holding = Some(work.title.clone());
+        self.ask(window, cx);
+        self.player_focus.focus(window, cx);
+        self.send(Action::Quit);
+        cx.notify();
+    }
+
+    /// What was playing has stopped: open the title chosen in its place,
+    /// unless that was given up meanwhile.
+    fn play_other(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((work, from_start)) = self.play_after.take() else {
+            return;
+        };
+        self.from_start = from_start;
+        self.play_card(&work, window, cx);
+        self.from_start = false;
+        if self.session.is_none() {
+            self.end_handoff(window, cx);
+        }
+    }
+
     /// Play a card, or open its title page when it has no source yet.
     pub(crate) fn play_card(&mut self, work: &Work, window: &mut Window, cx: &mut Context<Self>) {
         if work.source.is_none()
@@ -227,13 +360,28 @@ impl Shell {
             self.open_card(open, true, window, cx);
             return;
         }
-        if self.session.is_some() {
-            self.notice = "Stop the current title before playing another".into();
-            self.show_controls(window, cx);
+        if let Some(session) = &self.session {
+            if session.card == work.id {
+                // The one that plays already: to its player, or from its
+                // beginning where that was asked.
+                if self.from_start && self.opening() {
+                    self.play_instead(work, window, cx);
+                } else {
+                    if self.from_start {
+                        self.perform(Action::SeekTo(0), window, cx);
+                        self.perform(Action::Paused(false), window, cx);
+                    }
+                    self.show_controls(window, cx);
+                }
+            } else {
+                self.play_instead(work, window, cx);
+            }
             return;
         }
         self.autoplay = None;
         self.discover.replace = None;
+        self.copy_played = self.copy_of(work);
+        self.copy_asked = work.copy;
         let Some(source) = work.source.clone() else {
             self.notice = format!("“{}” is a sample card with no source", work.title).into();
             cx.notify();
@@ -252,8 +400,8 @@ impl Shell {
         let host = match &self.video {
             Ok(host) => host.id(),
             Err(error) => {
-                self.notice = format!("Cannot play here: {error}").into();
-                cx.notify();
+                let said = format!("Torflix cannot show video on this computer: {error}");
+                self.report(said, cx);
                 return;
             }
         };
@@ -262,7 +410,9 @@ impl Shell {
             _ => None,
         };
         let mut options = self.options();
+        let from_start = self.from_start;
         let (card, title) = (work.id, work.title.clone());
+        let own_file = work.copy.is_some();
         log::info!("Playing {}", Sensitive(&title));
         let (actions, receive) = mpsc::channel();
         let (switches, switch_requests) = mpsc::channel();
@@ -292,7 +442,9 @@ impl Shell {
             if let Some((profile, work)) = saving {
                 match store.run_blocking(move |r| r.start_playback(profile, work)) {
                     Ok(progress) => {
-                        options.start = progress.resume_at();
+                        if !from_start {
+                            options.start = progress.resume_at();
+                        }
                         let revision = progress.revision;
                         let _ = send.send_blocking(Event::Started { revision });
                     }
@@ -304,6 +456,10 @@ impl Shell {
                 }
             }
             let notice = |text: &str| {
+                // Nothing takes the place of a copy that was asked for.
+                if own_file {
+                    return;
+                }
                 let _ = send.try_send(Event::Snapshot(Box::new(Snapshot {
                     notice: text.into(),
                     ..Default::default()
@@ -312,6 +468,10 @@ impl Shell {
             // A completed download plays from disk, without the network.
             let (prepared, source, mut subtitle_files) =
                 prepare(&store, saving, source, &subtitle_cache, &notice);
+            if own_file && !prepared.offline {
+                let _ = send.send_blocking(Event::Ended(Err(COPY_GONE.into())));
+                return;
+            }
             let rules = settings.with_rule(&prepared.rule.clone().unwrap_or_default());
             options.audio_languages =
                 audio_tags(&rules, prepared.context.original_language.as_deref());
@@ -442,7 +602,10 @@ impl Shell {
             captions: Captions::new(&self.settings),
             next: None,
             credits: Default::default(),
+            starved_at: None,
+            opened: false,
         });
+        self.begun(window, cx);
         if let Some(updater) = &self.updater {
             updater.set_playing(true);
         }
@@ -463,6 +626,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let mut session = Session::fake(work.id, &work.title, actions);
+        session.state.muted = self.options().muted;
         if let (Some(id), Some(profile)) = (work.work, self.profile.as_ref().map(|p| p.id)) {
             let progress = self
                 .store
@@ -473,9 +637,13 @@ impl Shell {
                 work: id,
                 revision: Some(progress.revision),
             });
-            session.state.time = Some(progress.resume_at());
+            session.state.time = Some(match self.from_start {
+                true => 0.,
+                false => progress.resume_at(),
+            });
         }
         self.session = Some(session);
+        self.begun(window, cx);
         self.after_stop = AfterStop::Return;
         self.notice = SharedString::default();
         self.show_controls(window, cx);
@@ -665,7 +833,23 @@ impl Shell {
                         paused: state.paused,
                     })
                 });
+                session.opened |= pictured(&state);
+                // A pause neither starts nor ends a wait for data: the way out
+                // of a source that stopped stays while the viewer thinks.
+                session.starved_at = if !session.opened || !state.starving || state.time.is_none() {
+                    None
+                } else if state.paused {
+                    session.starved_at
+                } else {
+                    session.starved_at.or(Some(state.clock))
+                };
+                // Its other sources, for the way out of a source that has
+                // stopped sending. Before the first frame the press counts.
+                let before = session.stuck();
                 session.state = state;
+                if session.stuck() && !before {
+                    self.load_sources(window, cx);
+                }
                 if let Some(checkpoint) = checkpoint
                     && let Some(task) = self.save(checkpoint, cx)
                 {
@@ -695,12 +879,14 @@ impl Shell {
                 let Some(session) = self.session.take() else {
                     return;
                 };
-                self.sync_media();
                 if let Some(updater) = &self.updater {
                     updater.set_playing(false);
                 }
                 // A switch target still opening stops, and releases the engine.
                 session.switcher.cancel.cancel();
+                if let Some(pending) = &session.switcher.pending {
+                    pending.cancel.cancel();
+                }
                 if let Err(error) = &result {
                     log::warn!("Playback failed: {error}");
                     if self.quit_after_play {
@@ -716,6 +902,9 @@ impl Shell {
                     std::mem::replace(&mut self.after_stop, AfterStop::Return)
                 };
                 // A failure is told where it happened, not skipped past.
+                let onward = |after: AfterStop| {
+                    matches!(after, AfterStop::Next | AfterStop::Again | AfterStop::Other)
+                };
                 let after = if after == AfterStop::Next && result.is_err() {
                     AfterStop::Return
                 } else if after == AfterStop::Return && goes_on && result.is_ok() {
@@ -723,9 +912,23 @@ impl Shell {
                 } else {
                     after
                 };
+                // Seen to its end without going on by itself: the next one is
+                // offered here, on the screen this one was watched on.
+                self.next_asks = session
+                    .saving
+                    .as_ref()
+                    .filter(|_| {
+                        after == AfterStop::Return
+                            && matches!(result, Ok(End::Natural))
+                            && window.is_fullscreen()
+                            && self.page == Page::Player
+                            && session.next.is_some()
+                    })
+                    .map(|s| (s.profile, s.work));
+                let asks = self.next_asks.is_some();
                 // Leave fullscreen and hand focus back to the card. The next
                 // episode keeps the screen this one was watched on.
-                if window.is_fullscreen() && after != AfterStop::Next {
+                if window.is_fullscreen() && !onward(after) && !asks {
                     window.toggle_fullscreen();
                 }
                 // Where the viewer left the volume is where the next title
@@ -736,9 +939,9 @@ impl Shell {
                     self.change_profile(move |s| s.volume = volume, window, cx);
                 }
                 // Played on activation and never showed a frame: the title
-                // page tries the best release instead.
-                // The player reports a duration once the file is open.
-                let unplayed = session.state.duration.is_none();
+                // page tries the best release instead. A length alone is
+                // only an open file, not a picture.
+                let unplayed = !session.opened;
                 // The next episode is found from this one's history.
                 let stopped_saving = session.saving.is_some();
                 // Settings or the profile picker stay open if the viewer is there.
@@ -747,23 +950,47 @@ impl Shell {
                 // Going on to the next episode: the player stays, saying so,
                 // until it opens. Anything else returns to the page it was
                 // started from.
-                self.handoff = after == AfterStop::Next && stopped_saving;
-                self.holding = None;
+                let other = after == AfterStop::Other;
+                self.handoff = asks || onward(after) && (stopped_saving || other);
+                // What plays on from here is as quiet as this was.
+                self.muted = (asks || onward(after)) && session.state.muted;
+                if self.handoff && !other {
+                    self.ask(window, cx);
+                }
+                self.holding = match after {
+                    AfterStop::Again => Some(session.title.clone()),
+                    AfterStop::Other => self.play_after.as_ref().map(|(w, _)| w.title.clone()),
+                    _ => None,
+                };
+                self.next_up = session
+                    .next
+                    .clone()
+                    .filter(|_| asks || after == AfterStop::Next);
+                self.discover.in_player = None;
+                self.sync_media();
                 if was_playing && !self.handoff {
                     self.page = self.previous();
                 }
                 // An episode finished from a page with no place for the next
-                // one's offer (Activity, Downloads, search) returns Home,
-                // where it is offered.
+                // one's offer (Settings, say) returns Home, where it is
+                // offered.
                 if was_playing
+                    && !asks
                     && after == AfterStop::Return
                     && matches!(result, Ok(End::Natural))
                     && session.next.is_some()
-                    && !matches!(self.page, Page::Home | Page::Title)
+                    && !self.page.takes_offer()
                 {
                     self.navigate(Page::Home);
                 }
-                if let Err(error) = &result {
+                // The offline copy was asked for, and is gone: Downloads says
+                // so and finds it. Streaming instead is another choice.
+                let gone = self
+                    .copy_asked
+                    .filter(|_| matches!(&result, Err(e) if e == COPY_GONE));
+                if let Err(error) = &result
+                    && gone.is_none()
+                {
                     // Told in the words of the page it lands on: Enter and E
                     // act on Home's selected card, Play and the sources on a
                     // title's page.
@@ -787,7 +1014,10 @@ impl Shell {
                     self.notice = format!("Playback failed: {said}.{remedy}").into();
                     self.failure = Some(crate::ui::home::Failure {
                         notice: self.notice.clone(),
-                        retry: crate::ui::home::Retry::Play(session.card),
+                        retry: match self.copy_played {
+                            Some(download) => crate::ui::home::Retry::Download(download),
+                            None => crate::ui::home::Retry::Play(session.card),
+                        },
                         detail: error.to_string(),
                         open: false,
                     });
@@ -802,9 +1032,13 @@ impl Shell {
                     self.restore_focus(window, cx);
                 }
                 let card = session.card;
-                if let Err(error) = &result
+                if let Some(id) = gone {
+                    self.copy_gone(id, window, cx);
+                } else if let Err(error) = &result
                     && (unplayed || sources::gave_up(error))
                     && after == AfterStop::Return
+                    // A download's own file: its title's source is well.
+                    && self.copy_played.is_none()
                 {
                     // The title page takes it from here: where it played
                     // from, or opened for it when it played from Home.
@@ -826,6 +1060,8 @@ impl Shell {
                 // The viewer chose to watch the credits: the next episode
                 // is offered at the end, not counted down to.
                 let stayed = session.credits.dismissed;
+                let opening = self.openings;
+                let visit = self.discover.open_epoch;
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(saved) = last {
                         saved.await;
@@ -845,20 +1081,29 @@ impl Shell {
                             }
                             match stopped {
                                 Some((profile, work)) => {
-                                    shell.play_following(profile, work, window, cx)
+                                    shell.play_following(profile, work, opening, window, cx)
                                 }
                                 None if window.is_fullscreen() => window.toggle_fullscreen(),
                                 None => {}
                             }
                         }
+                        AfterStop::Again => shell.play_again(card, opening, window, cx),
+                        AfterStop::Other => {
+                            shell.refresh(None, window, cx);
+                            shell.play_other(window, cx);
+                        }
                         AfterStop::Return => {
-                            shell.refresh(Some(card), window, cx);
+                            // Unless something else was asked for since.
+                            let still = shell.openings == opening;
+                            shell.refresh(still.then_some(card), window, cx);
                             // A title page shows the episodes just watched.
                             if shell.page == Page::Title {
                                 shell.load_following(cx);
                             }
                             if let Some(work) = finished {
-                                shell.offer_next(work, stayed, window, cx);
+                                if !asks {
+                                    shell.offer_next(work, stayed, opening, visit, window, cx);
+                                }
                                 // A finished title seeds suggestions.
                                 shell.refresh_suggestions(window, cx);
                             }
@@ -889,6 +1134,9 @@ fn release(metainfo: &[u8], file: usize) -> Option<String> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     Some(name.to_owned())
 }
+
+/// How a play of a download's own file ends when the file is gone.
+pub(crate) const COPY_GONE: &str = "the downloaded copy is not where it was";
 
 /// Read what the library knows about the work: its catalog entry, this
 /// series' rule, subtitles kept for it and a completed download, which
@@ -937,7 +1185,15 @@ pub(crate) fn prepare(
         };
         let delays = r.subtitle_delays(&media)?;
         let matches = r.subtitle_matches(work)?;
-        let download = r.download_for_work(work)?;
+        // Of the very file asked for, else of the one its title plays now.
+        let own = match &torrent {
+            Some((hash, file)) => r.download_of(hash, *file)?,
+            None => None,
+        };
+        let download = match own.filter(|d| d.state == State::Complete) {
+            Some(own) => Some(own),
+            None => r.download_for_work(work)?,
+        };
         Ok((context, rule, delays, matches, download, playing))
     });
     let (context, rule, delays, matches, download, playing) = match library {
@@ -997,11 +1253,7 @@ pub(crate) fn prepare(
             log::warn!("A completed download is missing its files");
             let id = download.id;
             let _ = store.run_blocking(move |r| {
-                r.set_download_state(
-                    id,
-                    State::Missing,
-                    Some("Its drive or folder is missing. Reconnect it or choose where it moved."),
-                )
+                r.set_download_state(id, State::Missing, Some(crate::downloads::GONE))
             });
             prepared.notice =
                 Some("The downloaded copy is missing, so this streams. Check Downloads.".into());

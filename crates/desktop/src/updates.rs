@@ -46,6 +46,36 @@ fn source() -> Source {
     }
 }
 
+/// A failed check or download, in the viewer's words: what it means and
+/// what happens next.
+pub(crate) fn failed_status(error: &Error) -> Status {
+    let why = match error {
+        Error::Offline(_) => {
+            "Torflix could not reach GitHub. Check the connection; it tries again by itself."
+        }
+        Error::RateLimited(_) => {
+            "GitHub asked Torflix to wait before it checks again. It goes on by itself."
+        }
+        Error::Rejected(_) => {
+            "The new version is not one Torflix can install, so this one stays. It checks again \
+             tomorrow."
+        }
+        Error::Damaged(_) => {
+            "The download arrived damaged and was thrown away. Check now to download it again."
+        }
+        Error::NoSpace { .. } => {
+            "There is not enough free space for the new version. Free some, then check now."
+        }
+        Error::Io(_) => {
+            "Torflix could not save the new version on this computer. Check now to try again."
+        }
+    };
+    Status::Failed {
+        why,
+        detail: error.to_string(),
+    }
+}
+
 fn updates_dir(data: &Path) -> PathBuf {
     data.join("updates")
 }
@@ -60,8 +90,11 @@ pub enum Status {
         checked_ms: Option<i64>,
     },
     Checking,
-    /// The last check or download failed. Another is scheduled.
-    Failed(String),
+    /// What failed, in the viewer's words, and the error itself.
+    Failed {
+        why: &'static str,
+        detail: String,
+    },
     /// A newer version waits for the viewer to download it.
     Available(Available),
     Downloading {
@@ -334,7 +367,7 @@ impl Worker {
             }
             Err(e) => {
                 log::warn!("Update check failed: {e}");
-                self.report(Status::Failed(e.to_string()));
+                self.report(failed_status(&e));
                 return Err(e);
             }
         };
@@ -385,7 +418,7 @@ impl Worker {
             }
             Err(e) => {
                 log::warn!("Update download failed: {e}");
-                self.report(Status::Failed(e.to_string()));
+                self.report(failed_status(&e));
                 Err(e)
             }
         }

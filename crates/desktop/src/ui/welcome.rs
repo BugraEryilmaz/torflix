@@ -4,12 +4,12 @@
 
 use gpui::{
     App, Context, FocusHandle, KeyBinding, Role, SharedString, Window, actions, div, prelude::*,
-    px, rgb,
+    rgb, rgba,
 };
 use torflix_core::settings::GENRES;
 
 use crate::ui::card::MUTED;
-use crate::ui::home::{Shell, button_style};
+use crate::ui::home::Shell;
 use crate::ui::settings::{TMDB, choices, plain_chip as chip};
 
 actions!(
@@ -22,12 +22,12 @@ actions!(
         ToggleGenre,
         Done,
         Skip,
-        Leave,
     ]
 );
 
-/// The welcome panel's keys. They take precedence over Home's while it has
-/// focus.
+/// The welcome panel's keys. They take precedence over Home's while its
+/// genres have focus; Tab goes on through its buttons, in the order they
+/// are laid out, and then to the shelves.
 pub fn bind_keys(cx: &mut App) {
     let context = Some("Welcome");
     cx.bind_keys([
@@ -38,12 +38,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", ToggleGenre, context),
         KeyBinding::new("enter", Done, context),
         KeyBinding::new("escape", Skip, context),
-        KeyBinding::new("tab", Leave, context),
+        // From its buttons too, which Enter and Space press.
+        KeyBinding::new("escape", Skip, Some("WelcomePanel")),
     ]);
 }
 
 pub struct Welcome {
     pub focus: FocusHandle,
+    /// The whole panel, its buttons included.
+    pub panel: FocusHandle,
+    /// Its last button, which Shift+Tab from the shelves comes back to.
+    pub last: FocusHandle,
     /// The highlighted genre.
     pub selected: usize,
     pub chosen: Vec<String>,
@@ -54,17 +59,13 @@ impl Welcome {
         Self {
             // Before the shelves in Tab order.
             focus: cx.focus_handle().tab_stop(true).tab_index(-1),
+            panel: cx.focus_handle(),
+            last: cx.focus_handle().tab_stop(true).tab_index(-1),
             selected: 0,
             chosen: Vec::new(),
         }
     }
 }
-
-/// What a new profile can play from, and where more is added.
-const SOURCES_NOTE: &str = "To play a title, Torflix looks for a source. The Internet Archive's \
-                            free films are searched from the start; torrent indexers, feeds and \
-                            PeerTube sites are added in Sources, and files you have play from \
-                            Add.";
 
 impl Shell {
     pub(crate) fn focus_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -144,8 +145,12 @@ impl Shell {
             .unwrap_or_default();
         let mut genres = choices()
             .id("genres")
+            .key_context("Welcome")
+            .track_focus(&welcome.focus)
             .role(Role::Group)
-            .aria_label("Genres");
+            .aria_label(
+                "Genres you like. Arrows move, Space chooses, Enter finishes, Escape skips.",
+            );
         for (i, genre) in GENRES.iter().enumerate() {
             let on = welcome.chosen.iter().any(|g| g == genre);
             let highlighted = focused && welcome.selected == i;
@@ -157,29 +162,102 @@ impl Shell {
                     on,
                 )
                 .when(highlighted, |c| {
-                    c.border_color(rgb(0xffffff)).aria_selected(true)
+                    c.border_color(rgb(0xffffff))
+                        .aria_selected(true)
+                        .aria_active_descendant()
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_genre(i, cx))),
             );
         }
         let tmdb = self.credentials.get(TMDB).is_some();
-        let hint = if tmdb {
-            "Recommended will show popular titles in them, then learn from what you finish, \
-             follow and mark with F as a favorite."
-        } else {
-            "Search and suggestions come from TMDB: Connect TMDB takes a free token. The \
-             library, files, torrents and downloads work without one."
+        // What is searched for sources now, beyond the free films.
+        let saved = &self.settings_page.sources.saved;
+        let indexers = saved.torznab.len() + saved.feeds.len();
+        let free = match (self.device.archive_search, self.device.peertube_hosts.len()) {
+            (true, 0) => "The Internet Archive's free films are searched",
+            (true, _) => "The Internet Archive's free films and PeerTube sites are searched",
+            (false, 0) => "Nothing is searched yet",
+            (false, _) => "PeerTube sites are searched",
         };
+        let sources: SharedString = match indexers {
+            0 => format!(
+                "{free}. Add torrent indexers or feeds for more; files you have play from Add."
+            ),
+            1 => format!("{free}, and 1 indexer or feed of yours."),
+            n => format!("{free}, and {n} indexers and feeds of yours."),
+        }
+        .into();
+        let step = |number: usize, done: bool, name: &'static str, said: SharedString| {
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .size(gpui::rems(1.5))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .map(|mark| match done {
+                            true => mark
+                                .bg(rgba(0x7ee2a826))
+                                .text_color(rgb(crate::ui::style::GOOD))
+                                .child("✓"),
+                            false => mark
+                                .bg(rgb(crate::ui::style::RAISED))
+                                .child(number.to_string()),
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("welcome-step-{number}")))
+                        .role(Role::Group)
+                        .aria_label(SharedString::from(format!(
+                            "Step {number}, {name}{}. {said}",
+                            if done { ", done" } else { "" }
+                        )))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .max_w(gpui::rems(45.))
+                                .child(said),
+                        ),
+                )
+        };
+        let picked = welcome.chosen.len();
+        // What Done leaves for later, said before it is pressed.
+        let later: SharedString = match (tmdb, indexers) {
+            (true, 1..) => "All set.".into(),
+            (true, 0) => "Not set up yet: sources beyond the free films. They wait in Settings, \
+                          under Sources."
+                .into(),
+            (false, 1..) => "Not set up yet: search, which needs TMDB. It waits in Settings, \
+                             under Accounts and keys."
+                .into(),
+            (false, 0) => "Not set up yet: search, which needs TMDB, and sources beyond the \
+                           free films. Both wait in Settings."
+                .into(),
+        };
+        // After the genres and before the shelves in Tab order.
+        let tabbed =
+            |button: gpui::Stateful<gpui::Div>| crate::ui::style::tabbable(button).tab_index(-1);
         Some(
             div()
                 .id("welcome")
-                .key_context("Welcome")
-                .track_focus(&welcome.focus)
+                .key_context("WelcomePanel")
+                .track_focus(&welcome.panel)
                 .role(Role::Group)
-                .aria_label(SharedString::from(format!(
-                    "Welcome, {name}. Choose genres you like. Arrows move, Space chooses, \
-                     Enter finishes, Escape skips."
-                )))
+                .aria_label(SharedString::from(format!("Welcome, {name}")))
                 .on_action(cx.listener(|this, _: &GenreLeft, _, cx| this.move_genre(-1, cx)))
                 .on_action(cx.listener(|this, _: &GenreRight, _, cx| this.move_genre(1, cx)))
                 .on_action(cx.listener(|this, _: &GenreUp, _, cx| this.move_genre(-6, cx)))
@@ -191,10 +269,9 @@ impl Shell {
                 }))
                 .on_action(cx.listener(|this, _: &Done, w, cx| this.finish_welcome(false, w, cx)))
                 .on_action(cx.listener(|this, _: &Skip, w, cx| this.finish_welcome(true, w, cx)))
-                .on_action(cx.listener(|this, _: &Leave, w, cx| this.focus_shelf(w, cx)))
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap_4()
                 .p_5()
                 .rounded_lg()
                 .bg(rgb(0x16152a))
@@ -207,73 +284,88 @@ impl Shell {
                         .text_lg()
                         .child(format!("Welcome, {name}")),
                 )
+                .child(step(
+                    1,
+                    picked > 0,
+                    "Genres you like",
+                    "Recommended starts from them, then learns from what you finish, follow \
+                         and mark as a favorite."
+                        .into(),
+                ))
+                .child(div().pl(gpui::rems(2.25)).child(genres))
                 .child(
-                    div()
-                        .text_color(rgb(MUTED))
-                        .max_w(px(720.))
-                        .child(format!("Choose a few genres you like. {hint}")),
+                    step(
+                        2,
+                        tmdb,
+                        "Search and suggestions",
+                        if tmdb {
+                            "TMDB is connected.".into()
+                        } else {
+                            "They come from TMDB, with a free token. The library, files, \
+                             torrents and downloads work without one."
+                                .into()
+                        },
+                    )
+                    .when(!tmdb, |row| {
+                        row.child(
+                            tabbed(crate::ui::style::button(
+                                "welcome-connect",
+                                "Connect TMDB…",
+                                false,
+                            ))
+                            .flex_none()
+                            .self_center()
+                            .aria_label("Connect TMDB for search and suggestions")
+                            .on_click(cx.listener(|this, _, w, cx| this.connect_catalog(w, cx))),
+                        )
+                    }),
                 )
-                .child(genres)
-                // Where playing comes from: what works at once, and where
-                // more is added.
                 .child(
-                    div()
-                        .id("welcome-sources-note")
-                        .role(Role::Paragraph)
-                        .aria_label(SOURCES_NOTE)
-                        .text_color(rgb(MUTED))
-                        .max_w(px(720.))
-                        .child(SOURCES_NOTE),
+                    step(3, indexers > 0, "Where titles play from", sources).child(
+                        tabbed(crate::ui::style::button(
+                            "welcome-sources",
+                            "Set up sources…",
+                            false,
+                        ))
+                        .flex_none()
+                        .self_center()
+                        .aria_label("Set up sources in Settings")
+                        .on_click(cx.listener(|this, _, w, cx| this.set_up_sources(w, cx))),
+                    ),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
+                        .items_center()
                         .gap_2()
                         .child(
-                            button_style(true)
-                                .id("welcome-done")
-                                .role(Role::Button)
-                                .aria_label("Done")
+                            tabbed(crate::ui::style::button("welcome-done", "Done", true))
                                 .aria_keyshortcuts("Enter")
                                 .on_click(
                                     cx.listener(|this, _, w, cx| this.finish_welcome(false, w, cx)),
-                                )
-                                .child("Done"),
-                        )
-                        .when(!tmdb, |row| {
-                            row.child(
-                                button_style(false)
-                                    .id("welcome-connect")
-                                    .role(Role::Button)
-                                    .aria_label("Connect TMDB for search and suggestions")
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| this.connect_catalog(w, cx)),
-                                    )
-                                    .child("Connect TMDB…"),
-                            )
-                        })
-                        .child(
-                            crate::ui::style::button("welcome-sources", "Set up sources…", false)
-                                .aria_label("Set up sources in Settings")
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.show_settings_at(
-                                        crate::ui::settings::Category::Sources,
-                                        w,
-                                        cx,
-                                    )
-                                })),
+                                ),
                         )
                         .child(
-                            button_style(false)
-                                .id("welcome-skip")
-                                .role(Role::Button)
-                                .aria_label("Skip")
+                            tabbed(crate::ui::style::button("welcome-skip", "Skip", false))
+                                .track_focus(&welcome.last)
                                 .aria_keyshortcuts("Escape")
                                 .on_click(
                                     cx.listener(|this, _, w, cx| this.finish_welcome(true, w, cx)),
-                                )
-                                .child("Skip"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("welcome-later")
+                                .debug_selector(|| "welcome-later".into())
+                                .role(Role::Status)
+                                .aria_label(later.clone())
+                                .flex_1()
+                                .min_w(gpui::rems(16.))
+                                .pl_2()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(later),
                         ),
                 ),
         )

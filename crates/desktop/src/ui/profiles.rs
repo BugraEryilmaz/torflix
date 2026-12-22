@@ -7,7 +7,7 @@ use gpui::{
 };
 use torflix_core::model::PROFILE_NAME_MAX;
 
-use crate::ui::card::{ACCENT, MUTED, SURFACE};
+use crate::ui::card::{MUTED, SURFACE};
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Shell, button_style, load_active};
 
@@ -18,6 +18,49 @@ pub struct Picker {
     /// The new profile's name, while adding one.
     pub name: Option<Field>,
     pub error: SharedString,
+    /// What the computer said of that error, behind Details.
+    pub detail: Option<SharedString>,
+    pub detail_open: bool,
+    /// The new profile is being saved.
+    pub saving: bool,
+    /// Many profiles, or large text: the page scrolls to the chosen one.
+    scroll: gpui::ScrollHandle,
+    tiles: crate::ui::discover::Rows,
+}
+
+/// A tile's side, and the room between two and around them all, in rems.
+const TILE: f32 = 9.375;
+const GAP: f32 = 1.;
+const AROUND: f32 = 1.5;
+
+/// How many tiles stand side by side in the window.
+fn columns(window: &Window) -> usize {
+    let room = window.viewport_size().width / window.rem_size() - 2. * AROUND;
+    (((room + GAP) / (TILE + GAP)).floor() as usize).max(1)
+}
+
+/// How many rows `count` tiles take.
+fn rows(count: usize, window: &Window) -> usize {
+    count.div_ceil(columns(window))
+}
+
+/// The tile above or under tile `at` of `count`, in rows of `columns`: the
+/// last row stands in the middle. `at` itself where there is none.
+fn beside(at: usize, count: usize, columns: usize, down: bool) -> usize {
+    let row = at / columns;
+    let to = match down {
+        true => row + 1,
+        false if row == 0 => return at,
+        false => row - 1,
+    };
+    if to * columns >= count {
+        return at;
+    }
+    let length = |row: usize| (count - row * columns).min(columns);
+    // Twice the distance from the middle, so half a tile counts.
+    let middle = (2 * (at % columns) + 1) as isize - length(row) as isize;
+    let place = (middle + length(to) as isize - 1) / 2;
+    to * columns + place.clamp(0, length(to) as isize - 1) as usize
 }
 
 impl Picker {
@@ -27,7 +70,18 @@ impl Picker {
             selected: 0,
             name: None,
             error: SharedString::default(),
+            detail: None,
+            detail_open: false,
+            saving: false,
+            scroll: gpui::ScrollHandle::new(),
+            tiles: Default::default(),
         }
+    }
+
+    fn say(&mut self, error: impl Into<SharedString>, detail: Option<String>) {
+        self.error = error.into();
+        self.detail = detail.map(Into::into);
+        self.detail_open = false;
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -41,7 +95,7 @@ impl Picker {
 impl Shell {
     pub fn show_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate(Page::Profiles);
-        self.picker.error = SharedString::default();
+        self.picker.say("", None);
         self.picker.selected = self
             .profile
             .as_ref()
@@ -56,7 +110,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn start_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker.selected = self.profiles.len();
         let field = Field::new(cx.focus_handle(), PROFILE_NAME_MAX, false);
         field.focus.focus(window, cx);
@@ -66,7 +120,7 @@ impl Shell {
 
     fn stop_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker.name = None;
-        self.picker.error = SharedString::default();
+        self.picker.say("", None);
         self.picker.selected = self.picker.selected.min(self.profiles.len());
         self.picker.focus(window, cx);
         cx.notify();
@@ -84,37 +138,51 @@ impl Shell {
     }
 
     pub(crate) fn create_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = &self.picker.name else {
+        let Some(field) = self.picker.name.as_ref().filter(|_| !self.picker.saving) else {
             return;
         };
         let name = match torflix_core::model::profile_name(&field.text) {
             Ok(name) => name,
             Err(error) => {
-                self.picker.error = error.into();
+                self.picker.say(error, None);
                 cx.notify();
                 return;
             }
         };
         if self.session.is_some() {
-            self.picker.error = "Stop playback before adding a profile".into();
+            self.picker
+                .say("Stop playback before adding a profile", None);
             cx.notify();
             return;
         }
+        if self.profiles.iter().any(|p| p.name == name) {
+            self.picker
+                .say(format!("There is a profile named {name} already"), None);
+            cx.notify();
+            return;
+        }
+        self.picker.say("", None);
+        self.picker.saving = true;
+        cx.notify();
         let reply = self.store.run(move |r| {
             let profile = r.create_profile(&name)?;
             load_active(r, profile)
         });
         cx.spawn_in(window, async move |this, cx| {
             let created = reply.await;
-            let _ = this.update_in(cx, |shell, window, cx| match created {
-                Ok(active) => {
-                    shell.picker.name = None;
-                    shell.picker.error = SharedString::default();
-                    shell.apply_active(active, None, window, cx);
-                }
-                Err(e) => {
-                    shell.picker.error = format!("{e:#}").into();
-                    cx.notify();
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.picker.saving = false;
+                match created {
+                    Ok(active) => {
+                        shell.picker.name = None;
+                        shell.apply_active(active, None, window, cx);
+                    }
+                    Err(e) => {
+                        log::warn!("Cannot create a profile: {e:#}");
+                        let said = "The profile could not be saved on this computer.";
+                        shell.picker.say(said, Some(format!("{e:#}")));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -129,6 +197,10 @@ impl Shell {
         match event.keystroke.key.as_str() {
             "left" => self.picker.selected = self.picker.selected.saturating_sub(1),
             "right" => self.picker.selected = (self.picker.selected + 1).min(count - 1),
+            "up" | "down" if rows(count, window) > 1 => {
+                let down = event.keystroke.key == "down";
+                self.picker.selected = beside(self.picker.selected, count, columns(window), down);
+            }
             "home" => self.picker.selected = 0,
             "end" => self.picker.selected = count - 1,
             // A focused button presses itself.
@@ -137,6 +209,8 @@ impl Shell {
             "escape" if self.profile.is_some() => self.go_back(window, cx),
             _ => return,
         }
+        let picker = &self.picker;
+        picker.tiles.show(&picker.scroll, picker.selected);
         cx.notify();
     }
 
@@ -159,7 +233,7 @@ impl Shell {
             Outcome::Cancel if self.profiles.is_empty() => {}
             Outcome::Cancel => self.stop_adding(window, cx),
             Outcome::Changed => {
-                self.picker.error = SharedString::default();
+                self.picker.say("", None);
                 cx.notify();
             }
             Outcome::Ignored => {}
@@ -177,6 +251,7 @@ impl Shell {
         let tile = |id: usize, selected: bool| {
             div()
                 .id(("profile", id))
+                .debug_selector(move || format!("profile-tile-{id}"))
                 .role(Role::ListBoxOption)
                 .aria_selected(selected)
                 // The list keeps the keys; the chosen tile is what a screen
@@ -184,8 +259,8 @@ impl Shell {
                 .when(selected, |tile| tile.aria_active_descendant())
                 .aria_position_in_set(id + 1)
                 .aria_size_of_set(count)
-                .w(px(150.))
-                .h(px(150.))
+                // In rems: larger text keeps the name in view.
+                .size(gpui::rems(TILE))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -197,7 +272,7 @@ impl Shell {
                 .bg(rgb(SURFACE))
                 .border_2()
                 .border_color(rgb(if selected && focused {
-                    ACCENT
+                    crate::ui::style::FOCUS
                 } else if selected {
                     0x6b6a80
                 } else {
@@ -205,6 +280,7 @@ impl Shell {
                 }))
                 .hover(|s| s.bg(rgb(0x2a2940)))
         };
+        let room = window.rem_size() * TILE - px(28.);
         let mut tiles = Vec::with_capacity(count);
         for (i, profile) in self.profiles.iter().enumerate() {
             let selected = self.picker.selected == i;
@@ -215,13 +291,23 @@ impl Shell {
             } else {
                 profile.name.clone()
             };
+            let name = SharedString::from(profile.name.clone());
+            let size = window.rem_size();
+            let short = crate::ui::card::fit(name.clone(), size, FontWeight::NORMAL, room, window);
+            // One cut short is whole on the tile with the keys or the
+            // pointer: two can begin alike.
+            let whole = (short != name).then_some(name);
             tiles.push(
                 tile(i, selected)
+                    .group(SharedString::from(format!("profile-{i}")))
+                    .relative()
+                    .overflow_hidden()
                     .aria_label(SharedString::from(label))
                     .on_click(cx.listener(move |this, _, window, cx| this.choose(i, window, cx)))
                     .child(
                         div()
-                            .size(px(64.))
+                            .flex_none()
+                            .size(gpui::rems(4.))
                             .rounded_full()
                             .flex()
                             .items_center()
@@ -231,9 +317,27 @@ impl Shell {
                             .font_weight(FontWeight::BOLD)
                             .child(initial.to_uppercase()),
                     )
-                    .child(div().max_w_full().truncate().child(profile.name.clone()))
+                    .child(div().max_w_full().truncate().child(short))
                     .when(current, |t| {
                         t.child(div().text_xs().text_color(rgb(MUTED)).child("Current"))
+                    })
+                    .when_some(whole, |t, name| {
+                        t.child(
+                            div()
+                                .debug_selector(move || format!("profile-full-{i}"))
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .p_2()
+                                .text_center()
+                                .bg(rgb(SURFACE))
+                                .opacity(if selected { 1. } else { 0. })
+                                .group_hover(SharedString::from(format!("profile-{i}")), |s| {
+                                    s.opacity(1.)
+                                })
+                                .child(div().w_full().line_clamp(5).child(name)),
+                        )
                     }),
             );
         }
@@ -266,11 +370,18 @@ impl Shell {
                             button_style(true)
                                 .id("create-profile")
                                 .role(Role::Button)
-                                .aria_label("Create profile")
+                                .debug_selector(|| "create-profile".into())
+                                .aria_label(match self.picker.detail.is_some() {
+                                    true => "Try again to create the profile",
+                                    false => "Create profile",
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.create_profile(window, cx)
                                 }))
-                                .child("Create"),
+                                .child(match self.picker.detail.is_some() {
+                                    true => "Try again",
+                                    false => "Create",
+                                }),
                         )
                         .when(!self.profiles.is_empty(), |row| {
                             row.child(
@@ -285,20 +396,76 @@ impl Shell {
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .id("profile-error")
+                .when(self.picker.saving, |form| {
+                    form.child(
+                        crate::ui::motion::waiting(
+                            "profile-ring",
+                            "Creating the profile…",
+                            0xffffff,
+                        )
+                        .id("profile-saving")
+                        .debug_selector(|| "profile-saving".into())
                         .role(Role::Status)
-                        .aria_label(self.picker.error.clone())
-                        .text_sm()
-                        .text_color(rgb(0xff956b))
-                        .child(self.picker.error.clone()),
-                )
+                        .aria_label("Creating the profile")
+                        .text_sm(),
+                    )
+                })
+                .when(!self.picker.error.is_empty(), |form| {
+                    let open = self.picker.detail_open;
+                    form.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("profile-error")
+                                    .role(Role::Alert)
+                                    .aria_label(self.picker.error.clone())
+                                    .text_sm()
+                                    .text_color(rgb(0xff956b))
+                                    .child(self.picker.error.clone()),
+                            )
+                            .when(self.picker.detail.is_some(), |row| {
+                                row.child(
+                                    crate::ui::style::quiet(
+                                        "profile-details",
+                                        if open { "Hide details" } else { "Details" },
+                                    )
+                                    .debug_selector(|| "profile-details".into())
+                                    .text_sm()
+                                    .aria_expanded(open)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.picker.detail_open = !this.picker.detail_open;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .children(self.picker.detail.clone().filter(|_| open).map(|detail| {
+                        div()
+                            .id("profile-error-detail")
+                            .role(Role::Paragraph)
+                            .aria_label(detail.clone())
+                            .max_w(px(520.))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(detail)
+                    }))
+                })
         });
+        let in_rows = rows(count, window) > 1;
         let hint = if self.profiles.is_empty() {
             "Profiles keep separate history and playback settings. Name the first one."
         } else if self.profile.is_some() {
-            "← → choose · Enter open · Esc back to Home"
+            match in_rows {
+                true => "Arrows choose · Enter open · Esc back to Home",
+                false => "← → choose · Enter open · Esc back to Home",
+            }
+        } else if in_rows {
+            "Arrows choose · Enter open"
         } else {
             "← → choose · Enter open"
         };
@@ -321,35 +488,42 @@ impl Shell {
             .track_focus(&self.picker.focus)
             .on_key_down(cx.listener(Self::picker_key))
             .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_6()
-            .p_6()
+            .overflow_y_scroll()
+            .track_scroll(&self.picker.scroll)
             .child(
                 div()
-                    .id("profiles-heading")
-                    .role(Role::Heading)
-                    .aria_level(1)
-                    .aria_label("Who's watching?")
-                    .text_3xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Who's watching?"),
-            )
-            .child(
-                div()
-                    .id("profile-list")
-                    .role(Role::ListBox)
-                    .aria_label("Profiles")
+                    .min_h_full()
                     .flex()
-                    .flex_wrap()
+                    .flex_col()
+                    .items_center()
                     .justify_center()
-                    .gap_4()
-                    .children(tiles),
+                    .gap_6()
+                    .p_6()
+                    .child(
+                        div()
+                            .id("profiles-heading")
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .aria_label("Who's watching?")
+                            .text_3xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Who's watching?"),
+                    )
+                    .child(
+                        div()
+                            .on_children_prepainted(self.picker.tiles.record())
+                            .id("profile-list")
+                            .role(Role::ListBox)
+                            .aria_label("Profiles")
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap_4()
+                            .children(tiles),
+                    )
+                    .children(form)
+                    .child(div().text_sm().text_color(rgb(MUTED)).child(hint)),
             )
-            .children(form)
-            .child(div().text_sm().text_color(rgb(MUTED)).child(hint))
             .into_any_element()
     }
 }

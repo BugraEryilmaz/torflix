@@ -17,6 +17,7 @@ pub mod import;
 pub mod library;
 pub mod media_keys;
 pub mod menu;
+pub mod motion;
 pub mod nav;
 pub mod playback;
 pub mod poster;

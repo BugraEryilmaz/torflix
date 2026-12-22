@@ -436,7 +436,15 @@ impl Shell {
                         )
                     })
                     .when(!detail.is_empty(), |status| {
-                        status.child(div().text_sm().text_color(rgb(MUTED)).child(detail.clone()))
+                        status.child(
+                            // A long line goes on below, in large text too.
+                            div()
+                                .max_w_full()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(detail.clone()),
+                        )
                     }),
             );
         }
@@ -512,7 +520,7 @@ impl Shell {
                         note(
                             "follow-choices-note",
                             "Ready means its first minutes are saved on this computer while \
-                             Torflix runs, so it starts at once.",
+                             Torflix runs.",
                         )
                         .text_xs(),
                     ),

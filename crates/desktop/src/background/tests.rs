@@ -1397,6 +1397,10 @@ fn a_search_waits_for_a_start_that_does_not_play_yet() {
 
     let transfer = running();
     let reading = search();
+    // A busy machine may take a while to run the search at all.
+    until("the search to begin", || {
+        shared.gate.lock().unwrap().measuring.is_some()
+    });
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         !transfer.is_cancelled(),

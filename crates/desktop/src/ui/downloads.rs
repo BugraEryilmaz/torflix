@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, PathPromptOptions,
-    Role, ScrollHandle, SharedString, Window, div, img, prelude::*, px, relative, rgb,
+    AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, PathPromptOptions, Role,
+    ScrollHandle, SharedString, Window, div, prelude::*, px, rgb,
 };
 use torflix_core::WorkKind;
 use torflix_core::policy::download::{Removal, State};
@@ -25,6 +25,11 @@ use crate::ui::style::tab_button_style as button_style;
 /// The poster cache's ID space for this page's thumbnails.
 const THUMB: u64 = 1 << 58;
 const THUMB_WIDTH: f32 = 46.;
+/// Opens the file manager at a download's video.
+#[cfg(target_os = "macos")]
+const SHOW_FILE: &str = "Show in Finder";
+#[cfg(not(target_os = "macos"))]
+const SHOW_FILE: &str = "Show in folder";
 const THUMB_HEIGHT: f32 = 69.;
 
 /// Progress reaches the page at most this often.
@@ -65,6 +70,17 @@ impl Holding {
             self.held = hold;
             hold
         })
+    }
+}
+
+/// Which copy of a title a download is, by what a viewer tells them apart by.
+fn copy_said(d: &Download) -> String {
+    let traits = torflix_core::policy::release::traits(&d.file_name);
+    let (head, made) = crate::ui::discover::plain_traits(&traits);
+    match (traits.height, made.is_empty()) {
+        (None, _) => d.file_name.clone(),
+        (_, true) => head,
+        (_, false) => format!("{head} · {made}"),
     }
 }
 
@@ -141,12 +157,22 @@ pub struct DownloadsPage {
     replaced: HashSet<i64>,
     job: Option<Job>,
     /// The library was read at least once.
-    loaded: bool,
+    pub(crate) loaded: bool,
     /// A download whose Cancel or Delete would delete what it saved: its
     /// row asks first.
     pub(crate) confirm: Option<i64>,
+    /// The question is whether to start over from another source.
+    pub(crate) starts_over: bool,
+    /// The download whose error is shown in full.
+    pub(crate) detail: Option<i64>,
     /// The question's safe answer, which takes the keys when it is asked.
     keep_focus: FocusHandle,
+    /// The rows, to bring one into view.
+    rows: crate::ui::discover::Rows,
+    /// The missing download the viewer was sent to, whose first button has
+    /// `row_focus`.
+    shown: Option<i64>,
+    pub(crate) row_focus: FocusHandle,
 }
 
 impl DownloadsPage {
@@ -160,7 +186,12 @@ impl DownloadsPage {
             job: None,
             loaded: false,
             confirm: None,
+            starts_over: false,
+            detail: None,
             keep_focus: cx.focus_handle(),
+            rows: Default::default(),
+            shown: None,
+            row_focus: cx.focus_handle(),
         }
     }
 
@@ -181,8 +212,86 @@ impl Shell {
             return;
         }
         self.navigate(Page::Downloads);
+        self.downloads.shown = None;
         self.downloads.focus.focus(window, cx);
         self.check_downloads(false, cx);
+    }
+
+    /// The Downloads page at one of them, with the keys on its way back when
+    /// its file is not where it was.
+    pub(crate) fn show_download(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_downloads(window, cx);
+        let me = self.profile.as_ref().map(|p| p.id);
+        let Some((place, d)) = self
+            .downloads
+            .list
+            .iter()
+            .filter(|d| d.owners.is_empty() || me.is_some_and(|p| d.kept_by(p)))
+            .enumerate()
+            .find(|(_, d)| d.id == id)
+        else {
+            return;
+        };
+        self.downloads.rows.show(&self.downloads.scroll, place);
+        if d.state == State::Missing {
+            self.downloads.shown = Some(id);
+            self.downloads.row_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// A finished download was to play, and its file is not where it was: its
+    /// row says so, with the ways to find it.
+    pub(crate) fn copy_gone(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.downloads.list.iter_mut().find(|d| d.id == id) {
+            d.state = State::Missing;
+            d.error = Some(downloads::GONE.into());
+        }
+        self.show_download(id, window, cx);
+    }
+
+    /// The finished download `work` was asked to play from, when the library
+    /// has its title on another source.
+    pub(crate) fn copy_of(&self, work: &crate::ui::library::Work) -> Option<i64> {
+        let Some(crate::ui::library::Source::Torrent { info_hash, file }) = &work.source else {
+            return None;
+        };
+        if self
+            .card(work.id)
+            .is_none_or(|own| own.source == work.source)
+        {
+            return None;
+        }
+        self.downloads
+            .list
+            .iter()
+            .find(|d| d.info_hash == *info_hash && d.file == *file)
+            .map(|d| d.id)
+    }
+
+    /// Play the file of a finished download, whichever source its title
+    /// plays from by now, also in place of that source when it plays.
+    pub(crate) fn play_download(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.downloads.list.iter().find(|d| d.id == id);
+        let Some((mut card, d)) =
+            found.and_then(|d| Some((self.card(d.work?.0 as u64)?, d.clone())))
+        else {
+            return;
+        };
+        card.source = Some(crate::ui::library::Source::Torrent {
+            info_hash: d.info_hash.clone(),
+            file: d.file,
+        });
+        card.copy = Some(id);
+        let elsewhere = self.session.as_ref().is_some_and(|session| {
+            session.card == card.id
+                && !matches!(&session.switcher.origin,
+                    Some(crate::sources::Origin::File(path)) if *path == d.video())
+        });
+        match elsewhere {
+            true => self.play_instead(&card, window, cx),
+            false => self.play_card(&card, window, cx),
+        }
     }
 
     /// Requeue interrupted downloads, notice missing drives and recover
@@ -227,7 +336,7 @@ impl Shell {
                     shell.pump_downloads(cx);
                     cx.notify();
                 }
-                Err(e) => shell.report(format!("Cannot read downloads: {e:#}"), cx),
+                Err(e) => shell.unread("Downloads could not be read.", &e, cx),
             });
         })
         .detach();
@@ -271,7 +380,7 @@ impl Shell {
                             Some(plain) => format!("“{title}” could not be downloaded. {plain}"),
                             None => format!("“{title}” could not be downloaded."),
                         };
-                        shell.fail(said, crate::ui::home::Retry::Nothing, detail, cx);
+                        shell.fail(said, crate::ui::home::Retry::Downloads, detail, cx);
                         return;
                     }
                 };
@@ -373,18 +482,19 @@ impl Shell {
                     .take()
                     .map_or(After::Pause, |job| job.after);
                 self.downloads.live = None;
-                let (title, owners) = self
+                let (title, work, owners) = self
                     .downloads
                     .list
                     .iter()
                     .find(|d| d.id == id)
-                    .map(|d| (d.title.clone(), d.owners.clone()))
+                    .map(|d| (d.title.clone(), d.work, d.owners.clone()))
                     .unwrap_or_default();
                 let (state, error) = match *result {
                     Ok(_) => {
                         self.notice = format!("Downloaded “{title}”").into();
                         self.background(crate::background::Command::Downloaded {
                             id,
+                            work,
                             owners,
                             title: title.clone(),
                         });
@@ -515,6 +625,7 @@ impl Shell {
     fn ask_remove(&mut self, id: i64, loses: bool, window: &mut Window, cx: &mut Context<Self>) {
         if loses {
             self.downloads.confirm = Some(id);
+            self.downloads.starts_over = false;
             // The pressed button gives way to the question: its safe
             // answer takes the keys.
             self.downloads.keep_focus.focus(window, cx);
@@ -569,7 +680,16 @@ impl Shell {
             let _ = this.update(cx, |shell, cx| {
                 shell.notice = match (released, deleted) {
                     (Ok(r), Some(Err(e))) => {
-                        format!("Removed “{}”, but {e}", r.download.title).into()
+                        shell.fail(
+                            format!(
+                                "Removed “{}”, but some of its files could not be deleted.",
+                                r.download.title
+                            ),
+                            crate::ui::home::Retry::Nothing,
+                            format!("{e}\n{}", r.download.dir().display()),
+                            cx,
+                        );
+                        shell.notice.clone()
                     }
                     (Ok(r), _) => match r.removal {
                         Removal::DeleteFiles => {
@@ -587,7 +707,10 @@ impl Shell {
                         )
                         .into(),
                     },
-                    (Err(e), _) => format!("Cannot remove the download: {e:#}").into(),
+                    (Err(e), _) => {
+                        shell.report(format!("Cannot remove the download: {e:#}"), cx);
+                        shell.notice.clone()
+                    }
                 };
                 shell.reload_downloads(cx);
             });
@@ -631,10 +754,12 @@ impl Shell {
                 cx.spawn(async move |this, cx| {
                     let result = reply.await;
                     let _ = this.update(cx, |shell, cx| {
-                        shell.notice = match result {
-                            Ok(()) => "Found it. It plays from there now".into(),
-                            Err(e) => format!("Cannot update the download: {e:#}").into(),
-                        };
+                        match result {
+                            Ok(()) => shell.notice = "Found it. It plays from there now".into(),
+                            Err(e) => {
+                                shell.report(format!("Cannot update the download: {e:#}"), cx)
+                            }
+                        }
                         shell.reload_downloads(cx);
                     });
                 })
@@ -651,6 +776,14 @@ impl Shell {
                 self.downloads.confirm = None;
                 self.downloads.focus.focus(window, cx);
                 cx.notify();
+            }
+            "escape" if self.autoplay.is_some() => {
+                self.cancel_autoplay(cx);
+                self.restore_focus(window, cx);
+            }
+            // A focused button takes Enter itself.
+            "enter" if self.autoplay.is_some() && self.downloads.focus.is_focused(window) => {
+                self.autoplay_now(window, cx)
             }
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
@@ -672,6 +805,8 @@ impl Shell {
         &self,
         d: &Download,
         art: Poster,
+        // Another row is of the same title: which copy this is.
+        copy: Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let me = self.profile.as_ref().map(|p| p.id);
@@ -702,7 +837,23 @@ impl Shell {
                 .text_sm()
                 .child(text)
         };
+        // The step to take next, when there is one, leads its row.
+        let leading = |name: &str, text: &'static str, description: String| {
+            let selector = format!("download-{id}-{name}");
+            button_style(true)
+                .debug_selector({
+                    let selector = selector.clone();
+                    move || selector
+                })
+                .id(SharedString::from(selector))
+                .role(Role::Button)
+                .aria_label(SharedString::from(description))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text)
+        };
         let title = d.title.clone();
+        let replaced = self.downloads.replaced.contains(&id);
         let mut actions = div().flex().flex_wrap().gap_2();
         // Cancel and Delete delete what was saved unless another profile
         // keeps it: with something saved, they ask first.
@@ -734,9 +885,13 @@ impl Shell {
             State::Paused | State::Failed => {
                 actions = actions
                     .child(
-                        button("resume", "Resume", format!("Resume downloading {title}")).on_click(
-                            cx.listener(move |this, _, _, cx| this.resume_download(id, cx)),
-                        ),
+                        // Moving to the new source leads instead, below.
+                        if replaced {
+                            button("resume", "Resume", format!("Resume downloading {title}"))
+                        } else {
+                            leading("resume", "Resume", format!("Resume downloading {title}"))
+                        }
+                        .on_click(cx.listener(move |this, _, _, cx| this.resume_download(id, cx))),
                     )
                     .child(button("cancel", "Cancel", cancel_said.clone()).on_click(
                         cx.listener(move |this, _, w, cx| this.ask_remove(id, loses, w, cx)),
@@ -745,9 +900,13 @@ impl Shell {
             State::Missing => {
                 actions = actions
                     .child(
-                        button("locate", "Locate…", format!("Show where {title} is now")).on_click(
-                            cx.listener(move |this, _, w, cx| this.locate_download(id, w, cx)),
-                        ),
+                        leading("locate", "Locate…", format!("Show where {title} is now"))
+                            .when(self.downloads.shown == Some(id), |first| {
+                                first.track_focus(&self.downloads.row_focus)
+                            })
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.locate_download(id, w, cx)),
+                            ),
                     )
                     .child(
                         button("check", "Check again", "Check every download again".into())
@@ -767,8 +926,9 @@ impl Shell {
                     );
             }
             State::Complete => {
+                let video = d.video();
                 // Its card plays it from disk, where Home would.
-                if let Some(work) = d.work.filter(|w| self.card(w.0 as u64).is_some()) {
+                if d.work.is_some_and(|w| self.card(w.0 as u64).is_some()) {
                     actions = actions.child(
                         button_style(true)
                             .debug_selector(move || format!("download-{id}-play"))
@@ -777,14 +937,20 @@ impl Shell {
                             .aria_label(SharedString::from(format!("Play {title}")))
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if let Some(card) = this.card(work.0 as u64) {
-                                    this.play_card(&card, w, cx);
-                                }
-                            }))
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.play_download(id, w, cx)),
+                            )
                             .child("▶ Play"),
                     );
                 }
+                actions = actions.child(
+                    button(
+                        "reveal",
+                        SHOW_FILE,
+                        format!("Show the file of {title} in its folder"),
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&video))),
+                );
                 actions = actions.child(
                     button(
                         "remove",
@@ -810,14 +976,23 @@ impl Shell {
             }
         }
         // What the transfer is doing, in a few words; trouble stands out.
+        let mut detail = None;
         let (mut status, mut trouble) = match (d.state, live) {
             (State::Running, Some(p)) => {
                 doing(p.rate, d.size.saturating_sub(done), p.peers, &p.status)
             }
             (State::Running, None) => ("Starting".into(), false),
             (State::Failed | State::Missing, _) => {
+                // What the engine said waits behind Details.
                 let error = d.error.clone().unwrap_or_default();
-                (plain_error(&error).unwrap_or(error), true)
+                let plain = plain_error(&error).unwrap_or_else(|| match d.state {
+                    State::Missing => "Its files are not where they were.".into(),
+                    _ => "It stopped before it was done. Resume goes on from here.".into(),
+                });
+                if !error.is_empty() && error != plain {
+                    detail = Some(error);
+                }
+                (plain, true)
             }
             _ => (String::new(), false),
         };
@@ -829,24 +1004,18 @@ impl Shell {
             State::Running if !flowing => "Waiting for data",
             state => state.label(),
         };
-        if self.downloads.replaced.contains(&id) && !flowing {
+        if replaced && !flowing {
             // Moving starts over: what came so far is deleted, and it says so.
             let lost = if done > 0 {
-                format!(
-                    " Moving there starts over and deletes the {} saved so far.",
-                    style::size(done)
-                )
+                format!(" Starting over deletes the {} saved.", style::size(done))
             } else {
                 String::new()
             };
-            status = format!(
-                "This title plays from another source now: the one this download uses was given \
-                 up.{lost}"
-            );
+            status = format!("Its source stopped sending. A new one is ready.{lost}");
             trouble = true;
             let (label, said) = if done > 0 {
                 (
-                    "Start over from the new source",
+                    "Start over",
                     format!(
                         "Start {title} over from the source it plays from now, deleting the {} \
                          saved so far",
@@ -859,16 +1028,38 @@ impl Shell {
                     format!("Download {title} from the source it plays from now"),
                 )
             };
-            actions = actions.child(
-                button("switch", label, said)
-                    .on_click(cx.listener(move |this, _, _, cx| this.switch_download(id, cx))),
-            );
+            // The way on comes first, before waiting or giving up.
+            actions = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(leading("switch", label, said).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if done == 0 {
+                            this.switch_download(id, cx);
+                            return;
+                        }
+                        // It deletes what was saved: asked first, as
+                        // Cancel is.
+                        this.downloads.confirm = Some(id);
+                        this.downloads.starts_over = true;
+                        this.downloads.keep_focus.focus(window, cx);
+                        cx.notify();
+                    },
+                )))
+                .child(actions);
         }
         // Asked to delete what was saved: the row says how much, and the
         // question takes the place of its actions.
         if self.downloads.confirm == Some(id) {
             let complete = d.state == State::Complete;
-            status = if complete {
+            let over = self.downloads.starts_over;
+            status = if over {
+                format!(
+                    "Start over from the new source and delete the {} downloaded so far?",
+                    style::size(done)
+                )
+            } else if complete {
                 format!("Delete {title}'s {} from this computer?", style::size(done))
             } else {
                 format!(
@@ -877,7 +1068,9 @@ impl Shell {
                 )
             };
             trouble = true;
-            let yes = if complete {
+            let yes = if over {
+                format!("Start over and delete {}", style::size(done))
+            } else if complete {
                 format!("Delete {}", style::size(done))
             } else {
                 format!("Cancel and delete {}", style::size(done))
@@ -896,7 +1089,10 @@ impl Shell {
                         .text_color(rgb(style::CAUTION))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.downloads.confirm = None;
-                            this.remove_download(id, true, cx)
+                            match over {
+                                true => this.switch_download(id, cx),
+                                false => this.remove_download(id, true, cx),
+                            }
                         }))
                         .child(yes),
                 )
@@ -910,6 +1106,33 @@ impl Shell {
                         })),
                 );
         }
+        let unfolded = self.downloads.detail == Some(id);
+        if self.downloads.confirm != Some(id) {
+            actions = actions.child(
+                button(
+                    "details",
+                    if unfolded { "Hide details" } else { "Details" },
+                    match detail {
+                        Some(_) => format!("What went wrong with {title}, and where its files are"),
+                        None => format!("Where the files of {title} are"),
+                    },
+                )
+                .aria_expanded(unfolded)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let open = &mut this.downloads.detail;
+                    *open = (*open != Some(id)).then_some(id);
+                    cx.notify();
+                })),
+            );
+        }
+        // Where its files are, and what the engine said of a failure.
+        let detail = unfolded.then(|| {
+            let folder = format!("Folder: {}", d.dir().display());
+            match detail {
+                Some(error) => format!("{error}\n{folder}"),
+                None => folder,
+            }
+        });
         let owners = match (d.owners.is_empty(), others) {
             (true, _) => "Kept by no profile. Delete its files when you no longer need them".into(),
             (false, 0) => String::new(),
@@ -917,6 +1140,10 @@ impl Shell {
             (false, n) => format!("{n} other profiles keep it too"),
         };
         let percent = (fraction * 100.).floor();
+        let amount = match d.state {
+            State::Complete => style::size(d.size),
+            _ => format!("{} of {}", style::size(done), style::size(d.size)),
+        };
         let art = div()
             .flex_none()
             .w(px(THUMB_WIDTH))
@@ -924,13 +1151,7 @@ impl Shell {
             .rounded_md()
             .overflow_hidden()
             .bg(rgb(SURFACE))
-            .when_some(
-                match art {
-                    Poster::Ready(image) => Some(image),
-                    _ => None,
-                },
-                |frame, image| frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
-            );
+            .children(art.filling());
         let words = div().flex_1().min_w_0().flex().flex_col().gap_2();
         div()
             .id(SharedString::from(format!("download-{id}")))
@@ -939,7 +1160,8 @@ impl Shell {
             // second is not.
             .aria_label(SharedString::from(
                 format!(
-                    "{title}, {word}, {percent}%. {}{owners}",
+                    "{title}{}, {word}, {percent}%. {}{owners}",
+                    copy.as_ref().map(|c| format!(", {c}")).unwrap_or_default(),
                     if trouble && !status.is_empty() {
                         format!("{} ", status.trim_end_matches('.').to_owned() + ".")
                     } else {
@@ -960,61 +1182,88 @@ impl Shell {
                 words
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(move || format!("download-{id}-size"))
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child(format!(
-                                        "{word} · {} of {}",
-                                        style::size(done),
-                                        style::size(d.size)
-                                    )),
-                            ),
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title.clone()),
                     )
+                    // One that is whole has no way left to go.
+                    .when(d.state != State::Complete, |row| {
+                        row.child(style::progress_said(
+                            SharedString::from(format!("download-{id}-progress")),
+                            format!("{title}, downloaded"),
+                            fraction as f32,
+                            ACCENT,
+                        ))
+                    })
+                    // The state at a glance, in its colour, over what can be
+                    // done about it.
                     .child(
                         div()
-                            .h(px(4.))
-                            .w_full()
-                            .rounded_full()
-                            .bg(rgb(0x2c2b3d))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(style::pill(
+                                word,
+                                match d.state {
+                                    State::Failed | State::Missing => style::Tone::Caution,
+                                    State::Complete => style::Tone::Good,
+                                    State::Running if flowing => style::Tone::Accent,
+                                    _ => style::Tone::Quiet,
+                                },
+                            ))
                             .child(
                                 div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .w(relative(fraction as f32))
-                                    .bg(rgb(ACCENT)),
+                                    .min_w_0()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .debug_selector(move || format!("download-{id}-size"))
+                                            .flex_none()
+                                            .child(amount),
+                                    )
+                                    .children(copy.map(|copy| {
+                                        div()
+                                            .debug_selector(move || format!("download-{id}-copy"))
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(format!("· {copy}"))
+                                    })),
                             ),
                     )
                     .when(!status.is_empty(), |row| {
                         row.child(
                             div()
+                                // Told when it changes, not at every rate.
+                                .id(SharedString::from(format!("download-{id}-state")))
+                                .role(Role::Status)
+                                .aria_label(SharedString::from(match trouble {
+                                    true => format!("{title}: {status}"),
+                                    false => format!("{title}: {word}"),
+                                }))
                                 .text_sm()
                                 .text_color(rgb(if trouble { style::CAUTION } else { MUTED }))
                                 .child(status),
                         )
                     })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(d.dir().display().to_string()),
-                    )
                     .when(!owners.is_empty(), |row| {
                         row.child(div().text_xs().text_color(rgb(MUTED)).child(owners))
                     })
-                    .child(actions),
+                    .child(actions)
+                    .when_some(detail, |row, detail| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("download-{id}-detail")))
+                                .role(Role::Paragraph)
+                                .aria_label(SharedString::from(detail.clone()))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(detail),
+                        )
+                    }),
             )
     }
 
@@ -1040,6 +1289,11 @@ impl Shell {
             .flex_col()
             .gap_3();
         let scale = window.scale_factor();
+        let mut rows = div()
+            .on_children_prepainted(self.downloads.rows.record())
+            .flex()
+            .flex_col()
+            .gap_3();
         for d in &shown {
             // Its title's poster, from the card the library has for it.
             let artwork = d
@@ -1053,13 +1307,72 @@ impl Shell {
                 (THUMB_HEIGHT * scale).round() as u32,
                 cx,
             );
-            list = list.child(self.download_row(d, art, cx));
+            let mut twins = shown
+                .iter()
+                .filter(|o| o.id != d.id && o.title == d.title)
+                .peekable();
+            let copy = twins.peek().is_some().then(|| {
+                let looks = |o: &Download| (copy_said(o), style::size(o.size));
+                match twins.any(|o| looks(o) == looks(d)) {
+                    true => d.file_name.clone(),
+                    false => copy_said(d),
+                }
+            });
+            rows = rows.child(self.download_row(d, art, copy, cx));
+        }
+        if !shown.is_empty() {
+            list = list.child(rows);
         }
         if shown.is_empty() && self.downloads.loaded {
-            list = list.child(div().text_color(rgb(MUTED)).child(
-                "Nothing downloaded yet. Select a torrent title on Home and press W to download it \
-                 for offline viewing.",
-            ));
+            let library = self.shelves.iter().any(|shelf| {
+                shelf
+                    .works
+                    .iter()
+                    .any(|w| matches!(w.source, Some(crate::ui::library::Source::Torrent { .. })))
+            });
+            list = list.child(
+                div()
+                    .id("downloads-empty")
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_3()
+                    .p_6()
+                    .rounded_lg()
+                    .bg(rgb(style::ROW))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Nothing downloaded yet"),
+                    )
+                    .child(div().text_color(rgb(MUTED)).child(
+                        "Downloads play without a connection. On Home, open a title's ⋯ menu \
+                         and choose Download for offline, or select it and press W.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            // Home first when it has something to download.
+                            .child(
+                                style::tab_button("downloads-home", "Choose on Home", library)
+                                    .debug_selector(|| "downloads-home".into())
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.show_home_fresh(w, cx)),
+                                    ),
+                            )
+                            .child(
+                                style::tab_button(
+                                    "downloads-discover",
+                                    "Find a title in Discover",
+                                    !library,
+                                )
+                                .debug_selector(|| "downloads-discover".into())
+                                .on_click(cx.listener(|this, _, w, cx| this.show_discover(w, cx))),
+                            ),
+                    ),
+            );
         }
         // The total is the rows' own numbers added up, so the two agree.
         // What other profiles keep is on this computer too, and is said.
@@ -1082,6 +1395,7 @@ impl Shell {
             style::size(taken),
             size(self.config.limit.unwrap_or(self.device.cache_limit_mib))
         );
+        let offer = self.offer_line(cx);
         let header = self.page_header("downloads", "Downloads".into(), SharedString::default(), cx);
         div()
             .id("downloads")
@@ -1105,6 +1419,7 @@ impl Shell {
             .flex_col()
             .child(self.nav_bar(window, cx))
             .child(header)
+            .children(offer)
             .child(
                 div()
                     .id("downloads-scroll")

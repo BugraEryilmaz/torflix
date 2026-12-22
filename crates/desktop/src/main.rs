@@ -141,16 +141,65 @@ pub fn is_torrent(input: &str) -> bool {
 
 /// An existing video file the player opens, as an absolute path, and its
 /// size.
-pub fn local_media(path: &Path) -> Result<(PathBuf, u64), String> {
-    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+pub fn local_media(path: &Path) -> Result<(PathBuf, u64), Unusable> {
+    let path = std::path::absolute(path).map_err(|_| Unusable::Missing)?;
     if !torflix_player::plays(&path.to_string_lossy()) {
-        return Err(torflix_player::NOT_VIDEO.into());
+        return Err(Unusable::NotVideo);
     }
-    let metadata = std::fs::metadata(&path).map_err(|_| "Cannot find that file".to_owned())?;
+    let metadata = std::fs::metadata(&path).map_err(Unusable::of)?;
     if !metadata.is_file() {
-        return Err("Cannot find a regular media file".into());
+        return Err(Unusable::Folder);
     }
+    std::fs::File::open(&path).map_err(Unusable::of)?;
     Ok((path, metadata.len()))
+}
+
+/// Why a file cannot join the library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unusable {
+    NotVideo,
+    Missing,
+    Folder,
+    Denied,
+    Unreadable,
+}
+
+impl Unusable {
+    fn of(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => Self::Missing,
+            std::io::ErrorKind::PermissionDenied => Self::Denied,
+            _ => Self::Unreadable,
+        }
+    }
+
+    /// Said of one file after its name: "it is not a video".
+    pub fn said(self, several: bool) -> &'static str {
+        match (self, several) {
+            (Self::NotVideo, false) => "it is not a video",
+            (Self::NotVideo, true) => "they are not videos",
+            (Self::Missing, false) => "it is not there any more",
+            (Self::Missing, true) => "they are not there any more",
+            (Self::Folder, false) => "it is a folder",
+            (Self::Folder, true) => "they are folders",
+            (Self::Denied, false) => "Torflix may not read it",
+            (Self::Denied, true) => "Torflix may not read them",
+            (Self::Unreadable, false) => "it could not be read",
+            (Self::Unreadable, true) => "they could not be read",
+        }
+    }
+}
+
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotVideo => torflix_player::NOT_VIDEO,
+            Self::Missing => "Cannot find that file",
+            Self::Folder => "That is a folder. Choose the video inside it",
+            Self::Denied => "Torflix may not read that file. Check who can open it",
+            Self::Unreadable => "That file could not be read",
+        })
+    }
 }
 
 /// Resolve a torrent or magnet named on the command line and add its largest
@@ -324,6 +373,8 @@ fn main() {
     let has_background = services.background.is_some();
     gpui_platform::application().run(move |cx: &mut App| {
         ui::home::bind_keys(cx);
+        // A scrolling measurement moves the shelves itself.
+        cx.set_reduce_motion(bench.is_some() || platform::motion::reduced());
         let (send, commands) = async_channel::unbounded();
         // A timed --play run has nothing to return to, so it skips the tray.
         let tray = if want_tray && play.is_none() {
@@ -363,6 +414,7 @@ fn main() {
                     let mut shell = Shell::new(services, start, window, cx);
                     shell.tray = shell_tray;
                     shell.listen_media(window, cx);
+                    shell.follow_reduced_motion(window, cx);
                     shell
                 });
                 let weak = shell.downgrade();

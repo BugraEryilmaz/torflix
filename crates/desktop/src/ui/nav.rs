@@ -4,8 +4,8 @@
 //! player and the profile picker shares the top bar and a page header.
 
 use gpui::{
-    Context, FontWeight, MouseButton, MouseDownEvent, Role, SharedString, Window, div, prelude::*,
-    px, rgb,
+    AnimationExt, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, Role, SharedString,
+    Window, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
@@ -15,6 +15,8 @@ use crate::ui::style;
 
 /// Narrower than this, in rems, the top bar turns compact.
 const COMPACT_REMS: f32 = 52.;
+/// With something playing, the profile's name needs a bar this wide.
+const NAMED_REMS: f32 = 72.;
 /// Notices longer than this, in characters, take their own line.
 const NOTICE_INLINE: usize = 60;
 
@@ -34,6 +36,7 @@ impl Shell {
         if page != Page::Player && !finding {
             self.handoff = false;
             self.holding = None;
+            self.discover.picking = None;
             self.hold_here = false;
         }
         // A title still opening belongs to the page it was asked on.
@@ -151,6 +154,59 @@ impl Shell {
     /// The bar at the top of every page but the player's.
     ///
     /// Below this width, in rems, the bar drops its wordmark and labels.
+    /// The line of notice that was just cleared: it folds up as it fades,
+    /// out of reach of the keys and the pointer.
+    ///
+    /// `line` is whether it has a line of its own, and not a place in the bar.
+    fn notice_leaving(&mut self, line: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.notice.is_empty() {
+            self.notice_was = Some((self.notice.clone(), self.page, line));
+            self.notice_gone = None;
+            return None;
+        }
+        // Another page has its own arrival.
+        if let Some((was, page, line)) = self.notice_was.take()
+            && page == self.page
+            && !cx.reduce_motion()
+        {
+            let gone = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::ui::motion::LEAVE)
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.notice_gone = None;
+                    cx.notify();
+                });
+            });
+            self.notice_gone = Some((was, line, gone));
+        }
+        let (was, line, _) = self.notice_gone.as_ref()?;
+        if !line {
+            // It fades where it stood, in the bar.
+            return None;
+        }
+        let height = self.notice_height.get();
+        Some(
+            div()
+                .debug_selector(|| "notice-leaving".into())
+                .w_full()
+                .overflow_hidden()
+                .bg(rgb(style::ROW))
+                .text_sm()
+                .text_color(rgb(style::WARNING))
+                .child(div().px_6().py_2().child(was.clone()))
+                .with_animation(
+                    "notice-out",
+                    gpui::Animation::new(crate::ui::motion::LEAVE),
+                    move |line, gone| {
+                        let left = (1. - gone).clamp(0., 1.);
+                        line.h(height * left).opacity(left)
+                    },
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn nav_bar(
         &mut self,
         window: &mut Window,
@@ -159,6 +215,11 @@ impl Shell {
         // Too narrow for every label: the wordmark goes and the buttons on
         // the right keep only their symbols.
         let compact = window.viewport_size().width / window.rem_size() < COMPACT_REMS;
+        // What is playing takes room that the profile's name otherwise has:
+        // its circle says enough, and a name cut to a letter says nothing.
+        let named = !compact
+            && (self.session.is_none()
+                || window.viewport_size().width / window.rem_size() >= NAMED_REMS);
         // A title page belongs to the tab it was opened from.
         let current = match self.page {
             Page::Title => match self.back_target() {
@@ -205,13 +266,21 @@ impl Shell {
                 .active(|s| s.bg(rgb(style::PRESSED)))
                 .child(text)
         };
+        let opening = self.opening();
         let playing = self.session.as_ref().map(|session| {
             let position = session.state.position.clone();
-            if position.is_empty() {
+            let what = if position.is_empty() {
                 session.title.to_string()
             } else {
                 format!("{}  ·  {position}", session.title)
-            }
+            };
+            // What it is doing now, in a word and a sign.
+            let (doing, sign) = match (opening, session.state.paused) {
+                (true, _) => ("Opening", "…"),
+                (false, true) => ("Paused:", "❚❚"),
+                (false, false) => ("Playing", "▶"),
+            };
+            (doing, sign, what)
         });
         let profile = self
             .profile
@@ -250,6 +319,12 @@ impl Shell {
             });
         let long = self.notice.chars().count() > NOTICE_INLINE || compact || failure.is_some();
         let notice = self.notice.clone();
+        let leaving = self.notice_leaving(long, cx);
+        let fading = self
+            .notice_gone
+            .as_ref()
+            .and_then(|(was, line, _)| (!line).then(|| was.clone()));
+        let notice_height = self.notice_height.clone();
         let bar = div()
             .id("top-bar")
             .role(Role::Navigation)
@@ -339,38 +414,101 @@ impl Shell {
             .child(
                 div()
                     .id("notice")
-                    .role(Role::Status)
-                    .aria_label(self.notice.clone())
+                    // One with a line of its own is said there.
+                    .when(!long && !self.notice.is_empty(), |slot| {
+                        slot.role(Role::Status).aria_label(self.notice.clone())
+                    })
                     .flex_1()
-                    .min_w(px(40.))
-                    .px_3()
+                    .when_some(fading, |slot, was| {
+                        slot.min_w(px(40.)).px_3().child(
+                            div()
+                                .debug_selector(|| "notice-short-leaving".into())
+                                .truncate()
+                                .child(was)
+                                .with_animation(
+                                    "notice-short-out",
+                                    gpui::Animation::new(crate::ui::motion::LEAVE),
+                                    |words, gone| words.opacity((1. - gone).clamp(0., 1.)),
+                                ),
+                        )
+                    })
+                    // No room is kept for what is not said here.
+                    .when(!long && !self.notice.is_empty(), |slot| {
+                        slot.min_w(px(40.)).px_3()
+                    })
                     .truncate()
                     .text_sm()
                     .text_color(rgb(style::WARNING))
-                    .when(!long, |slot| slot.child(self.notice.clone())),
+                    .when(!long && !self.notice.is_empty(), |slot| {
+                        // Each new one eases in, as the full line does.
+                        slot.child(crate::ui::motion::fade(
+                            SharedString::from(format!("notice-in-{}", self.notice)),
+                            div()
+                                .debug_selector(|| "notice-short".into())
+                                .truncate()
+                                .child(match under_way(&self.notice) {
+                                    true => crate::ui::motion::waiting(
+                                        "notice-ring",
+                                        div().truncate().child(self.notice.clone()),
+                                        0xffffff,
+                                    )
+                                    .into_any_element(),
+                                    false => self.notice.clone().into_any_element(),
+                                }),
+                        ))
+                    }),
             )
-            .when_some(playing, |bar, playing| {
+            .when_some(playing, |bar, (doing, sign, playing)| {
+                let stops = SharedString::from(format!("Stop {playing}"));
                 bar.child(
-                    div()
-                        .id("now-playing")
+                    style::tabbable(div().id("now-playing").border_1().border_color(rgba(0)))
+                        .debug_selector(|| "now-playing".into())
                         .role(Role::Button)
                         .aria_label(SharedString::from(format!(
-                            "Playing {playing}. Show the player"
+                            "{doing} {playing}. Show the player"
                         )))
                         .aria_keyshortcuts("C")
+                        // Its name in full, which a narrow window cuts.
+                        .tooltip(crate::ui::style::tip(playing.clone()))
                         .max_w(px(320.))
                         .truncate()
                         .rounded_full()
                         .px_3()
                         .py(px(6.))
-                        .mr_2()
+                        .mr_1()
                         .bg(rgb(style::RAISED))
                         .hover(|s| s.bg(rgb(style::HOVER)))
                         .active(|s| s.bg(rgb(style::PRESSED)))
                         .cursor_pointer()
                         .text_sm()
                         .on_click(cx.listener(|this, _, window, cx| this.show_controls(window, cx)))
-                        .child(format!("▶  {playing}")),
+                        .child(format!("{sign}  {playing}")),
+                )
+                // Done watching: it stops from any page, its place kept.
+                .child(
+                    style::tabbable(div().id("now-stop").border_1().border_color(rgba(0)))
+                        .debug_selector(|| "now-stop".into())
+                        .role(Role::Button)
+                        .aria_label(stops)
+                        .tooltip(crate::ui::style::tip("Stop"))
+                        .flex_none()
+                        .mr_2()
+                        .p(px(8.))
+                        .rounded_full()
+                        .bg(rgb(style::RAISED))
+                        .hover(|s| s.bg(rgb(style::HOVER)))
+                        .active(|s| s.bg(rgb(style::PRESSED)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.send(torflix_player::Action::Quit);
+                            // The button goes with what it stops.
+                            this.restore_focus(window, cx);
+                        }))
+                        .child(crate::ui::icons::icon(
+                            crate::ui::icons::Icon::Stop,
+                            12.,
+                            0xf4f3ff,
+                        )),
                 )
             })
             .child(
@@ -423,13 +561,16 @@ impl Shell {
                             .font_weight(FontWeight::BOLD)
                             .child(profile.chars().take(1).collect::<String>().to_uppercase()),
                     )
-                    .when(!compact, |button| {
+                    .when(named, |button| {
                         button.child(div().min_w_0().truncate().child(profile.to_string()))
                     })
                     .aria_label(SharedString::from(format!(
                         "Profile {profile}. Switch profile"
                     )))
                     .aria_keyshortcuts("P")
+                    .when(!named, |button| {
+                        button.tooltip(style::tip(format!("{profile}. Switch profile")))
+                    })
                     .debug_selector(|| "profile".into())
                     .ml_1()
                     .max_w(px(200.))
@@ -437,26 +578,61 @@ impl Shell {
                     .text_sm()
                     .on_click(cx.listener(|this, _, window, cx| this.show_profiles(window, cx))),
             );
+        let bottom = self.header_bottom.clone();
         div()
             .id("header")
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
+            .child(
+                gpui::canvas(
+                    move |bounds: gpui::Bounds<gpui::Pixels>, _, _| bottom.set(bounds.bottom()),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(bar)
+            .children(leaving)
             .when(long && !notice.is_empty(), |header| {
-                header.child(
+                header.child(crate::ui::motion::fade(
+                    "notice-in",
                     div()
                         .id("notice-line")
                         .debug_selector(|| "notice-line".into())
                         .role(Role::Status)
                         .aria_label(notice.clone())
+                        .relative()
+                        .child(
+                            gpui::canvas(
+                                move |area: gpui::Bounds<gpui::Pixels>, _, _| {
+                                    notice_height.set(area.size.height)
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
                         .w_full()
                         .px_6()
                         .py_2()
                         .bg(rgb(style::ROW))
                         .text_sm()
                         .text_color(rgb(style::WARNING))
-                        .when(failure.is_none(), |line| line.child(notice.clone()))
+                        .when(failure.is_none(), |line| {
+                            line.child(match under_way(&notice) {
+                                true => crate::ui::motion::waiting(
+                                    "notice-line-ring",
+                                    notice.clone(),
+                                    0xffffff,
+                                )
+                                .into_any_element(),
+                                false => notice.clone().into_any_element(),
+                            })
+                        })
                         .when_some(failure, |line, (retry, detail, open)| {
                             use crate::ui::home::Retry;
                             // A saved torrent that failed can be swapped for
@@ -472,6 +648,10 @@ impl Shell {
                                 _ => None,
                             }
                             .map(|w| (w.id, detail.clone().unwrap_or_default()));
+                            let show = match &retry {
+                                Retry::AddedSeveral(first) => Some(*first),
+                                _ => None,
+                            };
                             // A local file that failed can be pointed at
                             // where it is now.
                             let locate = match &retry {
@@ -488,12 +668,53 @@ impl Shell {
                             };
                             let action = match &retry {
                                 Retry::Play(_) => Some(("Try again", "Try playing it again")),
+                                Retry::Download(_) => {
+                                    Some(("Try again", "Try playing the download again"))
+                                }
                                 Retry::Search => Some(("Try again", "Search again")),
+                                Retry::Genre(_) => Some(("Try again", "Ask for the genre again")),
                                 Retry::Import(_) => Some(("Try again", "Open the torrent again")),
+                                Retry::OpenHit(_, play) | Retry::OpenCard(_, play) => Some((
+                                    "Try again",
+                                    if *play {
+                                        "Try playing it again"
+                                    } else {
+                                        "Try opening it again"
+                                    },
+                                )),
+                                Retry::SaveImport => Some(("Try again", "Try adding it again")),
+                                Retry::SaveTitle => Some(("Try again", "Save the title again")),
+                                Retry::Reload => Some(("Try again", "Read it again")),
                                 Retry::Accounts => {
                                     Some(("Open Settings", "Open the TMDB token in Settings"))
                                 }
+                                Retry::Downloads => Some(("Open Downloads", "Open Downloads")),
+                                Retry::Added(_) => Some(("▶ Play", "Play the file just added")),
+                                Retry::AddedSeveral(_) => {
+                                    Some(("▶ Play", "Play the first of the files just added"))
+                                }
+                                Retry::ShowHome(_) => {
+                                    Some(("Show on Home", "Show what was added on Home"))
+                                }
                                 Retry::Nothing => None,
+                            }
+                            .map(|(label, said)| {
+                                (SharedString::from(label), SharedString::from(said))
+                            });
+                            // Of several files added, the one it starts.
+                            let action = match &retry {
+                                Retry::AddedSeveral(first) => match self.card(*first) {
+                                    Some(card) => Some((
+                                        format!("▶ Play “{}”", shortened(&card.title, 32)).into(),
+                                        format!(
+                                            "Play {}, the first of the files just added",
+                                            card.title
+                                        )
+                                        .into(),
+                                    )),
+                                    None => action,
+                                },
+                                _ => action,
                             };
                             line.flex()
                                 .flex_col()
@@ -507,7 +728,7 @@ impl Shell {
                                         .child(div().flex_1().min_w(px(200.)).child(notice.clone()))
                                         .when_some(action, |row, (label, said)| {
                                             row.child(
-                                                style::tab_button("failure-retry", label, true)
+                                                style::tab_button("failure-retry", &label, true)
                                                     .debug_selector(|| "failure-retry".into())
                                                     .aria_label(said)
                                                     .text_sm()
@@ -516,6 +737,21 @@ impl Shell {
                                                             this.retry(retry.clone(), w, cx)
                                                         },
                                                     )),
+                                            )
+                                        })
+                                        .when_some(show, |row, first| {
+                                            row.child(
+                                                style::tab_button(
+                                                    "added-show",
+                                                    "Show on Home",
+                                                    false,
+                                                )
+                                                .debug_selector(|| "added-show".into())
+                                                .aria_label("Show what was added on Home")
+                                                .text_sm()
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.retry(Retry::ShowHome(first), w, cx)
+                                                })),
                                             )
                                         })
                                         .when_some(locate, |row, work| {
@@ -583,7 +819,7 @@ impl Shell {
                                     )
                                 })
                         }),
-                )
+                ))
             })
     }
 
@@ -598,13 +834,46 @@ impl Shell {
         self.failure = None;
         self.notice = SharedString::default();
         match retry {
-            Retry::Play(card) => match self.card(card) {
-                Some(found) => self.play_card(&found, window, cx),
-                None => self.report("That title is no longer in the library".into(), cx),
-            },
+            Retry::ShowHome(card) => {
+                self.show_home(window, cx);
+                if let Some((shelf, item)) = self.find(card) {
+                    self.select(shelf, item, window, cx);
+                }
+            }
+            Retry::Play(card) | Retry::Added(card) | Retry::AddedSeveral(card) => {
+                match self.card(card) {
+                    Some(found) => self.play_card(&found, window, cx),
+                    None => self.report("That title is no longer in the library".into(), cx),
+                }
+            }
+            Retry::Download(id) => self.play_download(id, window, cx),
             Retry::Search => self.search_titles(window, cx),
+            Retry::Genre(genre) => {
+                if self.page != Page::Discover {
+                    self.show_discover(window, cx);
+                }
+                self.choose_genre(Some(genre), window, cx)
+            }
             Retry::Import(input) => self.resolve_input(input, window, cx),
+            Retry::OpenHit(hit, play) => {
+                if play {
+                    self.hold_opening(hit.name.clone(), window, cx);
+                }
+                self.look_up(*hit, play, window, cx)
+            }
+            Retry::OpenCard(open, play) => self.open_card(*open, play, window, cx),
+            Retry::SaveImport => self.confirm_import(window, cx),
+            Retry::SaveTitle => self.save_title(window, cx),
+            Retry::Reload => {
+                self.refresh(None, window, cx);
+                match self.page {
+                    Page::Activity => self.reload_activity(false, cx),
+                    Page::Downloads => self.reload_downloads(cx),
+                    _ => {}
+                }
+            }
             Retry::Accounts => self.connect_catalog(window, cx),
+            Retry::Downloads => self.show_downloads(window, cx),
             Retry::Nothing => {}
         }
         cx.notify();
@@ -674,7 +943,11 @@ impl Shell {
             self.page,
             Page::Discover | Page::Downloads | Page::Activity | Page::Settings
         );
-        let back = !tabbed || matches!(target, Page::Title | Page::Player);
+        // Setting up a new profile: the way back to its steps stays in sight.
+        let setting_up =
+            self.welcome.is_some() && self.page == Page::Settings && target == Page::Home;
+        let to = if setting_up { "Setup".into() } else { to };
+        let back = !tabbed || setting_up || matches!(target, Page::Title | Page::Player);
         // A status too long for the room beside the heading takes a line
         // of its own below it and wraps there, never cut.
         let said = !status.is_empty();
@@ -727,7 +1000,29 @@ impl Shell {
                     .when(said, |line| line.min_w(gpui::rems(18.)))
                     .text_sm()
                     .text_color(rgb(style::WARNING))
-                    .child(status),
+                    .child(match under_way(&status) {
+                        true => crate::ui::motion::waiting("status-ring", status, 0xffffff)
+                            .into_any_element(),
+                        false => status.into_any_element(),
+                    }),
             )
     }
+}
+
+/// `text`, cut to `most` characters where it is longer.
+fn shortened(text: &str, most: usize) -> String {
+    match text.chars().count() > most {
+        true => {
+            let kept: String = text.chars().take(most - 1).collect();
+            format!("{}…", kept.trim_end())
+        }
+        false => text.to_owned(),
+    }
+}
+
+/// A line that says something is being done, for as long as it is.
+fn under_way(line: &str) -> bool {
+    ["Opening ", "Finding ", "Stopping "]
+        .iter()
+        .any(|start| line.starts_with(start))
 }

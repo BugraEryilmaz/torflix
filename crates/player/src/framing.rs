@@ -33,6 +33,8 @@ pub enum Action {
     SubtitleDelay(i32),
     /// Set the subtitle delay to this many milliseconds.
     SubtitleDelayTo(i32),
+    /// Draw subtitles at this many percent of their usual size.
+    SubtitleSize(u8),
     /// Louder or quieter by this many percent.
     Volume(i32),
     /// Set how loud it plays, in percent.

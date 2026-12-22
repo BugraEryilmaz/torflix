@@ -23,6 +23,7 @@ pub struct Options {
     pub start: f64,
     /// Percent.
     pub volume: u8,
+    pub muted: bool,
     pub fill: bool,
     /// Percent of the picture height.
     pub subtitle_lift: u8,
@@ -46,6 +47,7 @@ impl Default for Options {
         Self {
             start: 0.,
             volume: 100,
+            muted: false,
             fill: false,
             subtitle_lift: 0,
             subtitle_size: 100,
@@ -204,6 +206,8 @@ pub struct Snapshot {
     /// Seconds played and total, once the demuxer knows them.
     pub time: Option<f64>,
     pub duration: Option<f64>,
+    /// How far what is read ahead reaches: up to here it plays at once.
+    pub buffered: Option<f64>,
     pub transfer: String,
     /// What the viewer waits on, in plain words: see [`Progress::summary`].
     pub summary: String,
@@ -225,9 +229,14 @@ pub struct Snapshot {
     pub subtitle_delay_ms: i64,
     /// The file is loaded and its subtitle files were tried.
     pub loaded: bool,
+    /// The file's first frame is on the screen (or its first sound out, for
+    /// a file without a picture): it plays, or stands paused there.
+    pub presented: bool,
     /// How loud it plays, in percent, once the player says.
     pub volume: Option<u8>,
     pub muted: bool,
+    /// Where the file's own chapters say the end credits start, in seconds.
+    pub credits: Option<f64>,
 }
 
 fn mapping(source: &str, target: &str) -> &'static str {
@@ -336,6 +345,7 @@ fn sample(
         },
         time: get("time-pos").parse().ok(),
         duration: get("duration").parse().ok(),
+        buffered: get("demuxer-cache-time").parse().ok(),
         transfer: {
             let mut line = transfer;
             if let Ok(ahead) = get("demuxer-cache-duration").parse::<f64>() {
@@ -361,12 +371,44 @@ fn sample(
             .map(|d| (d * 1000.).round() as i64)
             .unwrap_or(0),
         loaded: false,
+        presented: false,
         volume: get("volume")
             .parse::<f64>()
             .ok()
             .map(|v| v.round().clamp(0., 100.) as u8),
         muted: get("mute") == "yes",
+        credits: credits_chapter(&chapters(mpv)),
     }
+}
+
+/// The file's chapters: where each starts and what it is called.
+fn chapters(mpv: &Mpv) -> Vec<(f64, String)> {
+    let count = mpv.get("chapter-list/count").parse::<usize>().unwrap_or(0);
+    (0..count)
+        .filter_map(|i| {
+            let get = |field: &str| mpv.get(&format!("chapter-list/{i}/{field}"));
+            Some((get("time").parse().ok()?, get("title")))
+        })
+        .collect()
+}
+
+/// Where the end credits start, if a chapter is named for them. Opening
+/// credits come first, so only a chapter with others before it counts, and
+/// the last such one.
+fn credits_chapter(chapters: &[(f64, String)]) -> Option<f64> {
+    chapters
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, (_, title))| {
+            let title = title.to_lowercase();
+            !title.contains("opening")
+                && ["credits", "ending", "outro"]
+                    .iter()
+                    .any(|name| title.contains(name))
+        })
+        .map(|(_, (at, _))| *at)
+        .next_back()
 }
 
 /// Set how loud it plays, from 0 to 100 percent. Changing it turns the
@@ -420,6 +462,7 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
         Action::SubtitleDelayTo(ms) => {
             mpv.command(&["set", "sub-delay", &format!("{:.3}", ms as f64 / 1000.)])
         }
+        Action::SubtitleSize(percent) => mpv.command(&["set", "sub-scale", &sub_scale(percent)]),
         Action::Volume(step) => {
             let now = mpv.get("volume").parse::<f64>().unwrap_or(100.);
             set_volume(mpv, now + f64::from(step))
@@ -516,6 +559,11 @@ type Rollback = Box<dyn FnOnce() -> Result<Source, String> + Send>;
 
 /// Open `source` as the next load, paused at `start` seconds. Returns its
 /// transfer status sampler, and where a failed read of it is told.
+/// mpv's `sub-scale` for a subtitle size in percent.
+fn sub_scale(percent: u8) -> String {
+    format!("{:.2}", f64::from(percent.clamp(50, 250)) / 100.)
+}
+
 fn load(mpv: &Mpv, source: Source, start: f64, n: u64) -> Result<(Status, ReadFailure), String> {
     let format = format_of(&source.name)?;
     let failed = ReadFailure::default();
@@ -590,7 +638,7 @@ pub unsafe fn play(
     let log = std::env::var("TORFLIX_MPV_LOG").unwrap_or_default();
     let volume = options.volume.min(100).to_string();
     let sub_pos = (100 - options.subtitle_lift.min(90)).to_string();
-    let sub_scale = format!("{:.2}", options.subtitle_size.clamp(50, 250) as f64 / 100.);
+    let sub_scale = sub_scale(options.subtitle_size);
     let alang = options.audio_languages.join(",");
     let cache = if options.read_ahead { "yes" } else { "auto" };
     let hwdec = |native| {
@@ -628,6 +676,7 @@ pub unsafe fn play(
         ("demuxer-max-bytes", "64MiB"),
         ("demuxer-max-back-bytes", "16MiB"),
         ("volume", &volume),
+        ("mute", if options.muted { "yes" } else { "no" }),
         ("panscan", if options.fill { "1" } else { "0" }),
         ("sub-pos", &sub_pos),
         ("sub-scale", &sub_scale),
@@ -698,6 +747,8 @@ pub unsafe fn play(
     let mut current: Option<i64> = None;
     let mut retired: Vec<i64> = Vec::new();
     let mut loaded = false;
+    // The player says so once a file's first frame is out.
+    let mut presented = false;
     let mut loads: u64 = 0;
     let mut generation: u64 = 0;
     let mut switch_status = SwitchStatus::Idle;
@@ -714,6 +765,7 @@ pub unsafe fn play(
             Update::Start(entry) => {
                 current = Some(entry);
                 loaded = false;
+                presented = false;
             }
             Update::Loaded => {
                 loaded = true;
@@ -727,6 +779,7 @@ pub unsafe fn play(
                 }
             }
             Update::Restart => {
+                presented |= loaded;
                 if pending.as_ref().is_some_and(|p| p.loaded) {
                     restarted = true;
                 }
@@ -982,6 +1035,7 @@ pub unsafe fn play(
             last.summary = progress.summary;
             last.generation = generation;
             last.loaded = loaded;
+            last.presented = presented;
             last.switch = switch_status.clone();
             if let Some(p) = &pending {
                 // Positions during a switch belong to no settled file.
@@ -1019,6 +1073,31 @@ mod tests {
         }
         assert!(!plays("notes.txt"));
         assert!(!plays("Film"));
+    }
+
+    /// Chapters named for the end credits mark them; the opening's do not.
+    #[test]
+    fn end_credits_are_read_from_the_files_chapters() {
+        let chapters = |names: &[&str]| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (i as f64 * 600., (*name).to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let at = |names: &[&str]| credits_chapter(&chapters(names));
+        assert_eq!(at(&["Intro", "Part A", "End Credits"]), Some(1200.));
+        assert_eq!(at(&["Opening Credits", "Part A", "Part B"]), None);
+        assert_eq!(
+            at(&["Part A", "Opening credits", "Part B", "Credits"]),
+            Some(1800.)
+        );
+        assert_eq!(
+            at(&["Avant", "OP", "Part B", "Ending", "Preview"]),
+            Some(1800.)
+        );
+        assert_eq!(at(&["Credits"]), None, "the whole file");
+        assert_eq!(at(&[]), None);
     }
 
     #[test]

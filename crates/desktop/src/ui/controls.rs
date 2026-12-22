@@ -14,10 +14,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, SharedString,
-    Task, Toggled, Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px,
-    relative, rgb, rgba,
+    AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
+    SharedString, Task, Toggled, Window, canvas, div, linear_color_stop, linear_gradient,
+    prelude::*, px, relative, rgb, rgba,
 };
 use torflix_core::policy::tracks::SubtitleControl;
 use torflix_player::{Action, Edge, TrackKind, clock, shortcut};
@@ -25,6 +25,7 @@ use torflix_player::{Action, Edge, TrackKind, clock, shortcut};
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{Shell, button_style};
 use crate::ui::icons::{Icon, icon};
+use crate::ui::motion;
 use crate::ui::style;
 use crate::ui::style::tip;
 
@@ -49,13 +50,30 @@ pub enum Panel {
     Sources,
 }
 
+impl Panel {
+    fn width(self) -> f32 {
+        match self {
+            Panel::Details => DETAILS_WIDTH,
+            Panel::Sources => SOURCES_WIDTH,
+            Panel::Audio | Panel::Subtitles => TRACKS_WIDTH,
+        }
+    }
+}
+
 /// The pointer and the seek bar on the player page.
 #[derive(Default)]
 pub struct Chrome {
+    /// The Details panel's parts that were asked for: the finer framing
+    /// controls, and what the renderer says of itself.
+    pub adjusting: bool,
+    pub technical: bool,
     /// The pointer is in the bottom zone.
     pub pointer_in_bar: bool,
     /// The last click on the picture closed a panel rather than pausing.
     pub click_closed_panel: bool,
+    /// A click on the picture is about to pause or play, unless it turns
+    /// out to be the first of a double click.
+    pub click_pause: Option<Task<()>>,
     /// Where the seek bar was laid out.
     pub seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The fraction of the file under the pointer over the seek bar.
@@ -70,12 +88,34 @@ pub struct Chrome {
     pub cursor_task: Option<Task<()>>,
     /// The panel option Up and Down last moved to. None until they are
     /// used, when the current option is the starting point.
-    pub panel_cursor: Option<usize>,
+    pub panel_on: Option<PanelRow>,
     /// How many times the pointer was hidden, for tests.
     pub cursor_hides: usize,
     /// The open panel's scroll, so the keyed option stays in view.
     pub panel_scroll: gpui::ScrollHandle,
     pub panel_rows: crate::ui::discover::Rows,
+    /// The bar was drawn in the last frame.
+    pub bar_was: bool,
+    /// The bar is leaving: drawn fading until this is done.
+    pub bar_leaving: Option<Task<()>>,
+    /// The panel drawn in the last frame.
+    pub panel_was: Option<Panel>,
+    /// A panel that was closed: drawn fading, out of the pointer's way,
+    /// until this is done.
+    pub panel_leaving: Option<(Panel, Task<()>)>,
+    /// The next episode's card as last drawn, and once it was sent away,
+    /// until it has faded.
+    pub(crate) credits_was: Option<crate::ui::autoplay::CreditsCard>,
+    pub(crate) credits_leaving: Option<(crate::ui::autoplay::CreditsCard, Task<()>)>,
+}
+
+/// What a row of a panel is, however the rows move about it: the keys stay
+/// on it, and Enter chooses that and nothing that came in its place.
+#[derive(Clone)]
+pub enum PanelRow {
+    Track(Action),
+    Saved(String, usize),
+    Found(Box<torflix_core::policy::release::Candidate>),
 }
 
 /// What choosing a panel option does.
@@ -83,15 +123,108 @@ pub struct Chrome {
 enum PanelOption {
     Track(Action),
     Source(usize),
+    /// A source just found for the title playing, by candidate.
+    Found(usize),
+}
+
+/// How long a click on the picture waits for a second one.
+const DOUBLE_CLICK: Duration = Duration::from_millis(220);
+
+/// A line that shows or hides a part of a panel.
+fn fold(
+    id: &'static str,
+    text: &str,
+    open: bool,
+    pressed: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    div().flex().child(
+        style::quiet(id, &format!("{text} {}", if open { "▴" } else { "▾" }))
+            .debug_selector(move || id.to_owned())
+            .aria_label(SharedString::from(text.to_owned()))
+            .aria_expanded(open)
+            .px_0()
+            .py_1()
+            .text_sm()
+            .on_click(pressed),
+    )
 }
 
 fn row() -> gpui::Div {
     div().flex().flex_wrap().items_center().gap_2()
 }
 
+/// A name, then its value between the buttons that lower and raise it.
+fn stepper(name: &str, value: &str, less: impl IntoElement, more: impl IntoElement) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .child(label(name).w(gpui::rems(4.25)))
+        .child(less)
+        .child(
+            div()
+                .w(gpui::rems(3.))
+                .flex()
+                .justify_center()
+                .child(value.to_owned()),
+        )
+        .child(more)
+}
+
 fn label(text: &str) -> gpui::Div {
     div().text_color(rgb(MUTED)).child(text.to_owned())
 }
+
+/// There is more of a list than fits, further down.
+fn more_below(scroll: &gpui::ScrollHandle) -> bool {
+    scroll.max_offset().y + scroll.offset().y > px(8.)
+}
+
+/// How long a list is, is known once it is laid out: when that is not what
+/// was `drawn`, it is drawn again. Goes after the list.
+fn drawn_as(
+    scroll: &gpui::ScrollHandle,
+    drawn: bool,
+    cx: &Context<Shell>,
+) -> impl IntoElement + use<> {
+    let (scroll, shell) = (scroll.clone(), cx.entity_id());
+    gpui::canvas(
+        move |_, window, _| {
+            if more_below(&scroll) != drawn {
+                window.on_next_frame(move |_, cx| cx.notify(shell));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .size_0()
+}
+
+impl Chrome {
+    /// Under a list on the opening card: its keys, and whether there is
+    /// more of it than is seen.
+    pub(crate) fn list_hint(&self, cx: &Context<Shell>) -> gpui::Div {
+        let more = more_below(&self.panel_scroll);
+        div()
+            .debug_selector(move || match more {
+                true => "handoff-more".into(),
+                false => "handoff-all".into(),
+            })
+            .flex_none()
+            .text_xs()
+            .text_color(rgb(if more { 0xcfcde6 } else { style::FAINT }))
+            .child(match more {
+                true => "Scroll for more ↓  ·  ↑ ↓ to move  ·  Enter to play",
+                false => "↑ ↓ to move · Enter to play",
+            })
+            .child(drawn_as(&self.panel_scroll, more, cx))
+    }
+}
+
+/// How wide each panel is: what stands beside one keeps clear of it.
+const TRACKS_WIDTH: f32 = 340.;
+const DETAILS_WIDTH: f32 = 460.;
+pub(crate) const SOURCES_WIDTH: f32 = 360.;
 
 /// A panel over the video: translucent, scrolling and above the bar.
 pub(crate) fn panel_frame(
@@ -114,11 +247,31 @@ pub(crate) fn panel_frame(
         .flex()
         .flex_col()
         .gap_3()
+        .rounded_lg()
         .bg(rgba(style::PANEL_GLASS))
 }
 
+/// The key that does what a framing button does.
+fn framing_key(action: Action) -> Option<&'static str> {
+    Some(match action {
+        Action::Fit => "1",
+        Action::Fill => "2",
+        Action::Bars => "B",
+        Action::Reset => "R",
+        Action::Zoom(by) if by > 0 => "=",
+        Action::Zoom(_) => "−",
+        Action::Pan(-1, _) => "A",
+        Action::Pan(1, _) => "D",
+        Action::Pan(_, -1) => "W",
+        Action::Pan(..) => "S",
+        Action::Subtitle(by) if by > 0 => "Shift+↑",
+        Action::Subtitle(_) => "Shift+↓",
+        _ => return None,
+    })
+}
+
 /// How a panel with options is used from the keyboard.
-pub(crate) const PANEL_KEYS: &str = "↑ ↓ to move · Enter to choose · Esc to close";
+const PANEL_KEYS: &str = "↑ ↓ to move · Enter or Space to choose · Esc to close";
 
 /// A button on the bar: an icon, and its name beside it where one is
 /// given. No fill until the pointer is over it.
@@ -209,24 +362,33 @@ impl Shell {
     ) -> impl IntoElement + use<> {
         // Fit and Fill are a choice of two: the chosen one says so.
         let choice = matches!(action, Action::Fit | Action::Fill);
-        button_style(active)
-            .id(SharedString::from(format!("{action:?}")))
-            .debug_selector(move || format!("{action:?}"))
-            .role(if choice {
-                Role::RadioButton
+        // The chosen one looks as a chosen value does anywhere.
+        match choice {
+            true => style::tabbable(style::chip_style(active)),
+            false => button_style(active),
+        }
+        .id(SharedString::from(format!("{action:?}")))
+        .debug_selector(move || format!("{action:?}"))
+        .role(if choice {
+            Role::RadioButton
+        } else {
+            Role::Button
+        })
+        .when(choice, |b| {
+            b.aria_toggled(if active {
+                Toggled::True
             } else {
-                Role::Button
+                Toggled::False
             })
-            .when(choice, |b| {
-                b.aria_toggled(if active {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-            })
-            .aria_label(SharedString::from(description.to_owned()))
-            .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
-            .child(name.to_owned())
+        })
+        .aria_label(SharedString::from(description.to_owned()))
+        // What a sign does, and its key, for the pointer resting on it.
+        .tooltip(tip(match framing_key(action) {
+            Some(key) => format!("{description} ({key})"),
+            None => description.to_owned(),
+        }))
+        .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
+        .child(name.to_owned())
     }
 
     fn bar_action(
@@ -287,17 +449,46 @@ impl Shell {
         self.activity(window, cx);
     }
 
-    /// Playback has not reported a length and a playing position yet: the
-    /// stream is still opening, so Stop stays in reach and the page says
-    /// what is happening.
+    /// Playback has not shown a picture yet: the stream is still opening,
+    /// so Stop stays in reach and the page says what is happening.
+    ///
+    /// Once it has played, a source taking over from another is a switch,
+    /// never an opening again.
     pub(crate) fn opening(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|s| s.state.duration.is_none() || s.state.time.is_none())
+            .is_some_and(|s| !s.opened && !crate::ui::playback::pictured(&s.state))
+    }
+
+    /// Another source is taking over from the one that played: what the
+    /// switch is doing.
+    pub(crate) fn switching(&self) -> Option<SharedString> {
+        let session = self.session.as_ref().filter(|s| s.opened)?;
+        let switcher = &session.switcher;
+        if switcher.pending.is_some() {
+            return Some(match switcher.status.is_empty() {
+                true => "Switching source".into(),
+                false => switcher.status.clone(),
+            });
+        }
+        // Between the two files the player reports no time.
+        session
+            .state
+            .time
+            .is_none()
+            .then(|| "Switching source".into())
+    }
+
+    /// `stage`, and how long ago Play was pressed once that is worth saying.
+    fn counted(&self, stage: String, cx: &App) -> String {
+        match self.opening_wait(cx) {
+            wait if wait >= 2. => format!("{stage} · {} s", wait as u64),
+            _ => stage,
+        }
     }
 
     /// What the opening waits on, in plain words, and for how long.
-    pub(crate) fn opening_stage(&self) -> String {
+    pub(crate) fn opening_stage(&self, cx: &App) -> String {
         let Some(state) = self.session.as_ref().map(|s| &s.state) else {
             return String::new();
         };
@@ -308,17 +499,15 @@ impl Shell {
         } else {
             "Starting".to_owned()
         };
-        if state.clock >= 2. {
-            format!("{stage} · {} s", state.clock as u64)
-        } else {
-            stage
-        }
+        self.counted(stage, cx)
     }
 
     /// Playing, and waiting for data: what it waits on.
     pub(crate) fn buffering(&self) -> Option<String> {
-        let state = &self.session.as_ref()?.state;
-        if !state.starving || state.paused || state.time.is_none() || self.opening() {
+        let session = self.session.as_ref()?;
+        let state = &session.state;
+        let still = state.paused && !session.stuck();
+        if !state.starving || still || state.time.is_none() || self.opening() {
             return None;
         }
         Some(if state.summary.is_empty() {
@@ -332,10 +521,11 @@ impl Shell {
         let now = cx.background_executor().now();
         self.panel.is_some()
             || self.control_focused(window, cx)
-            || self.opening()
             || self.chrome.pointer_in_bar
             || self.chrome.scrub.is_some()
-            || self.bar_until.is_some_and(|until| now < until)
+            // Before the picture there is nothing to seek or pause: the
+            // opening card has the screen until the pointer or Tab asks.
+            || (!self.opening() && self.bar_until.is_some_and(|until| now < until))
     }
 
     /// Show the bar for a few seconds, after a key or a button.
@@ -418,7 +608,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.panel = (self.panel != Some(panel)).then_some(panel);
-        self.chrome.panel_cursor = None;
+        self.chrome.panel_on = None;
+        // A panel just opened has the arrows for its list.
+        if self.panel.is_some() && self.volume_focus.is_focused(window) {
+            self.player_focus.focus(window, cx);
+        }
         if self.panel == Some(Panel::Sources) {
             self.load_sources(window, cx);
         }
@@ -471,9 +665,50 @@ impl Shell {
                 .iter()
                 .enumerate()
                 .map(|(i, s)| (PanelOption::Source(i), s.current))
+                .chain(
+                    self.found_in_player()
+                        .into_iter()
+                        .map(|i| (PanelOption::Found(i), false)),
+                )
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// What option `at` of the open panel is.
+    fn panel_row(&self, option: PanelOption) -> Option<PanelRow> {
+        Some(match option {
+            PanelOption::Track(action) => PanelRow::Track(action),
+            PanelOption::Source(at) => {
+                let source = self.session.as_ref()?.switcher.sources.get(at)?;
+                PanelRow::Saved(source.info_hash.clone(), source.file)
+            }
+            PanelOption::Found(at) => PanelRow::Found(Box::new(self.found(at)?.clone())),
+        })
+    }
+
+    /// Where the row the keys are on stands in the open panel now. None once
+    /// it is not there any more.
+    pub(crate) fn panel_at(&self) -> Option<usize> {
+        let on = self.chrome.panel_on.as_ref()?;
+        self.panel_options().iter().position(|(option, _)| {
+            match (on, option) {
+                (PanelRow::Track(a), PanelOption::Track(b)) => a == b,
+                (PanelRow::Saved(hash, file), PanelOption::Source(_)) => {
+                    matches!(self.panel_row(*option), Some(PanelRow::Saved(h, f))
+                        if h.eq_ignore_ascii_case(hash) && f == *file)
+                }
+                // One that was found and is saved since is still that one.
+                (PanelRow::Found(on), PanelOption::Source(_)) => {
+                    matches!(self.panel_row(*option), Some(PanelRow::Saved(h, _))
+                        if on.info_hash.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&h)))
+                }
+                (PanelRow::Found(on), PanelOption::Found(at)) => {
+                    self.found(*at).is_some_and(|c| c.same_release(on))
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Up, Down and Enter in a panel with options. False when the key is
@@ -487,12 +722,7 @@ impl Shell {
             .map(|(index, _)| *index);
         if let Some(index) = confirm.filter(|_| self.panel == Some(Panel::Sources)) {
             match key {
-                "enter" => self.switch_to(index, true, window, cx),
-                "escape" => {
-                    if let Some(s) = self.session.as_mut() {
-                        s.switcher.confirm = None;
-                    }
-                }
+                "enter" | "space" => self.switch_to(index, true, window, cx),
                 _ => return false,
             }
             cx.notify();
@@ -504,12 +734,11 @@ impl Shell {
         }
         let last = options.len() - 1;
         let at = self
-            .chrome
-            .panel_cursor
+            .panel_at()
             .unwrap_or_else(|| options.iter().position(|(_, on)| *on).unwrap_or(0))
             .min(last);
         let reveal = |this: &mut Self, to: usize, window: &mut Window| {
-            this.chrome.panel_cursor = Some(to);
+            this.chrome.panel_on = this.panel_row(options[to].0);
             if to == 0 {
                 // The first option: the panel's heading shows with it.
                 this.chrome.panel_scroll.set_offset(Point::default());
@@ -524,10 +753,13 @@ impl Shell {
             "down" => reveal(self, (at + 1).min(last), window),
             "home" => reveal(self, 0, window),
             "end" => reveal(self, last, window),
-            "enter" => {
-                self.chrome.panel_cursor = Some(at);
+            // Space chooses too, as in every list: it is not Pause while
+            // the list has the keys.
+            "enter" | "space" => {
+                self.chrome.panel_on = self.panel_row(options[at].0);
                 match options[at] {
                     (PanelOption::Track(action), _) => self.choose_track(action, window, cx),
+                    (PanelOption::Found(index), _) => self.take_found(index, window, cx),
                     (PanelOption::Source(_), true) => {}
                     (PanelOption::Source(index), false) => {
                         let busy = self
@@ -547,10 +779,47 @@ impl Shell {
         true
     }
 
+    /// The keys of an open panel. The next episode's card, the topmost
+    /// thing, takes the first Escape while it is there.
+    /// `rows`: there is something in it to choose.
+    pub(crate) fn panel_keys(&self, rows: bool) -> &'static str {
+        match (rows, self.credits_card().is_some()) {
+            (true, true) => {
+                "↑ ↓ to move · Enter or Space to choose · Esc hides the next episode's card, then \
+                 closes this"
+            }
+            (true, false) => PANEL_KEYS,
+            (false, true) => "Esc hides the next episode's card, then closes this",
+            (false, false) => "Esc to close",
+        }
+    }
+
     /// A control in the player has the keys, reached with Tab: the bar
     /// stays, and Enter and Space press that control.
     pub(crate) fn control_focused(&self, window: &Window, cx: &App) -> bool {
         self.player_focus.contains_focused(window, cx) && !self.player_focus.is_focused(window)
+    }
+
+    /// Close what lies over the picture, the topmost first: the next
+    /// episode's card, a panel's question, then the panel. False when there
+    /// is nothing of the kind.
+    fn close_topmost(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.credits_card().is_some() {
+            self.watch_credits(cx);
+            return true;
+        }
+        if self.panel == Some(Panel::Sources)
+            && let Some(session) = self.session.as_mut()
+            && session.switcher.confirm.take().is_some()
+        {
+            cx.notify();
+            return true;
+        }
+        let closed = self.panel.take().is_some();
+        if closed {
+            cx.notify();
+        }
+        closed
     }
 
     /// The seek or volume slider has the keys.
@@ -559,17 +828,21 @@ impl Shell {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // While it opens, Escape gives up in one press, whatever has the
+        // keys and whatever is open.
+        if event.keystroke.key == "escape" && self.opening() {
+            self.perform(Action::Quit, window, cx);
+            return;
+        }
         if self.control_focused(window, cx) && !event.keystroke.modifiers.modified() {
             match event.keystroke.key.as_str() {
                 // The focused control acts on the key's release; a slider
                 // has no press of its own, so Space still pauses there.
                 "enter" | "space" if !self.slider_focused(window) => return,
-                // Back to the picture's own keys, and the credits card, the
-                // topmost thing, closes with it.
+                // Back to the picture's own keys, and what is open closes
+                // with it.
                 "escape" => {
-                    if self.credits_card().is_some() {
-                        self.watch_credits(cx);
-                    }
+                    self.close_topmost(cx);
                     self.player_focus.focus(window, cx);
                     cx.notify();
                     return;
@@ -578,13 +851,16 @@ impl Shell {
             }
         }
         let credits = self.credits_card().is_some();
-        // The card is the topmost thing: Escape closes it before a panel
-        // or a panel's question.
-        if credits && event.keystroke.key == "escape" {
-            self.watch_credits(cx);
+        // One thing at a time, fullscreen or not, before Escape is for the
+        // window or the page.
+        if event.keystroke.key == "escape" && self.close_topmost(cx) {
             return;
         }
+        // The volume slider's arrows are its own while it has the keys.
+        let sliding = matches!(event.keystroke.key.as_str(), "up" | "down")
+            && self.volume_focus.is_focused(window);
         if self.panel.is_some()
+            && !sliding
             && !event.keystroke.modifiers.modified()
             && self.panel_key(event.keystroke.key.as_str(), window, cx)
         {
@@ -598,12 +874,6 @@ impl Shell {
             }
             "h" => self.show_home(window, cx),
             "backspace" => self.go_back(window, cx),
-            "escape" if !window.is_fullscreen() && self.panel.is_some() => {
-                self.panel = None;
-                cx.notify();
-            }
-            // Still opening: Escape gives up, as on the card before it.
-            "escape" if self.opening() => self.perform(Action::Quit, window, cx),
             "escape" if !window.is_fullscreen() => self.go_back(window, cx),
             "i" => self.toggle_panel(Panel::Details, window, cx),
             "l" => self.toggle_panel(Panel::Audio, window, cx),
@@ -699,6 +969,14 @@ impl Shell {
             .zip(duration)
             .map(|(at, duration)| (at, clock(f64::from(at) * duration)));
         let engaged = self.chrome.scrub.is_some() || self.chrome.hover.is_some();
+        let ahead = self
+            .session
+            .as_ref()
+            .and_then(|s| s.state.buffered)
+            .zip(duration)
+            .filter(|(_, duration)| *duration > 0.)
+            .map(|(until, duration)| (until / duration).clamp(0., 1.) as f32)
+            .filter(|ahead| *ahead > progress);
         // While dragging, the slider speaks the time it will seek to.
         let position = match (self.chrome.scrub, duration) {
             (Some(at), Some(duration)) => {
@@ -779,6 +1057,21 @@ impl Shell {
                     .h(px(if engaged { 6. } else { 4. }))
                     .rounded_full()
                     .bg(rgba(0xffffff40))
+                    // What is read ahead, lighter: up to there a jump goes
+                    // on at once.
+                    .when_some(ahead, |track, ahead| {
+                        track.child(
+                            div()
+                                .debug_selector(|| "seek-buffered".into())
+                                .absolute()
+                                .top_0()
+                                .left(relative(progress))
+                                .h_full()
+                                .rounded_full()
+                                .w(relative(ahead - progress))
+                                .bg(rgba(0xffffff73)),
+                        )
+                    })
                     .child(
                         div()
                             .absolute()
@@ -1019,7 +1312,7 @@ impl Shell {
             .when(track, |row| row.child(slider))
     }
 
-    fn bar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn bar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let session = self.session.as_ref().expect("a session");
         let s = &session.state;
         let title = session.title.clone();
@@ -1139,22 +1432,17 @@ impl Shell {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.clone()),
         };
-        div()
-            .id("bar")
-            .role(Role::Toolbar)
-            .aria_label("Playback")
+        let rows = div()
+            .id("bar-rows")
+            // Between the controls a click does nothing; above them it is
+            // on the picture.
+            .on_click(|_, _, cx| cx.stop_propagation())
             .w_full()
             .flex()
             .flex_col()
             .gap_1()
             .px(px(if tight { 10. } else { 20. }))
-            .pt_10()
             .pb_3()
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(rgba(0x05040a00), 0.),
-                linear_color_stop(rgba(0x05040ae6), 0.55),
-            ))
             .child(
                 div()
                     .flex()
@@ -1172,7 +1460,8 @@ impl Shell {
                     .child(
                         div()
                             .id("position")
-                            .role(Role::Status)
+                            // Read when asked for, not every second.
+                            .role(Role::Label)
                             .aria_label(SharedString::from(position.clone()))
                             .flex_none()
                             .text_sm()
@@ -1206,7 +1495,7 @@ impl Shell {
                             div().id("Pause").border_2().border_color(rgba(0)),
                         )
                         // A white ring would vanish on the white button.
-                        .focus_visible(|s| s.border_color(rgb(crate::ui::card::ACCENT)))
+                        .focus_visible(|s| s.border_color(rgb(style::FOCUS)))
                         .debug_selector(|| "Pause".into())
                         .role(Role::Button)
                         .aria_label(if paused {
@@ -1306,104 +1595,153 @@ impl Shell {
                             .aria_keyshortcuts("Q")
                             .tooltip(tip("Stop (Q)")),
                     ),
-            )
+            );
+        div()
+            .id("bar")
+            .role(Role::Toolbar)
+            .aria_label("Playback")
+            .w_full()
+            .pt_10()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x05040a00), 0.),
+                linear_color_stop(rgba(0x05040ae6), 0.55),
+            ))
+            .child(rows)
     }
 
     fn details_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let s = self.session.as_ref().expect("a session").state.clone();
         let f = s.framing;
-        let mut edges = div().flex().flex_col().gap_2();
-        for (edge, value) in [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom]
+        let (adjusting, technical) = (self.chrome.adjusting, self.chrome.technical);
+        // Each value stands between its two buttons, two to a line where
+        // the panel has room.
+        let mut edges = div().flex().flex_wrap().gap_x_4().gap_y_2();
+        for (edge, value) in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
             .into_iter()
-            .zip(f.edges)
+            .map(|edge| (edge, f.edges[edge as usize]))
         {
-            edges = edges.child(
-                row()
-                    .child(
-                        div()
-                            .w(px(110.))
-                            .child(label(&format!("{edge:?}  {value} px"))),
-                    )
-                    .child(self.button(
-                        "−",
-                        &format!("Restore {edge:?} edge"),
-                        Action::Crop(edge, -4),
-                        false,
-                        cx,
-                    ))
-                    .child(self.button(
-                        "+",
-                        &format!("Crop {edge:?} edge"),
-                        Action::Crop(edge, 4),
-                        false,
-                        cx,
-                    )),
-            );
+            edges = edges.child(stepper(
+                &format!("{edge:?}"),
+                &format!("{value} px"),
+                self.button(
+                    "−",
+                    &format!("Restore {edge:?} edge"),
+                    Action::Crop(edge, -4),
+                    false,
+                    cx,
+                ),
+                self.button(
+                    "+",
+                    &format!("Crop {edge:?} edge"),
+                    Action::Crop(edge, 4),
+                    false,
+                    cx,
+                ),
+            ));
         }
         let fit = self.button("Fit", "Fit picture", Action::Fit, !f.fill, cx);
         let fill = self.button("Fill", "Fill window", Action::Fill, f.fill, cx);
         let mut button = |name: &str, description: &str, action| {
             self.button(name, description, action, false, cx)
         };
-        let framing = row()
+        let whole = row()
+            .child(fit)
+            .child(fill)
             .child(button(
                 "Crop 276 px bars",
                 "Crop 276 pixel bars",
                 Action::Bars,
             ))
             .child(button("Reset", "Reset framing", Action::Reset));
-        let zoom = row()
-            .child(label(&format!("Zoom  {:.2}×", f.scale())))
-            .child(button("−", "Zoom out", Action::Zoom(-1)))
-            .child(button("+", "Zoom in", Action::Zoom(1)));
+        edges = edges
+            .child(stepper(
+                "Zoom",
+                &format!("{:.2}×", f.scale()),
+                button("−", "Zoom out", Action::Zoom(-1)),
+                button("+", "Zoom in", Action::Zoom(1)),
+            ))
+            .child(stepper(
+                "Subtitles",
+                &format!("{}%", f.subtitle_lift),
+                button("−", "Lower subtitles", Action::Subtitle(-5)),
+                button("+", "Raise subtitles", Action::Subtitle(5)),
+            ));
         let pan = row()
-            .child(label("Pan"))
+            .child(label("Pan").w(gpui::rems(4.)))
             .child(button("←", "Pan left", Action::Pan(-1, 0)))
             .child(button("↑", "Pan up", Action::Pan(0, -1)))
             .child(button("↓", "Pan down", Action::Pan(0, 1)))
             .child(button("→", "Pan right", Action::Pan(1, 0)));
-        let subtitles = row()
-            .child(label(&format!("Subtitle lift  {}%", f.subtitle_lift)))
-            .child(button("Up", "Raise subtitles", Action::Subtitle(5)))
-            .child(button("Down", "Lower subtitles", Action::Subtitle(-5)));
         panel_frame(
             "details-panel",
             "Framing and diagnostics",
-            380.,
+            DETAILS_WIDTH,
             &self.chrome.panel_scroll,
         )
-            .child(
-                row()
-                    .justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Framing"))
-                    .child(label("Crop in source pixels")),
-            )
-            .child(row().child(fit).child(fill))
-            .child(framing)
-            .child(edges)
-            .child(zoom)
-            .child(pan)
-            .child(subtitles)
-            .child(div().h_px().bg(rgb(0x333142)))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Output"))
-            .child(s.transfer.clone())
-            .child(row().child(label("Source")).child(s.source.clone()))
-            .child(row().child(label("Renderer")).child(s.renderer.clone()))
-            .child(s.timing.clone())
-            .child(s.mapping)
-            .child(label(&s.display))
-            .child(div().text_color(rgb(0xff956b)).child(s.notice.clone()))
-            .child(label(
-                "Space pause · ←/→ seek · ↑/↓ volume · M sound off · N next episode · F fullscreen · \
-                 Esc leave fullscreen · 1/2 Fit/Fill · B bars · R reset · =/− zoom · WASD pan · \
-                 Shift+↑/↓ subtitles · Z/X subtitle delay · L audio · V subtitle tracks · O sources · \
-                 I details · H Home · Q stop",
-            ))
+        .child(
+            row()
+                .justify_between()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Framing"))
+                .when(adjusting, |row| {
+                    row.child(label("Crop in source pixels").text_xs())
+                }),
+        )
+        .child(whole)
+        // What few titles need stays out of the picture's way until it is
+        // asked for.
+        .child(fold(
+            "details-adjust",
+            "Crop, zoom and move",
+            adjusting,
+            cx.listener(|this, _, _, cx| {
+                this.chrome.adjusting = !this.chrome.adjusting;
+                cx.notify();
+            }),
+        ))
+        .when(adjusting, |panel| panel.child(edges).child(pan))
+        .child(div().h_px().bg(rgb(0x333142)))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child("Output"))
+        .child(
+            div().flex().flex_col().gap_1().text_xs().children(
+                [
+                    (true, "Transfer", s.transfer.as_str()),
+                    (true, "Source", &s.source),
+                    (technical, "Renderer", &s.renderer),
+                    (technical, "Timing", &s.timing),
+                    (technical, "Color", s.mapping),
+                    (technical, "Display", &s.display),
+                ]
+                .into_iter()
+                .filter(|(shown, _, value)| *shown && !value.is_empty())
+                .map(|(_, name, value)| {
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(label(name).w(gpui::rems(4.25)).flex_none())
+                        .child(div().flex_1().min_w_0().child(value.to_owned()))
+                }),
+            ),
+        )
+        .child(fold(
+            "details-technical",
+            "Technical details",
+            technical,
+            cx.listener(|this, _, _, cx| {
+                this.chrome.technical = !this.chrome.technical;
+                cx.notify();
+            }),
+        ))
+        .when(!s.notice.is_empty(), |panel| {
+            panel.child(div().text_color(rgb(0xff956b)).child(s.notice.clone()))
+        })
+        .child(label("F1 lists every key of the player.").text_xs())
     }
 
     fn tracks_panel(
         &mut self,
         kind: TrackKind,
+        cursor: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tracks: Vec<_> = self
@@ -1422,7 +1760,6 @@ impl Shell {
             TrackKind::Audio => ("Audio", "audio-panel"),
             TrackKind::Subtitle => ("Subtitles", "subtitles-panel"),
         };
-        let cursor = self.chrome.panel_cursor;
         let option = |at: usize, id: String, text: String, on: bool| {
             let keyed = cursor == Some(at);
             style::chip_style(on)
@@ -1431,7 +1768,9 @@ impl Shell {
                 .aria_label(SharedString::from(text.clone()))
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .aria_selected(keyed)
-                .when(keyed, |b| b.border_color(rgb(style::FOCUS)))
+                .when(keyed, |b| {
+                    b.border_color(rgb(style::FOCUS)).aria_active_descendant()
+                })
                 .child(text)
         };
         let mut list = div()
@@ -1475,67 +1814,272 @@ impl Shell {
                 TrackKind::Subtitle => "No subtitle tracks in this file",
             }));
         }
+        let keys = self.panel_keys(first > 0 || !tracks.is_empty());
         let series = self.series_section(kind, cx);
         let more = (kind == TrackKind::Subtitle).then(|| self.captions_section(cx));
-        panel_frame(id, title, 340., &self.chrome.panel_scroll)
+        panel_frame(id, title, TRACKS_WIDTH, &self.chrome.panel_scroll)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(list)
-            .child(div().text_xs().text_color(rgb(MUTED)).child(PANEL_KEYS))
+            .child(div().text_xs().text_color(rgb(MUTED)).child(keys))
             .children(series)
             .children(more)
     }
 
+    /// What is being opened with no player yet: "Coastline · S1 E2 · The
+    /// Pier", or a film's name. None until the next episode is known.
+    pub(crate) fn handoff_title(&self) -> Option<String> {
+        let page = self
+            .discover
+            .title
+            .as_ref()
+            .filter(|_| self.page == crate::ui::home::Page::Title);
+        let Some(view) = page else {
+            return match &self.holding {
+                Some(name) => Some(name.to_string()),
+                None => self.next_up.clone(),
+            };
+        };
+        let show = &view.catalog.title.name;
+        let episode = view.episode.and_then(|i| view.catalog.episodes.get(i));
+        Some(match episode {
+            Some(e) => match e.number {
+                Some(n) if e.name.is_empty() => format!("{show} · S{} E{n}", e.season),
+                Some(n) => format!("{show} · S{} E{n} · {}", e.season, e.name),
+                None => format!("{show} · {}", e.name),
+            },
+            None => show.clone(),
+        })
+    }
+
+    /// The title a pressed Play waits on TMDB for.
+    fn looking(&self) -> Option<&torflix_providers::tmdb::Hit> {
+        self.discover.looking.as_ref().filter(|_| {
+            self.holding.is_some()
+                && self.play_after.is_none()
+                && self.page == crate::ui::home::Page::Player
+        })
+    }
+
+    /// The videos of the source being opened, when it is for the viewer to
+    /// say which one to play.
+    fn file_choice(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::ui::discover::Adding;
+        let search = self.discover.title.as_ref()?.search.as_ref()?;
+        let (
+            _,
+            _,
+            Adding::ChoosingFile {
+                metainfo,
+                videos,
+                at,
+            },
+            _,
+        ) = search.adding.as_ref()?
+        else {
+            return None;
+        };
+        let keys_here = self.player_focus.is_focused(window);
+        let rows = videos.iter().enumerate().map(|(place, &index)| {
+            let file = &metainfo.files[index];
+            let keyed = place == *at;
+            let name = file.path.rsplit(['/', '\\']).next().unwrap_or(&file.path);
+            let size = style::size(file.size);
+            style::tabbable(style::chip_style(false))
+                .id(("handoff-file", index))
+                .debug_selector(move || format!("handoff-file-{index}"))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("Play {name}, {size}")))
+                .aria_selected(keyed)
+                .when(keyed && keys_here, |row| {
+                    row.border_color(rgb(style::FOCUS)).aria_active_descendant()
+                })
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().child(name.to_owned()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(size),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.choose_candidate_file(index, window, cx)
+                }))
+        });
+        let rows = rows.collect::<Vec<_>>();
+        Some(
+            div()
+                .w_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .on_children_prepainted(self.chrome.panel_rows.record())
+                        .id("handoff-files")
+                        .debug_selector(|| "handoff-files".into())
+                        .role(Role::List)
+                        .aria_label("Which video?")
+                        .w_full()
+                        .min_h_0()
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.chrome.panel_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(rows),
+                )
+                .child(self.chrome.list_hint(cx))
+                .into_any_element(),
+        )
+    }
+
     /// Between one episode and the next: the player's black, saying what
     /// is happening, until the next one opens. Escape stops here instead.
-    pub(crate) fn handoff_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn handoff_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if !self.handoff {
             return div().into_any_element();
         }
         // Once its page is open under this card: which episode, and how
         // far finding its source has got.
-        let (what, stage) = match self
+        let what = self.handoff_title();
+        let asks = self.next_asks.is_some();
+        let slow = self.opening_wait(cx) >= crate::ui::playback::STUCK;
+        let stage = match self
             .discover
             .title
             .as_ref()
             .filter(|_| self.page == crate::ui::home::Page::Title)
         {
             Some(view) => {
-                let episode = view.episode.and_then(|i| view.catalog.episodes.get(i));
-                let what = match episode {
-                    Some(e) => match e.number {
-                        Some(n) => format!(
-                            "{} · S{} E{} · {}",
-                            view.catalog.title.name, e.season, n, e.name
-                        ),
-                        None => format!("{} · {}", view.catalog.title.name, e.name),
+                match view.search.as_ref() {
+                    // What trying the source has come to.
+                    Some(search) if search.adding.is_some() => match search.status.is_empty() {
+                        true => "Connecting to its source".to_owned(),
+                        false => search.status.trim_end_matches('.').to_owned(),
                     },
-                    None => view.catalog.title.name.clone(),
-                };
-                let stage = match view.search.as_ref() {
-                    Some(search) if search.adding.is_some() => {
-                        "Connecting to its source".to_owned()
-                    }
                     // Why it is looking, when a saved source gave out.
-                    Some(search) if !search.status.is_empty() => format!(
-                        "{} · {} s",
-                        search.status.trim_end_matches('.'),
-                        search.started.elapsed().as_secs()
-                    ),
-                    Some(search) => format!(
-                        "Finding a source · {} s",
-                        search.started.elapsed().as_secs()
-                    ),
+                    Some(search) if !search.status.is_empty() => {
+                        search.status.trim_end_matches('.').to_owned()
+                    }
+                    Some(_) => "Finding a source".to_owned(),
                     None => "Finding a source".to_owned(),
-                };
-                (Some(what), stage)
+                }
             }
-            None if self.holding.is_some() => (None, "Looking it up".to_owned()),
-            None => (None, "Looking up the next episode".to_owned()),
+            None if self.looking().is_some() && slow => "TMDB has not answered yet".to_owned(),
+            None if self.holding.is_some() => "Looking it up".to_owned(),
+            None => "Looking up the next episode".to_owned(),
+        };
+        // A question for the viewer is no wait: it is asked here, where
+        // they are looking.
+        let keys_here = self.player_focus.is_focused(window);
+        let files = self.file_choice(window, cx);
+        let picking = self.pick_view(keys_here, cx);
+        // Also beside the first of them, while more may come.
+        let looking_on = picking.is_some()
+            && self
+                .discover
+                .title
+                .as_ref()
+                .and_then(|view| view.search.as_ref())
+                .is_some_and(|search| !search.done);
+        let waits = !asks && (looking_on || (files.is_none() && picking.is_none()));
+        let stage = match (&picking, files.is_some()) {
+            _ if asks => "The episode is over. Go on to the next one?".to_owned(),
+            (Some((said, _)), _) => said.clone(),
+            (None, true) => "This source holds several videos. Choose the one to play.".to_owned(),
+            (None, false) => self.counted(stage, cx),
+        };
+        let asked_source = picking.is_some();
+        let asked = files.or(picking.and_then(|(_, list)| list));
+        // Trying sources one after another can take a while: the list of
+        // them is another way.
+        let listed = self.page == crate::ui::home::Page::Title
+            && self
+                .discover
+                .title
+                .as_ref()
+                .is_some_and(|view| view.search.is_some())
+            && slow;
+        let again = self.looking().filter(|_| slow).cloned().map(|hit| {
+            style::tabbable(style::button("handoff-again", "Try again", true))
+                .debug_selector(|| "handoff-again".into())
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // Counted from this press.
+                    this.ask(window, cx);
+                    this.player_focus.focus(window, cx);
+                    this.look_up(hit.clone(), true, window, cx);
+                }))
+        });
+        let go_on = asks.then(|| {
+            style::tabbable(style::button("next-play", "▶ Play · Enter", true))
+                .debug_selector(|| "next-play".into())
+                .aria_label("Play the next episode")
+                .aria_keyshortcuts("Enter")
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_click(cx.listener(|this, _, window, cx| this.take_next(window, cx)))
+        });
+        let way_on = go_on.or(again).or_else(|| {
+            if asked_source {
+                return Some(
+                    style::tabbable(style::button(
+                        "handoff-page",
+                        "All sources on its page",
+                        false,
+                    ))
+                    .debug_selector(|| "handoff-page".into())
+                    .aria_label("All its sources, on its page")
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        // Stays on its page, at what was found so far.
+                        this.hold_here = true;
+                        this.end_handoff(window, cx);
+                        this.choose_source(window, cx);
+                    })),
+                );
+            }
+            listed.then(|| {
+                style::tabbable(style::button(
+                    "handoff-sources",
+                    "Choose a source",
+                    asked.is_none(),
+                ))
+                .debug_selector(|| "handoff-sources".into())
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_click(cx.listener(|this, _, window, cx| this.pick_here(window, cx)))
+            })
+        });
+        // Stopping is a click away as well as a key.
+        let stop = style::tabbable(style::button(
+            "handoff-stop",
+            if asks { "Back · Esc" } else { "Stop · Esc" },
+            false,
+        ))
+        .aria_label(if asks { "Go back" } else { "Stop opening it" })
+        .aria_keyshortcuts("Escape")
+        .text_sm()
+        .on_click(cx.listener(|this, _, window, cx| this.end_handoff(window, cx)));
+        // A question's own answer comes first; nothing is opening to stop.
+        let (stop, way_on) = match way_on {
+            Some(play) if asks => (play, Some(stop)),
+            way_on => (stop, way_on),
         };
         // Play pressed on a title opens as any title does; the next
         // episode is Up next.
         let cold = self.holding.clone();
-        let what = what.or_else(|| cold.as_ref().map(|name| name.to_string()));
         let (heading, selector) = match cold {
             Some(_) => ("Opening", "player-opening"),
             None => ("Up next", "player-up-next"),
@@ -1546,62 +2090,311 @@ impl Shell {
         };
         div()
             .id("player-handoff")
+            // With the keys on it a reader follows the list it asks from.
+            .role(Role::Group)
+            .aria_label(match &what {
+                Some(what) => SharedString::from(format!("{heading} {what}")),
+                None => heading.into(),
+            })
             .track_focus(&self.player_focus)
+            .key_context("Player")
+            .on_action(cx.listener(|_, _: &crate::ui::home::TabNext, window, cx| {
+                window.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(
+                cx.listener(|_, _: &crate::ui::home::TabPrevious, window, cx| {
+                    window.focus_prev(cx);
+                    cx.notify();
+                }),
+            )
             .size_full()
             .bg(rgb(0x000000))
             .flex()
             .items_center()
             .justify_center()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if matches!(
-                    event.keystroke.key.as_str(),
-                    "escape" | "q" | "backspace" | "h"
-                ) {
+                let key = event.keystroke.key.as_str();
+                if matches!(key, "escape" | "q" | "backspace" | "h") {
                     this.end_handoff(window, cx);
+                } else if matches!(key, "enter" | "space" | "n")
+                    && this.next_asks.is_some()
+                    && this.player_focus.is_focused(window)
+                {
+                    this.take_next(window, cx);
+                } else if this.asking_file()
+                    && !event.keystroke.modifiers.modified()
+                    && this.player_focus.is_focused(window)
+                {
+                    // A button with the keys takes Enter and Space itself.
+                    let key = if key == "space" { "enter" } else { key };
+                    if this.file_key(key, window, cx) {
+                        cx.notify();
+                    }
+                } else if this.asking_source()
+                    && !event.keystroke.modifiers.modified()
+                    && this.player_focus.is_focused(window)
+                {
+                    let key = if key == "space" { "enter" } else { key };
+                    this.pick_key(key, window, cx);
                 }
             }))
-            .child(
-                div()
-                    .id(selector)
-                    .debug_selector(move || selector.into())
-                    .role(Role::Status)
-                    .aria_label(said)
-                    .max_w(px(560.))
-                    .px_8()
-                    .py_6()
-                    .rounded_xl()
-                    .bg(rgba(0x100f1ce6))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(heading))
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_center()
-                            .child(what.unwrap_or_else(|| "Opening the next episode".into())),
-                    )
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(stage))
-                    // Stopping is a click away as well as a key.
-                    .child(
-                        style::button("handoff-stop", "Stop · Esc", false)
-                            .debug_selector(|| "handoff-stop".into())
-                            .aria_label("Stop opening it")
-                            .aria_keyshortcuts("Escape")
-                            .text_sm()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.end_handoff(window, cx)),
-                            ),
-                    ),
-            )
+            .child(opening_card(
+                selector,
+                heading,
+                what.unwrap_or_else(|| "Opening the next episode".into()),
+                stage,
+                said,
+                waits,
+                asked,
+                way_on,
+                stop,
+            ))
             .into_any_element()
     }
 
+    /// The bar, easing in when it is called for and out when it is not.
+    fn bar_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.bar_visible(window, cx) {
+            self.chrome.bar_was = true;
+            self.chrome.bar_leaving = None;
+            return Some(motion::fade("bar-in", self.bar(window, cx)).into_any_element());
+        }
+        if std::mem::take(&mut self.chrome.bar_was) && !cx.reduce_motion() {
+            self.chrome.bar_leaving = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(motion::LEAVE).await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.chrome.bar_leaving = None;
+                    cx.notify();
+                });
+            }));
+        }
+        self.chrome.bar_leaving.as_ref()?;
+        let picture = style::picture(|| {
+            self.bar(window, cx)
+                .with_animation(
+                    "bar-out",
+                    gpui::Animation::new(motion::LEAVE),
+                    |bar, gone| bar.opacity((1. - gone).clamp(0., 1.)),
+                )
+                .into_any_element()
+        });
+        Some(picture.into_any_element())
+    }
+
+    /// Pause or play in a moment, unless a second click makes it a double
+    /// one. The bar answers the click at once.
+    fn pause_unless_double(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activity(window, cx);
+        self.chrome.click_pause = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(DOUBLE_CLICK).await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.chrome.click_pause = None;
+                if shell.session.is_some() {
+                    shell.perform(Action::Pause, window, cx);
+                }
+            });
+        }));
+    }
+
+    /// A click on the picture: pauses or plays, or closes an open panel. A
+    /// double click is fullscreen and leaves playback alone; the first of a
+    /// slow one has paused by then, which the second undoes.
+    fn picture_clicked(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.click_count() {
+            1 => {
+                let closing = self.panel.take().is_some();
+                self.chrome.click_closed_panel = closing;
+                if !closing {
+                    self.pause_unless_double(window, cx);
+                }
+                cx.notify();
+            }
+            2 => {
+                let waiting = self.chrome.click_pause.take().is_some();
+                if !waiting && !self.chrome.click_closed_panel {
+                    self.perform(Action::Pause, window, cx);
+                }
+                self.perform(Action::Fullscreen, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// The panel just closed, while it fades. With reduced motion it is gone
+    /// at once.
+    fn leaving_panel(&mut self, cx: &mut Context<Self>) -> Option<Panel> {
+        if let Some(open) = self.panel {
+            self.chrome.panel_was = Some(open);
+            self.chrome.panel_leaving = None;
+            return None;
+        }
+        if let Some(was) = self.chrome.panel_was.take()
+            && !cx.reduce_motion()
+        {
+            let gone = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(motion::LEAVE).await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.chrome.panel_leaving = None;
+                    cx.notify();
+                });
+            });
+            self.chrome.panel_leaving = Some((was, gone));
+        }
+        self.chrome.panel_leaving.as_ref().map(|(panel, _)| *panel)
+    }
+
+    fn panel_content(
+        &mut self,
+        panel: Panel,
+        keyed: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match panel {
+            Panel::Details => self.details_panel(cx).into_any_element(),
+            Panel::Audio => self
+                .tracks_panel(TrackKind::Audio, keyed, cx)
+                .into_any_element(),
+            Panel::Sources => self.sources_panel(keyed, cx).into_any_element(),
+            Panel::Subtitles => self
+                .tracks_panel(TrackKind::Subtitle, keyed, cx)
+                .into_any_element(),
+        }
+    }
+
+    /// The way on when the source being played sends nothing: another one
+    /// the library has, or a search for one. None for a file with neither.
+    fn source_button(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        // They are listed beside it already.
+        if self.panel == Some(Panel::Sources) {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        let saved = session.switcher.sources.iter().any(|s| !s.current);
+        // Another source can be found for a title the catalog knows.
+        let open = self.card(session.card).and_then(|card| card.open);
+        if !saved && open.is_none() {
+            return None;
+        }
+        let name = match saved {
+            true => "Try another source",
+            false => "Find another source",
+        };
+        Some(
+            style::tabbable(style::button("stall-source", name, true))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(saved, |button| button.aria_keyshortcuts("O"))
+                .on_click(cx.listener(move |this, _, window, cx| match open.clone() {
+                    Some(open) if !saved => this.find_in_player(open, window, cx),
+                    _ => this.toggle_panel(Panel::Sources, window, cx),
+                })),
+        )
+    }
+
+    /// What the picture waits for, and whether it stands in the middle: a
+    /// switch while the source before it still plays is said at the top.
+    fn waiting_view(&mut self, cx: &mut Context<Self>) -> Option<(bool, AnyElement)> {
+        if let Some(line) = self.switching() {
+            // The Sources panel says the same.
+            let playing = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.state.time.is_some() && !s.state.starving);
+            if playing && self.panel == Some(Panel::Sources) {
+                return None;
+            }
+            return Some((
+                !playing,
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(waiting_pill("player-switching", line))
+                    .children(self.switch_cancel(cx))
+                    .into_any_element(),
+            ));
+        }
+        let line = self.buffering()?;
+        Some((true, self.buffering_view(line, cx)))
+    }
+
+    /// Mid-play, waiting for data: a ring over the middle of the picture,
+    /// with who sends and how fast, until playback goes on. A wait that
+    /// lasts becomes a card with the ways out of it.
+    fn buffering_view(&mut self, line: String, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.as_ref().expect("a session");
+        if !session.stuck() {
+            return waiting_pill("player-buffering", line.into()).into_any_element();
+        }
+        let sent = session.state.summary.clone();
+        let hint = if self.panel == Some(Panel::Sources) {
+            "It goes on by itself if data comes, or choose another source here."
+        } else if self.source_button(cx).is_some() {
+            "It goes on by itself if data comes. Another source of the same cut picks up at this \
+             moment."
+        } else {
+            "It goes on by itself if data comes."
+        };
+        let actions = div()
+            .mt_1()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap_2()
+            .children(self.source_button(cx))
+            .child(
+                style::tabbable(style::button("stall-stop", "Stop", false))
+                    .text_sm()
+                    .aria_label("Stop playback")
+                    .aria_keyshortcuts("Q")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.perform(Action::Quit, window, cx)),
+                    ),
+            );
+        motion::fade(
+            "stall-in",
+            div()
+                .id("player-stalled")
+                .debug_selector(|| "player-stalled".into())
+                .role(Role::Alert)
+                .aria_label(SharedString::from(format!(
+                    "This source has stopped sending. {sent}. {hint}"
+                )))
+                // Narrower beside a wide panel, never past the window.
+                .w_full()
+                .max_w(px(480.))
+                .px_8()
+                .py_6()
+                .rounded_xl()
+                .bg(rgba(0x100f1cf0))
+                .occlude()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(motion::spinner("stall-ring", 28., 0xffffff))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_center()
+                        .child("This source has stopped sending"),
+                )
+                .when(!sent.is_empty(), |card| {
+                    card.child(div().text_center().child(sent))
+                })
+                .child(div().text_center().text_color(rgb(MUTED)).child(hint))
+                .child(actions),
+        )
+        .into_any_element()
+    }
+
     pub fn player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(session) = &self.session else {
-            return self.handoff_view(cx);
+        // Another title was chosen: its card is up while this one stops.
+        let Some(session) = self.session.as_ref().filter(|_| self.play_after.is_none()) else {
+            return self.handoff_view(window, cx);
         };
         let title = session.title.clone();
         let video = match &self.video {
@@ -1615,20 +2408,27 @@ impl Shell {
                 .child(error.clone())
                 .into_any_element(),
         };
-        let bar = self.bar_visible(window, cx).then(|| self.bar(window, cx));
+        let bar = self.bar_layer(window, cx);
         let zone = bar_zone(window);
-        let panel_open = self.panel.is_some();
-        let stage = self.opening_stage();
-        let panel = match self.panel {
-            Some(Panel::Details) => Some(self.details_panel(cx).into_any_element()),
-            Some(Panel::Audio) => Some(self.tracks_panel(TrackKind::Audio, cx).into_any_element()),
-            Some(Panel::Sources) => Some(self.sources_panel(cx).into_any_element()),
-            Some(Panel::Subtitles) => Some(
-                self.tracks_panel(TrackKind::Subtitle, cx)
-                    .into_any_element(),
-            ),
-            None => None,
-        };
+        // While it opens, a panel that would reach the card in the middle
+        // stands under the card's Stop instead.
+        let opening = self.opening();
+        let middle = window.viewport_size().width / 2. - px(CARD_WIDTH / 2. - 12.);
+        let under = |panel: Panel| opening && px(panel.width() + 12.) > middle;
+        let gone = self.chrome.panel_leaving.as_ref().map(|(panel, _)| *panel);
+        let more_below = more_below(&self.chrome.panel_scroll);
+        let stage = self.opening_stage(cx);
+        let panel_width = self.panel.map(Panel::width);
+        // The ring in a panel is the keys' place: gone while a control
+        // outside it has them.
+        let keyed = self
+            .panel_at()
+            .filter(|_| self.player_focus.is_focused(window));
+        let shown = self.panel;
+        let panel = shown.map(|panel| self.panel_content(panel, keyed, cx));
+        let leaving = self
+            .leaving_panel(cx)
+            .map(|panel| style::picture(|| self.panel_content(panel, None, cx)));
         div()
             .id("player")
             .key_context("Player")
@@ -1636,7 +2436,9 @@ impl Shell {
             // (Shift+Tab at its last), then goes through it.
             .on_action(
                 cx.listener(|this, _: &crate::ui::home::TabNext, window, cx| {
-                    if this.bar_visible(window, cx) {
+                    // While it opens there is no bar: Stop, then what else
+                    // the card offers.
+                    if this.opening() || this.bar_visible(window, cx) {
                         window.focus_next(cx);
                     } else {
                         this.bar_ends.0.focus(window, cx);
@@ -1647,7 +2449,7 @@ impl Shell {
             )
             .on_action(
                 cx.listener(|this, _: &crate::ui::home::TabPrevious, window, cx| {
-                    if this.bar_visible(window, cx) {
+                    if this.opening() || this.bar_visible(window, cx) {
                         window.focus_prev(cx);
                     } else {
                         this.bar_ends.1.focus(window, cx);
@@ -1681,6 +2483,28 @@ impl Shell {
                     .absolute()
                     .inset_0()
                     .child(video)
+                    // A closed panel fades where it was, under what takes
+                    // the mouse: a click there is on the picture already.
+                    .children(leaving.map(|panel| {
+                        panel_place(zone, gone.is_some_and(under)).child(
+                            div()
+                                .debug_selector(|| "panel-leaving".into())
+                                .max_h_full()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(rgba(0xffffff1f))
+                                .child(panel)
+                                .with_animation(
+                                    "panel-out",
+                                    gpui::Animation::new(motion::LEAVE),
+                                    |panel, gone| panel.opacity((1. - gone).clamp(0., 1.)),
+                                ),
+                        )
+                    }))
                     // Takes the mouse over the video. On macOS a native
                     // view would otherwise receive it, and blocking it also
                     // hides it from the elements behind, so the handlers
@@ -1692,29 +2516,7 @@ impl Shell {
                             .absolute()
                             .inset_0()
                             .occlude()
-                            // A click pauses or plays, or closes an open
-                            // panel; a double click is fullscreen, and
-                            // undoes its first click's pause, as in browser
-                            // video.
-                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                match event.click_count() {
-                                    1 => {
-                                        let closing = this.panel.take().is_some();
-                                        this.chrome.click_closed_panel = closing;
-                                        if !closing {
-                                            this.perform(Action::Pause, window, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                    2 => {
-                                        if !this.chrome.click_closed_panel {
-                                            this.perform(Action::Pause, window, cx);
-                                        }
-                                        this.perform(Action::Fullscreen, window, cx);
-                                    }
-                                    _ => {}
-                                }
-                            }))
+                            .on_click(cx.listener(Self::picture_clicked))
                             .on_mouse_move(cx.listener(|this, _, window, cx| {
                                 this.pointer_moved(false, window, cx)
                             })),
@@ -1739,92 +2541,108 @@ impl Shell {
                     .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                         this.pointer_moved(*hovered, window, cx)
                     }))
-                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                        if event.click_count() == 2 && !this.bar_visible(window, cx) {
-                            this.perform(Action::Fullscreen, window, cx);
-                        }
-                    }))
-                    .children(bar),
+                    // What the bar's own controls do not take is the
+                    // picture's.
+                    .on_click(cx.listener(Self::picture_clicked))
+                    .children(bar)
+                    // A bar on its way out takes nothing: a click where a
+                    // control was is on the picture.
+                    .when(self.chrome.bar_leaving.is_some(), |zone| {
+                        zone.child(
+                            div()
+                                .id("bar-gone")
+                                .debug_selector(|| "bar-gone".into())
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .on_mouse_move(cx.listener(|this, _, window, cx| {
+                                    this.pointer_moved(true, window, cx)
+                                }))
+                                .on_click(cx.listener(|this, event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.picture_clicked(event, window, cx)
+                                })),
+                        )
+                    }),
             )
             // Mid-play, waiting for data: said over the picture, with who
             // sends and how fast, until playback goes on.
-            .children(self.buffering().map(|line| {
+            //
+            // A source taking over says so instead: that is the way on.
+            .children(self.waiting_view(cx).map(|(low, view)| {
                 div()
                     .absolute()
-                    .top(px(64.))
+                    .top_0()
                     .left_0()
-                    .right_0()
+                    // Beside an open panel, never under it.
+                    .right(match panel_width {
+                        Some(width) => px(width + 12.),
+                        None => px(0.),
+                    })
+                    .bottom(zone)
                     .flex()
                     .justify_center()
-                    .child(
-                        div()
-                            .id("player-buffering")
-                            .debug_selector(|| "player-buffering".into())
-                            .role(Role::Status)
-                            .aria_label(SharedString::from(line.clone()))
-                            .px_4()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(rgba(0x100f1ccc))
-                            .text_sm()
-                            .child(line),
-                    )
+                    .map(|layer| match low {
+                        true => layer.items_center(),
+                        false => layer.items_start().pt_6(),
+                    })
+                    .px_6()
+                    .child(view)
+            }))
+            .children(self.switch_came_view(cx).map(|view| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right(px(panel_width.map_or(0., |width| width + 12.)))
+                    .flex()
+                    .justify_center()
+                    .pt_6()
+                    .px_6()
+                    .child(view)
             }))
             // In the middle of the picture, where the first frame will be,
             // until it plays.
             .when(self.opening(), |page| {
+                let said = format!("Opening {title}. {stage}");
                 page.child(
                     div()
                         .absolute()
                         .top_0()
                         .left_0()
+                        .bottom_0()
                         .right_0()
-                        .bottom(zone)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .px_6()
-                        .child(
-                            div()
-                                .id("player-opening")
-                                .debug_selector(|| "player-opening".into())
-                                .role(Role::Status)
-                                .aria_label(SharedString::from(format!("Opening {title}. {stage}")))
-                                .max_w(px(560.))
-                                .px_8()
-                                .py_6()
-                                .rounded_xl()
-                                .bg(rgba(0x100f1ce6))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_3()
-                                .child(div().text_sm().text_color(rgb(MUTED)).child("Opening"))
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_center()
-                                        .child(title.clone()),
-                                )
-                                .child(div().text_center().child(stage.clone()))
-                                // Where the card before it had Stop: one
-                                // place to give up through the whole opening.
-                                .child(
-                                    style::button("opening-stop", "Stop · Esc", false)
-                                        .debug_selector(|| "opening-stop".into())
-                                        .aria_label("Stop opening it")
-                                        .aria_keyshortcuts("Escape")
-                                        .text_sm()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.perform(Action::Quit, window, cx)
-                                        })),
-                                ),
-                        ),
+                        // Where the card before it had Stop: one place to
+                        // give up through the whole opening. A panel opens
+                        // under it, as the sources do on that card.
+                        .child(opening_card(
+                            "player-opening",
+                            "Opening",
+                            title.to_string(),
+                            stage,
+                            said.into(),
+                            true,
+                            None,
+                            // A source that has sent nothing for this long
+                            // may never: there is another way on.
+                            (self.opening_wait(cx) >= crate::ui::playback::STUCK)
+                                .then(|| self.source_button(cx))
+                                .flatten(),
+                            style::tabbable(style::button("opening-stop", "Stop · Esc", false))
+                                .aria_label("Stop opening it")
+                                .aria_keyshortcuts("Escape")
+                                .text_sm()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.perform(Action::Quit, window, cx)
+                                })),
+                        )),
                 )
             })
-            // The next episode, over the end credits: at the right, or at
-            // the left while a panel takes the right.
+            // The next episode, over the end credits: at the left, clear of
+            // the panels, so it stays where it is when one opens.
             .children(self.credits_view(window, cx).map(|card| {
                 div()
                     .absolute()
@@ -1832,44 +2650,186 @@ impl Shell {
                     .bottom(zone + px(12.))
                     .left(px(24.))
                     .flex()
-                    .when(panel_open, |row| row.justify_start())
-                    .when(!panel_open, |row| row.justify_end())
+                    .justify_start()
                     .child(card)
             }))
             .children(panel.map(|panel| {
                 // As tall as what it holds, above the bar: a short panel
                 // leaves the picture in sight, a long one scrolls.
-                div()
-                    .absolute()
-                    .top_3()
-                    .right_3()
-                    .bottom(zone + px(4.))
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .child(
-                        div()
-                            .id("panel-layer")
-                            .debug_selector(|| "panel-layer".into())
-                            .max_h_full()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .rounded_lg()
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(rgba(0xffffff1f))
-                            .occlude()
-                            // Movement over a panel counts as movement: the
-                            // pointer stays while it is used.
-                            .on_mouse_move(cx.listener(|this, _, window, cx| {
+                panel_place(zone, shown.is_some_and(under)).child(motion::appear(
+                    // Each its own, so changing from one to another eases.
+                    match shown {
+                        Some(Panel::Audio) => "audio-in",
+                        Some(Panel::Subtitles) => "subtitles-in",
+                        Some(Panel::Sources) => "sources-in",
+                        _ => "details-in",
+                    },
+                    div()
+                        .id("panel-layer")
+                        .debug_selector(|| "panel-layer".into())
+                        .max_h_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgba(0xffffff1f))
+                        .occlude()
+                        // Movement over a panel counts as movement: the
+                        // pointer stays while it is used.
+                        .on_mouse_move(
+                            cx.listener(|this, _, window, cx| {
                                 this.pointer_moved(false, window, cx)
-                            }))
-                            .child(panel),
-                    )
+                            }),
+                        )
+                        .child(panel)
+                        .child(drawn_as(&self.chrome.panel_scroll, more_below, cx))
+                        // More below than fits: said on a line of its own,
+                        // so a cut-off panel never looks like all of it and
+                        // nothing in it is covered.
+                        .when(more_below, |layer| {
+                            layer.child(
+                                div()
+                                    .id("panel-more")
+                                    .debug_selector(|| "panel-more".into())
+                                    .flex_none()
+                                    .py(px(5.))
+                                    .flex()
+                                    .justify_center()
+                                    .bg(rgba(style::PANEL_GLASS))
+                                    .rounded_b_lg()
+                                    .border_t_1()
+                                    .border_color(rgba(0xffffff1f))
+                                    .text_xs()
+                                    .text_color(rgb(0xcfcde6))
+                                    .child("Scroll for more ↓"),
+                            )
+                        }),
+                ))
             }))
             .into_any_element()
     }
+}
+
+const CARD_WIDTH: f32 = 560.;
+/// The share of the opening screen that is left under Stop.
+const UNDER_STOP: f32 = 0.41;
+
+/// Where a panel stands: at the right, above the bar, or under the Stop of
+/// an opening, which keeps its place in the middle.
+fn panel_place(zone: Pixels, under_stop: bool) -> gpui::Div {
+    let place = div().absolute().flex().flex_col();
+    if under_stop {
+        return place
+            .top(gpui::relative(1. - UNDER_STOP))
+            // The bar itself is lower than the zone that shows it, and
+            // there is little room here.
+            .bottom(zone * 0.75 + px(4.))
+            .left_0()
+            .right_0()
+            .items_center();
+    }
+    place.top_3().right_3().bottom(zone + px(4.)).justify_end()
+}
+
+/// A ring and a line over the picture, while it waits.
+fn waiting_pill(selector: &'static str, line: SharedString) -> impl IntoElement {
+    motion::fade(
+        selector,
+        motion::waiting("buffering-ring", line.clone(), 0xffffff)
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .role(Role::Status)
+            .aria_label(line)
+            .px_5()
+            .py_3()
+            .rounded_xl()
+            .bg(rgba(0x100f1cd9)),
+    )
+}
+
+/// What opens, how far it has got and a way out, in the middle of the
+/// window. The lookup before the player and the player's own opening share
+/// it, so nothing moves when one becomes the other: Stop has one place, near
+/// the middle, what is said stands on it and what joins hangs under it.
+#[allow(clippy::too_many_arguments)]
+fn opening_card(
+    selector: &'static str,
+    heading: &'static str,
+    what: String,
+    stage: String,
+    said: SharedString,
+    // The ring turns while something is waited for, and not over a question.
+    waits: bool,
+    asked: Option<AnyElement>,
+    way_on: Option<gpui::Stateful<gpui::Div>>,
+    stop: gpui::Stateful<gpui::Div>,
+) -> impl IntoElement {
+    div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .role(Role::Status)
+        .aria_label(said)
+        .w(px(CARD_WIDTH))
+        .max_w_full()
+        .h_full()
+        .px_8()
+        .py_6()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .items_center()
+                .gap_4()
+                .when(waits, |card| {
+                    card.child(motion::spinner("opening-ring", 36., 0xffffff))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(heading))
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_center()
+                                .child(what),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_center()
+                        .text_color(rgb(MUTED))
+                        .child(stage),
+                ),
+        )
+        .child(stop)
+        .child(
+            div()
+                .flex_none()
+                .h(gpui::relative(UNDER_STOP))
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_4()
+                .children(asked)
+                .children(way_on),
+        )
 }
 
 #[cfg(test)]

@@ -45,6 +45,8 @@ fn open_store<'a>(
     profile: Option<&str>,
 ) -> (Entity<Shell>, &'a mut VisualTestContext) {
     cx.update(bind_keys);
+    // Tests read where things end up. Those about motion turn it on.
+    cx.update(|cx| cx.set_reduce_motion(true));
     let start = Start::load(&store, profile.map(str::to_owned)).unwrap();
     let services = services(store, samples);
     cx.add_window_view(move |window, cx| Shell::new(services, start, window, cx))
@@ -122,6 +124,7 @@ fn snapshot(
     shell.update_in(cx, |s, window, cx| {
         s.handle(
             Event::Snapshot(Box::new(Snapshot {
+                presented: true,
                 clock,
                 time: Some(time),
                 duration: Some(duration),
@@ -253,8 +256,8 @@ fn the_selected_card_stays_in_view_at_any_width(cx: &mut TestAppContext) {
             let shelf = &s.shelves[s.current];
             let (left, viewport) = shelf.viewport();
             assert!(viewport > 0. && viewport < width, "{width}: {viewport}");
-            let card = shelf.selected as f32 * STRIDE;
-            assert!(left <= card && card + CARD_WIDTH <= left + viewport + 0.5);
+            let card = shelf.selected as f32 * shelf.stride();
+            assert!(left <= card && card + shelf.stride() - GAP <= left + viewport + 0.5);
         });
     }
 }
@@ -375,13 +378,13 @@ fn player_keys_reach_libmpv_and_fullscreen_belongs_to_the_window(cx: &mut TestAp
     let bar = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
         cx.update(|window, cx| shell.read(cx).bar_visible(window, cx))
     };
-    assert!(bar(&shell, cx));
-    // Until the stream reports a length it is still opening: Stop stays in
-    // reach and the page says so.
+    assert!(!bar(&shell, cx), "nothing to control yet");
+    // Until the stream reports a length it is still opening: the page says
+    // so, and Stop stays in reach on the card, whether the bar is up or not.
     cx.executor().advance_clock(Duration::from_secs(4));
     cx.run_until_parked();
-    assert!(bar(&shell, cx), "the bar stays while opening");
     assert!(cx.debug_bounds("player-opening").is_some());
+    assert!(cx.debug_bounds("opening-stop").is_some());
     snapshot(&shell, cx, 0., 0., 1500.);
     cx.run_until_parked();
     assert!(cx.debug_bounds("player-opening").is_none());
@@ -426,6 +429,7 @@ fn live_progress_reaches_the_card_and_focus_returns_after_fullscreen(cx: &mut Te
     shell.update_in(cx, |s, window, cx| {
         s.handle(
             Event::Snapshot(Box::new(Snapshot {
+                presented: true,
                 time: Some(30.),
                 duration: Some(100.),
                 ..Default::default()
@@ -489,7 +493,7 @@ fn widening_at_the_end_of_a_shelf_renders_the_cards_it_reveals(cx: &mut TestAppC
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
     let left = shell.read_with(cx, |s, _| s.shelves[s.shelves.len() - 1].viewport().0);
-    let first_visible = (left / STRIDE).floor() as usize + 1;
+    let first_visible = (left / (crate::ui::card::CARD_WIDTH + GAP)).floor() as usize + 1;
     // The tree of the last frame drawn, without forcing another one.
     let tree = cx
         .update(|window, _| window.debug_a11y_tree_json())
@@ -739,6 +743,7 @@ fn the_bar_sets_the_volume_and_keeps_it(cx: &mut TestAppContext) {
     // title.
     shell.update_in(cx, |s, window, cx| {
         let state = Snapshot {
+            presented: true,
             clock: 2.,
             time: Some(11.),
             duration: Some(3600.),
@@ -756,6 +761,7 @@ fn the_bar_sets_the_volume_and_keeps_it(cx: &mut TestAppContext) {
 fn the_control_bar_fits_the_narrowest_window(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 50);
     let _sent = fake_session(&shell, cx);
+    snapshot(&shell, cx, 0., 30., 100.);
     cx.simulate_resize(size(px(420.), px(480.)));
     cx.run_until_parked();
     assert!(
@@ -829,6 +835,8 @@ fn first_launch_names_a_profile(cx: &mut TestAppContext) {
             .is_some_and(|w| w.focus.is_focused(window))
     });
     assert!(welcomed, "the genre choice has focus");
+    // What finishing now leaves for later is said beside Done.
+    assert!(cx.debug_bounds("welcome-later").is_some());
     cx.simulate_accessibility_activation();
     assert!(a11y(cx).contains("Welcome, Ada"));
     // Space chooses, Enter finishes and keeps the choice.
@@ -946,6 +954,7 @@ fn a_seek_that_stops_at_the_end_does_not_complete(cx: &mut TestAppContext) {
     play_through(&shell, cx, &mut clock, 594., 598.5);
     let paused = |clock: f64, time: f64| {
         Event::Snapshot(Box::new(Snapshot {
+            presented: true,
             clock,
             time: Some(time),
             duration: Some(600.),
@@ -1098,19 +1107,22 @@ fn the_card_menu_takes_a_title_out_of_continue_watching(cx: &mut TestAppContext)
     let tree = a11y(cx);
     assert!(tree.contains("Resume"), "{tree}");
     assert!(tree.contains("Mark watched"), "{tree}");
-    assert!(tree.contains("Remove from Continue Watching"), "{tree}");
+    assert!(
+        tree.contains("Remove from Continue Watching and forget the place"),
+        "{tree}"
+    );
     // A local file is already on this computer.
     assert!(!tree.contains("Download for offline"), "{tree}");
     cx.simulate_keystrokes("escape");
     shell.read_with(cx, |s, _| assert!(s.menu.is_none()));
     assert_eq!(focused(&shell, cx), Some(0), "focus returns to the card");
 
-    cx.simulate_keystrokes("shift-f10 down down");
+    cx.simulate_keystrokes("shift-f10 down down down");
     shell.read_with(cx, |s, _| {
         let menu = s.menu.as_ref().expect("open");
         assert_eq!(
             menu.items[menu.selected].label,
-            "Remove from Continue Watching"
+            "Remove from Continue Watching and forget the place"
         );
     });
     cx.simulate_keystrokes("enter");
@@ -1265,7 +1277,7 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
         "Subtitle languages",
         "Media cache",
         "TMDB API read access token",
-        "Keys are kept until Torflix quits",
+        "so keys are kept until Torflix quits",
     ] {
         assert!(tree.contains(name), "{name} missing");
     }
@@ -1307,6 +1319,11 @@ fn a_limit_takes_a_value_of_ones_own(cx: &mut TestAppContext) {
     });
     cx.simulate_resize(size(px(1280.), px(2400.)));
     cx.run_until_parked();
+    // One line until the viewer wants to change it.
+    let tree = a11y(cx);
+    assert!(tree.contains("Download unlimited · Upload"), "{tree}");
+    assert!(!tree.contains("Custom…"), "{tree}");
+    click(cx, "fold-limits");
     assert!(a11y(cx).contains("Custom…"));
     click(cx, "download-custom");
     // Opened with the value now, selected, so typing replaces it.
@@ -1502,7 +1519,7 @@ fn importing_a_torrent_chooses_a_file_and_keeps_a_provisional_title(cx: &mut Tes
     cx.simulate_keystrokes("m a g n e t : enter");
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
-        assert!(s.import.status.contains("Allow torrent transfers first"));
+        assert!(s.import.status.contains("Torrents are not allowed yet"));
         assert!(matches!(s.import.stage, crate::ui::import::Stage::Idle));
     });
     assert!(a11y(cx).contains("I understand. Allow torrent transfers"));
@@ -1645,6 +1662,7 @@ fn events_from_a_stopped_session_are_ignored(cx: &mut TestAppContext) {
         s.handle_from(
             old,
             Event::Snapshot(Box::new(Snapshot {
+                presented: true,
                 clock: 1.,
                 time: Some(300.),
                 duration: Some(600.),
@@ -1858,7 +1876,7 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
     let tree = a11y(cx);
     assert!(tree.contains("Sprite Fright (2021)"), "{tree}");
     // A film that is out does not also say "Released".
-    assert!(tree.contains("Movie · 2021 · 10 min · Comedy, Horror"));
+    assert!(tree.contains("Movie · 10 min · Comedy, Horror"));
     assert!(!tree.contains("Comedy, Horror · Released"));
     assert!(tree.contains("mushroom folk"));
     // The profile's region decides which dates show.
@@ -1869,7 +1887,8 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
 
     // No provider is enabled, so the search says so and asks nothing.
     shell.update_in(cx, |s, window, cx| s.find_sources(window, cx));
-    assert!(a11y(cx).contains("No source providers are turned on"));
+    assert!(a11y(cx).contains("Torflix has no site to search yet"));
+    assert!(cx.debug_bounds("sources-add-link").is_some());
     assert!(
         cx.debug_bounds("sources-settings").is_some(),
         "with Settings beside it"
@@ -2124,6 +2143,16 @@ fn a_play_request_belongs_to_its_episode(cx: &mut TestAppContext) {
 }
 
 /// A film title asked to play, with two confident releases found.
+/// How the row of the release called `name` begins for a screen reader:
+/// what a viewer chooses by, not its file name.
+fn facts_of(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) -> String {
+    shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        let candidate = search.candidates.iter().find(|c| c.name == name);
+        crate::ui::discover::source_facts(candidate.expect(name))
+    })
+}
+
 fn film_with_sources(
     cx: &mut TestAppContext,
 ) -> (
@@ -2359,7 +2388,7 @@ fn the_star_follows_the_source_that_plays(cx: &mut TestAppContext) {
     let row = |cx: &mut VisualTestContext, name: &str| {
         let tree = a11y(cx);
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2438,7 +2467,7 @@ fn a_start_still_being_read_says_another_started_first(cx: &mut TestAppContext) 
     let row = |cx: &mut VisualTestContext, name: &str| {
         let tree = a11y(cx);
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2507,7 +2536,7 @@ fn a_start_found_too_slow_is_not_the_one_being_started(cx: &mut TestAppContext) 
     let row = |cx: &mut VisualTestContext, name: &str| {
         let tree = a11y(cx);
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2559,7 +2588,7 @@ fn only_the_sources_play_asked_say_they_are_checked(cx: &mut TestAppContext) {
     let row = |cx: &mut VisualTestContext, name: &str| {
         let tree = a11y(cx);
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2597,7 +2626,7 @@ fn only_the_sources_play_asked_say_they_are_checked(cx: &mut TestAppContext) {
     // It says what happened to it, in a mark and in a sentence.
     let failed = row(cx, best);
     assert!(!failed.contains("Checking…"), "{failed}");
-    assert!(failed.contains("WEB. No answer. "), "{failed}");
+    assert!(failed.contains(". No answer. "), "{failed}");
     assert!(failed.contains("No answer in 20 s"), "{failed}");
     assert!(!failed.contains("Not offered"), "{failed}");
 }
@@ -2645,9 +2674,9 @@ fn a_release_set_aside_says_why_in_its_mark(cx: &mut TestAppContext) {
     cx.simulate_accessibility_activation();
     cx.run_until_parked();
     let tree = a11y(cx);
-    let row = |name: &str| {
+    let mut row = |name: &str| {
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2932,13 +2961,14 @@ fn a_source_row_is_short_until_more_is_asked(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1280.), px(900.)));
     cx.run_until_parked();
     let tree = a11y(cx);
-    // Its name stays the row's accessible name.
-    assert!(tree.contains("Sprite.Fright.2021.1080p.WEB"), "{tree}");
+    // A reader hears what a viewer chooses by, not the file's name, which
+    // comes with the details.
+    assert!(!tree.contains("Sprite.Fright.2021.1080p.WEB"), "{tree}");
     // Play is a row's one action: saving without playing comes with the
     // details, and health is a word, not a count.
-    assert!(!tree.contains("save it to your library"), "{tree}");
+    assert!(!tree.contains("Save to your library"), "{tree}");
     assert!(
-        tree.contains("Check and play Sprite.Fright.2021.1080p.WEB"),
+        tree.contains("Play 1080p · WEB-DL, 1.2 GB, 40 seeders, from "),
         "{tree}"
     );
 
@@ -2946,9 +2976,10 @@ fn a_source_row_is_short_until_more_is_asked(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let tree = a11y(cx);
     assert!(
-        tree.contains("Check Sprite.Fright.2021.1080p.WEB and save it to your library"),
+        tree.contains("Save to your library without playing: 1080p · WEB-DL, 1.2 GB"),
         "{tree}"
     );
+    assert!(tree.contains("Release Sprite.Fright.2021.1080p.WEB"));
     assert!(cx.debug_bounds(name(first)).is_some());
     assert!(cx.debug_bounds(name(second)).is_some());
     click(cx, "release-names");
@@ -3526,10 +3557,13 @@ fn a_card_whose_source_went_silent_plays_from_another(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let tree = a11y(cx);
     let at = tree
-        .find("\"label\": \"Sprite.Fright.2021.1080p.WEB.")
+        .find(&format!(
+            "\"label\": \"{}. ",
+            facts_of(&shell, cx, "Sprite.Fright.2021.1080p.WEB")
+        ))
         .unwrap_or_else(|| panic!("no row for the saved source: {tree}"));
     let row = tree[at..].lines().next().unwrap();
-    assert!(row.contains("WEB. Did not play. "), "{row}");
+    assert!(row.contains(". Did not play. "), "{row}");
     assert!(row.contains("nobody is sharing it right now"), "{row}");
     assert!(!row.contains("no data in 15 s"), "{row}");
     // Play asks the one that is left, and the chooser read its start: it
@@ -4164,6 +4198,40 @@ fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
     press("enter", cx);
     assert!(a11y(cx).contains("Profile default (off)"));
 
+    // Its episodes' own menus open from the keys too: Tab reaches the
+    // chosen episode's, Enter opens it, and Escape gives the keys back.
+    click(cx, &*format!("episode-more-{lies}").leak());
+    press("escape", cx);
+    shell.update_in(cx, |s, window, cx| s.discover.focus.focus(window, cx));
+    let name = |cx: &mut VisualTestContext| {
+        let json: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
+        let key = json["gpui_focus"].as_str().unwrap_or_default().to_owned();
+        let label = &json["nodes"][key.as_str()]["aria"]["label"];
+        label.as_str().unwrap_or_default().to_owned()
+    };
+    let mut passed = Vec::new();
+    for _ in 0..60 {
+        press("tab", cx);
+        passed.push(name(cx));
+        if passed.last().unwrap().starts_with("More for E2") {
+            break;
+        }
+    }
+    let more = passed.iter().filter(|n| n.starts_with("More for")).count();
+    assert_eq!(more, 1, "one stop, the chosen episode's: {passed:?}");
+    for key in ["enter", "space"] {
+        press(key, cx);
+        assert!(a11y(cx).contains("Mark watched up to here"), "{key}");
+        press("escape", cx);
+        assert!(
+            name(cx).starts_with("More for E2"),
+            "{key}: the keys are back"
+        );
+    }
+    press("shift-tab", cx);
+    press("tab", cx);
+    assert!(name(cx).starts_with("More for E2"), "both ways");
+
     // Watched up to the second episode: the next one has no date yet.
     // An episode's own button opens its menu, as a right click does: it
     // marks the episode, or everything up to it.
@@ -4287,6 +4355,8 @@ fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
     assert!(tree.contains(", playing"));
 
     let pending = |token: &str| crate::ui::switching::Pending {
+        cancel: Default::default(),
+        settled: Default::default(),
         token: token.into(),
         label: "2160p · HEVC".into(),
         info_hash: "b".repeat(40),
@@ -4297,6 +4367,7 @@ fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
         shell.update_in(cx, |s, window, cx| {
             s.handle(
                 Event::Snapshot(Box::new(Snapshot {
+                    presented: true,
                     time: Some(600.),
                     duration: Some(1500.),
                     generation,
@@ -4343,7 +4414,10 @@ fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
         let switcher = &s.session.as_ref().unwrap().switcher;
         assert!(switcher.pending.is_none());
         assert!(matches!(&switcher.origin, Some(crate::sources::Origin::Torrent { info_hash, .. }) if *info_hash == "a".repeat(40)));
-        assert!(s.notice.contains("Kept the current source"));
+        // Over the picture, in plain words, with the player's own behind.
+        let came = switcher.came.as_ref().expect("told");
+        assert!(came.failed && came.said.ends_with("This one plays on."), "{}", came.said);
+        assert_eq!(came.detail.as_deref(), Some("The new file could not be played"));
     });
     assert_eq!(current_source(&store, work), "a".repeat(40));
 
@@ -4364,8 +4438,9 @@ fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
     );
     assert_eq!(current_source(&store, work), "b".repeat(40));
     shell.read_with(cx, |s, _| {
-        assert!(s.notice.contains("Switched to 2160p"));
         let switcher = &s.session.as_ref().unwrap().switcher;
+        let came = switcher.came.as_ref().expect("told");
+        assert!(!came.failed && came.said.starts_with("Now playing 2160p"), "{}", came.said);
         assert!(matches!(&switcher.origin, Some(crate::sources::Origin::Torrent { info_hash, .. }) if *info_hash == "b".repeat(40)));
     });
     // The measured runtime is saved for the next compatibility check.
@@ -4391,6 +4466,7 @@ fn another_cut_asks_before_starting_over(cx: &mut TestAppContext) {
     shell.update(cx, |s, _| {
         let session = s.session.as_mut().unwrap();
         session.switcher.origin = Some(torrent_origin('a'));
+        session.opened = true;
         session.state.time = Some(600.);
         session.state.duration = Some(1500.);
     });
@@ -4422,6 +4498,7 @@ fn torznab_addresses_and_keys_stay_out_of_the_tree(cx: &mut TestAppContext) {
         s.choose_category(crate::ui::settings::Category::Sources, cx)
     });
     shell.update_in(cx, |s, window, cx| {
+        s.settings_page.unfolded.extend(["add-indexer", "add-site"]);
         let fields = &mut s.settings_page.sources;
         fields.torznab_label.text = "Home".into();
         fields.torznab_url.text = "https://idx.example:9117/api?apikey=hunter2".into();
@@ -4460,6 +4537,7 @@ fn indexers_are_ordered_by_trust_in_settings(cx: &mut TestAppContext) {
     });
     for label in ["torrentgalaxyclone", "1337x", "piratebay"] {
         shell.update_in(cx, |s, window, cx| {
+            s.settings_page.unfolded.insert("add-indexer");
             let fields = &mut s.settings_page.sources;
             fields.torznab_label.text = label.into();
             fields.torznab_url.text =
@@ -4667,6 +4745,7 @@ fn sources_out_of_reach_in_a_locked_store_are_not_replaced(cx: &mut TestAppConte
         s.choose_category(crate::ui::settings::Category::Sources, cx)
     });
     shell.update_in(cx, |s, window, cx| {
+        s.settings_page.unfolded.insert("add-rss");
         let fields = &mut s.settings_page.sources;
         fields.feed_label.text = "Mine".into();
         fields.feed_url.text = "https://feeds.example/rss".into();
@@ -4698,6 +4777,7 @@ fn sources_open(
     shell.update(cx, |s, _| {
         let session = s.session.as_mut().unwrap();
         session.switcher.origin = Some(torrent_origin('a'));
+        session.opened = true;
         session.state.time = Some(600.);
         session.state.duration = Some(1500.);
     });
@@ -4761,6 +4841,8 @@ fn panel_options_are_chosen_with_the_keys(cx: &mut TestAppContext) {
     let sent = fake_session(&shell, cx);
     shell.update_in(cx, |s, window, cx| {
         s.handle(tracks_snapshot(&bilingual(1, Some(1))), window, cx);
+        // It plays: while it opens, Escape gives up instead.
+        s.session.as_mut().unwrap().opened = true;
         s.player_focus.focus(window, cx);
     });
     let _ = sent.try_iter().count();
@@ -4965,7 +5047,10 @@ fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("s");
+    let folds = ["audio-languages", "subtitle-languages"];
+    shell.update(cx, |s, _| s.settings_page.unfolded.extend(folds));
     let tree = every_settings_tree(&shell, cx);
+    shell.update(cx, |s, _| s.settings_page.unfolded.clear());
     for name in [
         "Spoken languages, best first",
         "Add Japanese",
@@ -4986,6 +5071,10 @@ fn spoken_and_subtitle_languages_are_ordered_lists(cx: &mut TestAppContext) {
     });
     cx.simulate_resize(size(px(1600.), px(3000.)));
     cx.run_until_parked();
+    // The rest of the languages are folded away until asked for.
+    assert!(cx.debug_bounds("audio-add-ja").is_none());
+    click(cx, "fold-audio-languages");
+    click(cx, "fold-subtitle-languages");
     click(cx, "audio-add-ja");
     click(cx, "audio-up-ja");
     click(cx, "subtitle-add-fr");
@@ -5087,7 +5176,7 @@ fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppConte
         tree.contains("Download Harbour from the source it plays from now"),
         "{tree}"
     );
-    assert!(tree.contains("plays from another source now"), "{tree}");
+    assert!(tree.contains("A new one is ready"), "{tree}");
     // With part of it saved, the button says that moving deletes it.
     store
         .run_blocking(move |r| r.download_progress(old, 1 << 20))
@@ -5099,9 +5188,23 @@ fn a_download_moves_to_the_source_its_title_plays_from_now(cx: &mut TestAppConte
         tree.contains("Start Harbour over from the source it plays from now, deleting the"),
         "{tree}"
     );
-    assert!(tree.contains("starts over and deletes the"), "{tree}");
+    assert!(tree.contains("Starting over deletes the"), "{tree}");
 
+    // So it asks first, as Cancel does, with how much goes; Keep it keeps it.
     click(cx, &*format!("download-{old}-switch").leak());
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Start over and delete 1 MB of Harbour"),
+        "{tree}"
+    );
+    click(cx, &*format!("download-{old}-keep").leak());
+    cx.run_until_parked();
+    let left = store.run_blocking(|r| r.downloads()).unwrap();
+    assert_eq!((left.len(), left[0].id), (1, old), "kept");
+    click(cx, &*format!("download-{old}-switch").leak());
+    cx.run_until_parked();
+    click(cx, &*format!("download-{old}-confirm").leak());
     cx.run_until_parked();
     let left = store.run_blocking(|r| r.downloads()).unwrap();
     assert_eq!(left.len(), 1, "{left:?}");
@@ -5435,7 +5538,14 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
     assert_eq!(sent.try_iter().count(), 0);
 }
 
+mod ends;
+mod exact;
+mod held;
 mod journey;
+mod kept;
+mod last;
+mod motion;
+mod ways_on;
 
 /// The accessibility tree of every part of Settings, one after another.
 fn every_settings_tree(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
@@ -5565,10 +5675,11 @@ fn the_update_offer_works_from_the_keyboard(cx: &mut TestAppContext) {
     };
     assert_eq!(focused(&shell, cx), Some(0));
 
-    // Back from the first shelf reaches the offer; Tab returns to the shelf.
+    // Back from the first shelf reaches the offer; Tab goes through its two
+    // buttons and returns to the shelf.
     cx.simulate_keystrokes("shift-tab");
     assert!(offer_focused(&shell, cx));
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab tab tab");
     assert_eq!(focused(&shell, cx), Some(0));
 
     // Escape skips and gives focus back to the shelves.
@@ -5604,7 +5715,7 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
     assert!(!on_offer(&shell, cx), "the welcome keeps focus");
     cx.simulate_keystrokes("shift-tab");
     assert!(on_offer(&shell, cx));
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab tab tab");
     assert_eq!(focused(&shell, cx), Some(0));
     // It says where playing comes from, and leads to Sources.
     cx.simulate_accessibility_activation();
@@ -5617,6 +5728,27 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
             crate::ui::settings::Category::Sources
         );
         assert!(s.welcome.is_some(), "still there to finish on Home");
+    });
+    // At what there is to play, with the keys on the first way to it; the
+    // steps to an indexer and its form are a press away.
+    cx.update(|window, cx| {
+        let page = &shell.read(cx).settings_page;
+        assert!(page.sources.choice.is_focused(window));
+    });
+    assert!(cx.debug_bounds("field-Torznab name").is_none());
+    click(cx, "way-indexer-add");
+    cx.update(|window, cx| {
+        let page = &shell.read(cx).settings_page;
+        assert!(page.sources.torznab_label.focus.is_focused(window));
+    });
+    assert!(a11y(cx).contains("Step 1. Install Prowlarr or Jackett"));
+    // And the way back to its steps leads the page.
+    assert!(a11y(cx).contains("Back to Setup"));
+    click(cx, "settings-back");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Home);
+        assert!(s.welcome.is_some());
     });
 }
 
@@ -5743,18 +5875,15 @@ fn a_result_already_in_the_library_offers_its_history_actions(cx: &mut TestAppCo
     assert_eq!(items[0], "Resume", "{items:?}");
     assert!(items.contains(&"Mark watched".to_owned()), "{items:?}");
     assert!(
-        items.contains(&"Remove from Continue Watching".to_owned()),
+        items.contains(&"Remove from Continue Watching and forget the place".to_owned()),
         "{items:?}"
     );
     // Removing it from Continue Watching from here works on the saved film.
     shell.update(cx, |s, _| {
-        let at = s
-            .menu
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .position(|i| i.label.as_ref() == "Remove from Continue Watching");
+        let at =
+            s.menu.as_ref().unwrap().items.iter().position(|i| {
+                i.label.as_ref() == "Remove from Continue Watching and forget the place"
+            });
         s.menu.as_mut().unwrap().selected = at.unwrap();
     });
     cx.simulate_keystrokes("enter");
@@ -5768,7 +5897,7 @@ fn a_result_already_in_the_library_offers_its_history_actions(cx: &mut TestAppCo
     let items = labels(&shell, cx);
     assert_eq!(items[0], "Play", "{items:?}");
     assert!(
-        !items.contains(&"Remove from Continue Watching".to_owned()),
+        !items.contains(&"Remove from Continue Watching and forget the place".to_owned()),
         "{items:?}"
     );
 }
@@ -6005,21 +6134,34 @@ fn an_error_reads_as_a_sentence_with_the_engine_behind_details(cx: &mut TestAppC
 #[test]
 fn add_files_names_what_it_skipped() {
     use crate::ui::home::skipped_notice;
-    assert_eq!(skipped_notice(2, &[]), "");
-    let one = skipped_notice(0, &["notes.txt".into()]);
+    assert_eq!(skipped_notice(2, &[]), "Added 2 videos to your library.");
+    assert_eq!(skipped_notice(0, &[]), "");
+    use crate::Unusable::{Denied, Missing, NotVideo};
+    let one = skipped_notice(0, &[("notes.txt".into(), NotVideo)]);
     assert!(
         one.starts_with("Skipped “notes.txt”: it is not a video. Choose a video file"),
         "{one}"
     );
-    let many: Vec<String> = ["a.txt", "b.pdf", "c.zip", "d.doc"]
-        .map(String::from)
-        .into();
+    let many = ["a.txt", "b.pdf", "c.zip", "d.doc"].map(|name| (name.to_owned(), NotVideo));
     let said = skipped_notice(1, &many);
     assert!(
         said.starts_with(
             "Added 1 video. Skipped “a.txt”, “b.pdf”, “c.zip” and 1 more: they are not videos."
         ),
         "{said}"
+    );
+    // A video that cannot be read is not called something else.
+    assert_eq!(
+        skipped_notice(0, &[("Film.mkv".into(), Missing)]),
+        "Skipped “Film.mkv”: it is not there any more."
+    );
+    assert_eq!(
+        skipped_notice(
+            2,
+            &[("Film.mkv".into(), Denied), ("notes.txt".into(), NotVideo)]
+        ),
+        "Added 2 videos. Skipped “Film.mkv” (Torflix may not read it), “notes.txt” (it is not a \
+         video)."
     );
 }
 
@@ -6033,6 +6175,80 @@ fn a_full_disk_says_what_to_do() {
     assert!(said.contains("Resume"), "{said}");
     assert!(plain_error("Access is denied. (os error 5)").is_some());
     assert!(plain_error("tracker said no").is_none());
+}
+
+/// One file added from any page plays from the notice that says so; for
+/// several the first plays, and Home shows them all.
+#[gpui::test]
+fn an_added_file_is_a_press_from_playing(cx: &mut TestAppContext) {
+    let (store, _) = journey::ada_store(false);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = journey::fake_player(&shell, cx);
+    let folder = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = folder.path().join(name);
+        std::fs::write(&path, "x").unwrap();
+        path
+    };
+    let add = |paths: Vec<std::path::PathBuf>, cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| {
+            s.show_discover(window, cx);
+            s.add_files(paths, window, cx)
+        });
+        for _ in 0..3 {
+            store.run_blocking(|_| Ok(())).unwrap();
+            cx.run_until_parked();
+        }
+    };
+    add(vec![file("Boat trip.mp4"), file("Harbour.mkv")], cx);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice.as_ref(), "Added 2 videos to your library.");
+    });
+    click(cx, "added-show");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
+    add(vec![file("Beach.mp4"), file("Pier.mkv")], cx);
+    click(cx, "failure-retry");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert!(s.session.as_ref().unwrap().title.contains("Beach"));
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
+    });
+    cx.run_until_parked();
+    add(vec![file("Wedding.mp4")], cx);
+    click(cx, "failure-retry");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert!(s.session.as_ref().unwrap().title.contains("Wedding"));
+    });
+}
+
+/// More skipped files than the notice names are all behind its Details.
+#[gpui::test]
+fn every_skipped_file_is_behind_details(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    let folder = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = ["a.txt", "b.pdf", "c.zip", "d.doc", "e.nfo"]
+        .map(|name| {
+            let path = folder.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            path
+        })
+        .into();
+    shell.update_in(cx, |s, window, cx| s.add_files(paths, window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.notice.contains("and 2 more"), "{}", s.notice);
+        assert_eq!(
+            s.failure.as_ref().expect("the rest").detail,
+            ["a.txt", "b.pdf", "c.zip", "d.doc", "e.nfo"]
+                .map(|name| format!("{name}: it is not a video"))
+                .join("\n")
+        );
+    });
+    assert!(cx.debug_bounds("failure-details").is_some());
+    assert!(cx.debug_bounds("failure-retry").is_none());
 }
 
 /// Enter on a title page's focused button presses that button, not the

@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, FocusHandle, FontWeight, KeyBinding, Orientation, PathPromptOptions, Role,
-    ScrollHandle, SharedString, Task, Window, actions, canvas, div, point, prelude::*, px, rgb,
+    AnimationExt, App, Context, FocusHandle, FontWeight, KeyBinding, Orientation,
+    PathPromptOptions, Role, ScrollHandle, SharedString, Task, Window, actions, canvas, div, point,
+    prelude::*, px, rgb,
 };
 use torflix_core::policy::health::Health;
 use torflix_core::{DeviceSettings, Profile, ProfileId, ProfileSettings, WorkId};
@@ -22,9 +23,10 @@ use crate::Config;
 use crate::background::{Background, Command as BackgroundCommand, Event as BackgroundEvent, Live};
 use crate::platform::credentials::Credentials;
 use crate::platform::paths::Paths;
-use crate::ui::card::{ACCENT, CARD_WIDTH, GAP, MUTED, PosterCard, STRIDE, SURFACE};
+use crate::ui::card::{ACCENT, GAP, MUTED, PosterCard, SURFACE};
 use crate::ui::discover::DiscoverPage;
 use crate::ui::downloads::DownloadsPage;
+use crate::ui::icons::Icon;
 use crate::ui::import::ImportPage;
 use crate::ui::library::{self, Saved, ShelfData, Work};
 use crate::ui::playback::Session;
@@ -134,32 +136,94 @@ pub struct Shelf {
     pub(crate) folded: Vec<Work>,
     pub(crate) selected: usize,
     scroll: ScrollHandle,
+    glide: crate::ui::motion::Glide,
     pub(crate) focus: FocusHandle,
+    /// How wide its cards are at the current text size.
+    card: std::cell::Cell<f32>,
 }
 
 impl Shelf {
+    /// From the left edge of one card to that of the next.
+    pub(crate) fn stride(&self) -> f32 {
+        self.card.get() + GAP
+    }
+
+    /// How long the row is, from the first card to the end of the last.
+    fn length(&self) -> f32 {
+        (self.works.len() as f32 * self.stride() - GAP).max(0.)
+    }
+
+    /// Another text size: the cards are `width` wide. The one at the left
+    /// stays there, unless that would push the chosen one out of view.
+    fn size_cards(&self, width: f32) {
+        let before = self.stride();
+        let (left, room) = self.aimed();
+        let shown = self.showing(left, room) == left;
+        if self.card.replace(width) != width {
+            let left = left / before * self.stride();
+            self.jump_to(match shown {
+                true => self.showing(left, room),
+                false => left,
+            });
+        }
+    }
+
+    /// The left edge nearest to `left` with the whole chosen card in a
+    /// viewport `room` wide.
+    fn showing(&self, left: f32, room: f32) -> f32 {
+        let card = self.selected as f32 * self.stride();
+        let end = card + self.card.get();
+        if card < left {
+            card
+        } else if end > left + room {
+            end - room
+        } else {
+            left
+        }
+    }
+
     /// Left edge of the viewport and its width, in content pixels.
     pub(crate) fn viewport(&self) -> (f32, f32) {
         viewport(&self.scroll)
     }
 
+    /// [`Self::viewport`] once the shelf has come to rest.
+    fn aimed(&self) -> (f32, f32) {
+        let left = -f32::from(self.glide.target(&self.scroll).x);
+        (left, self.viewport().1)
+    }
+
+    fn offset_for(&self, left: f32) -> gpui::Point<gpui::Pixels> {
+        let max = (self.length() - self.viewport().1).max(0.);
+        point(px(-left.clamp(0., max)), px(0.))
+    }
+
     fn scroll_to(&self, left: f32) {
-        let max = (self.works.len() as f32 * STRIDE - GAP - self.viewport().1).max(0.);
-        self.scroll
-            .set_offset(point(px(-left.clamp(0., max)), px(0.)));
+        self.glide.aim(&self.scroll, self.offset_for(left));
+    }
+
+    /// At once, without gliding there.
+    fn jump_to(&self, left: f32) {
+        self.glide.stop();
+        self.scroll.set_offset(self.offset_for(left));
+    }
+
+    /// Whether there is more to the left and to the right.
+    fn more(&self) -> (bool, bool) {
+        let (left, width) = self.aimed();
+        let end = self.length();
+        (left > 0.5, left + width < end - 0.5)
     }
 
     /// Scroll the least distance that shows the whole selected card.
     fn reveal(&self) {
-        let (left, width) = self.viewport();
+        let (left, width) = self.aimed();
         if width <= 0. {
             return;
         }
-        let card = self.selected as f32 * STRIDE;
-        if card < left {
-            self.scroll_to(card);
-        } else if card + CARD_WIDTH > left + width {
-            self.scroll_to(card + CARD_WIDTH - width);
+        let shown = self.showing(left, width);
+        if shown != left {
+            self.scroll_to(shown);
         }
     }
 }
@@ -302,6 +366,17 @@ struct Bench {
     renders: Vec<f32>,
 }
 
+impl Page {
+    /// The next episode's offer has a place here, when an episode started
+    /// from this page ends.
+    pub(crate) fn takes_offer(self) -> bool {
+        matches!(
+            self,
+            Self::Home | Self::Title | Self::Discover | Self::Activity | Self::Downloads
+        )
+    }
+}
+
 /// What to do once the running session has saved its last checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AfterStop {
@@ -310,6 +385,10 @@ pub(crate) enum AfterStop {
     Quit,
     /// Play the episode after the one that stopped.
     Next,
+    /// Open the same title again, from the source it was given.
+    Again,
+    /// Play the title chosen while this one played.
+    Other,
 }
 
 /// Something that did not work, told in a plain sentence with the one
@@ -330,10 +409,32 @@ pub(crate) enum Retry {
     Play(u64),
     /// Search the catalog again.
     Search,
+    /// Browse this genre again.
+    Genre(String),
+    /// Play the file of this finished download again.
+    Download(i64),
     /// Open this magnet link or torrent file again.
     Import(String),
+    /// Open this search result again, playing it if Play was pressed.
+    OpenHit(Box<torflix_providers::tmdb::Hit>, bool),
+    /// Open the title page of this card again, or play it.
+    OpenCard(Box<crate::ui::library::Open>, bool),
+    /// Save what the Add page has chosen again.
+    SaveImport,
+    /// Save the corrected title again.
+    SaveTitle,
+    /// Read the page and the library again.
+    Reload,
     /// The TMDB token, in Settings.
     Accounts,
+    /// The Downloads page: what holds the download up is told there.
+    Downloads,
+    /// No failure: play the file just added.
+    Added(u64),
+    /// No failure: play the first of the files just added, or show them.
+    AddedSeveral(u64),
+    /// The files just added, on Home, from this card.
+    ShowHome(u64),
     /// Nothing to try again: what went wrong, and its details.
     Nothing,
 }
@@ -367,10 +468,29 @@ pub struct Shell {
     pub(crate) history: Vec<Page>,
     /// The open context menu.
     pub(crate) menu: Option<crate::ui::menu::Menu>,
+    /// The menu as it was last drawn, and once closed, while it fades.
+    pub(crate) menu_was: Option<crate::ui::menu::MenuFace>,
+    pub(crate) menu_gone: Option<(crate::ui::menu::MenuFace, gpui::Task<()>)>,
+    /// The line of notice as it was last drawn, on which page, and once
+    /// cleared, while it leaves.
+    pub(crate) notice_was: Option<(SharedString, Page, bool)>,
+    pub(crate) notice_gone: Option<(SharedString, bool, gpui::Task<()>)>,
+    /// The finished download whose own file was asked for, where its title
+    /// plays from another source by now.
+    pub(crate) copy_played: Option<i64>,
+    /// The finished download whose own file what plays was asked to be.
+    pub(crate) copy_asked: Option<i64>,
+    pub(crate) notice_height: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
     /// Where cards, results and episodes were last laid out, so a menu
     /// opened from the keyboard appears beside the selected one.
     pub(crate) card_bounds: crate::ui::style::Laid,
     page_scroll: ScrollHandle,
+    page_glide: crate::ui::motion::Glide,
+    /// The page shown last, the title it was of, and how many times either
+    /// changed: each change eases the new page in.
+    page_shown: (Page, Option<torflix_store::CatalogId>, usize),
+    /// Where the bar at the top of the page ends.
+    pub(crate) header_bottom: Rc<std::cell::Cell<gpui::Pixels>>,
     pub(crate) store: Store,
     pub(crate) credentials: Credentials,
     pub(crate) paths: Paths,
@@ -399,12 +519,20 @@ pub struct Shell {
     /// saying so, while the next is found, rather than the page it was
     /// started from showing for a moment.
     pub(crate) handoff: bool,
-    /// The Up next card's seconds are being counted.
-    handoff_ticking: bool,
+    /// When Play was pressed for what opens now, and what counts from it.
+    pub(crate) asked: Option<crate::ui::playback::Asked>,
+    /// Counts the openings: what was asked for one never starts another.
+    pub(crate) openings: u64,
     /// Play was pressed on a title whose source its page must find first:
     /// the player's opening card holds the screen, named so, until it plays
     /// or the page shows why it cannot. None for the next episode's handoff.
     pub(crate) holding: Option<SharedString>,
+    /// The next episode's name while its handoff lasts, as the bar's Next
+    /// button had it.
+    pub(crate) next_up: Option<String>,
+    /// An episode ended on the whole screen and the next one waits for a
+    /// press there: the profile and what ended.
+    pub(crate) next_asks: Option<(torflix_core::ProfileId, torflix_core::WorkId)>,
     /// The hold began on the title page's own Play: stopping it stays on
     /// that page.
     pub(crate) hold_here: bool,
@@ -415,6 +543,16 @@ pub struct Shell {
     pub(crate) deferred: bool,
     pub(crate) started: Instant,
     bench: Option<Bench>,
+    /// The card being played starts from its beginning, not where it was
+    /// left. Read, and forgotten, as its session starts.
+    pub(crate) from_start: bool,
+    /// Chosen while another title plays: it opens once that one stopped,
+    /// from its beginning if asked.
+    pub(crate) play_after: Option<(Work, bool)>,
+    /// The title that opens next starts muted, as the one before it was.
+    pub(crate) muted: bool,
+    /// Motion follows the system's setting: not in timed runs and tests.
+    follows_motion: bool,
     pub(crate) background: Option<Background>,
     pub(crate) live: Option<Arc<Live>>,
     pub(crate) syncer: Option<crate::sync::Syncer>,
@@ -429,6 +567,8 @@ pub struct Shell {
     pub(crate) update_offer: Option<String>,
     /// The offer's place in Tab order, before the welcome and the shelves.
     pub(crate) update_offer_focus: FocusHandle,
+    /// Its Install and Skip.
+    pub(crate) update_offer_buttons: [FocusHandle; 2],
     pub(crate) activity: crate::ui::activity::ActivityPage,
     /// The tray icon, whose menu shows whether background work is paused.
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
@@ -438,6 +578,7 @@ pub struct Shell {
     pub(crate) check_token: crate::ui::settings::CheckToken,
     /// Searches the catalog for Discover.
     pub(crate) search_catalog: crate::ui::discover::SearchCatalog,
+    pub(crate) check_indexer: crate::ui::source_settings::CheckIndexer,
     /// Lists a genre's popular titles for Discover.
     pub(crate) browse_catalog: crate::ui::discover::BrowseCatalog,
     /// Reads what a season's episodes are about, for a series' page.
@@ -528,8 +669,18 @@ impl Shell {
             chrome: Default::default(),
             history: Vec::new(),
             menu: None,
+            menu_was: None,
+            menu_gone: None,
+            notice_was: None,
+            notice_gone: None,
+            copy_played: None,
+            copy_asked: None,
+            notice_height: Default::default(),
             card_bounds: Default::default(),
             page_scroll: ScrollHandle::new(),
+            page_glide: Default::default(),
+            page_shown: (Page::Home, None, 0),
+            header_bottom: Default::default(),
             store,
             credentials,
             paths,
@@ -555,13 +706,20 @@ impl Shell {
             quit_after_play: false,
             next_fullscreen: false,
             handoff: false,
-            handoff_ticking: false,
+            asked: None,
             holding: None,
             hold_here: false,
+            openings: 0,
+            next_up: None,
+            next_asks: None,
             composing: None,
             deferred: false,
             started: Instant::now(),
             bench: None,
+            follows_motion: false,
+            from_start: false,
+            play_after: None,
+            muted: false,
             background,
             live,
             syncer,
@@ -570,11 +728,13 @@ impl Shell {
             restart_after_quit: false,
             update_offer: None,
             update_offer_focus: cx.focus_handle().tab_stop(true).tab_index(-2),
+            update_offer_buttons: [cx.focus_handle(), cx.focus_handle()],
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
             media: None,
             check_token: crate::ui::settings::check_token,
             search_catalog: crate::ui::discover::search_catalog,
+            check_indexer: crate::ui::source_settings::check_indexer,
             browse_catalog: crate::ui::discover::browse_catalog,
             season_notes: crate::ui::discover::season_notes,
             suggesting: false,
@@ -599,7 +759,40 @@ impl Shell {
         shell.listen_background(window, cx);
         shell.listen_sync(window, cx);
         shell.listen_updates(window, cx);
+        // A control with the keys can go while they are on it (the card
+        // over a stalled picture, once it plays): the player keeps them.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.page == Page::Player || this.finding_next() {
+                this.player_focus.focus(window, cx);
+            } else if matches!(this.page, Page::Activity | Page::Home) {
+                // A row that went, or is at another episode, or a button of
+                // a lead that changed: the page has the keys, not nothing.
+                this.restore_focus(window, cx);
+            }
+        })
+        .detach();
         shell
+    }
+
+    /// Keep still when the system asks apps to, also once that setting
+    /// changes while the window is in the background.
+    ///
+    /// Read at every frame too, so a change made while Torflix stays the
+    /// active window holds from the next thing that would move.
+    pub fn follow_reduced_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follows_motion = self.bench.is_none();
+        cx.observe_window_activation(window, |this, _, cx| this.read_reduced_motion(cx))
+            .detach();
+    }
+
+    fn read_reduced_motion(&self, cx: &mut Context<Self>) {
+        if !self.follows_motion {
+            return;
+        }
+        let reduced = crate::platform::motion::reduced();
+        if reduced != cx.reduce_motion() {
+            cx.set_reduce_motion(reduced);
+        }
     }
 
     /// Hand linked profiles' credentials to watch sync, then apply what it
@@ -697,6 +890,7 @@ impl Shell {
         if synced.changed {
             self.refresh(None, window, cx);
         }
+        self.sync_over();
         if self.page == Page::Settings {
             self.reload_sync(window, cx);
         }
@@ -785,6 +979,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // News from the background, with the keys on a tab or a button: they
+        // stay there, and the shelves only take their new places.
+        let elsewhere = select.is_none() && self.off_shelves(window, cx);
         let select = select.or_else(|| {
             let shelf = self.shelves.get(self.current)?;
             shelf.works.get(shelf.selected).map(|w| w.id)
@@ -794,21 +991,42 @@ impl Shell {
             .welcome
             .as_ref()
             .is_some_and(|w| w.focus.is_focused(window));
+        // A shelf that was there keeps its place: news from the background
+        // does not send one the viewer has paged along back to its start.
+        let mut before = std::mem::take(&mut self.shelves);
         self.shelves = data
             .into_iter()
             .enumerate()
-            .map(|(i, data)| Shelf {
-                title: data.title,
-                works: data.works,
-                folded: data.folded,
-                selected: 0,
-                scroll: ScrollHandle::new(),
-                focus: cx.focus_handle().tab_stop(true).tab_index(i as isize),
+            .map(|(i, data)| {
+                let old = before
+                    .iter()
+                    .position(|s| s.title == data.title)
+                    .map(|at| before.swap_remove(at));
+                let selected = old
+                    .as_ref()
+                    .and_then(|s| s.works.get(s.selected))
+                    .and_then(|chosen| data.works.iter().position(|w| w.id == chosen.id))
+                    .unwrap_or(0);
+                let card = match &old {
+                    Some(shelf) => shelf.card.get(),
+                    None => crate::ui::card::card_width(window.rem_size()),
+                };
+                let (scroll, glide) = old.map(|s| (s.scroll, s.glide)).unwrap_or_default();
+                Shelf {
+                    title: data.title,
+                    works: data.works,
+                    folded: data.folded,
+                    selected,
+                    scroll,
+                    glide,
+                    focus: cx.focus_handle().tab_stop(true).tab_index(i as isize),
+                    card: std::cell::Cell::new(card),
+                }
             })
             .collect();
         self.current = 0;
         let found = select.and_then(|id| self.find(id));
-        if self.page == Page::Home {
+        if self.page == Page::Home && !elsewhere {
             match found {
                 Some((shelf, item)) => self.select(shelf, item, window, cx),
                 None => self.focus_shelf(window, cx),
@@ -985,10 +1203,21 @@ impl Shell {
                     shell.apply_saved(&saved, card, window, cx);
                 }
                 Ok(_) => {}
-                Err(e) => shell.report(format!("Cannot load the library: {e:#}"), cx),
+                Err(e) => shell.unread("The library could not be read.", &e, cx),
             });
         })
         .detach();
+    }
+
+    /// Something saved on this computer could not be read: said plainly,
+    /// with another try beside it.
+    pub(crate) fn unread(&mut self, said: &'static str, e: &anyhow::Error, cx: &mut Context<Self>) {
+        self.fail(
+            format!("{said} Try again; if it stays, restart Torflix."),
+            Retry::Reload,
+            format!("{e:#}"),
+            cx,
+        );
     }
 
     pub(crate) fn report(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1077,15 +1306,16 @@ impl Shell {
         if moved {
             self.drop_opening();
         }
-        self.page_scroll.scroll_to_item(self.shelf_place(shelf));
+        self.page_glide
+            .reveal_item(&self.page_scroll, self.shelf_place(shelf));
         cx.notify();
     }
 
     /// Where a shelf is among the children of Home's scroller: after the
-    /// welcome, the next episode's offer and the lead. A shelf the lead
-    /// stands in for is at the lead's place.
+    /// welcome and the lead. A shelf the lead stands in for is at the
+    /// lead's place.
     fn shelf_place(&self, shelf: usize) -> usize {
-        let before = usize::from(self.welcome.is_some()) + usize::from(self.autoplay.is_some());
+        let before = usize::from(self.welcome.is_some());
         match self.lead() {
             Some((solo, true)) if solo == shelf => before,
             Some((solo, true)) if solo < shelf => before + shelf,
@@ -1112,9 +1342,9 @@ impl Shell {
             return;
         };
         let from = &self.shelves[self.current];
-        let column = from.selected as f32 * STRIDE - from.viewport().0;
-        let (left, _) = self.shelves[next].viewport();
-        let item = ((column + left + CARD_WIDTH / 2.) / STRIDE).max(0.) as usize;
+        let column = from.selected as f32 * from.stride() - from.aimed().0;
+        let (left, _) = self.shelves[next].aimed();
+        let item = ((column + left + from.card.get() / 2.) / from.stride()).max(0.) as usize;
         self.select(next, item, window, cx);
     }
 
@@ -1304,11 +1534,12 @@ impl Shell {
             for path in paths {
                 match crate::local_media(&path) {
                     Ok((path, size)) => added.push(r.add_local_file(&path, size)?.id),
-                    Err(_) => skipped.push(
+                    Err(why) => skipped.push((
                         path.file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string()),
-                    ),
+                        why,
+                    )),
                 }
             }
             Ok((added, skipped))
@@ -1317,7 +1548,25 @@ impl Shell {
             let added = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match added {
                 Ok((added, skipped)) => {
-                    shell.notice = skipped_notice(added.len(), &skipped).into();
+                    let said = skipped_notice(added.len(), &skipped);
+                    // Every name and why it was left out is a click away.
+                    let all = skipped
+                        .iter()
+                        .map(|(name, why)| format!("{name}: {}", why.said(false)))
+                        .collect::<Vec<_>>();
+                    let detail = match all.len() {
+                        n if n <= SKIPPED_NAMED => String::new(),
+                        _ => all.join("\n"),
+                    };
+                    // What was added is a press away, whatever page is open.
+                    match added.as_slice() {
+                        [] if detail.is_empty() => shell.notice = said.into(),
+                        [] => shell.fail(said, Retry::Nothing, detail, cx),
+                        [one] => shell.fail(said, Retry::Added(one.0 as u64), detail, cx),
+                        [first, ..] => {
+                            shell.fail(said, Retry::AddedSeveral(first.0 as u64), detail, cx)
+                        }
+                    }
                     let card = added.first().map(|w| w.0 as u64);
                     shell.refresh(card, window, cx);
                 }
@@ -1344,8 +1593,9 @@ impl Shell {
             self.current = 0;
             for shelf in &mut self.shelves {
                 shelf.selected = 0;
-                shelf.scroll.set_offset(gpui::Point::default());
+                shelf.jump_to(0.);
             }
+            self.page_glide.stop();
             self.page_scroll.set_offset(gpui::Point::default());
         }
         self.show_home(window, cx);
@@ -1455,21 +1705,22 @@ impl Shell {
         let scale = window.scale_factor();
         let viewport_fallback = f32::from(window.viewport_size().width);
         let shelf = &self.shelves[index];
+        shelf.size_cards(crate::ui::card::card_width(window.rem_size()));
+        shelf.glide.advance(&shelf.scroll, window, cx);
+        let (card, stride, length) = (shelf.card.get(), shelf.stride(), shelf.length());
         let count = shelf.works.len();
         let focused = shelf.focus.is_focused(window);
         let used = shelf.viewport();
         let (left, width) = used;
         let width = if width > 0. { width } else { viewport_fallback };
         // Render only the cards in view, plus two on each side.
-        let first = ((left / STRIDE).floor() as usize).saturating_sub(2);
-        let last = (((left + width) / STRIDE).ceil() as usize + 2).min(count);
-        let (poster_w, poster_h) = (
-            (CARD_WIDTH * scale).round() as u32,
-            (crate::ui::card::POSTER_HEIGHT * scale).round() as u32,
-        );
+        let first = ((left / stride).floor() as usize).saturating_sub(2);
+        let last = (((left + width) / stride).ceil() as usize + 2).min(count);
+        let (poster_w, poster_h) = crate::ui::card::poster_size(card, scale);
         let mut cards = Vec::with_capacity(last.saturating_sub(first));
         for item in first..last {
-            let work = self.shelves[index].works[item].clone();
+            let mut work = self.shelves[index].works[item].clone();
+            self.mark_failed(&mut work);
             let poster = self
                 .posters
                 .get(work.id, work.artwork.as_deref(), poster_w, poster_h, cx);
@@ -1479,9 +1730,10 @@ impl Shell {
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(item as f32 * STRIDE))
+                    .left(px(item as f32 * stride))
                     .child(
                         PosterCard::new(("card", work.id as usize), work.clone(), poster)
+                            .width(card)
                             .plays(plays)
                             .selected(selected, focused)
                             .position(item, count)
@@ -1502,25 +1754,32 @@ impl Shell {
         let page = |delta: f32| {
             cx.listener(move |this: &mut Self, _, _, cx| {
                 let shelf = &this.shelves[index];
-                let (left, width) = shelf.viewport();
-                shelf.scroll_to(left + delta * (width - STRIDE).max(STRIDE));
+                let (left, width) = shelf.aimed();
+                shelf.scroll_to(left + delta * (width - stride).max(stride));
                 cx.notify();
             })
         };
-        let arrow = |id: &'static str, label: &'static str, glyph: &'static str| {
+        let (more_left, more_right) = shelf.more();
+        // One that has nowhere to go stays in its place, dimmed.
+        let arrow = |id: &'static str, label: &'static str, glyph: Icon, live: bool| {
             div()
                 .id((id, index))
                 .role(Role::Button)
                 .aria_label(SharedString::from(format!("{label} {}", shelf.title)))
-                .size(px(28.))
+                .when(!live, |b| b.aria_description("Nothing more this way"))
+                .size(px(32.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .bg(rgb(0x282837))
-                .hover(|s| s.bg(rgb(0x3a3950)))
-                .cursor_pointer()
-                .child(glyph)
+                .bg(rgb(crate::ui::style::RAISED))
+                .when(live, |b| {
+                    b.cursor_pointer()
+                        .hover(|s| s.bg(rgb(crate::ui::style::HOVER)))
+                        .active(|s| s.bg(rgb(crate::ui::style::PRESSED)))
+                })
+                .when(!live, |b| b.opacity(0.35))
+                .child(crate::ui::icons::icon(glyph, 16., 0xf4f3ff))
         };
         let empty = (count == 0).then(|| {
             div()
@@ -1558,9 +1817,14 @@ impl Shell {
                     )
                     .child(div().flex_1())
                     // Only a shelf with more cards than fit scrolls.
-                    .when(count as f32 * STRIDE - GAP > width + 0.5, |row| {
-                        row.child(arrow("back", "Scroll back", "‹").on_click(page(-1.)))
-                            .child(arrow("forward", "Scroll forward", "›").on_click(page(1.)))
+                    .when(length > width + 0.5, |row| {
+                        row.child(
+                            arrow("back", "Scroll back", Icon::Left, more_left).on_click(page(-1.)),
+                        )
+                        .child(
+                            arrow("forward", "Scroll forward", Icon::Right, more_right)
+                                .on_click(page(1.)),
+                        )
                     }),
             )
             .child(
@@ -1572,7 +1836,7 @@ impl Shell {
                     .aria_orientation(Orientation::Horizontal)
                     .relative()
                     .w_full()
-                    .h(crate::ui::card::card_height(window.rem_size()))
+                    .h(crate::ui::card::card_height(card, window.rem_size()))
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&shelf.scroll)
@@ -1581,7 +1845,7 @@ impl Shell {
                         div()
                             .relative()
                             .h_full()
-                            .w(px((count as f32 * STRIDE - GAP).max(0.)))
+                            .w(px(length))
                             .children(cards)
                             // Layout can resize the viewport or clamp its
                             // offset after the cards were chosen, for example
@@ -1607,9 +1871,10 @@ impl Shell {
     }
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.page_glide.advance(&self.page_scroll, window, cx);
         let header = self.nav_bar(window, cx);
         let welcome = self.welcome_view(window, cx);
-        let countdown = self.autoplay_view(cx);
+        let next = self.offer_line(cx);
         let offer = self.update_offer_view(window, cx);
         let lead = self.lead_view(window, cx);
         // A shelf the lead stands in for has no row of its own.
@@ -1685,6 +1950,18 @@ impl Shell {
                 this.enter(w, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusNext, w, cx| {
+                // Through the welcome's genres and buttons, then to the
+                // shelves under it.
+                if let Some(panel) = this.welcome.as_ref().map(|p| p.panel.clone())
+                    && panel.contains_focused(w, cx)
+                {
+                    w.focus_next(cx);
+                    if !panel.contains_focused(w, cx) && !this.shelves.is_empty() {
+                        this.select(0, this.shelves[0].selected, w, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 // From the bar, or past the last shelf, Tab goes on through
                 // the page's controls and round to the bar again.
                 if this.shelves.is_empty()
@@ -1715,8 +1992,13 @@ impl Shell {
                 }
                 // Back from the first shelf reaches the welcome or the
                 // update offer above it.
-                if this.current == 0 && this.welcome.is_some() {
-                    this.focus_welcome(w, cx);
+                if this.current == 0
+                    && let Some(welcome) = &this.welcome
+                {
+                    let last = welcome.last.clone();
+                    this.page_scroll.set_offset(gpui::Point::default());
+                    last.focus(w, cx);
+                    cx.notify();
                     return;
                 }
                 if this.current == 0 && this.update_offer.is_some() {
@@ -1747,18 +2029,23 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ToggleFavorite, w, cx| this.favorite_selected(w, cx)))
             .on_action(cx.listener(|this, _: &DismissSelected, w, cx| this.dismiss_selected(w, cx)))
             .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
-            .on_action(cx.listener(|this, _: &CancelAutoplay, _, cx| {
+            .on_action(cx.listener(|this, _: &CancelAutoplay, w, cx| {
                 if this.result_opening() {
                     // Stop a title on its way to its page.
                     this.drop_opening();
                     cx.notify();
-                } else {
-                    this.cancel_autoplay(cx)
+                } else if this.autoplay.is_some() {
+                    this.cancel_autoplay(cx);
+                    // Its buttons may have had the keys.
+                    if this.off_shelves(w, cx) {
+                        this.restore_focus(w, cx);
+                    }
                 }
             }))
             .child(header)
             // Outside the scroller, whose children line up with the shelves.
             .children(offer.map(|offer| div().px_6().pb_6().child(offer)))
+            .children(next.map(|next| next.pt_5()))
             .child(
                 div()
                     .id("shelves")
@@ -1772,7 +2059,6 @@ impl Shell {
                     .flex_col()
                     .gap_6()
                     .children(welcome)
-                    .children(countdown)
                     .children(lead)
                     .children(shelves),
             )
@@ -1792,8 +2078,8 @@ impl Shell {
             // About 15 cards a second at 120 Hz, wrapping at the end.
             let shelf = &self.shelves[bench.shelf];
             let (left, width) = shelf.viewport();
-            let end = shelf.works.len() as f32 * STRIDE - width;
-            shelf.scroll_to(if left + 24. >= end { 0. } else { left + 24. });
+            let end = shelf.works.len() as f32 * shelf.stride() - width;
+            shelf.jump_to(if left + 24. >= end { 0. } else { left + 24. });
             bench.scrolled += (shelf.viewport().0 - left).abs();
             window.request_animation_frame();
             return;
@@ -1833,6 +2119,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rendered = Instant::now();
+        self.read_reduced_motion(cx);
         // Tab moves focus between shelves. Follow it.
         if let Some(i) = self.shelves.iter().position(|s| s.focus.is_focused(window)) {
             self.current = i;
@@ -1843,48 +2130,47 @@ impl Render for Shell {
             self.notice = SharedString::default();
         }
         self.release_fullscreen(window);
+        // One title's page after another's is another page too.
+        let title = match self.page {
+            Page::Title => self.discover.title.as_ref().map(|t| t.catalog.id),
+            _ => None,
+        };
+        let (page, before, shown) = &self.page_shown;
+        if *page != self.page || (*before != title && before.is_some() && title.is_some()) {
+            self.page_shown = (self.page, title, shown + 1);
+        } else if *before != title {
+            self.page_shown.1 = title;
+        }
         // The next episode started, or its page stopped finding a source
         // (none found): the handoff is over, and that page shows why.
         if self.handoff
+            && self.play_after.is_none()
             && (self.session.is_some() || (self.page == Page::Title && !self.finding_next()))
         {
             self.handoff = false;
             self.holding = None;
             self.hold_here = false;
+            self.discover.picking = None;
             // Not played: the page that says why has the keys.
             if self.session.is_none() && self.player_focus.is_focused(window) {
                 self.restore_focus(window, cx);
             }
         }
+        // Between titles nothing else tells the system's overlay.
+        if self.session.is_none() {
+            self.sync_media();
+        }
         let finding_next = self.finding_next();
         if finding_next && !self.player_focus.contains_focused(window, cx) {
             self.player_focus.focus(window, cx);
         }
-        // The card says how long finding the source has taken so far.
-        if finding_next && !self.handoff_ticking {
-            self.handoff_ticking = true;
-            cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(1))
-                        .await;
-                    let going = this.update(cx, |shell, cx| {
-                        let going = shell.finding_next();
-                        match going {
-                            true => cx.notify(),
-                            false => shell.handoff_ticking = false,
-                        }
-                        going
-                    });
-                    if !matches!(going, Ok(true)) {
-                        break;
-                    }
-                }
-            })
-            .detach();
+        // Before the page is built, which measures by it.
+        let rem = rem_size(self.settings.text_size, window.viewport_size());
+        if window.rem_size() != rem {
+            window.set_rem_size(rem);
         }
         let page = match self.page {
-            Page::Title if finding_next => self.handoff_view(cx),
+            Page::Title if finding_next => self.handoff_view(window, cx),
             Page::Home => self.home(window, cx).into_any_element(),
             Page::Player => self.player(window, cx),
             Page::Profiles => self.profiles_page(window, cx),
@@ -1895,10 +2181,6 @@ impl Render for Shell {
             Page::Activity => self.activity_view(window, cx),
             Page::Shortcuts => self.shortcuts_view(window, cx),
         };
-        let rem = rem_size(self.settings.text_size, window.viewport_size());
-        if window.rem_size() != rem {
-            window.set_rem_size(rem);
-        }
         if (self.page != Page::Player || self.session.is_none())
             && let Ok(host) = &self.video
         {
@@ -1923,6 +2205,29 @@ impl Render for Shell {
             .absolute()
             .size_0()
         });
+        // A page just come to eases in under the bar: a veil of the page's
+        // own colour lifts off it. The page itself is there, and takes keys
+        // and clicks, from its first frame. The player draws its own.
+        let veil =
+            (self.page != Page::Player && !finding_next && self.page_shown.2 > 0).then(|| {
+                let top = match self.page {
+                    Page::Profiles => px(0.),
+                    _ => self.header_bottom.get(),
+                };
+                div()
+                    .absolute()
+                    .top(top)
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .bg(rgb(crate::ui::style::BG))
+                    .with_animation(
+                        ("page-veil", self.page_shown.2),
+                        gpui::Animation::new(crate::ui::motion::EASE)
+                            .with_easing(gpui::ease_out_quint()),
+                        |veil, seen| veil.opacity(0.7 * (1. - seen).clamp(0., 1.)),
+                    )
+            });
         div()
             .size_full()
             .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, _| {
@@ -1933,6 +2238,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| this.show_shortcuts(w, cx)))
             .on_action(cx.listener(|this, _: &OpenMenu, w, cx| this.menu_for_selection(w, cx)))
             .child(page)
+            .children(veil)
             .children(menu)
             .children(input)
     }
@@ -1967,41 +2273,50 @@ pub fn button_style(active: bool) -> gpui::Div {
         .hover(move |s| s.bg(rgb(if active { ACCENT_HOVER } else { HOVER })))
         // Once it has an id, Tab reaches it and Enter or Space presses it,
         // ringed while it has the keys.
-        .tab_index(0)
-        .focus_visible(|s| s.border_color(rgb(crate::ui::style::FOCUS)))
+        .map(crate::ui::style::tabbable)
 }
 
 #[cfg(test)]
 mod tests;
 
-/// What Add files says about the files it left out, by name: nothing when
-/// it took them all.
-pub(crate) fn skipped_notice(added: usize, skipped: &[String]) -> String {
-    if skipped.is_empty() {
-        return String::new();
-    }
-    const NAMED: usize = 3;
+/// How many skipped files are named before the rest are only counted.
+const SKIPPED_NAMED: usize = 3;
+
+/// What Add files says of what it took and, by name, of what it left out and
+/// why.
+pub(crate) fn skipped_notice(added: usize, skipped: &[(String, crate::Unusable)]) -> String {
+    let Some(&(_, why)) = skipped.first() else {
+        return match added {
+            0 => String::new(),
+            1 => "Added 1 video to your library.".to_owned(),
+            n => format!("Added {n} videos to your library."),
+        };
+    };
+    let alike = skipped.iter().all(|(_, w)| *w == why);
     let mut names = skipped
         .iter()
-        .take(NAMED)
-        .map(|n| format!("“{n}”"))
+        .take(SKIPPED_NAMED)
+        .map(|(name, why)| match alike {
+            true => format!("“{name}”"),
+            false => format!("“{name}” ({})", why.said(false)),
+        })
         .collect::<Vec<_>>()
         .join(", ");
-    if skipped.len() > NAMED {
-        names.push_str(&format!(" and {} more", skipped.len() - NAMED));
+    if skipped.len() > SKIPPED_NAMED {
+        names.push_str(&format!(" and {} more", skipped.len() - SKIPPED_NAMED));
     }
     let added = match added {
         0 => String::new(),
         1 => "Added 1 video. ".to_owned(),
         n => format!("Added {n} videos. "),
     };
-    let them = if skipped.len() == 1 {
-        "it is not a video"
-    } else {
-        "they are not videos"
+    if !alike {
+        return format!("{added}Skipped {names}.");
+    }
+    let said = why.said(skipped.len() > 1);
+    let kinds = match why {
+        crate::Unusable::NotVideo => format!(" {}.", torflix_player::NOT_VIDEO),
+        _ => String::new(),
     };
-    format!(
-        "{added}Skipped {names}: {them}. {}.",
-        torflix_player::NOT_VIDEO
-    )
+    format!("{added}Skipped {names}: {said}.{kinds}")
 }

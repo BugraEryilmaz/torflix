@@ -75,12 +75,23 @@ impl Session {
             return Ok(());
         };
         for (command, button, _) in &self.commands {
-            let enabled = *button != Button::Next || now.next;
+            let enabled = match button {
+                Button::Stop => true,
+                Button::Next => now.next && !now.opening,
+                Button::Play | Button::Toggle if now.asks => true,
+                _ if now.asks => false,
+                // Nothing plays yet: only Stop acts.
+                _ => !now.opening,
+            };
             unsafe { command.setEnabled(enabled) };
         }
         let title = NSString::from_str(&now.title);
         let subtitle = NSString::from_str(&now.subtitle);
-        let rate = NSNumber::new_f64(if now.paused { 0. } else { 1. });
+        let rate = NSNumber::new_f64(if now.paused || now.opening || now.waiting {
+            0.
+        } else {
+            1.
+        });
         let position = now.position.map(NSNumber::new_f64);
         let duration = now.duration.map(NSNumber::new_f64);
         let mut keys: Vec<&NSString> = unsafe {
@@ -102,7 +113,9 @@ impl Session {
         let dictionary = NSDictionary::<NSString, AnyObject>::from_slices(&keys, &values);
         unsafe {
             info.setNowPlayingInfo(Some(&dictionary));
-            info.setPlaybackState(if now.paused {
+            info.setPlaybackState(if now.opening {
+                MPNowPlayingPlaybackState::Interrupted
+            } else if now.paused {
                 MPNowPlayingPlaybackState::Paused
             } else {
                 MPNowPlayingPlaybackState::Playing

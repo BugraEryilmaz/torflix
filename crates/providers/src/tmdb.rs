@@ -304,18 +304,23 @@ impl<'a> Tmdb<'a> {
     }
 
     /// Movies and series matching `query`, in TMDB's order, at most 20.
-    pub fn search_titles(&self, query: &str) -> Result<Vec<Hit>> {
-        let found: Multi = self.get("/search/multi", &[("query", query)])?;
+    pub fn search_titles(&self, query: &str, page: u32) -> Result<Vec<Hit>> {
+        let page = page.to_string();
+        let found: Multi = self.get(
+            "/search/multi",
+            &[("query", query), ("page", page.as_str())],
+        )?;
         Ok(hits(found))
     }
 
     /// Movies, or series, matching `query`, in TMDB's order, at most 20.
-    pub fn search_kind(&self, kind: Kind, query: &str) -> Result<Vec<Hit>> {
+    pub fn search_kind(&self, kind: Kind, query: &str, page: u32) -> Result<Vec<Hit>> {
+        let page = page.to_string();
         let path = match kind {
             Kind::Movie => "/search/movie",
             Kind::Series => "/search/tv",
         };
-        let found: Listed = self.get(path, &[("query", query)])?;
+        let found: Listed = self.get(path, &[("query", query), ("page", page.as_str())])?;
         Ok(suggested(found, Some(kind))
             .into_iter()
             .map(|s| s.hit)
@@ -333,8 +338,8 @@ impl<'a> Tmdb<'a> {
     }
 
     /// Popular movies or series of one of Torflix's genres, from the whole
-    /// catalog, most popular first.
-    pub fn by_genre(&self, kind: Kind, genre: &str) -> Result<Vec<Suggested>> {
+    /// catalog, most popular first. `page` counts from 1, 20 titles each.
+    pub fn by_genre(&self, kind: Kind, genre: &str, page: u32) -> Result<Vec<Suggested>> {
         let ids = genre_ids(genre);
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -345,7 +350,11 @@ impl<'a> Tmdb<'a> {
         };
         let found: Listed = self.get(
             path,
-            &[("with_genres", &ids), ("sort_by", "popularity.desc")],
+            &[
+                ("with_genres", &ids),
+                ("sort_by", "popularity.desc"),
+                ("page", &page.to_string()),
+            ],
         )?;
         Ok(suggested(found, Some(kind)))
     }
