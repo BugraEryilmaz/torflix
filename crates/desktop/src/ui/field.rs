@@ -17,9 +17,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ElementId, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, Role, SharedString, StyledText, TextLayout, UTF16Selection,
-    Window, canvas, div, prelude::*, px, rgb, rgba,
+    App, Bounds, ClipboardItem, DispatchPhase, ElementId, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, SharedString, StyledText,
+    TextLayout, UTF16Selection, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -73,6 +73,8 @@ pub struct Field {
     drawn: Rc<RefCell<Vec<(usize, TextLayout)>>>,
     /// Where its caret was last drawn: candidates are listed there.
     pub(crate) caret_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The button went down in this field and is still held: moving selects.
+    dragging: Rc<Cell<bool>>,
 }
 
 /// What Undo and Redo go back and forth through: the text and caret
@@ -189,6 +191,7 @@ impl Field {
             bounds: Rc::default(),
             drawn: Rc::default(),
             caret_drawn: Rc::default(),
+            dragging: Rc::default(),
         }
     }
 
@@ -751,7 +754,9 @@ impl Field {
             let (pieces, cursor, focus) = (pieces.clone(), self.cursor.clone(), self.focus.clone());
             let text = self.text.clone();
             let to_text = to_text.clone();
+            let dragging = self.dragging.clone();
             move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                dragging.set(true);
                 let at = to_text(shown_at(&pieces, end, event.position));
                 let mut cursor = cursor.borrow_mut();
                 let kept = (cursor.edited == text).then_some(cursor.caret);
@@ -777,8 +782,13 @@ impl Field {
         let drag = {
             let (cursor, focus) = (self.cursor.clone(), self.focus.clone());
             let text = self.text.clone();
-            move |event: &MouseMoveEvent, window: &mut Window, _: &mut App| {
-                if event.pressed_button != Some(MouseButton::Left) || !focus.is_focused(window) {
+            let dragging = self.dragging.clone();
+            move |event: &MouseMoveEvent, window: &mut Window| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    // Let go where the field did not hear of it.
+                    dragging.set(false);
+                }
+                if !dragging.get() || !focus.is_focused(window) {
                     return;
                 }
                 let at = to_text(shown_at(&pieces, end, event.position));
@@ -794,6 +804,7 @@ impl Field {
         };
         let selector = format!("field-{label}");
         let bounds = self.bounds.clone();
+        let dragging = self.dragging.clone();
         div()
             .id(id)
             .relative()
@@ -821,7 +832,6 @@ impl Field {
             .items_center()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, press)
-            .on_mouse_move(drag)
             .child(line)
             // Where it is, for the input method's candidate window.
             .child(
@@ -831,7 +841,21 @@ impl Field {
                         // The text before it is laid out by now.
                         drawn.replace(laid.to_vec());
                     },
-                    |_, _, _, _| {},
+                    // Heard of wherever the pointer is: a selection drawn
+                    // past an end of the field takes all up to that end,
+                    // and one press elsewhere never starts one here.
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                            if phase == DispatchPhase::Capture {
+                                drag(event, window);
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+                            if phase == DispatchPhase::Capture {
+                                dragging.set(false);
+                            }
+                        });
+                    },
                 )
                 .absolute()
                 .top_0()

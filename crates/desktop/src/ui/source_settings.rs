@@ -46,6 +46,8 @@ pub enum Input {
 
 pub struct SourceFields {
     pub peertube: Field,
+    /// The first of the ways to something to play, where setup leads.
+    pub choice: FocusHandle,
     pub torznab_label: Field,
     pub torznab_url: Field,
     pub torznab_key: Field,
@@ -66,6 +68,7 @@ impl SourceFields {
     pub fn new(cx: &mut App) -> Self {
         Self {
             peertube: Field::new(cx.focus_handle(), 253, false),
+            choice: cx.focus_handle(),
             torznab_label: Field::new(cx.focus_handle(), 40, false),
             torznab_url: Field::new(cx.focus_handle(), 2048, true),
             torznab_key: Field::new(cx.focus_handle(), 256, true),
@@ -839,14 +842,123 @@ impl Shell {
         let open = |id: &str| self.settings_page.unfolded.contains(id);
         let (host_open, indexer_open, feed_open) =
             (open("add-site"), open("add-indexer"), open("add-rss"));
+        // What each kind of viewer needs, before any form.
+        let way = |id: &'static str, what: &'static str, needs: &'static str| {
+            div()
+                .id(id)
+                .role(Role::ListItem)
+                .aria_label(SharedString::from(format!("{what}. {needs}")))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(style::ROW))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(260.))
+                        .child(div().child(what))
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(needs)),
+                )
+        };
+        let does = |id: &'static str, text: &'static str, said: &'static str| {
+            button_style(false)
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Button)
+                .aria_label(said)
+                .flex_none()
+                .text_sm()
+                .child(text)
+        };
+        let ways = div()
+            .id("source-ways")
+            .role(Role::List)
+            .aria_label("What you can play")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                way(
+                    "way-files",
+                    "Free films, and videos on this computer",
+                    "Nothing to set up.",
+                )
+                .child(
+                    does(
+                        "way-files-add",
+                        "Add files…",
+                        "Add video files from this computer",
+                    )
+                    .track_focus(&self.settings_page.sources.choice)
+                    .on_click(cx.listener(|this, _, w, cx| this.open_file(w, cx))),
+                ),
+            )
+            .child(
+                way(
+                    "way-torrent",
+                    "A magnet link or .torrent file you have",
+                    "Nothing to set up.",
+                )
+                .child(
+                    does(
+                        "way-torrent-add",
+                        "Add a torrent…",
+                        "Add a magnet link or torrent file",
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.show_import(w, cx))),
+                ),
+            )
+            .child(
+                way(
+                    "way-indexer",
+                    "Any title, found by its name",
+                    match count {
+                        0 => {
+                            "Needs an indexer: a free program on this computer that searches \
+                              torrent sites for you."
+                        }
+                        _ => "Your indexers below are asked for it.",
+                    },
+                )
+                .when(count == 0, |row| {
+                    row.child(
+                        does(
+                            "way-indexer-add",
+                            "Show me how",
+                            "Show how to add an indexer",
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.add_an_indexer(w, cx))),
+                    )
+                }),
+            );
+        let indexer_step = |number: usize, said: &'static str| {
+            div()
+                .id(("indexer-step", number))
+                .role(Role::Paragraph)
+                .aria_label(SharedString::from(format!("Step {number}. {said}")))
+                .flex()
+                .gap_2()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(gpui::rems(1.))
+                        .child(format!("{number}.")),
+                )
+                .child(div().flex_1().min_w_0().child(said))
+        };
         section("Your own sources")
             .child(note(
                 "own-sources-note",
-                "You can start without any: the free films, your own video files, and a magnet \
-                 link or .torrent file you have (Add, at the top) all play as they are. To find \
-                 other titles by name, Torflix asks the sources you add here, directly from this \
-                 computer.",
+                "What do you want to play? Only finding other titles by name needs a source of \
+                 your own.",
             ))
+            .child(ways)
             .child(
                 setting(
                     "Torrent indexers",
@@ -864,16 +976,33 @@ impl Shell {
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
-                                .child(div().w_full().child(note(
-                                    "add-indexer-where",
-                                    "An indexer is a search service for torrents. Prowlarr and \
-                                     Jackett are free programs you run on your own computer: each \
-                                     searches the sites you choose in it, and gives an address to \
-                                     copy here. In Jackett: Copy Torznab Feed beside the indexer \
-                                     gives the address, and the API key is at the top of the same page. In \
-                                     Prowlarr: the indexer's details show its Torznab address, \
-                                     and Settings, General has the API key.",
-                                )))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(indexer_step(
+                                            1,
+                                            "Install Prowlarr or Jackett, both free, and add the \
+                                             sites it should search.",
+                                        ))
+                                        .child(indexer_step(
+                                            2,
+                                            "Copy its address. Jackett: Copy Torznab Feed beside \
+                                             the site. Prowlarr: the Torznab address in the \
+                                             site's details.",
+                                        ))
+                                        .child(indexer_step(
+                                            3,
+                                            "Copy its API key. Jackett: at the top of the same \
+                                             page. Prowlarr: under Settings, General.",
+                                        ))
+                                        .child(indexer_step(
+                                            4,
+                                            "Paste both here, with a name to know it by.",
+                                        )),
+                                )
                                 .child(torznab_label.min_w(px(120.)).w(px(130.)))
                                 .child(torznab_url.min_w(px(190.)).flex_1())
                                 .child(torznab_key.min_w(px(190.)).flex_1())

@@ -229,6 +229,9 @@ pub struct Snapshot {
     pub subtitle_delay_ms: i64,
     /// The file is loaded and its subtitle files were tried.
     pub loaded: bool,
+    /// The file's first frame is on the screen (or its first sound out, for
+    /// a file without a picture): it plays, or stands paused there.
+    pub presented: bool,
     /// How loud it plays, in percent, once the player says.
     pub volume: Option<u8>,
     pub muted: bool,
@@ -368,6 +371,7 @@ fn sample(
             .map(|d| (d * 1000.).round() as i64)
             .unwrap_or(0),
         loaded: false,
+        presented: false,
         volume: get("volume")
             .parse::<f64>()
             .ok()
@@ -743,6 +747,8 @@ pub unsafe fn play(
     let mut current: Option<i64> = None;
     let mut retired: Vec<i64> = Vec::new();
     let mut loaded = false;
+    // The player says so once a file's first frame is out.
+    let mut presented = false;
     let mut loads: u64 = 0;
     let mut generation: u64 = 0;
     let mut switch_status = SwitchStatus::Idle;
@@ -759,6 +765,7 @@ pub unsafe fn play(
             Update::Start(entry) => {
                 current = Some(entry);
                 loaded = false;
+                presented = false;
             }
             Update::Loaded => {
                 loaded = true;
@@ -772,6 +779,7 @@ pub unsafe fn play(
                 }
             }
             Update::Restart => {
+                presented |= loaded;
                 if pending.as_ref().is_some_and(|p| p.loaded) {
                     restarted = true;
                 }
@@ -1027,6 +1035,7 @@ pub unsafe fn play(
             last.summary = progress.summary;
             last.generation = generation;
             last.loaded = loaded;
+            last.presented = presented;
             last.switch = switch_status.clone();
             if let Some(p) = &pending {
                 // Positions during a switch belong to no settled file.

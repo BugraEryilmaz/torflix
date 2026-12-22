@@ -422,9 +422,9 @@ pub struct Shell {
     pub(crate) card_bounds: crate::ui::style::Laid,
     page_scroll: ScrollHandle,
     page_glide: crate::ui::motion::Glide,
-    /// The page shown last, and how many times it changed: each change
-    /// eases the new page in.
-    page_shown: (Page, usize),
+    /// The page shown last, the title it was of, and how many times either
+    /// changed: each change eases the new page in.
+    page_shown: (Page, Option<torflix_store::CatalogId>, usize),
     /// Where the bar at the top of the page ends.
     pub(crate) header_bottom: Rc<std::cell::Cell<gpui::Pixels>>,
     pub(crate) store: Store,
@@ -466,6 +466,9 @@ pub struct Shell {
     /// The next episode's name while its handoff lasts, as the bar's Next
     /// button had it.
     pub(crate) next_up: Option<String>,
+    /// An episode ended on the whole screen and the next one waits for a
+    /// press there: the profile and what ended.
+    pub(crate) next_asks: Option<(torflix_core::ProfileId, torflix_core::WorkId)>,
     /// The hold began on the title page's own Play: stopping it stays on
     /// that page.
     pub(crate) hold_here: bool,
@@ -604,7 +607,7 @@ impl Shell {
             card_bounds: Default::default(),
             page_scroll: ScrollHandle::new(),
             page_glide: Default::default(),
-            page_shown: (Page::Home, 0),
+            page_shown: (Page::Home, None, 0),
             header_bottom: Default::default(),
             store,
             credentials,
@@ -636,6 +639,7 @@ impl Shell {
             hold_here: false,
             openings: 0,
             next_up: None,
+            next_asks: None,
             composing: None,
             deferred: false,
             started: Instant::now(),
@@ -686,6 +690,10 @@ impl Shell {
         cx.on_focus_lost(window, |this, window, cx| {
             if this.page == Page::Player || this.finding_next() {
                 this.player_focus.focus(window, cx);
+            } else if this.page == Page::Activity {
+                // A row that went, or is at another episode: the page has
+                // the keys, not nothing.
+                this.restore_focus(window, cx);
             }
         })
         .detach();
@@ -2040,8 +2048,16 @@ impl Render for Shell {
             self.notice = SharedString::default();
         }
         self.release_fullscreen(window);
-        if self.page_shown.0 != self.page {
-            self.page_shown = (self.page, self.page_shown.1 + 1);
+        // One title's page after another's is another page too.
+        let title = match self.page {
+            Page::Title => self.discover.title.as_ref().map(|t| t.catalog.id),
+            _ => None,
+        };
+        let (page, before, shown) = &self.page_shown;
+        if *page != self.page || (*before != title && before.is_some() && title.is_some()) {
+            self.page_shown = (self.page, title, shown + 1);
+        } else if *before != title {
+            self.page_shown.1 = title;
         }
         // The next episode started, or its page stopped finding a source
         // (none found): the handoff is over, and that page shows why.
@@ -2110,7 +2126,7 @@ impl Render for Shell {
         // own colour lifts off it. The page itself is there, and takes keys
         // and clicks, from its first frame. The player draws its own.
         let veil =
-            (self.page != Page::Player && !finding_next && self.page_shown.1 > 0).then(|| {
+            (self.page != Page::Player && !finding_next && self.page_shown.2 > 0).then(|| {
                 let top = match self.page {
                     Page::Profiles => px(0.),
                     _ => self.header_bottom.get(),
@@ -2123,7 +2139,7 @@ impl Render for Shell {
                     .bottom_0()
                     .bg(rgb(crate::ui::style::BG))
                     .with_animation(
-                        ("page-veil", self.page_shown.1),
+                        ("page-veil", self.page_shown.2),
                         gpui::Animation::new(crate::ui::motion::EASE)
                             .with_easing(gpui::ease_out_quint()),
                         |veil, seen| veil.opacity(0.7 * (1. - seen).clamp(0., 1.)),

@@ -349,6 +349,22 @@ impl Repo<'_> {
         rows.into_iter().map(|d| self.fill(d)).collect()
     }
 
+    /// The download of one file of a torrent, if any.
+    pub fn download_of(&self, info_hash: &str, file: usize) -> Result<Option<Download>> {
+        let id: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT id FROM downloads WHERE info_hash = ?1 AND file_index = ?2",
+                params![info_hash, file as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.download(id),
+            None => Ok(None),
+        }
+    }
+
     /// The download of the file a work plays now, if any. A download of a
     /// source the work no longer uses does not count.
     pub fn download_for_work(&self, work: WorkId) -> Result<Option<Download>> {

@@ -309,6 +309,30 @@ impl Shell {
                     })),
             );
         }
+        // What else its menu has, without knowing of the right click.
+        actions = actions.child(
+            style::button("lead-more", "", false)
+                .debug_selector(|| "lead-more".into())
+                .aria_label(SharedString::from(format!("More for {}", work.title)))
+                .px_3()
+                // As tall as the buttons beside it.
+                .self_stretch()
+                .flex()
+                .items_center()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.select(index, 0, window, cx);
+                        this.card_menu(id, event.position, window, cx)
+                    }),
+                )
+                .child(crate::ui::icons::icon(
+                    crate::ui::icons::Icon::More,
+                    18.,
+                    0xf4f3ff,
+                )),
+        );
         words = words.child(actions);
         let label = work.label();
         let card = div()

@@ -21,6 +21,7 @@ use torflix_core::policy::release::{
 };
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
 use torflix_core::policy::torrent::{named_video, videos};
+use torflix_providers::meta::Found;
 use torflix_providers::search::{self, Event as SearchEvent};
 use torflix_providers::tmdb::Hit;
 use torflix_store::{CatalogImported, CatalogLink, SavedCatalog};
@@ -115,6 +116,19 @@ pub struct Browse {
     pub failed: bool,
     /// More was asked for, and there was no more.
     pub ended: bool,
+}
+
+impl Browse {
+    /// A first page part of which did not come: it is asked for again
+    /// before the next.
+    fn partial() -> Self {
+        Self {
+            page: 0,
+            more: true,
+            failed: true,
+            ..Default::default()
+        }
+    }
 }
 
 /// TMDB lists this many titles to a page: fewer are all there is.
@@ -783,6 +797,17 @@ impl Shell {
         self.navigate(Page::Discover);
         // Typing searches at once; Down reaches the results.
         self.discover.query.focus.focus(window, cx);
+        // What was typed before there was a token to ask with is asked now.
+        if !self.discover.query.text.trim().is_empty()
+            && self.discover.searched.is_empty()
+            && !self.discover.searching
+            && self
+                .credentials
+                .get(TMDB)
+                .is_some_and(|k| !k.trim().is_empty())
+        {
+            self.search_titles(window, cx);
+        }
         cx.notify();
     }
 
@@ -818,8 +843,16 @@ impl Shell {
         let asking = cx.background_spawn(async move { search(&http, &key, &query, None, 1) });
         cx.spawn_in(window, async move |this, cx| {
             let found = asking.await;
-            let _ = this.update(cx, |shell, cx| {
-                shell.titles_found(generation, found.map_err(|e| e.to_string()), cx)
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.discover.generation != generation {
+                    return;
+                }
+                let partial = found.as_ref().is_ok_and(|found| found.partial);
+                let found = found.map(|found| found.hits).map_err(|e| e.to_string());
+                shell.titles_found(generation, found, window, cx);
+                if partial {
+                    shell.discover.browse = Browse::partial();
+                }
             });
         })
         .detach();
@@ -861,12 +894,13 @@ impl Shell {
         let asking = cx.background_spawn(async move { browse(&http, &key, &asked, kind, 1) });
         cx.spawn_in(window, async move |this, cx| {
             let found = asking.await;
-            let _ = this.update(cx, |shell, cx| {
+            let _ = this.update_in(cx, |shell, window, cx| {
                 if shell.discover.generation != generation {
                     return;
                 }
                 shell.discover.asking = String::new();
-                match found {
+                let partial = found.as_ref().is_ok_and(|found| found.partial);
+                match found.map(|found| found.hits) {
                     // Nothing of it: that is said in its place, and not
                     // hidden under suggestions.
                     Ok(hits) if hits.is_empty() => {
@@ -877,13 +911,17 @@ impl Shell {
                         cx.notify();
                     }
                     found => {
-                        shell.titles_found(generation, found.map_err(|e| e.to_string()), cx);
+                        let found = found.map_err(|e| e.to_string());
+                        shell.titles_found(generation, found, window, cx);
                         if !shell.discover.all_hits.is_empty() {
                             shell.discover.browsing = Some(genre);
-                            shell.discover.browse = Browse {
-                                page: 1,
-                                more: true,
-                                ..Default::default()
+                            shell.discover.browse = match partial {
+                                true => Browse::partial(),
+                                false => Browse {
+                                    page: 1,
+                                    more: true,
+                                    ..Default::default()
+                                },
                             };
                         }
                     }
@@ -926,10 +964,14 @@ impl Shell {
             if self.discover.browse.asking {
                 self.discover.generation += 1;
             }
-            self.discover.browse = Browse {
-                page: 1,
-                more: self.discover.hits.len() >= FULL_PAGE,
-                ..Default::default()
+            let first_missing = self.discover.browse.page == 0 && self.discover.browse.failed;
+            self.discover.browse = match first_missing {
+                true => Browse::partial(),
+                false => Browse {
+                    page: 1,
+                    more: self.discover.hits.len() >= FULL_PAGE,
+                    ..Default::default()
+                },
             };
         }
         cx.notify();
@@ -984,8 +1026,11 @@ impl Shell {
                 let state = &mut shell.discover.browse;
                 state.asking = false;
                 match found {
-                    Ok(hits) => {
-                        state.page = page;
+                    Ok(Found { hits, partial }) => {
+                        // A page part of which did not come is asked for
+                        // again, and what did come is shown.
+                        state.page = if partial { page - 1 } else { page };
+                        state.failed = partial;
                         let ended = hits.is_empty();
                         // A title may have moved to a later page since.
                         let new: Vec<Hit> = hits
@@ -1004,7 +1049,7 @@ impl Shell {
                         let before = shell.discover.hits.len();
                         shell.discover.all_hits.extend(new);
                         shell.filter_results();
-                        if shell.discover.hits.len() == before && !ended {
+                        if shell.discover.hits.len() == before && !ended && !partial {
                             // All of it was on earlier pages, or is not
                             // shown: the press still has to bring something.
                             shell.browse_from(from, window, cx);
@@ -1042,6 +1087,7 @@ impl Shell {
         &mut self,
         generation: u64,
         found: Result<Vec<Hit>, String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.discover.generation != generation {
@@ -1052,9 +1098,14 @@ impl Shell {
             Ok(hits) => {
                 // Finding nothing is said where the results would be.
                 self.discover.status = SharedString::default();
-                // A result the viewer moved to keeps the keys while it is
-                // still found.
-                let held = (self.discover.selected != 0)
+                // A result the viewer moved to, or whose menu is open, keeps
+                // the keys while it is still found. The first one is only
+                // where the search starts, until the keys are on it.
+                let menu = self.menu.as_ref().and_then(|m| m.result());
+                let on_results = self.discover.selected != 0
+                    || menu.is_some()
+                    || self.discover.focus.is_focused(window);
+                let held = on_results
                     .then(|| self.result_identity(self.discover.selected))
                     .flatten();
                 self.discover.all_hits = hits;
@@ -1068,18 +1119,15 @@ impl Shell {
                     (0..self.discover.hits.len()).find(|i| self.result_identity(*i) == Some(id))
                 });
                 self.discover.searched = std::mem::take(&mut self.discover.asking);
-                // A menu for a result that is gone closes with it.
-                if self.menu.as_ref().is_some_and(|m| {
-                    m.items.iter().any(|i| {
-                        matches!(
-                            i.command,
-                            Command::PlayResult(..)
-                                | Command::OpenResult(..)
-                                | Command::ChooseResultSource(..)
-                        )
-                    })
-                }) {
-                    self.menu = None;
+                // The menu of a result goes with it to its new place, and
+                // closes with one that is gone, giving the keys back.
+                if let Some(about) = menu {
+                    let now = (0..self.discover.hits.len())
+                        .find(|i| self.result_identity(*i) == Some(about));
+                    match (now, self.menu.as_mut()) {
+                        (Some(at), Some(menu)) => menu.result_moved(at),
+                        _ => self.close_menu(window, cx),
+                    }
                 }
                 self.discover.selected = kept.unwrap_or(0);
                 if kept.is_none() {
@@ -4285,9 +4333,10 @@ impl Shell {
                             div()
                                 .id("browse-failed")
                                 .role(Role::Status)
+                                .aria_label("Some titles did not load.")
                                 .text_sm()
                                 .text_color(rgb(style::CAUTION))
-                                .child("TMDB did not answer."),
+                                .child("Some titles did not load."),
                         )
                     })
                     .child(
@@ -4758,7 +4807,14 @@ impl Shell {
             }
             (None, _) => "Looking for sources".into(),
             (Some(_), false) if found.is_empty() => {
-                "Nothing else was found. This one plays on.".into()
+                match self.session.as_ref().is_some_and(|s| s.stuck()) {
+                    true => {
+                        "No other source was found. This one goes on by itself if it sends \
+                             again."
+                    }
+                    false => "Nothing else was found. This one plays on.",
+                }
+                .into()
             }
             (Some(_), false) => "Best first. One you choose takes over at this moment.".into(),
         };
@@ -5964,7 +6020,23 @@ impl Shell {
         let Some(search) = view.search.as_ref() else {
             return div().id("sources-unasked");
         };
-        let mut group = section("Sources");
+        // Which episode they are for: its row may be scrolled out of sight.
+        let which = view
+            .episode
+            .and_then(|i| view.catalog.episodes.get(i))
+            .map(|e| match (e.number, e.name.is_empty()) {
+                (Some(n), true) => format!("S{} E{n}", e.season),
+                (Some(n), false) => format!("S{} E{n} · {}", e.season, e.name),
+                (None, _) => e.name.clone(),
+            });
+        let mut group = section("Sources").when_some(which.clone(), |group, which| {
+            group.child(
+                div()
+                    .debug_selector(|| "sources-for".into())
+                    .text_color(rgb(MUTED))
+                    .child(format!("For {which}")),
+            )
+        });
         // One line for the whole search. Each indexer's own line is there
         // on request: which one is slow or failing is not the viewer's job.
         let waiting = search
@@ -5972,11 +6044,10 @@ impl Shell {
             .iter()
             .filter(|(_, s)| *s == ProviderState::Searching)
             .count();
-        let troubled = search
-            .providers
-            .iter()
-            .filter(|(_, s)| matches!(s, ProviderState::Failed(_) | ProviderState::Skipped(_)))
-            .count();
+        let count =
+            |of: fn(&ProviderState) -> bool| search.providers.iter().filter(|(_, s)| of(s)).count();
+        let troubled = count(|s| matches!(s, ProviderState::Failed(_)));
+        let skipped = count(|s| matches!(s, ProviderState::Skipped(_)));
         let summary = {
             let mut parts = vec![match (search.candidates.len(), waiting) {
                 (0, 1..) => "Searching…".to_owned(),
@@ -5994,6 +6065,11 @@ impl Shell {
                 0 => {}
                 1 => parts.push("1 site did not answer".to_owned()),
                 n => parts.push(format!("{n} sites did not answer")),
+            }
+            match skipped {
+                0 => {}
+                1 => parts.push("1 site was not asked".to_owned()),
+                n => parts.push(format!("{n} sites were not asked")),
             }
             parts.join(" · ")
         };
@@ -6138,7 +6214,10 @@ impl Shell {
                             .id("play-best")
                             .debug_selector(|| "play-best".into())
                             .role(Role::Button)
-                            .aria_label("Play the best source")
+                            .aria_label(SharedString::from(match &which {
+                                Some(which) => format!("Play the best source of {which}"),
+                                None => "Play the best source".to_owned(),
+                            }))
                             .aria_keyshortcuts("B")
                             .on_click(cx.listener(|this, _, w, cx| this.play_best(w, cx)))
                             .child("▶  Play best match")
@@ -6192,7 +6271,7 @@ impl Shell {
                     let said = if unsourced {
                         "Torflix has no site to search yet. Add one in Settings, or paste a \
                          link you have."
-                    } else if troubled == search.providers.len() {
+                    } else if troubled + skipped == search.providers.len() {
                         "None of your sites answered. Refresh in a moment, or paste a link you \
                          have."
                     } else {
@@ -6578,7 +6657,7 @@ pub fn search_catalog(
     query: &str,
     kind: Option<torflix_providers::Kind>,
     page: u32,
-) -> torflix_providers::Result<Vec<Hit>> {
+) -> torflix_providers::Result<Found> {
     torflix_providers::meta::search(http, key, query, kind, page)
 }
 
@@ -6589,8 +6668,8 @@ pub fn search_catalog(
     _: &str,
     _: Option<torflix_providers::Kind>,
     _: u32,
-) -> torflix_providers::Result<Vec<Hit>> {
-    Ok(Vec::new())
+) -> torflix_providers::Result<Found> {
+    Ok(Found::default())
 }
 
 /// Lists a genre's popular titles from TMDB. Tests answer without the
@@ -6601,7 +6680,7 @@ pub type BrowseCatalog = fn(
     &str,
     Option<torflix_providers::Kind>,
     u32,
-) -> torflix_providers::Result<Vec<Hit>>;
+) -> torflix_providers::Result<Found>;
 
 #[cfg(not(test))]
 pub fn browse_catalog(
@@ -6610,7 +6689,7 @@ pub fn browse_catalog(
     genre: &str,
     kind: Option<torflix_providers::Kind>,
     page: u32,
-) -> torflix_providers::Result<Vec<Hit>> {
+) -> torflix_providers::Result<Found> {
     torflix_providers::meta::browse_genre(http, key, genre, kind, page)
 }
 
@@ -6621,8 +6700,8 @@ pub fn browse_catalog(
     _: &str,
     _: Option<torflix_providers::Kind>,
     _: u32,
-) -> torflix_providers::Result<Vec<Hit>> {
-    Ok(Vec::new())
+) -> torflix_providers::Result<Found> {
+    Ok(Found::default())
 }
 
 /// Reads what a season's episodes are about from TMDB. Tests answer
@@ -6786,7 +6865,11 @@ fn rejected_mark(why: &str) -> &'static str {
 /// A release's quality in the words a viewer chooses by, "1080p · HDR10",
 /// and how it was made, "WEB-DL · H.264", apart.
 fn plain_quality(candidate: &Candidate) -> (String, String) {
-    let t = candidate.traits();
+    plain_traits(&candidate.traits())
+}
+
+/// The same of what any release or file name claims.
+pub(crate) fn plain_traits(t: &torflix_core::policy::release::Traits) -> (String, String) {
     let mut head: Vec<String> = Vec::new();
     head.extend(t.height.map(|h| match h {
         2000.. => "4K".to_owned(),
@@ -6926,6 +7009,19 @@ fn source_offer(
                 .justify_between()
                 .gap_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
+                // What a press does, in sight on every row.
+                .when(!taking, |line| {
+                    line.child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(match verb {
+                                "Play" => "▶ Play".to_owned(),
+                                verb => verb.split(' ').next().unwrap_or(verb).to_owned(),
+                            }),
+                    )
+                })
                 .when(taking, |line| {
                     line.child(style::pill_busy(
                         ("found-ring", id.1),

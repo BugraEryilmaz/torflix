@@ -501,6 +501,17 @@ impl Shell {
         .detach();
     }
 
+    /// The next episode, offered on the whole screen, is taken.
+    pub(crate) fn take_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((profile, work)) = self.next_asks.take() else {
+            return;
+        };
+        self.ask(window, cx);
+        self.player_focus.focus(window, cx);
+        self.play_following(profile, work, self.openings, window, cx);
+        cx.notify();
+    }
+
     /// Open library title `card` again, from the source it was just given,
     /// while `opening` is still what the viewer waits for.
     pub(crate) fn play_again(
@@ -558,6 +569,7 @@ impl Shell {
         }
         self.handoff = false;
         self.holding = None;
+        self.next_asks = None;
         self.discover.picking = None;
         if self.play_after.take().is_some() {
             // What was playing stops all the same: its page comes back.

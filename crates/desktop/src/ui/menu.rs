@@ -73,11 +73,35 @@ pub struct Menu {
     pub return_to: Option<(FocusHandle, Page)>,
 }
 
+impl Menu {
+    /// The result of Discover's this menu is about, by identity.
+    pub(crate) fn result(&self) -> Option<u64> {
+        self.items.iter().find_map(|item| match item.command {
+            Command::PlayResult(_, id)
+            | Command::OpenResult(_, id)
+            | Command::ChooseResultSource(_, id) => Some(id),
+            _ => None,
+        })
+    }
+
+    /// The result this menu is about stands at `now`.
+    pub(crate) fn result_moved(&mut self, now: usize) {
+        for item in &mut self.items {
+            if let Command::PlayResult(at, _)
+            | Command::OpenResult(at, _)
+            | Command::ChooseResultSource(at, _) = &mut item.command
+            {
+                *at = now;
+            }
+        }
+    }
+}
+
 /// The surface a menu's items lie on.
 fn menu_frame() -> gpui::Div {
     div()
         .min_w(px(220.))
-        .max_w(px(360.))
+        .max_w(px(400.))
         .flex()
         .flex_col()
         .p_1()

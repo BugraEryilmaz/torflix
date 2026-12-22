@@ -124,6 +124,7 @@ fn snapshot(
     shell.update_in(cx, |s, window, cx| {
         s.handle(
             Event::Snapshot(Box::new(Snapshot {
+                presented: true,
                 clock,
                 time: Some(time),
                 duration: Some(duration),
@@ -428,6 +429,7 @@ fn live_progress_reaches_the_card_and_focus_returns_after_fullscreen(cx: &mut Te
     shell.update_in(cx, |s, window, cx| {
         s.handle(
             Event::Snapshot(Box::new(Snapshot {
+                presented: true,
                 time: Some(30.),
                 duration: Some(100.),
                 ..Default::default()
@@ -741,6 +743,7 @@ fn the_bar_sets_the_volume_and_keeps_it(cx: &mut TestAppContext) {
     // title.
     shell.update_in(cx, |s, window, cx| {
         let state = Snapshot {
+            presented: true,
             clock: 2.,
             time: Some(11.),
             duration: Some(3600.),
@@ -951,6 +954,7 @@ fn a_seek_that_stops_at_the_end_does_not_complete(cx: &mut TestAppContext) {
     play_through(&shell, cx, &mut clock, 594., 598.5);
     let paused = |clock: f64, time: f64| {
         Event::Snapshot(Box::new(Snapshot {
+            presented: true,
             clock,
             time: Some(time),
             duration: Some(600.),
@@ -1515,7 +1519,7 @@ fn importing_a_torrent_chooses_a_file_and_keeps_a_provisional_title(cx: &mut Tes
     cx.simulate_keystrokes("m a g n e t : enter");
     cx.run_until_parked();
     shell.read_with(cx, |s, _| {
-        assert!(s.import.status.contains("Allow torrent transfers first"));
+        assert!(s.import.status.contains("Torrents are not allowed yet"));
         assert!(matches!(s.import.stage, crate::ui::import::Stage::Idle));
     });
     assert!(a11y(cx).contains("I understand. Allow torrent transfers"));
@@ -1658,6 +1662,7 @@ fn events_from_a_stopped_session_are_ignored(cx: &mut TestAppContext) {
         s.handle_from(
             old,
             Event::Snapshot(Box::new(Snapshot {
+                presented: true,
                 clock: 1.,
                 time: Some(300.),
                 duration: Some(600.),
@@ -4360,6 +4365,7 @@ fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
         shell.update_in(cx, |s, window, cx| {
             s.handle(
                 Event::Snapshot(Box::new(Snapshot {
+                    presented: true,
                     time: Some(600.),
                     duration: Some(1500.),
                     generation,
@@ -5529,6 +5535,7 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
 }
 
 mod journey;
+mod kept;
 mod motion;
 mod ways_on;
 
@@ -5713,11 +5720,19 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
         );
         assert!(s.welcome.is_some(), "still there to finish on Home");
     });
-    // At the form that adds one, open and with the keys.
+    // At what there is to play, with the keys on the first way to it; the
+    // steps to an indexer and its form are a press away.
+    cx.update(|window, cx| {
+        let page = &shell.read(cx).settings_page;
+        assert!(page.sources.choice.is_focused(window));
+    });
+    assert!(cx.debug_bounds("field-Torznab name").is_none());
+    click(cx, "way-indexer-add");
     cx.update(|window, cx| {
         let page = &shell.read(cx).settings_page;
         assert!(page.sources.torznab_label.focus.is_focused(window));
     });
+    assert!(a11y(cx).contains("Step 1. Install Prowlarr or Jackett"));
     // And the way back to its steps leads the page.
     assert!(a11y(cx).contains("Back to Setup"));
     click(cx, "settings-back");

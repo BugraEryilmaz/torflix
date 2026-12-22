@@ -122,12 +122,10 @@ pub struct Asked {
 /// only slowed down comes back sooner.
 pub const STUCK: f64 = 12.;
 
-/// A picture is up: the file plays at a position. While it waits for data
-/// it has none yet, whatever the file already told of its length.
-///
-/// A file that never says how long it is shows one once it plays.
+/// A picture is up: the player put the file's first frame on the screen and
+/// waits for nothing. A position and a length are known before that.
 pub(crate) fn pictured(state: &Snapshot) -> bool {
-    state.time.is_some() && !state.starving && (state.duration.is_some() || state.loaded)
+    state.presented && state.time.is_some() && !state.starving
 }
 
 impl Session {
@@ -885,9 +883,23 @@ impl Shell {
                 } else {
                     after
                 };
+                // Seen to its end without going on by itself: the next one is
+                // offered here, on the screen this one was watched on.
+                self.next_asks = session
+                    .saving
+                    .as_ref()
+                    .filter(|_| {
+                        after == AfterStop::Return
+                            && matches!(result, Ok(End::Natural))
+                            && window.is_fullscreen()
+                            && self.page == Page::Player
+                            && session.next.is_some()
+                    })
+                    .map(|s| (s.profile, s.work));
+                let asks = self.next_asks.is_some();
                 // Leave fullscreen and hand focus back to the card. The next
                 // episode keeps the screen this one was watched on.
-                if window.is_fullscreen() && !onward(after) {
+                if window.is_fullscreen() && !onward(after) && !asks {
                     window.toggle_fullscreen();
                 }
                 // Where the viewer left the volume is where the next title
@@ -910,9 +922,9 @@ impl Shell {
                 // until it opens. Anything else returns to the page it was
                 // started from.
                 let other = after == AfterStop::Other;
-                self.handoff = onward(after) && (stopped_saving || other);
+                self.handoff = asks || onward(after) && (stopped_saving || other);
                 // What plays on from here is as quiet as this was.
-                self.muted = onward(after) && session.state.muted;
+                self.muted = (asks || onward(after)) && session.state.muted;
                 if self.handoff && !other {
                     self.ask(window, cx);
                 }
@@ -921,7 +933,10 @@ impl Shell {
                     AfterStop::Other => self.play_after.as_ref().map(|(w, _)| w.title.clone()),
                     _ => None,
                 };
-                self.next_up = session.next.clone().filter(|_| after == AfterStop::Next);
+                self.next_up = session
+                    .next
+                    .clone()
+                    .filter(|_| asks || after == AfterStop::Next);
                 self.discover.in_player = None;
                 self.sync_media();
                 if was_playing && !self.handoff {
@@ -931,6 +946,7 @@ impl Shell {
                 // one's offer (Activity, Downloads, search) returns Home,
                 // where it is offered.
                 if was_playing
+                    && !asks
                     && after == AfterStop::Return
                     && matches!(result, Ok(End::Natural))
                     && session.next.is_some()
@@ -1039,7 +1055,9 @@ impl Shell {
                                 shell.load_following(cx);
                             }
                             if let Some(work) = finished {
-                                shell.offer_next(work, stayed, window, cx);
+                                if !asks {
+                                    shell.offer_next(work, stayed, window, cx);
+                                }
                                 // A finished title seeds suggestions.
                                 shell.refresh_suggestions(window, cx);
                             }
@@ -1118,7 +1136,15 @@ pub(crate) fn prepare(
         };
         let delays = r.subtitle_delays(&media)?;
         let matches = r.subtitle_matches(work)?;
-        let download = r.download_for_work(work)?;
+        // Of the very file asked for, else of the one its title plays now.
+        let own = match &torrent {
+            Some((hash, file)) => r.download_of(hash, *file)?,
+            None => None,
+        };
+        let download = match own.filter(|d| d.state == State::Complete) {
+            Some(own) => Some(own),
+            None => r.download_for_work(work)?,
+        };
         Ok((context, rule, delays, matches, download, playing))
     });
     let (context, rule, delays, matches, download, playing) = match library {

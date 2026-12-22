@@ -41,7 +41,7 @@ pub const MUTED: u32 = 0xb2b1c6;
 pub const SURFACE: u32 = 0x1d1c2b;
 
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-type MenuHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+type MenuHandler = std::rc::Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
 pub struct PosterCard {
@@ -95,12 +95,13 @@ impl PosterCard {
         self
     }
 
-    /// Right click: the card's menu.
+    /// The card's menu: a right click, or the dots on it under the pointer
+    /// and while the keys are on it.
     pub fn on_menu(
         mut self,
         handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_menu = Some(Box::new(handler));
+        self.on_menu = Some(std::rc::Rc::new(handler));
         self
     }
 
@@ -331,6 +332,43 @@ impl RenderOnce for PosterCard {
                                 ),
                         )
                     })
+                    .when_some(self.on_menu.clone(), |frame, menu| {
+                        frame.child(
+                            div()
+                                .id("card-more")
+                                .debug_selector({
+                                    let place = self.position;
+                                    move || format!("card-more-{place}")
+                                })
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(format!(
+                                    "More for {}",
+                                    self.work.title
+                                )))
+                                .absolute()
+                                .bottom_2()
+                                .left_2()
+                                .size(px(26.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(gpui::rgba(0x100f1cd9))
+                                .hover(|s| s.bg(rgb(crate::ui::style::HOVER)))
+                                .opacity(if lit { 1. } else { 0. })
+                                .group_hover(group.clone(), |s| s.opacity(1.))
+                                // Its press is not the card's.
+                                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                                    cx.stop_propagation();
+                                    menu(event, window, cx)
+                                })
+                                .child(crate::ui::icons::icon(
+                                    crate::ui::icons::Icon::More,
+                                    14.,
+                                    0xffffff,
+                                )),
+                        )
+                    })
                     .when(self.work.watched, |frame| {
                         frame.child(
                             div()
@@ -387,7 +425,9 @@ impl RenderOnce for PosterCard {
             card = card.on_click(handler);
         }
         if let Some(handler) = self.on_menu {
-            card = card.on_mouse_down(MouseButton::Right, handler);
+            card = card.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                handler(event, window, cx)
+            });
         }
         card.children(self.extra)
     }

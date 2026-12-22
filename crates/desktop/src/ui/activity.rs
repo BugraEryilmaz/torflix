@@ -489,6 +489,64 @@ impl Shell {
         }
     }
 
+    /// The page of the episode a notice told of.
+    fn news_page(&self, n: &Notification) -> Option<Open> {
+        let mut parts = n.key.split(':');
+        if !matches!(parts.next()?, "ready" | "release") {
+            return None;
+        }
+        let catalog = told_catalog(&n.key)?;
+        let season: u32 = parts.nth(1)?.parse().ok()?;
+        let number: u32 = parts.next()?.parse().ok()?;
+        let title = self
+            .activity
+            .shows
+            .iter()
+            .find(|s| s.follow.catalog == catalog)
+            .and_then(|show| show.title.clone())
+            .or_else(|| self.activity.told_of.get(&catalog).cloned())?;
+        Some(Open {
+            title,
+            catalog: Some(catalog),
+            episode: Some((season, number)),
+        })
+    }
+
+    /// Where the episode a notice told of stands now, when the notice no
+    /// longer says it: news is history, and its Play is for today.
+    fn notice_now(&self, n: &Notification) -> Option<(String, style::Tone)> {
+        let mut parts = n.key.split(':');
+        let told_ready = match parts.next()? {
+            "ready" => true,
+            "release" => false,
+            _ => return None,
+        };
+        let catalog = told_catalog(&n.key)?;
+        let season: u32 = parts.nth(1)?.parse().ok()?;
+        let number: u32 = parts.next()?.parse().ok()?;
+        let show = self
+            .activity
+            .shows
+            .iter()
+            .find(|s| s.follow.catalog == catalog)?;
+        match show.next {
+            Some(next) if next == (season, number) => {
+                if told_ready && show.readiness.playable() {
+                    return None;
+                }
+                let said = of(show, now_ms());
+                Some((said.short, said.tone))
+            }
+            Some((s, e)) if (s, e) > (season, number) => {
+                Some((format!("You are at S{s} E{e}"), style::Tone::Quiet))
+            }
+            None if matches!(show.readiness, Readiness::CaughtUp) => {
+                Some(("Caught up".into(), style::Tone::Quiet))
+            }
+            _ => None,
+        }
+    }
+
     fn act_on(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         match act {
             Act::Work(work) => self.play_show(work, window, cx),
@@ -600,6 +658,13 @@ impl Shell {
         // Rows change places as the page is read again: a control that has
         // the keys goes with its series, not with its place.
         let which = show.follow.catalog as usize;
+        // What starts something goes with the episode it starts: once the
+        // series is at another, the keys on it are let go, and Enter never
+        // plays what was not under them.
+        let (season, number) = show.next.unwrap_or_default();
+        let starts = move |what: &str| {
+            SharedString::from(format!("activity-{what}-{which}-{season}-{number}"))
+        };
         div()
             .id(("activity-show", which))
             .role(Role::ListItem)
@@ -687,7 +752,7 @@ impl Shell {
             })
             .when(startable, |row| {
                 row.child(
-                    style::tab_button(("activity-play", which), play, true)
+                    style::tab_button(starts("play"), play, true)
                         .aria_label(SharedString::from(format!("{verb} {heading}")))
                         .text_sm()
                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -702,7 +767,7 @@ impl Shell {
             })
             .when(tryable, |row| {
                 row.child(
-                    style::tab_button(("activity-try", which), "Try now", false)
+                    style::tab_button(starts("try"), "Try now", false)
                         .aria_label(SharedString::from(format!(
                             "Try now: look for a source of {heading} and play it"
                         )))
@@ -990,14 +1055,20 @@ impl Shell {
                 .join(" · ");
             let before = (!before.is_empty()).then(|| format!("Earlier: {before}"));
             let act = self.notification_act(n);
+            let now = self.notice_now(n);
+            // The rest of the row leads to the episode's page.
+            let page = self.news_page(n);
             // By what it is about, not its place: newer news moves it down.
             let which = about(&n.key).unwrap_or_else(|| n.key.clone());
             let new = if read { "" } else { "New · " };
             let text = format!(
-                "{new}{} · {} · {}{}",
+                "{new}{} · {} · {}{}{}",
                 when(n.created_ms, false),
                 n.title,
                 n.body,
+                now.as_ref()
+                    .map(|(now, _)| format!(". Now: {now}"))
+                    .unwrap_or_default(),
                 before
                     .as_ref()
                     .map(|b| format!(". {b}"))
@@ -1016,6 +1087,17 @@ impl Shell {
                     .py_2()
                     .rounded_lg()
                     .bg(rgb(style::ROW))
+                    .border_1()
+                    .border_color(rgb(style::ROW))
+                    .when_some(page, |row, open| {
+                        style::tabbable(row)
+                            .debug_selector(move || format!("notification-row-{i}"))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(style::ROW_HOVER)))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.open_card(open.clone(), false, w, cx)
+                            }))
+                    })
                     // New since the page was last opened.
                     .child(
                         div()
@@ -1043,6 +1125,13 @@ impl Shell {
                                 )
                             }),
                     )
+                    .when_some(now, |row, (now, tone)| {
+                        row.child(
+                            style::pill(now, tone)
+                                .flex_none()
+                                .debug_selector(move || format!("notification-now-{i}")),
+                        )
+                    })
                     .child(
                         div()
                             .flex_none()

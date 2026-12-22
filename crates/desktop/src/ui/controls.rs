@@ -1847,6 +1847,7 @@ impl Shell {
         // Once its page is open under this card: which episode, and how
         // far finding its source has got.
         let what = self.handoff_title();
+        let asks = self.next_asks.is_some();
         let slow = self.opening_wait(cx) >= crate::ui::playback::STUCK;
         let stage = match self
             .discover
@@ -1878,15 +1879,17 @@ impl Shell {
         let keys_here = self.player_focus.is_focused(window);
         let files = self.file_choice(window, cx);
         let picking = self.pick_view(keys_here, cx);
-        let looking_on = picking.as_ref().is_some_and(|(_, list)| list.is_none())
+        // Also beside the first of them, while more may come.
+        let looking_on = picking.is_some()
             && self
                 .discover
                 .title
                 .as_ref()
                 .and_then(|view| view.search.as_ref())
                 .is_some_and(|search| !search.done);
-        let waits = looking_on || (files.is_none() && picking.is_none());
+        let waits = !asks && (looking_on || (files.is_none() && picking.is_none()));
         let stage = match (&picking, files.is_some()) {
+            _ if asks => "The episode is over. Go on to the next one?".to_owned(),
             (Some((said, _)), _) => said.clone(),
             (None, true) => "This source holds several videos. Choose the one to play.".to_owned(),
             (None, false) => self.counted(stage, cx),
@@ -1914,7 +1917,16 @@ impl Shell {
                     this.look_up(hit.clone(), true, window, cx);
                 }))
         });
-        let way_on = again.or_else(|| {
+        let go_on = asks.then(|| {
+            style::tabbable(style::button("next-play", "▶ Play · Enter", true))
+                .debug_selector(|| "next-play".into())
+                .aria_label("Play the next episode")
+                .aria_keyshortcuts("Enter")
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_click(cx.listener(|this, _, window, cx| this.take_next(window, cx)))
+        });
+        let way_on = go_on.or(again).or_else(|| {
             if asked_source {
                 return Some(
                     style::tabbable(style::button(
@@ -1945,6 +1957,21 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.pick_here(window, cx)))
             })
         });
+        // Stopping is a click away as well as a key.
+        let stop = style::tabbable(style::button(
+            "handoff-stop",
+            if asks { "Back · Esc" } else { "Stop · Esc" },
+            false,
+        ))
+        .aria_label(if asks { "Go back" } else { "Stop opening it" })
+        .aria_keyshortcuts("Escape")
+        .text_sm()
+        .on_click(cx.listener(|this, _, window, cx| this.end_handoff(window, cx)));
+        // A question's own answer comes first; nothing is opening to stop.
+        let (stop, way_on) = match way_on {
+            Some(play) if asks => (play, Some(stop)),
+            way_on => (stop, way_on),
+        };
         // Play pressed on a title opens as any title does; the next
         // episode is Up next.
         let cold = self.holding.clone();
@@ -1979,6 +2006,11 @@ impl Shell {
                 let key = event.keystroke.key.as_str();
                 if matches!(key, "escape" | "q" | "backspace" | "h") {
                     this.end_handoff(window, cx);
+                } else if matches!(key, "enter" | "space" | "n")
+                    && this.next_asks.is_some()
+                    && this.player_focus.is_focused(window)
+                {
+                    this.take_next(window, cx);
                 } else if this.asking_file()
                     && !event.keystroke.modifiers.modified()
                     && this.player_focus.is_focused(window)
@@ -2005,12 +2037,7 @@ impl Shell {
                 waits,
                 asked,
                 way_on,
-                // Stopping is a click away as well as a key.
-                style::tabbable(style::button("handoff-stop", "Stop · Esc", false))
-                    .aria_label("Stop opening it")
-                    .aria_keyshortcuts("Escape")
-                    .text_sm()
-                    .on_click(cx.listener(|this, _, window, cx| this.end_handoff(window, cx))),
+                stop,
             ))
             .into_any_element()
     }
@@ -2536,27 +2563,22 @@ impl Shell {
                             }),
                         )
                         .child(panel)
-                        // More below than fits: the last lines fade, so
-                        // a cut-off panel never looks like all of it.
+                        // More below than fits: said on a line of its own,
+                        // so a cut-off panel never looks like all of it and
+                        // nothing in it is covered.
                         .when(more_below, |layer| {
                             layer.child(
                                 div()
                                     .id("panel-more")
                                     .debug_selector(|| "panel-more".into())
-                                    .absolute()
-                                    .bottom_0()
-                                    .left_0()
-                                    .right_0()
-                                    .h(px(44.))
+                                    .flex_none()
+                                    .py(px(5.))
                                     .flex()
-                                    .items_end()
                                     .justify_center()
-                                    .pb_1()
-                                    .bg(gpui::linear_gradient(
-                                        180.,
-                                        gpui::linear_color_stop(rgba(0x14131f00), 0.),
-                                        gpui::linear_color_stop(rgba(0x14131fff), 0.8),
-                                    ))
+                                    .bg(rgba(style::PANEL_GLASS))
+                                    .rounded_b_lg()
+                                    .border_t_1()
+                                    .border_color(rgba(0xffffff1f))
                                     .text_xs()
                                     .text_color(rgb(0xcfcde6))
                                     .child("Scroll for more ↓"),

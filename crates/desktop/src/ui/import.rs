@@ -61,6 +61,8 @@ pub struct ImportPage {
     pub cancel: Option<Cancel>,
     /// The link or file last opened, for Try again.
     pub asked: String,
+    /// What was chosen before transfers were allowed: it opens once they are.
+    pub(crate) waiting: Option<String>,
     /// What had the keys when it was opened: they move to what was found
     /// only if they are still there.
     from: Option<FocusHandle>,
@@ -78,6 +80,7 @@ impl ImportPage {
             stage: Stage::Idle,
             status: SharedString::default(),
             asked: String::new(),
+            waiting: None,
             from: None,
             cancel: None,
         }
@@ -155,6 +158,7 @@ impl Shell {
         if let Some(cancel) = self.import.cancel.take() {
             cancel.cancel();
         }
+        self.import.waiting = None;
         self.go_back(window, cx);
     }
 
@@ -172,10 +176,14 @@ impl Shell {
             return;
         }
         if self.config.peers.is_empty() && !self.device.torrents_allowed {
-            self.import.status = format!("{}. See below.", torrents::NOT_ALLOWED).into();
+            self.import.status = "Torrents are not allowed yet. Allow them below, and this one \
+                                  opens."
+                .into();
+            self.import.waiting = Some(input);
             cx.notify();
             return;
         }
+        self.import.waiting = None;
         if let Some(previous) = self.import.cancel.take() {
             previous.cancel();
         }

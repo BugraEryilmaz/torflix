@@ -1457,8 +1457,8 @@ fn an_edit_outdates_the_search_in_flight(cx: &mut TestAppContext) {
         s.discover.generation
     });
     cx.simulate_input("h");
-    shell.update(cx, |s, cx| {
-        s.titles_found(asked, Ok(vec![hit("Flash Gordon")]), cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.titles_found(asked, Ok(vec![hit("Flash Gordon")]), window, cx);
         assert!(s.discover.hits.is_empty(), "the old answer is not shown");
     });
     // The caret moves: nothing is asked again.
@@ -1469,9 +1469,9 @@ fn an_edit_outdates_the_search_in_flight(cx: &mut TestAppContext) {
         now
     );
     // Cut to one letter: the suggestions, not the last results.
-    shell.update(cx, |s, cx| {
+    shell.update_in(cx, |s, window, cx| {
         let generation = s.discover.generation;
-        s.titles_found(generation, Ok(vec![hit("The Flash")]), cx);
+        s.titles_found(generation, Ok(vec![hit("The Flash")]), window, cx);
         assert!(!s.discover.hits.is_empty());
     });
     cx.simulate_keystrokes("end backspace backspace backspace backspace");
@@ -1493,14 +1493,14 @@ fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
         overview: String::new(),
         poster: None,
     };
-    shell.update(cx, |s, cx| {
+    shell.update_in(cx, |s, window, cx| {
         s.discover.generation = 2;
         s.discover.searching = true;
         // The first search answers after the second was asked.
-        s.titles_found(1, Ok(vec![hit("Old")]), cx);
+        s.titles_found(1, Ok(vec![hit("Old")]), window, cx);
         assert!(s.discover.hits.is_empty());
         assert!(s.discover.searching);
-        s.titles_found(2, Err("timed out".into()), cx);
+        s.titles_found(2, Err("timed out".into()), window, cx);
         assert!(!s.discover.searching);
         // A plain sentence and its remedy; the engine's words behind
         // Details.
@@ -1513,15 +1513,20 @@ fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
         let failure = s.failure.as_ref().expect("Try again beside it");
         assert!(matches!(failure.retry, crate::ui::home::Retry::Search));
         assert_eq!(failure.detail, "timed out");
-        s.titles_found(2, Ok(vec![hit("New")]), cx);
+        s.titles_found(2, Ok(vec![hit("New")]), window, cx);
         assert_eq!(s.discover.hits[0].name, "New");
         // The viewer moved to a result before a later answer came: it keeps
         // the keys where it stands now, or the first one does.
-        s.titles_found(2, Ok(vec![hit("New"), hit("Newer")]), cx);
+        s.titles_found(2, Ok(vec![hit("New"), hit("Newer")]), window, cx);
         s.discover.selected = 1;
-        s.titles_found(2, Ok(vec![hit("Newest"), hit("New"), hit("Newer")]), cx);
+        s.titles_found(
+            2,
+            Ok(vec![hit("Newest"), hit("New"), hit("Newer")]),
+            window,
+            cx,
+        );
         assert_eq!(s.discover.selected, 2);
-        s.titles_found(2, Ok(vec![hit("Newest")]), cx);
+        s.titles_found(2, Ok(vec![hit("Newest")]), window, cx);
         assert_eq!(s.discover.selected, 0);
     });
     // Played from the results, a film opens on the player at once, and one
@@ -1531,7 +1536,7 @@ fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
         s.show_discover(window, cx);
         s.discover.mute_sources = true;
         let generation = s.discover.generation;
-        s.titles_found(generation, Ok(vec![hit("Newest")]), cx);
+        s.titles_found(generation, Ok(vec![hit("Newest")]), window, cx);
         s.discover.focus.focus(window, cx);
     });
     cx.run_until_parked();
@@ -1555,9 +1560,14 @@ fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
 fn search_and_add_failures_say_what_to_do(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     cx.simulate_accessibility_activation();
-    shell.update(cx, |s, cx| {
+    shell.update_in(cx, |s, window, cx| {
         s.discover.generation = 1;
-        s.titles_found(1, Err("HTTP 401 Unauthorized: Invalid API key".into()), cx);
+        s.titles_found(
+            1,
+            Err("HTTP 401 Unauthorized: Invalid API key".into()),
+            window,
+            cx,
+        );
         assert!(
             s.notice.starts_with("TMDB did not accept the token"),
             "{}",
@@ -1612,6 +1622,7 @@ fn a_three_hour_session_keeps_its_place(cx: &mut TestAppContext) {
         shell.update_in(cx, |s, window, cx| {
             s.handle(
                 Event::Snapshot(Box::new(Snapshot {
+                    presented: true,
                     clock: time,
                     time: Some(time),
                     duration: Some(hours),
@@ -2572,6 +2583,7 @@ fn play_is_answered_at_once_and_the_opening_says_where_it_is(cx: &mut TestAppCon
     shell.update_in(cx, |s, window, cx| {
         s.handle(
             Event::Snapshot(Box::new(Snapshot {
+                presented: true,
                 clock: 8.,
                 time: Some(0.),
                 duration: Some(600.),
@@ -2599,6 +2611,7 @@ fn a_stall_mid_play_says_it_is_buffering(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("player-buffering").is_none());
     let stalled = |starving: bool, clock: f64| {
         Event::Snapshot(Box::new(Snapshot {
+            presented: true,
             clock,
             time: Some(30.),
             duration: Some(600.),
@@ -2707,7 +2720,7 @@ fn discover_searches_as_the_viewer_types(cx: &mut TestAppContext) {
         s.credentials.set(crate::ui::settings::TMDB, "token");
         s.search_catalog = |_, _, _, _, _| {
             ASKED.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
+            Ok(Vec::new().into())
         };
         s.all_suggested = vec![crate::ui::library::Work::opening(
             3,
@@ -3746,7 +3759,8 @@ fn a_genre_browses_the_whole_catalog(cx: &mut TestAppContext) {
                 3 => vec![hit(10, "Big Laughs", torflix_providers::Kind::Movie)],
                 4 => vec![hit(13, "Last Laughs", torflix_providers::Kind::Movie)],
                 _ => Vec::new(),
-            })
+            }
+            .into())
         };
         s.all_suggested = vec![crate::ui::library::Work::opening(
             3,
@@ -3832,7 +3846,7 @@ fn a_search_goes_past_its_first_page(cx: &mut TestAppContext) {
                 ("night", 1) => 1..=20,
                 ("night", 2) => 20..=24,
                 ("harbour", 1) => 50..=51,
-                _ => return Ok(Vec::new()),
+                _ => return Ok(Vec::new().into()),
             };
             Ok(ids
                 .map(|id| torflix_providers::tmdb::Hit {
@@ -3843,7 +3857,8 @@ fn a_search_goes_past_its_first_page(cx: &mut TestAppContext) {
                     overview: String::new(),
                     poster: None,
                 })
-                .collect())
+                .collect::<Vec<_>>()
+                .into())
         };
         s.show_discover(window, cx);
         s.discover.query.text = "night".into();

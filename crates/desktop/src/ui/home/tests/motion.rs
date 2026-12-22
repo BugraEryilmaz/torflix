@@ -19,6 +19,7 @@ use crate::ui::playback::Event;
 fn waits(shell: &Entity<Shell>, cx: &mut VisualTestContext, starving: bool, clock: f64) {
     shell.update_in(cx, |s, window, cx| {
         let state = Snapshot {
+            presented: true,
             clock,
             time: Some(30.),
             duration: Some(600.),
@@ -190,6 +191,7 @@ fn the_seek_bar_shows_what_is_read_ahead(cx: &mut TestAppContext) {
     for (buffered, seen) in [(None, None), (Some(10.), None), (Some(330.), Some(0.5))] {
         shell.update_in(cx, |s, window, cx| {
             let state = Snapshot {
+                presented: true,
                 clock: 1.,
                 time: Some(30.),
                 duration: Some(600.),
@@ -437,6 +439,7 @@ fn a_stream_without_a_length_is_not_opening_for_ever(cx: &mut TestAppContext) {
     play_work(&shell, cx, first);
     shell.update_in(cx, |s, window, cx| {
         let state = Snapshot {
+            presented: true,
             clock: 3.,
             time: Some(1.),
             loaded: true,
@@ -755,6 +758,7 @@ fn a_credits_chapter_brings_the_next_episodes_card(cx: &mut TestAppContext) {
     let at = |time: f64, credits: Option<f64>, cx: &mut VisualTestContext| {
         shell.update_in(cx, |s, window, cx| {
             let state = Snapshot {
+                presented: true,
                 clock: time,
                 time: Some(time),
                 duration: Some(600.),
@@ -1314,7 +1318,8 @@ fn a_genre_of_series_starts_with_series(cx: &mut TestAppContext) {
                 (Some(Kind::Series), 1) => vec![hit(12, "Sitcom Street", Kind::Series)],
                 (Some(Kind::Series), 2) => vec![hit(13, "Office Hours", Kind::Series)],
                 _ => Vec::new(),
-            })
+            }
+            .into())
         };
         s.choose_genre(Some("Comedy".into()), window, cx);
     });

@@ -176,7 +176,8 @@ fn more_of_a_search_is_more_of_what_is_shown(cx: &mut TestAppContext) {
                 (None, _) => hits(21..=40, Kind::Movie),
                 (Some(Kind::Series), 2) => hits(21..=23, Kind::Series),
                 _ => Vec::new(),
-            })
+            }
+            .into())
         };
         s.show_discover(window, cx);
         s.discover.query.text = "night".into();

@@ -44,9 +44,14 @@ impl Shell {
         if self.session.is_none() {
             // The next one is still opening: Stop gives up on it, as on
             // its card. The others have nothing to act on yet.
-            if button == Button::Stop {
-                self.end_handoff(window, cx);
-                self.sync_media();
+            match button {
+                Button::Stop => {
+                    self.end_handoff(window, cx);
+                    self.sync_media();
+                }
+                // Asked whether to go on: these say yes.
+                Button::Play | Button::Toggle | Button::Next => self.take_next(window, cx),
+                _ => {}
             }
             return;
         }

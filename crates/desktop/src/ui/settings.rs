@@ -138,6 +138,9 @@ pub struct SettingsPage {
     pub key_unchecked: bool,
     /// The token is being checked now.
     pub key_checking: bool,
+    /// Which check that is: an answer to an earlier one says nothing any
+    /// more.
+    key_check: u64,
     /// The page that sent the viewer here to connect TMDB, to go back to
     /// once it is connected.
     pub connect_from: Option<crate::ui::home::Page>,
@@ -262,6 +265,7 @@ impl SettingsPage {
             key_status: SharedString::default(),
             key_unchecked: false,
             key_checking: false,
+            key_check: 0,
             connect_from: None,
             connected: false,
             subdl: Field::new(cx.focus_handle(), 256, true),
@@ -469,14 +473,24 @@ impl Shell {
         self.choose_category(category, cx);
     }
 
-    /// Settings where a source is added, with the form open and ready for
-    /// what an indexer gives.
+    /// Settings at the viewer's own sources, with the keys on what there is
+    /// to choose from: most of it needs no source at all.
     pub(crate) fn set_up_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_settings_at(Category::Sources, window, cx);
-        self.settings_page.unfolded.insert("add-indexer");
         let page = &self.settings_page;
         page.parts.show(&page.scroll, 1);
-        page.sources.torznab_label.focus.focus(window, cx);
+        page.sources.choice.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The steps to an indexer and the form for it, ready to be typed in.
+    pub(crate) fn add_an_indexer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page.unfolded.insert("add-indexer");
+        self.settings_page
+            .sources
+            .torznab_label
+            .focus
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -666,6 +680,12 @@ impl Shell {
         }
         if !previous.torrents_allowed && next.torrents_allowed {
             self.reload_downloads(cx);
+            // The torrent the viewer chose before they allowed them.
+            if self.page == Page::Import
+                && let Some(chosen) = self.import.waiting.take()
+            {
+                self.resolve_input(chosen, window, cx);
+            }
         }
         self.providers_changed();
         let reply = self.store.run(move |r| r.save_device_settings(&next));
@@ -704,6 +724,8 @@ impl Shell {
         self.settings_page.key_status = "Checking the token with TMDB…".into();
         self.settings_page.key_unchecked = false;
         self.settings_page.key_checking = true;
+        self.settings_page.key_check += 1;
+        let asked_last = self.settings_page.key_check;
         let http = self.http.clone();
         let check = self.check_token;
         let asked = key.clone();
@@ -711,6 +733,9 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let checked = checking.await;
             let _ = this.update(cx, |shell, cx| {
+                if shell.settings_page.key_check != asked_last {
+                    return;
+                }
                 shell.settings_page.key_checking = false;
                 shell.key_checked(key, checked, cx);
                 cx.notify();
@@ -728,6 +753,8 @@ impl Shell {
     ) {
         if self.settings_page.tmdb.text.trim() != key {
             // Changed while it was checked: the new text is saved afresh.
+            self.settings_page.key_status = "The token was changed. Press Save to check it.".into();
+            cx.notify();
             return;
         }
         if let Err(e) = &checked

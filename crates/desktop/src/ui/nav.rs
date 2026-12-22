@@ -206,13 +206,21 @@ impl Shell {
                 .active(|s| s.bg(rgb(style::PRESSED)))
                 .child(text)
         };
+        let opening = self.opening();
         let playing = self.session.as_ref().map(|session| {
             let position = session.state.position.clone();
-            if position.is_empty() {
+            let what = if position.is_empty() {
                 session.title.to_string()
             } else {
                 format!("{}  ·  {position}", session.title)
-            }
+            };
+            // What it is doing now, in a word and a sign.
+            let (doing, sign) = match (opening, session.state.paused) {
+                (true, _) => ("Opening", "…"),
+                (false, true) => ("Paused:", "❚❚"),
+                (false, false) => ("Playing", "▶"),
+            };
+            (doing, sign, what)
         });
         let profile = self
             .profile
@@ -367,13 +375,14 @@ impl Shell {
                         ))
                     }),
             )
-            .when_some(playing, |bar, playing| {
+            .when_some(playing, |bar, (doing, sign, playing)| {
+                let stops = SharedString::from(format!("Stop {playing}"));
                 bar.child(
                     style::tabbable(div().id("now-playing").border_1().border_color(rgba(0)))
                         .debug_selector(|| "now-playing".into())
                         .role(Role::Button)
                         .aria_label(SharedString::from(format!(
-                            "Playing {playing}. Show the player"
+                            "{doing} {playing}. Show the player"
                         )))
                         .aria_keyshortcuts("C")
                         .max_w(px(320.))
@@ -381,14 +390,40 @@ impl Shell {
                         .rounded_full()
                         .px_3()
                         .py(px(6.))
-                        .mr_2()
+                        .mr_1()
                         .bg(rgb(style::RAISED))
                         .hover(|s| s.bg(rgb(style::HOVER)))
                         .active(|s| s.bg(rgb(style::PRESSED)))
                         .cursor_pointer()
                         .text_sm()
                         .on_click(cx.listener(|this, _, window, cx| this.show_controls(window, cx)))
-                        .child(format!("▶  {playing}")),
+                        .child(format!("{sign}  {playing}")),
+                )
+                // Done watching: it stops from any page, its place kept.
+                .child(
+                    style::tabbable(div().id("now-stop").border_1().border_color(rgba(0)))
+                        .debug_selector(|| "now-stop".into())
+                        .role(Role::Button)
+                        .aria_label(stops)
+                        .tooltip(crate::ui::style::tip("Stop"))
+                        .flex_none()
+                        .mr_2()
+                        .p(px(8.))
+                        .rounded_full()
+                        .bg(rgb(style::RAISED))
+                        .hover(|s| s.bg(rgb(style::HOVER)))
+                        .active(|s| s.bg(rgb(style::PRESSED)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.send(torflix_player::Action::Quit);
+                            // The button goes with what it stops.
+                            this.restore_focus(window, cx);
+                        }))
+                        .child(crate::ui::icons::icon(
+                            crate::ui::icons::Icon::Stop,
+                            12.,
+                            0xf4f3ff,
+                        )),
                 )
             })
             .child(
@@ -556,6 +591,24 @@ impl Shell {
                                     Some(("Show on Home", "Show what was added on Home"))
                                 }
                                 Retry::Nothing => None,
+                            }
+                            .map(|(label, said)| {
+                                (SharedString::from(label), SharedString::from(said))
+                            });
+                            // Of several files added, the one it starts.
+                            let action = match &retry {
+                                Retry::AddedSeveral(first) => match self.card(*first) {
+                                    Some(card) => Some((
+                                        format!("▶ Play “{}”", shortened(&card.title, 32)).into(),
+                                        format!(
+                                            "Play {}, the first of the files just added",
+                                            card.title
+                                        )
+                                        .into(),
+                                    )),
+                                    None => action,
+                                },
+                                _ => action,
                             };
                             line.flex()
                                 .flex_col()
@@ -569,7 +622,7 @@ impl Shell {
                                         .child(div().flex_1().min_w(px(200.)).child(notice.clone()))
                                         .when_some(action, |row, (label, said)| {
                                             row.child(
-                                                style::tab_button("failure-retry", label, true)
+                                                style::tab_button("failure-retry", &label, true)
                                                     .debug_selector(|| "failure-retry".into())
                                                     .aria_label(said)
                                                     .text_sm()
@@ -840,6 +893,17 @@ impl Shell {
                         false => status.into_any_element(),
                     }),
             )
+    }
+}
+
+/// `text`, cut to `most` characters where it is longer.
+fn shortened(text: &str, most: usize) -> String {
+    match text.chars().count() > most {
+        true => {
+            let kept: String = text.chars().take(most - 1).collect();
+            format!("{}…", kept.trim_end())
+        }
+        false => text.to_owned(),
     }
 }
 

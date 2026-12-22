@@ -698,6 +698,8 @@ impl Shell {
         &self,
         d: &Download,
         art: Poster,
+        // Another row is of the same title: which copy this is, is said.
+        twin: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let me = self.profile.as_ref().map(|p| p.id);
@@ -815,6 +817,10 @@ impl Shell {
             }
             State::Complete => {
                 let video = d.video();
+                let own = crate::ui::library::Source::Torrent {
+                    info_hash: d.info_hash.clone(),
+                    file: d.file,
+                };
                 // Its card plays it from disk, where Home would.
                 if let Some(work) = d.work.filter(|w| self.card(w.0 as u64).is_some()) {
                     actions = actions.child(
@@ -826,7 +832,10 @@ impl Shell {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .on_click(cx.listener(move |this, _, w, cx| {
-                                if let Some(card) = this.card(work.0 as u64) {
+                                if let Some(mut card) = this.card(work.0 as u64) {
+                                    // The file of this row, whichever source
+                                    // its title plays from by now.
+                                    card.source = Some(own.clone());
                                     this.play_card(&card, w, cx);
                                 }
                             }))
@@ -1030,6 +1039,19 @@ impl Shell {
             (false, n) => format!("{n} other profiles keep it too"),
         };
         let percent = (fraction * 100.).floor();
+        let copy = twin.then(|| {
+            let traits = torflix_core::policy::release::traits(&d.file_name);
+            let (head, made) = crate::ui::discover::plain_traits(&traits);
+            match (traits.height, made.is_empty()) {
+                (None, _) => d.file_name.clone(),
+                (_, true) => head,
+                (_, false) => format!("{head} · {made}"),
+            }
+        });
+        let amount = match d.state {
+            State::Complete => style::size(d.size),
+            _ => format!("{} of {}", style::size(done), style::size(d.size)),
+        };
         let art = div()
             .flex_none()
             .w(px(THUMB_WIDTH))
@@ -1046,7 +1068,8 @@ impl Shell {
             // second is not.
             .aria_label(SharedString::from(
                 format!(
-                    "{title}, {word}, {percent}%. {}{owners}",
+                    "{title}{}, {word}, {percent}%. {}{owners}",
+                    copy.as_ref().map(|c| format!(", {c}")).unwrap_or_default(),
                     if trouble && !status.is_empty() {
                         format!("{} ", status.trim_end_matches('.').to_owned() + ".")
                     } else {
@@ -1067,49 +1090,58 @@ impl Shell {
                 words
                     .child(
                         div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title.clone()),
+                    )
+                    // One that is whole has no way left to go.
+                    .when(d.state != State::Complete, |row| {
+                        row.child(style::progress_said(
+                            SharedString::from(format!("download-{id}-progress")),
+                            format!("{title}, downloaded"),
+                            fraction as f32,
+                            ACCENT,
+                        ))
+                    })
+                    // The state at a glance, in its colour, over what can be
+                    // done about it.
+                    .child(
+                        div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(style::pill(
+                                word,
+                                match d.state {
+                                    State::Failed | State::Missing => style::Tone::Caution,
+                                    State::Complete => style::Tone::Good,
+                                    State::Running if flowing => style::Tone::Accent,
+                                    _ => style::Tone::Quiet,
+                                },
+                            ))
                             .child(
                                 div()
-                                    .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(move || format!("download-{id}-size"))
-                                    .flex_none()
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child(format!(
-                                        "{} of {}",
-                                        style::size(done),
-                                        style::size(d.size)
-                                    ))
-                                    // The state at a glance, in its colour.
-                                    .child(style::pill(
-                                        word,
-                                        match d.state {
-                                            State::Failed | State::Missing => style::Tone::Caution,
-                                            State::Complete => style::Tone::Good,
-                                            State::Running if flowing => style::Tone::Accent,
-                                            _ => style::Tone::Quiet,
-                                        },
-                                    )),
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .debug_selector(move || format!("download-{id}-size"))
+                                            .flex_none()
+                                            .child(amount),
+                                    )
+                                    .children(copy.map(|copy| {
+                                        div()
+                                            .debug_selector(move || format!("download-{id}-copy"))
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(format!("· {copy}"))
+                                    })),
                             ),
                     )
-                    .child(style::progress_said(
-                        SharedString::from(format!("download-{id}-progress")),
-                        format!("{title}, downloaded"),
-                        fraction as f32,
-                        ACCENT,
-                    ))
                     .when(!status.is_empty(), |row| {
                         row.child(
                             div()
@@ -1178,7 +1210,8 @@ impl Shell {
                 (THUMB_HEIGHT * scale).round() as u32,
                 cx,
             );
-            list = list.child(self.download_row(d, art, cx));
+            let twin = shown.iter().any(|o| o.id != d.id && o.title == d.title);
+            list = list.child(self.download_row(d, art, twin, cx));
         }
         if shown.is_empty() && self.downloads.loaded {
             let library = self.shelves.iter().any(|shelf| {
