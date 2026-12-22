@@ -11,13 +11,14 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
-    SharedString, Task, Toggled, Window, canvas, div, linear_color_stop, linear_gradient,
-    prelude::*, px, relative, rgb, rgba,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    RenderImage, Role, SharedString, Size, Task, Toggled, Window, canvas, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size,
 };
 use torflix_core::policy::tracks::SubtitleControl;
 use torflix_player::{Action, Edge, TrackKind, clock, shortcut};
@@ -36,6 +37,18 @@ const CURSOR_TIMEOUT: Duration = Duration::from_secs(3);
 /// The bottom of the page that shows the bar when the pointer is in it, at
 /// 100% text. It grows with the text size, as the bar does.
 pub const BAR_ZONE: f32 = 150.;
+
+/// The time over the seek bar is this wide.
+const TIP: Pixels = px(56.);
+
+/// A picture over the seek bar and the size it is shown at: 200 pixels wide
+/// for a film, less for one that is taller than it is wide.
+fn framed(picture: Arc<RenderImage>) -> (Size<Pixels>, Arc<RenderImage>) {
+    let pixels = picture.size(0);
+    let (width, height) = (pixels.width.0 as f32, pixels.height.0 as f32);
+    let scale = (200. / width).min(150. / height);
+    (size(px(width * scale), px(height * scale)), picture)
+}
 
 fn bar_zone(window: &Window) -> Pixels {
     window.rem_size() * (BAR_ZONE / 16.)
@@ -963,12 +976,16 @@ impl Shell {
     fn seek_bar(&mut self, progress: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let duration = self.duration();
         let shown = self.chrome.scrub.unwrap_or(progress);
-        let tip = self
-            .chrome
-            .scrub
-            .or(self.chrome.hover)
-            .zip(duration)
-            .map(|(at, duration)| (at, clock(f64::from(at) * duration)));
+        let pointed = self.chrome.scrub.or(self.chrome.hover).zip(duration);
+        let tip = pointed.map(|(at, duration)| {
+            let time = f64::from(at) * duration;
+            let picture = self.preview(time, duration, cx).map(framed);
+            let width = picture.as_ref().map_or(TIP, |(size, _)| size.width);
+            // Over the pointer, and within the bar.
+            let bar = self.chrome.seek_bounds.get().map(|b| b.size.width);
+            let left = bar.map(|bar| (bar * at - width / 2.).min(bar - width).max(px(0.)));
+            (at, left, width, clock(time), picture)
+        });
         let engaged = self.chrome.scrub.is_some() || self.chrome.hover.is_some();
         let ahead = self
             .session
@@ -1094,19 +1111,43 @@ impl Shell {
                     .rounded_full()
                     .bg(rgb(0xffffff)),
             )
-            .children(tip.map(|(at, text)| {
+            .children(tip.map(|(at, left, width, time, picture)| {
                 div()
+                    .debug_selector(|| "seek-tip".into())
                     .absolute()
                     .bottom(px(24.))
-                    .left(relative(at))
-                    .ml(px(-28.))
-                    .w(px(56.))
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgba(0x000000d9))
-                    .text_xs()
-                    .text_center()
-                    .child(text)
+                    .map(|tip| match left {
+                        Some(left) => tip.left(left),
+                        None => tip.left(relative(at)).ml(width / -2.),
+                    })
+                    .w(width)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .children(picture.map(|(size, picture)| {
+                        div()
+                            .debug_selector(|| "seek-picture".into())
+                            .w(size.width)
+                            .h(size.height)
+                            .rounded_md()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(0xffffff59))
+                            .bg(rgb(0x000000))
+                            .shadow_lg()
+                            .child(img(picture).size_full().rounded_md())
+                    }))
+                    .child(
+                        div()
+                            .w(TIP)
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgba(0x000000d9))
+                            .text_xs()
+                            .text_center()
+                            .child(time),
+                    )
             }))
             // Records where the bar is, and while scrubbing follows the
             // pointer anywhere in the window until the button comes up.

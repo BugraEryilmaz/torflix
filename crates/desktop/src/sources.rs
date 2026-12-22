@@ -2366,6 +2366,32 @@ pub fn open_origin(
     }
 }
 
+/// What is on this computer of `origin`, beside the player that has it open.
+/// Reads of a part that has not arrived fail at once, and nothing is fetched
+/// for them. None of it is the session's: the player's own source is not
+/// touched, and an engine that stops ends these reads.
+pub fn on_disk(origin: &Origin, keep: &Keep) -> Result<Source, String> {
+    match origin {
+        Origin::File(path) => Source::file(path).map_err(|e| e.to_string()),
+        Origin::Torrent {
+            info_hash, file, ..
+        } => {
+            let kept = keep.lock().unwrap();
+            let held = kept
+                .as_ref()
+                .and_then(|(engine, _)| engine.held(info_hash, *file))
+                .ok_or("the torrent is not open")?;
+            Ok(Source {
+                name: held.name(),
+                size: held.size(),
+                reader: Box::new(held),
+                interrupt: Box::new(|| {}),
+                status: Box::new(|_| "On disk".into()),
+            })
+        }
+    }
+}
+
 /// Fetch the parts of a switch target the player reads first: the header,
 /// the end of the file (an MP4 index or Matroska cues) and the region
 /// around `time`, estimated from the average bitrate. Stops between reads
@@ -2597,6 +2623,17 @@ mod tests {
 
         // Playing: 180p to 360p.
         let playing = wait("3 s of playback", &|s| s.time.is_some_and(|t| t >= 3.));
+        // The seek bar's pictures come from what has arrived of the stream,
+        // read beside the player.
+        let picture = |source: Source| {
+            let mut pictures = torflix_player::Pictures::open(source, 2.5).unwrap();
+            pictures.at(2.5).unwrap()
+        };
+        assert_eq!(
+            picture(on_disk(&origins[0], &keep).unwrap()),
+            picture(Source::file(&seeded[0]).unwrap())
+        );
+        assert!(on_disk(&origins[1], &keep).is_err(), "not open yet");
         let target = switch(
             &origins[1],
             &origins[0],

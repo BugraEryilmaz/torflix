@@ -62,6 +62,12 @@ The profile picker opens at launch when there is more than one profile, and asks
 
 Each profile has its own playback settings: ordered spoken languages, languages it understands, subtitle mode and ordered subtitle languages, accessibility and online subtitle preferences ([stage 4](languages-downloads.md#language-preferences)), subtitle position, Fit or Fill and volume. The device has a media cache target, a download folder, closing to the tray and hardware decoding. [Stage 5](following-preparation.md#settings) adds preparation and notification choices for the profile, and pausing and limiting background work for the device. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played.
 
+## The seek bar
+
+The time over the seek bar comes with a small picture of the film there, while the pointer is on the bar and while it is dragged. A second libmpv without a window, sound or subtitles takes it (`torflix_player::Pictures`): it decodes one picture at a time in software, always the place asked for last, and at the last key frame before it, so the picture can be a few seconds early in a film with few of them. That takes about a tenth of a second for a 4K film. HDR is brought into SDR's colours, near enough to tell scenes apart. Files in Dolby Vision profile 5, whose colours only a Dolby Vision decoder can read, have no pictures.
+
+Pictures come only from what is on this computer. A download has them everywhere. A stream has them where its pieces have arrived (`Engine::held` reads those beside the player's own stream), and elsewhere the bar shows the time alone. A picture never has anything fetched, since that would take from what the player waits for. The last 64 are kept while the title plays, and the file is closed ten seconds after the pointer left the bar.
+
 ## Playback history
 
 A session reads the profile's history before opening the file and resumes at the saved position. While it plays, progress is saved every 10 seconds of playback, and at once after a pause, a confirmed seek, completion, stop, end of file, profile switch or quit. A crash therefore loses at most one checkpoint interval.

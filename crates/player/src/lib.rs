@@ -2,6 +2,7 @@
 mod dxgi;
 mod ffi;
 mod framing;
+mod pictures;
 mod stream;
 
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use ffi::{END_EOF, Mpv, Update};
 pub use framing::{Action, Edge, Framing};
+pub use pictures::{NoPicture, Picture, Pictures};
 use stream::{Input, ReadFailure};
 pub use stream::{Progress, ReadSeek, Source};
 use torflix_core::policy::switch::{self, Compat, Handoff};

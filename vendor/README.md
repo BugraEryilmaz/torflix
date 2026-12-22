@@ -8,7 +8,7 @@ The workspace's `[patch.crates-io]` points at this copy. When GPUI is upgraded, 
 
 ## librqbit 9.1.0
 
-The torrent engine, copied from crates.io without its web UI and test resources (only its own optional `webui` feature and its tests use them), with six changes for streams and one for opening what is already on disk. Every changed place is marked `Torflix:`.
+The torrent engine, copied from crates.io without its web UI and test resources (only its own optional `webui` feature and its tests use them), with six changes for streams, one for opening what is already on disk and one for reading it beside a stream. Every changed place is marked `Torflix:`.
 
 **A piece a stream waits for changes hands sooner.**
 
@@ -56,5 +56,9 @@ With the change, a peer that has a piece to ask for looks ten times a second whe
 - `src/bitv_factory.rs`: `OfferedBitVFactory`, which holds the pieces offered for a torrent until it is added.
 - `src/session.rs`: `SessionOptions::have`, the factory a session uses in place of its own.
 - `src/torrent_state/mod.rs`: `ManagedTorrent::paused_have` and `is_initializing`.
+
+**Which pieces are here can be asked while the torrent runs.** The pictures over the seek bar come from the parts of a stream that have arrived. A second stream would show them too, but it would also have the swarm fetch what it lacks, ahead of what the player waits for. So Torflix reads the files itself, up to the first piece that is not there (`Engine::held` in `crates/torrent`).
+
+- `src/torrent_state/mod.rs`: `ManagedTorrent::has_piece`.
 
 `crates/torrent` has a test for each stream change against seeders on the loopback interface (`a_piece_the_stream_waits_for_leaves_a_slow_peer`, `a_seek_is_noticed_at_once`, `a_piece_a_reader_waits_for_comes_from_several_peers`, `a_piece_from_several_peers_survives_one_of_them_leaving` for a peer that leaves half way, and `a_slow_peers_piece_is_shared_with_a_peer_that_has_nothing_to_do`: a 2 MiB piece that a peer sending an eighth of a megabyte a second holds arrives a second after a fast peer turns up, where it took 15 seconds without the helpers and 5 with upstream's sleep). With upstream's behaviour the first takes 15 seconds for the start of a file where it now takes 6, and the second 4.5 seconds for a seek where it now takes a few hundredths. In the third, three seeders send a megabyte a second each and are busy with the start of the file: its last 8 MiB piece took 14 seconds, takes 10 when the peers turn to it at once, and 5 with their help. `src/stalls.rs` there covers the three waits that never ended, against peers that choke and hang up. `a_cache_entry_closed_cleanly_is_opened_from_its_record` covers the record: an entry closed cleanly opens without being hashed, and one whose record is missing is hashed in full. When librqbit is upgraded, copy the new release here and reapply the changes, or drop the copy if librqbit gains deadlines for the pieces a stream waits for and wakes its peers for a stream.

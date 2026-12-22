@@ -23,6 +23,7 @@ pub mod motion;
 pub mod nav;
 pub mod playback;
 pub mod poster;
+pub mod preview;
 pub mod profiles;
 pub mod seasons;
 pub mod settings;

@@ -269,6 +269,19 @@ impl ManagedTorrent {
         })
     }
 
+    /// Torflix: whether `piece` is here, written and checked. False when
+    /// the torrent is neither running nor paused.
+    pub fn has_piece(&self, piece: u32) -> bool {
+        self.with_chunk_tracker(|chunks| {
+            chunks
+                .get_have_pieces()
+                .as_slice()
+                .get(piece as usize)
+                .is_some_and(|have| *have)
+        })
+        .unwrap_or(false)
+    }
+
     /// Torflix: tell a running torrent of a peer, as a tracker would. False
     /// when the torrent is not running or knew the peer.
     pub fn add_peer(&self, addr: SocketAddr) -> bool {

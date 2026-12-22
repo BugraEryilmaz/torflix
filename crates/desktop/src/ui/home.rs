@@ -587,6 +587,10 @@ pub struct Shell {
     pub(crate) browse_catalog: crate::ui::discover::BrowseCatalog,
     /// Reads what a season's episodes are about, for a series' page.
     pub(crate) season_notes: crate::ui::discover::SeasonNotes,
+    /// Takes a picture for the seek bar.
+    pub(crate) take_picture: crate::ui::preview::TakePicture,
+    /// The pictures it has of what plays.
+    pub(crate) previews: crate::ui::preview::Previews,
     /// Suggestions are being fetched.
     pub(crate) suggesting: bool,
     /// Seeds changed while suggestions were being fetched.
@@ -744,6 +748,8 @@ impl Shell {
             check_indexer: crate::ui::source_settings::check_indexer,
             browse_catalog: crate::ui::discover::browse_catalog,
             season_notes: crate::ui::discover::season_notes,
+            take_picture: crate::ui::preview::take_picture,
+            previews: Default::default(),
             suggesting: false,
             suggest_again: false,
             favorites: Default::default(),
@@ -2206,6 +2212,7 @@ impl Render for Shell {
             host.hide();
         }
         self.posters.finish_frame(window);
+        self.finish_previews(window, cx);
         self.bench_frame(rendered, window, cx);
         // The player leaves the window transparent so the video shows.
         let backdrop = self.page != Page::Player || self.session.is_none();
