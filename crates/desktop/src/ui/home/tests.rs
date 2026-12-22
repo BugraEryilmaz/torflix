@@ -5712,6 +5712,11 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
         );
         assert!(s.welcome.is_some(), "still there to finish on Home");
     });
+    // At the form that adds one, open and with the keys.
+    cx.update(|window, cx| {
+        let page = &shell.read(cx).settings_page;
+        assert!(page.sources.torznab_label.focus.is_focused(window));
+    });
     // And the way back to its steps leads the page.
     assert!(a11y(cx).contains("Back to Setup"));
     click(cx, "settings-back");
@@ -6104,7 +6109,8 @@ fn an_error_reads_as_a_sentence_with_the_engine_behind_details(cx: &mut TestAppC
 #[test]
 fn add_files_names_what_it_skipped() {
     use crate::ui::home::skipped_notice;
-    assert_eq!(skipped_notice(2, &[]), "");
+    assert_eq!(skipped_notice(2, &[]), "Added 2 videos to your library.");
+    assert_eq!(skipped_notice(0, &[]), "");
     let one = skipped_notice(0, &["notes.txt".into()]);
     assert!(
         one.starts_with("Skipped “notes.txt”: it is not a video. Choose a video file"),
@@ -6132,6 +6138,43 @@ fn a_full_disk_says_what_to_do() {
     assert!(said.contains("Resume"), "{said}");
     assert!(plain_error("Access is denied. (os error 5)").is_some());
     assert!(plain_error("tracker said no").is_none());
+}
+
+/// One file added from any page plays from the notice that says so; for
+/// several the notice leads to Home.
+#[gpui::test]
+fn an_added_file_is_a_press_from_playing(cx: &mut TestAppContext) {
+    let (store, _) = journey::ada_store(false);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = journey::fake_player(&shell, cx);
+    let folder = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = folder.path().join(name);
+        std::fs::write(&path, "x").unwrap();
+        path
+    };
+    let add = |paths: Vec<std::path::PathBuf>, cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| {
+            s.show_discover(window, cx);
+            s.add_files(paths, window, cx)
+        });
+        for _ in 0..3 {
+            store.run_blocking(|_| Ok(())).unwrap();
+            cx.run_until_parked();
+        }
+    };
+    add(vec![file("Boat trip.mp4"), file("Harbour.mkv")], cx);
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice.as_ref(), "Added 2 videos to your library.");
+    });
+    click(cx, "failure-retry");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
+    add(vec![file("Wedding.mp4")], cx);
+    click(cx, "failure-retry");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert!(s.session.as_ref().unwrap().title.contains("Wedding"));
+    });
 }
 
 /// More skipped files than the notice names are all behind its Details.

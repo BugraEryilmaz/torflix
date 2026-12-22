@@ -129,6 +129,8 @@ pub struct SettingsPage {
     pub(crate) scroll: ScrollHandle,
     /// The Torznab rows, to keep the focused one in view.
     pub(crate) order_rows: crate::ui::discover::Rows,
+    /// The parts of the page, to bring one into view.
+    parts: crate::ui::discover::Rows,
     pub tmdb: Field,
     pub tmdb_saved: bool,
     pub key_status: SharedString,
@@ -254,6 +256,7 @@ impl SettingsPage {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             order_rows: Default::default(),
+            parts: Default::default(),
             tmdb: Field::new(cx.focus_handle(), 1024, true),
             tmdb_saved: credentials.get(TMDB).is_some(),
             key_status: SharedString::default(),
@@ -459,6 +462,17 @@ impl Shell {
     ) {
         self.show_settings(window, cx);
         self.choose_category(category, cx);
+    }
+
+    /// Settings where a source is added, with the form open and ready for
+    /// what an indexer gives.
+    pub(crate) fn set_up_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings_at(Category::Sources, window, cx);
+        self.settings_page.unfolded.insert("add-indexer");
+        let page = &self.settings_page;
+        page.parts.show(&page.scroll, 1);
+        page.sources.torznab_label.focus.focus(window, cx);
+        cx.notify();
     }
 
     /// Show `category`, from its top.
@@ -1832,7 +1846,8 @@ impl Shell {
                 .gap_2()
                 .child(step(
                     1,
-                    "Sign in to TMDB, or make a free account, and open its API page.",
+                    "Sign in to TMDB, or make a free account and confirm its email. Then open its \
+                     API page.",
                 ))
                 .child(
                     div().pl(gpui::rems(1.5)).flex().child(
@@ -1847,10 +1862,15 @@ impl Shell {
                 )
                 .child(step(
                     2,
-                    "Copy the API Read Access Token there: the long one, starting with eyJ.",
+                    "The first time, that page asks you to request a key. Choose Developer, \
+                     accept the terms and fill in the short form; personal use is fine.",
                 ))
                 .child(step(
                     3,
+                    "Copy the API Read Access Token there: the long one, starting with eyJ.",
+                ))
+                .child(step(
+                    4,
                     "Paste it here. Torflix checks it with TMDB and saves it.",
                 ))
         });
@@ -2119,12 +2139,12 @@ impl Shell {
         let sections: Vec<AnyElement> = match self.settings_page.category {
             Category::Playback => vec![self.playback_section(cx).into_any_element()],
             Category::Home => vec![self.home_section(cx).into_any_element()],
-            // Where titles come from first: what Set up sources opens to.
-            // Then what a first title needs, then what few change.
+            // Where titles come from first, and adding to it: what Set up
+            // sources opens to. Then what few change.
             Category::Sources => vec![
                 self.providers_section(window, cx).into_any_element(),
-                self.quality_section(cx).into_any_element(),
                 self.own_sources_section(window, cx).into_any_element(),
+                self.quality_section(cx).into_any_element(),
                 self.limits_section(window, cx).into_any_element(),
             ],
             Category::Accounts => vec![self.keys_section(window, cx).into_any_element()],
@@ -2177,6 +2197,7 @@ impl Shell {
                             // A readable measure: short forms do not stretch
                             // across a wide window.
                             div()
+                                .on_children_prepainted(self.settings_page.parts.record())
                                 .w_full()
                                 .max_w(gpui::rems(56.))
                                 .flex()

@@ -18,6 +18,11 @@ pub struct Picker {
     /// The new profile's name, while adding one.
     pub name: Option<Field>,
     pub error: SharedString,
+    /// What the computer said of that error, behind Details.
+    pub detail: Option<SharedString>,
+    pub detail_open: bool,
+    /// The new profile is being saved.
+    pub saving: bool,
 }
 
 impl Picker {
@@ -27,7 +32,16 @@ impl Picker {
             selected: 0,
             name: None,
             error: SharedString::default(),
+            detail: None,
+            detail_open: false,
+            saving: false,
         }
+    }
+
+    fn say(&mut self, error: impl Into<SharedString>, detail: Option<String>) {
+        self.error = error.into();
+        self.detail = detail.map(Into::into);
+        self.detail_open = false;
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -41,7 +55,7 @@ impl Picker {
 impl Shell {
     pub fn show_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate(Page::Profiles);
-        self.picker.error = SharedString::default();
+        self.picker.say("", None);
         self.picker.selected = self
             .profile
             .as_ref()
@@ -56,7 +70,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn start_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker.selected = self.profiles.len();
         let field = Field::new(cx.focus_handle(), PROFILE_NAME_MAX, false);
         field.focus.focus(window, cx);
@@ -66,7 +80,7 @@ impl Shell {
 
     fn stop_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker.name = None;
-        self.picker.error = SharedString::default();
+        self.picker.say("", None);
         self.picker.selected = self.picker.selected.min(self.profiles.len());
         self.picker.focus(window, cx);
         cx.notify();
@@ -84,37 +98,51 @@ impl Shell {
     }
 
     pub(crate) fn create_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = &self.picker.name else {
+        let Some(field) = self.picker.name.as_ref().filter(|_| !self.picker.saving) else {
             return;
         };
         let name = match torflix_core::model::profile_name(&field.text) {
             Ok(name) => name,
             Err(error) => {
-                self.picker.error = error.into();
+                self.picker.say(error, None);
                 cx.notify();
                 return;
             }
         };
         if self.session.is_some() {
-            self.picker.error = "Stop playback before adding a profile".into();
+            self.picker
+                .say("Stop playback before adding a profile", None);
             cx.notify();
             return;
         }
+        if self.profiles.iter().any(|p| p.name == name) {
+            self.picker
+                .say(format!("There is a profile named {name} already"), None);
+            cx.notify();
+            return;
+        }
+        self.picker.say("", None);
+        self.picker.saving = true;
+        cx.notify();
         let reply = self.store.run(move |r| {
             let profile = r.create_profile(&name)?;
             load_active(r, profile)
         });
         cx.spawn_in(window, async move |this, cx| {
             let created = reply.await;
-            let _ = this.update_in(cx, |shell, window, cx| match created {
-                Ok(active) => {
-                    shell.picker.name = None;
-                    shell.picker.error = SharedString::default();
-                    shell.apply_active(active, None, window, cx);
-                }
-                Err(e) => {
-                    shell.picker.error = format!("{e:#}").into();
-                    cx.notify();
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.picker.saving = false;
+                match created {
+                    Ok(active) => {
+                        shell.picker.name = None;
+                        shell.apply_active(active, None, window, cx);
+                    }
+                    Err(e) => {
+                        log::warn!("Cannot create a profile: {e:#}");
+                        let said = "The profile could not be saved on this computer.";
+                        shell.picker.say(said, Some(format!("{e:#}")));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -159,7 +187,7 @@ impl Shell {
             Outcome::Cancel if self.profiles.is_empty() => {}
             Outcome::Cancel => self.stop_adding(window, cx),
             Outcome::Changed => {
-                self.picker.error = SharedString::default();
+                self.picker.say("", None);
                 cx.notify();
             }
             Outcome::Ignored => {}
@@ -266,11 +294,18 @@ impl Shell {
                             button_style(true)
                                 .id("create-profile")
                                 .role(Role::Button)
-                                .aria_label("Create profile")
+                                .debug_selector(|| "create-profile".into())
+                                .aria_label(match self.picker.detail.is_some() {
+                                    true => "Try again to create the profile",
+                                    false => "Create profile",
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.create_profile(window, cx)
                                 }))
-                                .child("Create"),
+                                .child(match self.picker.detail.is_some() {
+                                    true => "Try again",
+                                    false => "Create",
+                                }),
                         )
                         .when(!self.profiles.is_empty(), |row| {
                             row.child(
@@ -285,15 +320,65 @@ impl Shell {
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .id("profile-error")
+                .when(self.picker.saving, |form| {
+                    form.child(
+                        crate::ui::motion::waiting(
+                            "profile-ring",
+                            "Creating the profile…",
+                            0xffffff,
+                        )
+                        .id("profile-saving")
+                        .debug_selector(|| "profile-saving".into())
                         .role(Role::Status)
-                        .aria_label(self.picker.error.clone())
-                        .text_sm()
-                        .text_color(rgb(0xff956b))
-                        .child(self.picker.error.clone()),
-                )
+                        .aria_label("Creating the profile")
+                        .text_sm(),
+                    )
+                })
+                .when(!self.picker.error.is_empty(), |form| {
+                    let open = self.picker.detail_open;
+                    form.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("profile-error")
+                                    .role(Role::Alert)
+                                    .aria_label(self.picker.error.clone())
+                                    .text_sm()
+                                    .text_color(rgb(0xff956b))
+                                    .child(self.picker.error.clone()),
+                            )
+                            .when(self.picker.detail.is_some(), |row| {
+                                row.child(
+                                    crate::ui::style::quiet(
+                                        "profile-details",
+                                        if open { "Hide details" } else { "Details" },
+                                    )
+                                    .debug_selector(|| "profile-details".into())
+                                    .text_sm()
+                                    .aria_expanded(open)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.picker.detail_open = !this.picker.detail_open;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .children(self.picker.detail.clone().filter(|_| open).map(|detail| {
+                        div()
+                            .id("profile-error-detail")
+                            .role(Role::Paragraph)
+                            .aria_label(detail.clone())
+                            .max_w(px(520.))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(detail)
+                    }))
+                })
         });
         let hint = if self.profiles.is_empty() {
             "Profiles keep separate history and playback settings. Name the first one."

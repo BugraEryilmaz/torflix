@@ -25,6 +25,11 @@ use crate::ui::style::tab_button_style as button_style;
 /// The poster cache's ID space for this page's thumbnails.
 const THUMB: u64 = 1 << 58;
 const THUMB_WIDTH: f32 = 46.;
+/// Opens the file manager at a download's video.
+#[cfg(target_os = "macos")]
+const SHOW_FILE: &str = "Show in Finder";
+#[cfg(not(target_os = "macos"))]
+const SHOW_FILE: &str = "Show in folder";
 const THUMB_HEIGHT: f32 = 69.;
 
 /// Progress reaches the page at most this often.
@@ -795,6 +800,7 @@ impl Shell {
                     );
             }
             State::Complete => {
+                let video = d.video();
                 // Its card plays it from disk, where Home would.
                 if let Some(work) = d.work.filter(|w| self.card(w.0 as u64).is_some()) {
                     actions = actions.child(
@@ -813,6 +819,14 @@ impl Shell {
                             .child("▶ Play"),
                     );
                 }
+                actions = actions.child(
+                    button(
+                        "reveal",
+                        SHOW_FILE,
+                        format!("Show the file of {title} in its folder"),
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&video))),
+                );
                 actions = actions.child(
                     button(
                         "remove",

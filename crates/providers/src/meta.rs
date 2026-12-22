@@ -16,13 +16,14 @@ const SEASONS_MAX: usize = 40;
 /// order, then the movies and the series it left out, so narrowing to one
 /// kind still finds what the mixed list's 20 had no room for. The three
 /// are asked at once; the kinds' lists are a bonus, and a failure of one
-/// of them leaves the mixed list as it is.
-pub fn search(http: &Http, key: &str, query: &str) -> Result<Vec<Hit>> {
+/// of them leaves the mixed list as it is. `page` counts from 1; one with
+/// nothing in it is past the last.
+pub fn search(http: &Http, key: &str, query: &str, page: u32) -> Result<Vec<Hit>> {
     let tmdb = Tmdb::new(http, key.to_owned());
     let (mixed, movies, series) = std::thread::scope(|scope| {
-        let movies = scope.spawn(|| tmdb.search_kind(Kind::Movie, query));
-        let series = scope.spawn(|| tmdb.search_kind(Kind::Series, query));
-        let mixed = tmdb.search_titles(query);
+        let movies = scope.spawn(|| tmdb.search_kind(Kind::Movie, query, page));
+        let series = scope.spawn(|| tmdb.search_kind(Kind::Series, query, page));
+        let mixed = tmdb.search_titles(query, page);
         (
             mixed,
             movies.join().unwrap_or_else(|_| Ok(Vec::new())),
@@ -47,13 +48,22 @@ fn merge_hits(first: Vec<Hit>, more: Vec<Hit>, others: Vec<Hit>) -> Vec<Hit> {
     hits
 }
 
-/// Popular movies and series of one genre, from the whole catalog: the
-/// two lists taken in turn. `page` counts from 1; one with nothing in it is
-/// past the last.
-pub fn browse_genre(http: &Http, key: &str, genre: &str, page: u32) -> Result<Vec<Hit>> {
+/// Popular movies and series of one genre, or only `kind` of them, from the
+/// whole catalog: the two lists taken in turn. `page` counts from 1; one
+/// with nothing in it is past the last.
+pub fn browse_genre(
+    http: &Http,
+    key: &str,
+    genre: &str,
+    kind: Option<Kind>,
+    page: u32,
+) -> Result<Vec<Hit>> {
     let tmdb = Tmdb::new(http, key.to_owned());
-    let movies = tmdb.by_genre(Kind::Movie, genre, page)?;
-    let series = tmdb.by_genre(Kind::Series, genre, page)?;
+    let of = |wanted: Kind| match kind.is_none_or(|kind| kind == wanted) {
+        true => tmdb.by_genre(wanted, genre, page),
+        false => Ok(Vec::new()),
+    };
+    let (movies, series) = (of(Kind::Movie)?, of(Kind::Series)?);
     let mut movies = movies.into_iter();
     let mut series = series.into_iter();
     let mut hits = Vec::new();

@@ -79,8 +79,8 @@ pub struct Field {
 /// before each edit, for the text as this field last left it.
 #[derive(Default)]
 struct History {
-    undo: Vec<(String, usize)>,
-    redo: Vec<(String, usize)>,
+    undo: Vec<(String, (usize, Option<usize>))>,
+    redo: Vec<(String, (usize, Option<usize>))>,
     /// The text after the last edit here. Text set from outside starts
     /// a new history.
     after: String,
@@ -399,8 +399,8 @@ impl Field {
             && !self.history.undo.is_empty();
         self.history.composed = false;
         if !joins {
-            let (caret, _) = self.ends();
-            self.history.undo.push((self.text.clone(), caret));
+            let ends = self.ends();
+            self.history.undo.push((self.text.clone(), ends));
             if self.history.undo.len() > 100 {
                 self.history.undo.remove(0);
             }
@@ -419,18 +419,20 @@ impl Field {
         if self.history.after != self.text {
             self.history = History::default();
         }
-        let (now, _) = self.ends();
+        let now = self.ends();
         let (from, to) = if back {
             (&mut self.history.undo, &mut self.history.redo)
         } else {
             (&mut self.history.redo, &mut self.history.undo)
         };
-        let Some((text, caret)) = from.pop() else {
+        let Some((text, (caret, anchor))) = from.pop() else {
             return Outcome::Ignored;
         };
         to.push((std::mem::replace(&mut self.text, text), now));
         self.history.typing = false;
-        self.settle(caret.min(self.text.len()), None);
+        let end = self.text.len();
+        // What an edit replaced is selected again, as it was before it.
+        self.settle(caret.min(end), anchor.map(|a| a.min(end)));
         self.edited();
         Outcome::Changed
     }

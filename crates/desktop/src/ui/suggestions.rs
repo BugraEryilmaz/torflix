@@ -492,6 +492,7 @@ impl Shell {
             return;
         }
         self.navigate(Page::Player);
+        self.discover.looking = None;
         self.handoff = true;
         self.ask(window, cx);
         self.holding = Some(name.into());

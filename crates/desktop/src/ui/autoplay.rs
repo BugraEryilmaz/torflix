@@ -548,6 +548,10 @@ impl Shell {
         }
         self.handoff = false;
         self.holding = None;
+        if self.play_after.take().is_some() {
+            // What was playing stops all the same: its page comes back.
+            self.after_stop = crate::ui::home::AfterStop::Return;
+        }
         if std::mem::take(&mut self.hold_here) {
             // Play was pressed on this page: stopping stays on it, at its
             // sources.
@@ -666,6 +670,7 @@ impl Shell {
                         .role(Role::Button)
                         .aria_label(action.trim_start_matches("▶ "))
                         .aria_keyshortcuts("Enter")
+                        .debug_selector(|| "autoplay-now".into())
                         .on_click(cx.listener(|this, _, w, cx| this.autoplay_now(w, cx)))
                         .child(action),
                 )
@@ -675,7 +680,12 @@ impl Shell {
                         .role(Role::Button)
                         .aria_label("Cancel the next episode")
                         .aria_keyshortcuts("Escape")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_autoplay(cx)))
+                        .debug_selector(|| "autoplay-cancel".into())
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.cancel_autoplay(cx);
+                            // The button that had the keys is gone.
+                            this.restore_focus(w, cx);
+                        }))
                         .child("Cancel"),
                 ),
         ))

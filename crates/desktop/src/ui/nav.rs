@@ -543,6 +543,10 @@ impl Shell {
                                     Some(("Open Settings", "Open the TMDB token in Settings"))
                                 }
                                 Retry::Downloads => Some(("Open Downloads", "Open Downloads")),
+                                Retry::Added(_) => Some(("▶ Play", "Play the file just added")),
+                                Retry::ShowHome(_) => {
+                                    Some(("Show on Home", "Show what was added on Home"))
+                                }
                                 Retry::Nothing => None,
                             };
                             line.flex()
@@ -648,7 +652,13 @@ impl Shell {
         self.failure = None;
         self.notice = SharedString::default();
         match retry {
-            Retry::Play(card) => match self.card(card) {
+            Retry::ShowHome(card) => {
+                self.show_home(window, cx);
+                if let Some((shelf, item)) = self.find(card) {
+                    self.select(shelf, item, window, cx);
+                }
+            }
+            Retry::Play(card) | Retry::Added(card) => match self.card(card) {
                 Some(found) => self.play_card(&found, window, cx),
                 None => self.report("That title is no longer in the library".into(), cx),
             },

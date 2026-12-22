@@ -330,9 +330,7 @@ impl Shell {
                         .flex_none()
                         .self_center()
                         .aria_label("Set up sources in Settings")
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.show_settings_at(crate::ui::settings::Category::Sources, w, cx)
-                        })),
+                        .on_click(cx.listener(|this, _, w, cx| this.set_up_sources(w, cx))),
                     ),
                 )
                 .child(

@@ -1072,6 +1072,30 @@ fn the_next_episode_is_offered_at_the_end_and_can_be_cancelled(cx: &mut TestAppC
     shell.read_with(cx, |s, _| assert!(s.autoplay.is_none()));
     assert_eq!(playing(&shell, cx), None);
 
+    // Tab reaches its buttons, and Enter there is the button's own.
+    play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        let on = focused_label(cx);
+        if on.contains("Cancel the next episode") {
+            break;
+        }
+        seen.push(on);
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+    }
+    assert!(
+        focused_label(cx).contains("Cancel the next episode"),
+        "{seen:?}"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    assert!(focused_label(cx).contains("Play"));
+    cx.simulate_keystrokes("tab");
+    super::motion::press(cx, "enter");
+    shell.read_with(cx, |s, _| assert!(s.autoplay.is_none()));
+    assert_eq!(playing(&shell, cx), None);
+    assert!(super::focused(&shell, cx).is_some(), "back on the shelf");
+
     // Escape cancels the offer.
     play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
     shell.read_with(cx, |s, _| assert!(s.autoplay.is_some()));
@@ -1265,6 +1289,16 @@ fn a_viewer_goes_from_a_suggestion_to_the_next_episode(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn an_episode_finished_from_its_page_offers_the_next_there(cx: &mut TestAppContext) {
+    offered_on_its_page_and_declined(cx, false);
+}
+
+/// Enter on the offer's own Cancel is not the page's Enter, which plays.
+#[gpui::test]
+fn the_offer_on_a_page_is_declined_from_its_button(cx: &mut TestAppContext) {
+    offered_on_its_page_and_declined(cx, true);
+}
+
+fn offered_on_its_page_and_declined(cx: &mut TestAppContext, by_button: bool) {
     let (store, _ada) = ada_store(false);
     let saved = store
         .run_blocking(|r| {
@@ -1302,8 +1336,20 @@ fn an_episode_finished_from_its_page_offers_the_next_there(cx: &mut TestAppConte
         tree.contains("Next episode · no source yet: Coastline · S1 E2 · Lies"),
         "{tree}"
     );
-    // Escape declines it and stays on the page.
-    cx.simulate_keystrokes("escape");
+    // Declined, it stays on the page.
+    if by_button {
+        for _ in 0..40 {
+            if focused_label(cx).contains("Cancel the next episode") {
+                break;
+            }
+            cx.simulate_keystrokes("shift-tab");
+            cx.run_until_parked();
+        }
+        assert!(focused_label(cx).contains("Cancel the next episode"));
+        super::motion::press(cx, "enter");
+    } else {
+        cx.simulate_keystrokes("escape");
+    }
     shell.read_with(cx, |s, _| {
         assert!(s.autoplay.is_none());
         assert_eq!(s.page, Page::Title);
@@ -1854,6 +1900,17 @@ fn activity_lists_every_notification_it_marks_read(cx: &mut TestAppContext) {
         new < follows && follows < heading && heading < old,
         "{tree}"
     );
+    // Older news of an episode with something new is on its row: with
+    // nothing else read, there is nothing to put a heading over.
+    shell.update(cx, |s, cx| {
+        let list = &mut s.activity.notifications;
+        list.truncate(2);
+        (list[0].key, list[0].read) = ("ready:7:1:2".into(), false);
+        (list[1].key, list[1].read) = ("release:7:1:2".into(), true);
+        cx.notify();
+    });
+    let tree = a11y(cx);
+    assert!(!tree.contains("Earlier notifications"), "{tree}");
 }
 
 /// A short episode left for the next one over its credits counts as
@@ -2648,7 +2705,7 @@ fn discover_searches_as_the_viewer_types(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     shell.update_in(cx, |s, window, cx| {
         s.credentials.set(crate::ui::settings::TMDB, "token");
-        s.search_catalog = |_, _, _| {
+        s.search_catalog = |_, _, _, _| {
             ASKED.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         };
@@ -2701,7 +2758,7 @@ fn discover_searches_as_the_viewer_types(cx: &mut TestAppContext) {
 }
 
 /// The control that has the keys, as a screen reader names it.
-fn focused_label(cx: &mut VisualTestContext) -> String {
+pub(super) fn focused_label(cx: &mut VisualTestContext) -> String {
     let tree: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
     let focus = tree["gpui_focus"].as_str().unwrap_or_default();
     tree["nodes"][focus]["aria"]["label"]
@@ -2975,6 +3032,13 @@ fn text_fields_edit_like_any_text_box(cx: &mut TestAppContext) {
     assert_eq!(text(cx), "Bay");
     cx.simulate_keystrokes("ctrl-shift-z");
     assert_eq!(text(cx), "ay");
+    // What an edit replaced is selected again: typing replaces it anew.
+    cx.simulate_keystrokes("ctrl-a Q ctrl-z");
+    assert_eq!(text(cx), "ay");
+    cx.simulate_keystrokes("s o ctrl-z");
+    assert_eq!(text(cx), "ay");
+    cx.simulate_keystrokes("left delete");
+    assert_eq!(text(cx), "y", "the selection's start");
 
     // Words as Unicode bounds them: an accent typed as its own code point
     // stays with its letter.
@@ -3658,7 +3722,7 @@ fn a_genre_browses_the_whole_catalog(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.update(cx, |s, cx| {
         let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
-        s.browse_catalog = |_, _, genre, page| {
+        s.browse_catalog = |_, _, genre, _, page| {
             assert_eq!(genre, "Comedy");
             let hit = |id: u64, name: &str, kind| torflix_providers::tmdb::Hit {
                 id,
@@ -3753,6 +3817,59 @@ fn a_genre_browses_the_whole_catalog(cx: &mut TestAppContext) {
         assert!(s.discover.hits.is_empty() && s.discover.browsing.is_none());
         assert_eq!(s.suggested.len(), 1);
     });
+}
+
+/// A search goes past TMDB's first page: Show more brings the next, each
+/// title once, and is gone after the last. A short list has none.
+#[gpui::test]
+fn a_search_goes_past_its_first_page(cx: &mut TestAppContext) {
+    let (store, _) = ada_store(false);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.search_catalog = |_, _, query, page| {
+            let ids = match (query, page) {
+                ("night", 1) => 1..=20,
+                ("night", 2) => 20..=24,
+                ("harbour", 1) => 50..=51,
+                _ => return Ok(Vec::new()),
+            };
+            Ok(ids
+                .map(|id| torflix_providers::tmdb::Hit {
+                    id,
+                    kind: torflix_providers::Kind::Movie,
+                    name: format!("Night {id}"),
+                    year: None,
+                    overview: String::new(),
+                    poster: None,
+                })
+                .collect())
+        };
+        s.show_discover(window, cx);
+        s.discover.query.text = "night".into();
+        s.search_titles(window, cx);
+    });
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    // Not a total: there is more.
+    assert!(a11y(cx).contains("Results for “night”"));
+    let more = |cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| s.browse_more(window, cx));
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| s.discover.hits.len())
+    };
+    assert!(cx.debug_bounds("browse-more").is_some());
+    assert_eq!(more(cx), 24);
+    assert_eq!(more(cx), 24);
+    assert!(cx.debug_bounds("browse-more").is_none(), "that was all");
+    assert!(a11y(cx).contains("24 results for “night”"));
+    shell.update_in(cx, |s, window, cx| {
+        s.discover.query.text = "harbour".into();
+        s.search_titles(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("2 results for “harbour”"));
+    assert!(cx.debug_bounds("browse-more").is_none());
 }
 
 /// A series' episodes say what they are about and how long they run before
@@ -3963,7 +4080,7 @@ fn connecting_tmdb_leads_back_to_discover(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let tree = a11y(cx);
-    assert!(tree.contains("2. Copy the API Read Access Token"), "{tree}");
+    assert!(tree.contains("3. Copy the API Read Access Token"), "{tree}");
     // The short key from the same TMDB page: caught, not saved.
     shell.update_in(cx, |s, window, cx| {
         use gpui::EntityInputHandler;

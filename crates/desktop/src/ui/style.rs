@@ -2,8 +2,8 @@
 //! pills and how sizes are written.
 
 use gpui::{
-    Bounds, ElementId, FontWeight, Pixels, Role, SharedString, Stateful, canvas, div, prelude::*,
-    px, rgb, rgba,
+    AnyElement, App, Bounds, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
+    LayoutId, Pixels, Role, SharedString, Stateful, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::ui::home::button_style;
@@ -13,9 +13,93 @@ use crate::ui::icons::{Icon, icon};
 /// the keys. For pages whose own keys leave Enter and Space to their
 /// controls.
 pub fn tabbable<E: InteractiveElement + Styled>(element: E) -> E {
+    if only_a_picture() {
+        return element;
+    }
     element
         .tab_index(0)
         .focus_visible(|s| s.border_color(rgb(FOCUS)))
+}
+
+thread_local! {
+    static PICTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What is being built now is a [`Picture`]: its controls take no Tab.
+pub fn only_a_picture() -> bool {
+    PICTURE.get()
+}
+
+/// What `build` makes, only to be looked at: something on its way out, whose
+/// controls Tab passes over and a screen reader never hears of. The caller
+/// covers it from the pointer.
+pub fn picture(build: impl FnOnce() -> AnyElement) -> Picture {
+    let before = PICTURE.replace(true);
+    let element = build();
+    PICTURE.set(before);
+    Picture(element)
+}
+
+pub struct Picture(AnyElement);
+
+impl Element for Picture {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some("picture".into())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let before = PICTURE.replace(true);
+        let layout = self.0.request_layout(window, cx);
+        PICTURE.set(before);
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.paint(window, cx);
+    }
+
+    fn a11y_role(&self) -> Option<Role> {
+        Some(Role::GenericContainer)
+    }
+
+    // Readers leave out a hidden node and all under it.
+    fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
+        node.set_hidden();
+    }
 }
 
 /// A choice among others: chosen ones are outlined in the accent on a
@@ -398,6 +482,18 @@ pub fn tip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_hidden_from_readers() {
+        let picture = picture(|| {
+            assert!(only_a_picture());
+            div().into_any_element()
+        });
+        assert!(!only_a_picture());
+        let mut node = gpui::accesskit::Node::new(picture.a11y_role().expect("a role"));
+        picture.write_a11y_info(&mut node);
+        assert!(node.is_hidden());
+    }
 
     #[test]
     fn sizes_and_times_read_like_a_file_manager() {

@@ -304,18 +304,23 @@ impl<'a> Tmdb<'a> {
     }
 
     /// Movies and series matching `query`, in TMDB's order, at most 20.
-    pub fn search_titles(&self, query: &str) -> Result<Vec<Hit>> {
-        let found: Multi = self.get("/search/multi", &[("query", query)])?;
+    pub fn search_titles(&self, query: &str, page: u32) -> Result<Vec<Hit>> {
+        let page = page.to_string();
+        let found: Multi = self.get(
+            "/search/multi",
+            &[("query", query), ("page", page.as_str())],
+        )?;
         Ok(hits(found))
     }
 
     /// Movies, or series, matching `query`, in TMDB's order, at most 20.
-    pub fn search_kind(&self, kind: Kind, query: &str) -> Result<Vec<Hit>> {
+    pub fn search_kind(&self, kind: Kind, query: &str, page: u32) -> Result<Vec<Hit>> {
+        let page = page.to_string();
         let path = match kind {
             Kind::Movie => "/search/movie",
             Kind::Series => "/search/tv",
         };
-        let found: Listed = self.get(path, &[("query", query)])?;
+        let found: Listed = self.get(path, &[("query", query), ("page", page.as_str())])?;
         Ok(suggested(found, Some(kind))
             .into_iter()
             .map(|s| s.hit)

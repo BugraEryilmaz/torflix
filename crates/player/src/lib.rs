@@ -23,6 +23,7 @@ pub struct Options {
     pub start: f64,
     /// Percent.
     pub volume: u8,
+    pub muted: bool,
     pub fill: bool,
     /// Percent of the picture height.
     pub subtitle_lift: u8,
@@ -46,6 +47,7 @@ impl Default for Options {
         Self {
             start: 0.,
             volume: 100,
+            muted: false,
             fill: false,
             subtitle_lift: 0,
             subtitle_size: 100,
@@ -204,6 +206,8 @@ pub struct Snapshot {
     /// Seconds played and total, once the demuxer knows them.
     pub time: Option<f64>,
     pub duration: Option<f64>,
+    /// How far what is read ahead reaches: up to here it plays at once.
+    pub buffered: Option<f64>,
     pub transfer: String,
     /// What the viewer waits on, in plain words: see [`Progress::summary`].
     pub summary: String,
@@ -338,6 +342,7 @@ fn sample(
         },
         time: get("time-pos").parse().ok(),
         duration: get("duration").parse().ok(),
+        buffered: get("demuxer-cache-time").parse().ok(),
         transfer: {
             let mut line = transfer;
             if let Ok(ahead) = get("demuxer-cache-duration").parse::<f64>() {
@@ -667,6 +672,7 @@ pub unsafe fn play(
         ("demuxer-max-bytes", "64MiB"),
         ("demuxer-max-back-bytes", "16MiB"),
         ("volume", &volume),
+        ("mute", if options.muted { "yes" } else { "no" }),
         ("panscan", if options.fill { "1" } else { "0" }),
         ("sub-pos", &sub_pos),
         ("sub-scale", &sub_scale),

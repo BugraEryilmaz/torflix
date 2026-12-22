@@ -337,6 +337,8 @@ pub(crate) enum AfterStop {
     Next,
     /// Open the same title again, from the source it was given.
     Again,
+    /// Play the title chosen while this one played.
+    Other,
 }
 
 /// Something that did not work, told in a plain sentence with the one
@@ -373,6 +375,10 @@ pub(crate) enum Retry {
     Accounts,
     /// The Downloads page: what holds the download up is told there.
     Downloads,
+    /// No failure: play the file just added.
+    Added(u64),
+    /// No failure: the files just added, on Home, from this card.
+    ShowHome(u64),
     /// Nothing to try again: what went wrong, and its details.
     Nothing,
 }
@@ -469,6 +475,11 @@ pub struct Shell {
     /// The card being played starts from its beginning, not where it was
     /// left. Read, and forgotten, as its session starts.
     pub(crate) from_start: bool,
+    /// Chosen while another title plays: it opens once that one stopped,
+    /// from its beginning if asked.
+    pub(crate) play_after: Option<(Work, bool)>,
+    /// The title that opens next starts muted, as the one before it was.
+    pub(crate) muted: bool,
     /// Motion follows the system's setting: not in timed runs and tests.
     follows_motion: bool,
     pub(crate) background: Option<Background>,
@@ -626,6 +637,8 @@ impl Shell {
             bench: None,
             follows_motion: false,
             from_start: false,
+            play_after: None,
+            muted: false,
             background,
             live,
             syncer,
@@ -1444,7 +1457,19 @@ impl Shell {
                         let all = skipped.join(", ");
                         shell.fail(said, Retry::Nothing, format!("Skipped: {all}"), cx);
                     } else {
-                        shell.notice = said.into();
+                        // What was added is a press away, whatever page is
+                        // open.
+                        match added.as_slice() {
+                            [] => shell.notice = said.into(),
+                            [one] => {
+                                let play = Retry::Added(one.0 as u64);
+                                shell.fail(said, play, String::new(), cx)
+                            }
+                            [first, ..] => {
+                                let show = Retry::ShowHome(first.0 as u64);
+                                shell.fail(said, show, String::new(), cx)
+                            }
+                        }
                     }
                     let card = added.first().map(|w| w.0 as u64);
                     shell.refresh(card, window, cx);
@@ -1908,13 +1933,17 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ToggleFavorite, w, cx| this.favorite_selected(w, cx)))
             .on_action(cx.listener(|this, _: &DismissSelected, w, cx| this.dismiss_selected(w, cx)))
             .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
-            .on_action(cx.listener(|this, _: &CancelAutoplay, _, cx| {
+            .on_action(cx.listener(|this, _: &CancelAutoplay, w, cx| {
                 if this.result_opening() {
                     // Stop a title on its way to its page.
                     this.drop_opening();
                     cx.notify();
-                } else {
-                    this.cancel_autoplay(cx)
+                } else if this.autoplay.is_some() {
+                    this.cancel_autoplay(cx);
+                    // Its buttons may have had the keys.
+                    if this.off_shelves(w, cx) {
+                        this.restore_focus(w, cx);
+                    }
                 }
             }))
             .child(header)
@@ -2011,6 +2040,7 @@ impl Render for Shell {
         // The next episode started, or its page stopped finding a source
         // (none found): the handoff is over, and that page shows why.
         if self.handoff
+            && self.play_after.is_none()
             && (self.session.is_some() || (self.page == Page::Title && !self.finding_next()))
         {
             self.handoff = false;
@@ -2137,8 +2167,7 @@ pub fn button_style(active: bool) -> gpui::Div {
         .hover(move |s| s.bg(rgb(if active { ACCENT_HOVER } else { HOVER })))
         // Once it has an id, Tab reaches it and Enter or Space presses it,
         // ringed while it has the keys.
-        .tab_index(0)
-        .focus_visible(|s| s.border_color(rgb(crate::ui::style::FOCUS)))
+        .map(crate::ui::style::tabbable)
 }
 
 #[cfg(test)]
@@ -2147,11 +2176,14 @@ mod tests;
 /// How many skipped files are named before the rest are only counted.
 const SKIPPED_NAMED: usize = 3;
 
-/// What Add files says about the files it left out, by name: nothing when
-/// it took them all.
+/// What Add files says of what it took and, by name, of what it left out.
 pub(crate) fn skipped_notice(added: usize, skipped: &[String]) -> String {
     if skipped.is_empty() {
-        return String::new();
+        return match added {
+            0 => String::new(),
+            1 => "Added 1 video to your library.".to_owned(),
+            n => format!("Added {n} videos to your library."),
+        };
     }
     let mut names = skipped
         .iter()

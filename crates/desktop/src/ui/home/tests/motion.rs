@@ -31,7 +31,7 @@ fn waits(shell: &Entity<Shell>, cx: &mut VisualTestContext, starving: bool, cloc
     cx.run_until_parked();
 }
 
-fn press(cx: &mut VisualTestContext, key: &'static str) {
+pub(super) fn press(cx: &mut VisualTestContext, key: &'static str) {
     cx.simulate_keystrokes(key);
     cx.simulate_event(gpui::KeyUpEvent {
         keystroke: gpui::Keystroke::parse(key).unwrap(),
@@ -107,6 +107,112 @@ fn a_saved_next_episode_keeps_fullscreen_until_it_plays(cx: &mut TestAppContext)
     assert!(!left.get(), "it never left fullscreen");
 }
 
+/// Play on another title while one plays: the player says at once what is
+/// opening, the first stops where it was, and the other opens. Escape
+/// before that gives the other one up.
+#[gpui::test]
+fn another_title_plays_in_place_of_this_one(cx: &mut TestAppContext) {
+    let (store, first, second) = two_episodes();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    let choose = |cx: &mut VisualTestContext| {
+        let _ = sent.try_iter().count();
+        shell.update_in(cx, |s, window, cx| {
+            s.show_home(window, cx);
+            let card = s.card(second.0 as u64).expect("a card");
+            s.play_card(&card, window, cx);
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
+        assert!(sent.try_iter().any(|a| a == Action::Quit), "it stops");
+    };
+    choose(cx);
+    assert!(cx.debug_bounds("player-opening").is_some());
+    assert!(cx.debug_bounds("seek").is_none(), "not the old one's bar");
+    press(cx, "escape");
+    end(&shell, cx, End::Stopped);
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.is_none() && s.page == Page::Home);
+    });
+
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 30., 60.);
+    shell.update(cx, |s, _| s.session.as_mut().unwrap().state.muted = true);
+    choose(cx);
+    end(&shell, cx, End::Stopped);
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    assert_eq!(playing(&shell, cx), Some(second));
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Player);
+        assert!(s.session.as_ref().unwrap().state.muted, "and as quietly");
+        assert!(s.play_after.is_none());
+    });
+    // Its own Play again only shows it.
+    choose_same(&shell, cx, second);
+    assert!(sent.try_iter().all(|a| a != Action::Quit));
+    assert_eq!(playing(&shell, cx), Some(second));
+    // A title started afresh later is heard.
+    end(&shell, cx, End::Stopped);
+    play_work(&shell, cx, first);
+    shell.read_with(cx, |s, _| {
+        assert!(!s.session.as_ref().unwrap().state.muted);
+    });
+}
+
+fn choose_same(shell: &Entity<Shell>, cx: &mut VisualTestContext, work: torflix_core::WorkId) {
+    shell.update_in(cx, |s, window, cx| {
+        s.show_home(window, cx);
+        let card = s.card(work.0 as u64).expect("a card");
+        s.play_card(&card, window, cx);
+        assert_eq!(s.page, Page::Player);
+    });
+    cx.run_until_parked();
+}
+
+/// The seek bar shows how far ahead is read, and nothing where the player
+/// does not say.
+#[gpui::test]
+fn the_seek_bar_shows_what_is_read_ahead(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    play_work(&shell, cx, first);
+    for (buffered, seen) in [(None, None), (Some(10.), None), (Some(330.), Some(0.5))] {
+        shell.update_in(cx, |s, window, cx| {
+            let state = Snapshot {
+                clock: 1.,
+                time: Some(30.),
+                duration: Some(600.),
+                buffered,
+                width: Some(1920),
+                height: Some(1080),
+                ..Default::default()
+            };
+            s.handle(Event::Snapshot(Box::new(state)), window, cx);
+            s.show_controls(window, cx);
+        });
+        cx.run_until_parked();
+        let track = cx.debug_bounds("seek").expect("the bar").size.width;
+        let ahead = cx
+            .debug_bounds("seek-buffered")
+            .map(|b| b.size.width / track);
+        match (ahead, seen) {
+            (Some(ahead), Some(seen)) => assert!((ahead - seen).abs() < 0.01, "{ahead}"),
+            (ahead, seen) => assert_eq!(ahead, seen),
+        }
+    }
+}
+
 /// A stall says so at once. One that lasts says what is wrong and offers
 /// another source and Stop, which Tab reaches. It goes when data comes,
 /// and the player has the keys again.
@@ -131,6 +237,18 @@ fn a_stall_that_lasts_offers_a_way_on(cx: &mut TestAppContext) {
         tree.contains("This source has stopped sending. No peers are sending this part."),
         "{tree}"
     );
+    // Paused to think it over, the way out stays where it is.
+    let paused = |shell: &Entity<Shell>, cx: &mut VisualTestContext, at: f64, paused: bool| {
+        shell.update_in(cx, |s, window, cx| {
+            let mut state = s.session.as_ref().unwrap().state.clone();
+            (state.clock, state.paused) = (at, paused);
+            s.handle(Event::Snapshot(Box::new(state)), window, cx)
+        });
+        cx.run_until_parked();
+        cx.debug_bounds("player-stalled").is_some()
+    };
+    assert!(paused(&shell, cx, clock + 12.2, true));
+    assert!(paused(&shell, cx, clock + 12.4, false));
     assert!(tree.contains("Find another source"), "{tree}");
 
     // Its Stop has the keys when the picture comes back: they are not lost.
@@ -433,6 +551,7 @@ fn which_file_is_asked_over_the_player(cx: &mut TestAppContext) {
     };
     held(cx);
     assert!(cx.debug_bounds("handoff-files").is_some());
+    let stop = cx.debug_bounds("handoff-stop").expect("Stop");
     let tree = a11y(cx);
     assert!(tree.contains("Choose the one to play"), "{tree}");
     assert!(tree.contains("Play Another.mkv, 900 MB"), "{tree}");
@@ -457,6 +576,11 @@ fn which_file_is_asked_over_the_player(cx: &mut TestAppContext) {
     assert_eq!(at(cx), None, "chosen");
     held(cx);
     assert!(cx.debug_bounds("handoff-files").is_none());
+    assert_eq!(
+        cx.debug_bounds("handoff-stop"),
+        Some(stop),
+        "Stop stays put"
+    );
     // Escape gives up, and only then the screen is given back.
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -981,17 +1105,200 @@ fn a_closed_panel_fades_and_never_takes_a_click(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("panel-leaving").is_none());
 }
 
-/// A genre whose first page has nothing of the kind chosen still goes on:
-/// it says so, and the next page can be asked for.
+/// Escape closes an open panel in fullscreen as in a window, wherever Tab
+/// went; only the next one is for the window.
 #[gpui::test]
-fn a_filter_that_hides_a_whole_page_keeps_the_way_to_the_next(cx: &mut TestAppContext) {
+fn escape_closes_a_panel_before_it_leaves_fullscreen(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    for (key, tabs) in [("i", 0), ("v", 0), ("v", 2), ("o", 1)] {
+        cx.update(|window, _| {
+            if !window.is_fullscreen() {
+                window.toggle_fullscreen()
+            }
+        });
+        press(cx, key);
+        for _ in 0..tabs {
+            press(cx, "tab");
+        }
+        press(cx, "escape");
+        shell.read_with(cx, |s, _| assert!(s.panel.is_none(), "{key} {tabs}"));
+        assert!(
+            cx.update(|window, _| window.is_fullscreen()),
+            "{key} {tabs}"
+        );
+        press(cx, "escape");
+        assert!(
+            !cx.update(|window, _| window.is_fullscreen()),
+            "{key} {tabs}"
+        );
+        shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
+    }
+}
+
+/// While a closed panel fades, Tab passes over its controls and a screen
+/// reader no longer hears of them.
+#[gpui::test]
+fn a_leaving_panel_is_only_a_picture(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    cx.simulate_accessibility_activation();
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    press(cx, "v");
+    let stops = |cx: &mut VisualTestContext| {
+        let mut seen = Vec::new();
+        for _ in 0..30 {
+            press(cx, "tab");
+            seen.push(super::journey::focused_label(cx));
+        }
+        seen
+    };
+    let tree = a11y(cx);
+    assert!(tree.contains("Larger subtitles"), "{tree}");
+    assert!(stops(cx).iter().any(|s| s.contains("Larger subtitles")));
+    shell.update_in(cx, |s, window, cx| s.player_focus.focus(window, cx));
+    press(cx, "v");
+    assert!(cx.debug_bounds("panel-leaving").is_some());
+    assert!(!stops(cx).iter().any(|s| s.contains("Larger subtitles")));
+    let tree: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
+    assert!(cx.debug_bounds("panel-leaving").is_some(), "still fading");
+    let heard = heard(&tree, tree["root"].as_str().unwrap());
+    assert!(heard.contains("Video: "), "{heard}");
+    assert!(!heard.contains("Larger subtitles"), "{heard}");
+}
+
+/// A question about another cut takes the keys: Enter or Space answers it,
+/// Tab reaches both answers, and Escape keeps what plays.
+#[gpui::test]
+fn another_cut_is_answered_with_the_keys(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let _sent = fake_player(&shell, cx);
+    cx.simulate_accessibility_activation();
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 5.);
+    let ask = |cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| {
+            s.panel = Some(crate::ui::controls::Panel::Sources);
+            s.player_focus.focus(window, cx);
+            s.session.as_mut().unwrap().switcher.confirm =
+                Some((9, "The runtimes differ by 5 min".into()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let asked = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            assert!(s.panel.is_some(), "the panel stays");
+            s.session.as_ref().unwrap().switcher.confirm.is_some()
+        })
+    };
+    ask(cx);
+    press(cx, "escape");
+    assert!(!asked(cx));
+    ask(cx);
+    let mut seen = Vec::new();
+    while !seen
+        .iter()
+        .any(|s: &String| s.contains("Keep the current source"))
+    {
+        assert!(seen.len() < 30, "{seen:?}");
+        press(cx, "tab");
+        seen.push(super::journey::focused_label(cx));
+    }
+    assert!(
+        seen.iter()
+            .any(|s| s.contains("Play it from the beginning"))
+    );
+    press(cx, "space");
+    assert!(!asked(cx), "kept");
+}
+
+/// TMDB does not answer a Play: after a while the opening offers to ask
+/// again, and Stop stays where it was.
+#[gpui::test]
+fn a_lookup_that_hangs_can_be_asked_again(cx: &mut TestAppContext) {
+    let (store, _) = ada_store(false);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.discover.mute_sources = true;
+        s.show_discover(window, cx);
+        let hit = torflix_providers::tmdb::Hit {
+            id: 7,
+            kind: torflix_providers::Kind::Movie,
+            name: "Harbour".into(),
+            year: None,
+            overview: String::new(),
+            poster: None,
+        };
+        s.look_up(hit, true, window, cx);
+    });
+    cx.run_until_parked();
+    let stop = cx.debug_bounds("handoff-stop").expect("Stop");
+    assert!(cx.debug_bounds("handoff-again").is_none());
+    let wait = |cx: &mut VisualTestContext| {
+        for _ in 0..13 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+    };
+    wait(cx);
+    assert_eq!(cx.debug_bounds("handoff-stop"), Some(stop));
+    assert!(a11y(cx).contains("TMDB has not answered yet"));
+    super::click(cx, "handoff-again");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("handoff-again").is_none(), "asked anew");
+    assert!(a11y(cx).contains("Looking it up"));
+    wait(cx);
+    assert!(cx.debug_bounds("handoff-again").is_some());
+    press(cx, "escape");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
+}
+
+/// The names a screen reader is given under node `id` of `tree`: none under
+/// a picture, whose node is hidden (as `style`'s own test holds).
+fn heard(tree: &serde_json::Value, id: &str) -> String {
+    let node = &tree["nodes"][id];
+    if node["element_id"]
+        .as_str()
+        .is_some_and(|e| e.contains("\"picture\""))
+    {
+        return String::new();
+    }
+    let mut names = node["aria"]["label"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    for child in node["children"].as_array().into_iter().flatten() {
+        names.push('\n');
+        names.push_str(&heard(tree, child.as_str().unwrap()));
+    }
+    names
+}
+
+/// Series chosen in a genre asks the catalog for series: the first page is
+/// full of them, and so is the next.
+#[gpui::test]
+fn a_genre_of_series_starts_with_series(cx: &mut TestAppContext) {
+    use torflix_providers::Kind;
     let (store, _) = ada_store(false);
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     cx.simulate_keystrokes("d");
     cx.run_until_parked();
     shell.update_in(cx, |s, window, cx| {
         let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
-        s.browse_catalog = |_, _, _, page| {
+        s.browse_catalog = |_, _, _, kind, page| {
             let hit = |id: u64, name: &str, kind| torflix_providers::tmdb::Hit {
                 id,
                 kind,
@@ -1000,28 +1307,33 @@ fn a_filter_that_hides_a_whole_page_keeps_the_way_to_the_next(cx: &mut TestAppCo
                 overview: String::new(),
                 poster: None,
             };
-            Ok(match page {
-                1 => vec![hit(10, "Big Laughs", torflix_providers::Kind::Movie)],
-                2 => vec![hit(11, "Small Laughs", torflix_providers::Kind::Movie)],
-                3 => vec![hit(12, "Sitcom Street", torflix_providers::Kind::Series)],
+            Ok(match (kind, page) {
+                (None, 1) => vec![hit(10, "Big Laughs", Kind::Movie)],
+                (Some(Kind::Series), 1) => vec![hit(12, "Sitcom Street", Kind::Series)],
+                (Some(Kind::Series), 2) => vec![hit(13, "Office Hours", Kind::Series)],
                 _ => Vec::new(),
             })
         };
-        s.discover.kind = Some(torflix_core::catalog::TitleKind::Series);
         s.choose_genre(Some("Comedy".into()), window, cx);
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("results-empty").is_some(), "it says so");
-    super::click(cx, "browse-more");
+    let shown = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let names = s.discover.hits.iter().map(|h| h.name.clone());
+            names.collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(shown(cx), ["Big Laughs"]);
+    super::click(cx, "filter-series");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("results-empty").is_some());
-    super::click(cx, "browse-more");
-    cx.run_until_parked();
-    shell.read_with(cx, |s, _| {
-        assert_eq!(s.discover.hits.len(), 1);
-        assert_eq!(s.discover.hits[0].name, "Sitcom Street");
-    });
+    assert_eq!(shown(cx), ["Sitcom Street"]);
     assert!(cx.debug_bounds("results-empty").is_none());
+    super::click(cx, "browse-more");
+    cx.run_until_parked();
+    assert_eq!(shown(cx), ["Sitcom Street", "Office Hours"]);
+    super::click(cx, "filter-all");
+    cx.run_until_parked();
+    assert_eq!(shown(cx), ["Big Laughs"]);
 }
 
 /// A source taking over is a switch with its own words, on the picture or

@@ -230,7 +230,8 @@ impl Shell {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let going = this.update_in(cx, |shell, window, cx| {
-                    let finding = shell.handoff && shell.session.is_none();
+                    let finding =
+                        shell.handoff && (shell.session.is_none() || shell.play_after.is_some());
                     if !finding && !shell.opening() {
                         return false;
                     }
@@ -279,6 +280,7 @@ impl Shell {
         Options {
             start: 0.,
             volume: self.settings.volume,
+            muted: self.muted,
             fill: self.settings.framing == torflix_core::Framing::Fill,
             subtitle_lift: self.settings.subtitle_lift,
             subtitle_size: self.settings.subtitle_size,
@@ -316,6 +318,35 @@ impl Shell {
         self.from_start = false;
     }
 
+    /// Play `work` in place of what plays now: the player says at once what
+    /// is opening, while the other one stops and saves its place.
+    fn play_instead(&mut self, work: &Work, window: &mut Window, cx: &mut Context<Self>) {
+        self.play_after = Some((work.clone(), self.from_start));
+        self.after_stop = AfterStop::Other;
+        self.panel = None;
+        self.navigate(Page::Player);
+        self.handoff = true;
+        self.holding = Some(work.title.clone());
+        self.ask(window, cx);
+        self.player_focus.focus(window, cx);
+        self.send(Action::Quit);
+        cx.notify();
+    }
+
+    /// What was playing has stopped: open the title chosen in its place,
+    /// unless that was given up meanwhile.
+    fn play_other(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((work, from_start)) = self.play_after.take() else {
+            return;
+        };
+        self.from_start = from_start;
+        self.play_card(&work, window, cx);
+        self.from_start = false;
+        if self.session.is_none() {
+            self.end_handoff(window, cx);
+        }
+    }
+
     /// Play a card, or open its title page when it has no source yet.
     pub(crate) fn play_card(&mut self, work: &Work, window: &mut Window, cx: &mut Context<Self>) {
         if work.source.is_none()
@@ -324,9 +355,12 @@ impl Shell {
             self.open_card(open, true, window, cx);
             return;
         }
-        if self.session.is_some() {
-            self.notice = "Stop the current title before playing another".into();
-            self.show_controls(window, cx);
+        if let Some(session) = &self.session {
+            if session.card == work.id {
+                self.show_controls(window, cx);
+            } else {
+                self.play_instead(work, window, cx);
+            }
             return;
         }
         self.autoplay = None;
@@ -566,6 +600,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let mut session = Session::fake(work.id, &work.title, actions);
+        session.state.muted = self.options().muted;
         if let (Some(id), Some(profile)) = (work.work, self.profile.as_ref().map(|p| p.id)) {
             let progress = self
                 .store
@@ -773,12 +808,15 @@ impl Shell {
                     })
                 });
                 session.opened |= pictured(&state);
-                session.starved_at =
-                    if session.opened && state.starving && !state.paused && state.time.is_some() {
-                        session.starved_at.or(Some(state.clock))
-                    } else {
-                        None
-                    };
+                // A pause neither starts nor ends a wait for data: the way out
+                // of a source that stopped stays while the viewer thinks.
+                session.starved_at = if !session.opened || !state.starving || state.time.is_none() {
+                    None
+                } else if state.paused {
+                    session.starved_at
+                } else {
+                    session.starved_at.or(Some(state.clock))
+                };
                 // Its other sources, for the way out of a source that has
                 // stopped sending. Before the first frame the press counts.
                 let before = session.stuck();
@@ -835,7 +873,9 @@ impl Shell {
                     std::mem::replace(&mut self.after_stop, AfterStop::Return)
                 };
                 // A failure is told where it happened, not skipped past.
-                let onward = |after: AfterStop| matches!(after, AfterStop::Next | AfterStop::Again);
+                let onward = |after: AfterStop| {
+                    matches!(after, AfterStop::Next | AfterStop::Again | AfterStop::Other)
+                };
                 let after = if after == AfterStop::Next && result.is_err() {
                     AfterStop::Return
                 } else if after == AfterStop::Return && goes_on && result.is_ok() {
@@ -867,11 +907,18 @@ impl Shell {
                 // Going on to the next episode: the player stays, saying so,
                 // until it opens. Anything else returns to the page it was
                 // started from.
-                self.handoff = onward(after) && stopped_saving;
-                if self.handoff {
+                let other = after == AfterStop::Other;
+                self.handoff = onward(after) && (stopped_saving || other);
+                // What plays on from here is as quiet as this was.
+                self.muted = onward(after) && session.state.muted;
+                if self.handoff && !other {
                     self.ask(window, cx);
                 }
-                self.holding = (after == AfterStop::Again).then(|| session.title.clone());
+                self.holding = match after {
+                    AfterStop::Again => Some(session.title.clone()),
+                    AfterStop::Other => self.play_after.as_ref().map(|(w, _)| w.title.clone()),
+                    _ => None,
+                };
                 self.next_up = session.next.clone().filter(|_| after == AfterStop::Next);
                 self.discover.in_player = None;
                 self.sync_media();
@@ -978,6 +1025,10 @@ impl Shell {
                             }
                         }
                         AfterStop::Again => shell.play_again(card, window, cx),
+                        AfterStop::Other => {
+                            shell.refresh(None, window, cx);
+                            shell.play_other(window, cx);
+                        }
                         AfterStop::Return => {
                             shell.refresh(Some(card), window, cx);
                             // A title page shows the episodes just watched.

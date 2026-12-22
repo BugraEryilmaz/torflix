@@ -102,7 +102,7 @@ fn tmdb_trouble(error: &str) -> Trouble {
     }
 }
 
-/// How far a genre's popular titles have been read.
+/// How far a genre's popular titles, or a search's results, have been read.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Browse {
     /// The last page shown, from 1.
@@ -395,6 +395,8 @@ pub struct DiscoverPage {
     /// heading names what was searched, not what is typed since.
     asking: String,
     searched: String,
+    /// The title asked of TMDB to play, while its answer is waited for.
+    pub(crate) looking: Option<Hit>,
 }
 
 /// A list row to bring into view once the list is laid out.
@@ -526,6 +528,7 @@ impl DiscoverPage {
             open_epoch: 0,
             asking: String::new(),
             searched: String::new(),
+            looking: None,
             direct: None,
             replace: None,
             early: None,
@@ -803,7 +806,7 @@ impl Shell {
         self.discover.status = "Searching TMDB".into();
         let http = self.http.clone();
         let search = self.search_catalog;
-        let asking = cx.background_spawn(async move { search(&http, &key, &query) });
+        let asking = cx.background_spawn(async move { search(&http, &key, &query, 1) });
         cx.spawn_in(window, async move |this, cx| {
             let found = asking.await;
             let _ = this.update(cx, |shell, cx| {
@@ -845,7 +848,8 @@ impl Shell {
         let http = self.http.clone();
         let browse = self.browse_catalog;
         let asked = genre.clone();
-        let asking = cx.background_spawn(async move { browse(&http, &key, &asked, 1) });
+        let kind = self.kind_asked();
+        let asking = cx.background_spawn(async move { browse(&http, &key, &asked, kind, 1) });
         cx.spawn_in(window, async move |this, cx| {
             let found = asking.await;
             let _ = this.update(cx, |shell, cx| {
@@ -877,7 +881,37 @@ impl Shell {
         .detach();
     }
 
-    /// The next page of the genre browsed, after the titles shown.
+    /// The kind of title chosen to be shown, in the catalog's words.
+    fn kind_asked(&self) -> Option<torflix_providers::Kind> {
+        self.discover.kind.map(|kind| match kind {
+            TitleKind::Movie => torflix_providers::Kind::Movie,
+            TitleKind::Series => torflix_providers::Kind::Series,
+        })
+    }
+
+    /// Show movies, series or both. A genre being browsed is read again for
+    /// the kind chosen, so its first page is full of them.
+    pub(crate) fn choose_kind(
+        &mut self,
+        kind: Option<TitleKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.discover.kind == kind {
+            return;
+        }
+        self.discover.kind = kind;
+        self.discover.selected = 0;
+        let genre = self.discover.genre.clone();
+        if genre.is_some() && self.discover.query.text.trim().is_empty() {
+            self.choose_genre(genre, window, cx);
+            return;
+        }
+        self.filter_results();
+        cx.notify();
+    }
+
+    /// The next page of the genre browsed, or of the search, after the titles shown.
     pub(crate) fn browse_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let from = (window.focused(cx), self.discover.selected);
         self.browse_from(from, window, cx);
@@ -892,8 +926,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(genre) = self.discover.browsing.clone() else {
-            return;
+        // A genre's popular titles, or what was searched for.
+        let (what, genre) = match self.discover.browsing.clone() {
+            Some(genre) => (genre, true),
+            None if !self.discover.searched.is_empty() => (self.discover.searched.clone(), false),
+            None => return,
         };
         let Some(key) = self.credentials.get(TMDB) else {
             return;
@@ -905,8 +942,15 @@ impl Shell {
         self.discover.browse.asking = true;
         self.discover.browse.failed = false;
         let generation = self.discover.generation;
-        let (http, browse) = (self.http.clone(), self.browse_catalog);
-        let asking = cx.background_spawn(async move { browse(&http, &key, &genre, page) });
+        let http = self.http.clone();
+        let (browse, search) = (self.browse_catalog, self.search_catalog);
+        let kind = self.kind_asked();
+        let asking = cx.background_spawn(async move {
+            match genre {
+                true => browse(&http, &key, &what, kind, page),
+                false => search(&http, &key, &what, page),
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             let found = asking.await;
             let _ = this.update_in(cx, |shell, window, cx| {
@@ -952,7 +996,7 @@ impl Shell {
                         }
                     }
                     Err(e) => {
-                        log::warn!("Cannot read more of a genre: {e}");
+                        log::warn!("Cannot read more titles: {e}");
                         state.failed = true;
                     }
                 }
@@ -984,6 +1028,12 @@ impl Shell {
                 let held = (self.discover.selected != 0)
                     .then(|| self.result_identity(self.discover.selected))
                     .flatten();
+                // TMDB lists 20 to a page: fewer are all there is.
+                self.discover.browse = Browse {
+                    page: 1,
+                    more: hits.len() >= 20,
+                    ..Default::default()
+                };
                 self.discover.all_hits = hits;
                 self.filter_results();
                 let kept = held.and_then(|id| {
@@ -1069,6 +1119,7 @@ impl Shell {
         if play && kind == TitleKind::Movie {
             self.hold_opening(hit.name.clone(), window, cx);
         }
+        self.discover.looking = play.then(|| hit.clone());
         self.discover.generation += 1;
         self.discover.searching = false;
         let generation = self.discover.generation;
@@ -2932,9 +2983,11 @@ impl Shell {
             match key {
                 "escape" => {
                     self.cancel_autoplay(cx);
+                    self.restore_focus(window, cx);
                     return;
                 }
-                "enter" => {
+                // A focused button, its own Cancel too, takes Enter itself.
+                "enter" if self.discover.focus.is_focused(window) => {
                     self.autoplay_now(window, cx);
                     return;
                 }
@@ -3887,7 +3940,12 @@ impl Shell {
         let heading = if suggesting {
             "Suggested for you".to_owned()
         } else if let Some(genre) = &self.discover.browsing {
-            format!("Popular {genre} on TMDB")
+            let kind = match self.discover.kind {
+                Some(TitleKind::Movie) => " movies",
+                Some(TitleKind::Series) => " series",
+                None => "",
+            };
+            format!("Popular {genre}{kind} on TMDB")
         } else {
             let searched = match self.discover.searched.as_str() {
                 "" => self.discover.query.text.trim(),
@@ -3895,6 +3953,8 @@ impl Shell {
             };
             match count {
                 0 => format!("No results for “{searched}”"),
+                // The rest is a press away, so this is no total.
+                _ if self.discover.browse.more => format!("Results for “{searched}”"),
                 1 => format!("1 result for “{searched}”"),
                 n => format!("{n} results for “{searched}”"),
             }
@@ -3973,12 +4033,7 @@ impl Shell {
                     name.into(),
                     self.discover.kind == kind,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.discover.kind = kind;
-                    this.discover.selected = 0;
-                    this.filter_results();
-                    cx.notify();
-                })),
+                .on_click(cx.listener(move |this, _, w, cx| this.choose_kind(kind, w, cx))),
             );
         }
         search = search.child(kinds);
@@ -4044,19 +4099,26 @@ impl Shell {
                     .flex_wrap()
                     .items_center()
                     .gap_3()
-                    .p_4()
+                    .map(|line| match short {
+                        true => line.px_3().py_1().text_sm(),
+                        false => line.p_4(),
+                    })
                     .rounded_lg()
                     .bg(rgb(style::PANEL))
-                    .child(div().flex_1().min_w(px(240.)).child(
-                        "Search and suggestions come from TMDB. Connect it once with a free \
-                         token; the library, files and torrents work without it.",
-                    ))
+                    .child(div().flex_1().min_w(px(240.)).child(match short {
+                        true => "Search and suggestions come from TMDB, with a free token.",
+                        false => {
+                            "Search and suggestions come from TMDB. Connect it once with a free \
+                             token; the library, files and torrents work without it."
+                        }
+                    }))
                     .child(
                         style::button(
                             "connect-tmdb-button",
                             "Connect TMDB…",
                             self.failure.is_none(),
                         )
+                        .when(short, |button| button.py_1())
                         .aria_label("Connect TMDB")
                         .on_click(cx.listener(|this, _, w, cx| this.connect_catalog(w, cx))),
                     )
@@ -4130,7 +4192,12 @@ impl Shell {
             }
         }
         parts.push(grid.into_any_element());
-        if let Some(genre) = self.discover.browsing.clone() {
+        let paged = match &self.discover.browsing {
+            Some(genre) => Some(format!("{genre} titles")),
+            None => (!self.discover.searched.is_empty())
+                .then(|| format!("results for “{}”", self.discover.searched)),
+        };
+        if let Some(titles) = paged {
             let browse = &self.discover.browse;
             let row = div().flex().flex_wrap().items_center().gap_3();
             if browse.asking {
@@ -4169,8 +4236,8 @@ impl Shell {
                         ))
                         .debug_selector(|| "browse-more".into())
                         .aria_label(SharedString::from(match browse.failed {
-                            true => format!("Try again to show more {genre} titles"),
-                            false => format!("Show more {genre} titles"),
+                            true => format!("Try again to show more {titles}"),
+                            false => format!("Show more {titles}"),
                         }))
                         .on_click(cx.listener(|this, _, window, cx| this.browse_more(window, cx))),
                     )
@@ -6316,15 +6383,16 @@ impl Shell {
 
 /// Searches TMDB. Tests answer without the network.
 pub type SearchCatalog =
-    fn(&torflix_providers::Http, &str, &str) -> torflix_providers::Result<Vec<Hit>>;
+    fn(&torflix_providers::Http, &str, &str, u32) -> torflix_providers::Result<Vec<Hit>>;
 
 #[cfg(not(test))]
 pub fn search_catalog(
     http: &torflix_providers::Http,
     key: &str,
     query: &str,
+    page: u32,
 ) -> torflix_providers::Result<Vec<Hit>> {
-    torflix_providers::meta::search(http, key, query)
+    torflix_providers::meta::search(http, key, query, page)
 }
 
 #[cfg(test)]
@@ -6332,23 +6400,30 @@ pub fn search_catalog(
     _: &torflix_providers::Http,
     _: &str,
     _: &str,
+    _: u32,
 ) -> torflix_providers::Result<Vec<Hit>> {
     Ok(Vec::new())
 }
 
 /// Lists a genre's popular titles from TMDB. Tests answer without the
 /// network.
-pub type BrowseCatalog =
-    fn(&torflix_providers::Http, &str, &str, u32) -> torflix_providers::Result<Vec<Hit>>;
+pub type BrowseCatalog = fn(
+    &torflix_providers::Http,
+    &str,
+    &str,
+    Option<torflix_providers::Kind>,
+    u32,
+) -> torflix_providers::Result<Vec<Hit>>;
 
 #[cfg(not(test))]
 pub fn browse_catalog(
     http: &torflix_providers::Http,
     key: &str,
     genre: &str,
+    kind: Option<torflix_providers::Kind>,
     page: u32,
 ) -> torflix_providers::Result<Vec<Hit>> {
-    torflix_providers::meta::browse_genre(http, key, genre, page)
+    torflix_providers::meta::browse_genre(http, key, genre, kind, page)
 }
 
 #[cfg(test)]
@@ -6356,6 +6431,7 @@ pub fn browse_catalog(
     _: &torflix_providers::Http,
     _: &str,
     _: &str,
+    _: Option<torflix_providers::Kind>,
     _: u32,
 ) -> torflix_providers::Result<Vec<Hit>> {
     Ok(Vec::new())

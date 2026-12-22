@@ -258,6 +258,21 @@ impl Shell {
         cx.notify();
     }
 
+    /// A source was added: how to tell that titles play from it, after
+    /// where it is kept when that is not for good.
+    fn say_added(&mut self, label: &str) {
+        let fields = &mut self.settings_page.sources;
+        let kept = match fields.status.starts_with("Kept until") {
+            true => format!(" {}", fields.status),
+            false => String::new(),
+        };
+        fields.status = format!(
+            "{label} is added. Play any title to try it: “Working now” above then says whether \
+             it answers.{kept}"
+        )
+        .into();
+    }
+
     fn add_torznab(&mut self, cx: &mut Context<Self>) {
         let fields = &self.settings_page.sources;
         let taken: Vec<&str> = fields
@@ -282,11 +297,13 @@ impl Shell {
         }
         let key = Some(fields.torznab_key.text.trim().to_owned()).filter(|k| !k.is_empty());
         let mut saved = fields.saved.clone();
+        let added = label.clone();
         saved.torznab.push(SavedEndpoint { label, url, key });
         if !self.save_sources(saved) {
             cx.notify();
             return;
         }
+        self.say_added(&added);
         let fields = &mut self.settings_page.sources;
         fields.torznab_label.text.clear();
         fields.torznab_url.text.clear();
@@ -317,11 +334,13 @@ impl Shell {
             return;
         }
         let mut saved = fields.saved.clone();
+        let added = label.clone();
         saved.feeds.push(SavedFeed { label, url });
         if !self.save_sources(saved) {
             cx.notify();
             return;
         }
+        self.say_added(&added);
         let fields = &mut self.settings_page.sources;
         fields.feed_label.text.clear();
         fields.feed_url.text.clear();
@@ -495,7 +514,7 @@ impl Shell {
         let mut status = div().flex().flex_col().gap_1().text_sm();
         let failing = health.iter().filter(|h| h.failures > 0).count();
         let summary: SharedString = match (health.len(), failing) {
-            (0, _) => "No searches yet".into(),
+            (0, _) => "Nothing asked yet. Play any title, and what answers shows here.".into(),
             (1, 0) => "The one asked is answering".into(),
             (all, 0) => format!("All {all} are answering").into(),
             (all, failing) => format!("{} of {all} are answering", all - failing).into(),

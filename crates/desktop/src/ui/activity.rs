@@ -969,10 +969,16 @@ impl Shell {
                 None => rows.push((i, n.clone(), Vec::new())),
             }
         }
-        for (i, n, earlier) in rows {
+        // An episode with anything unread is new, its older news with it.
+        let (mut fresh, mut earlier) = (false, false);
+        for (i, n, before) in rows {
             let n = &n;
-            let read = n.read && earlier.iter().all(|e| e.read);
-            let before = earlier
+            let read = n.read && before.iter().all(|e| e.read);
+            match read {
+                true => earlier = true,
+                false => fresh = true,
+            }
+            let before = before
                 .iter()
                 .map(|e| {
                     let what = e.title.split(": ").next().unwrap_or(&e.title);
@@ -1075,8 +1081,6 @@ impl Shell {
             ));
         }
 
-        let fresh = page.notifications.iter().any(|n| !n.read);
-        let earlier = page.notifications.iter().any(|n| n.read);
         // Nothing at all: the empty line sits where the news would.
         let (notifications_first, notifications_later) = if fresh {
             (notifications, earlier.then_some(older))

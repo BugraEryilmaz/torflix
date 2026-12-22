@@ -419,7 +419,7 @@ impl Shell {
         switcher.came = None;
         let label = describe(&target);
         let token = format!("switch-{}", REQUESTS.fetch_add(1, Ordering::Relaxed));
-        switcher.status = format!("Opening {label}").into();
+        switcher.status = format!("Switching to {label}").into();
         let info_hash = target.info_hash.clone();
         let file = target.file;
         switcher.pending = Some(Pending {
@@ -651,6 +651,7 @@ impl Shell {
         cursor: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let keys = self.panel_keys();
         let session = self.session.as_ref().expect("a session");
         let switcher = &session.switcher;
         let busy = switcher.pending.is_some();
@@ -671,8 +672,14 @@ impl Shell {
                     .role(Role::RadioButton)
                     .aria_label(SharedString::from(format!(
                         "{text}{}",
-                        if on { ", playing" } else { "" }
+                        match (on, busy) {
+                            (true, _) => ", playing",
+                            (_, true) => ", not until the switch under way is done",
+                            _ => "",
+                        }
                     )))
+                    // Not to be chosen while a switch is under way.
+                    .when(busy && !on, |b| b.opacity(0.55).cursor_default())
                     .aria_toggled(if on { Toggled::True } else { Toggled::False })
                     .aria_selected(cursor == Some(index))
                     .when(cursor == Some(index), |b| {
@@ -744,7 +751,7 @@ impl Shell {
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child("Enter plays it from the beginning · Esc keeps this one"),
+                        .child("Enter or Space plays it from the beginning · Esc keeps this one"),
                 )
                 .child(
                     div()
@@ -793,12 +800,7 @@ impl Shell {
         .child(list)
         .children(more)
         .when(options, |panel| {
-            panel.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(crate::ui::controls::PANEL_KEYS),
-            )
+            panel.child(div().text_xs().text_color(rgb(MUTED)).child(keys))
         })
         .children(confirm)
         .when_some(switcher.came.as_ref(), |panel, came| {
@@ -816,7 +818,14 @@ impl Shell {
                     .role(Role::Status)
                     .aria_label(switcher.status.clone())
                     .text_color(rgb(0xff956b))
-                    .child(switcher.status.clone()),
+                    .map(|line| match busy {
+                        true => line.child(crate::ui::motion::waiting(
+                            "switch-ring",
+                            switcher.status.clone(),
+                            0xff956b,
+                        )),
+                        false => line.child(switcher.status.clone()),
+                    }),
             )
         })
     }

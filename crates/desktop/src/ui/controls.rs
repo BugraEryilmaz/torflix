@@ -203,7 +203,7 @@ fn framing_key(action: Action) -> Option<&'static str> {
 }
 
 /// How a panel with options is used from the keyboard.
-pub(crate) const PANEL_KEYS: &str = "↑ ↓ to move · Enter or Space to choose · Esc to close";
+const PANEL_KEYS: &str = "↑ ↓ to move · Enter or Space to choose · Esc to close";
 
 /// A button on the bar: an icon, and its name beside it where one is
 /// given. No fill until the pointer is over it.
@@ -436,8 +436,10 @@ impl Shell {
 
     /// Playing, and waiting for data: what it waits on.
     pub(crate) fn buffering(&self) -> Option<String> {
-        let state = &self.session.as_ref()?.state;
-        if !state.starving || state.paused || state.time.is_none() || self.opening() {
+        let session = self.session.as_ref()?;
+        let state = &session.state;
+        let still = state.paused && !session.stuck();
+        if !state.starving || still || state.time.is_none() || self.opening() {
             return None;
         }
         Some(if state.summary.is_empty() {
@@ -612,12 +614,7 @@ impl Shell {
             .map(|(index, _)| *index);
         if let Some(index) = confirm.filter(|_| self.panel == Some(Panel::Sources)) {
             match key {
-                "enter" => self.switch_to(index, true, window, cx),
-                "escape" => {
-                    if let Some(s) = self.session.as_mut() {
-                        s.switcher.confirm = None;
-                    }
-                }
+                "enter" | "space" => self.switch_to(index, true, window, cx),
                 _ => return false,
             }
             cx.notify();
@@ -675,10 +672,44 @@ impl Shell {
         true
     }
 
+    /// The keys of an open panel. The next episode's card, the topmost
+    /// thing, takes the first Escape while it is there.
+    pub(crate) fn panel_keys(&self) -> &'static str {
+        match self.credits_card().is_some() {
+            true => {
+                "↑ ↓ to move · Enter or Space to choose · Esc hides the next episode's card, then \
+                 closes this"
+            }
+            false => PANEL_KEYS,
+        }
+    }
+
     /// A control in the player has the keys, reached with Tab: the bar
     /// stays, and Enter and Space press that control.
     pub(crate) fn control_focused(&self, window: &Window, cx: &App) -> bool {
         self.player_focus.contains_focused(window, cx) && !self.player_focus.is_focused(window)
+    }
+
+    /// Close what lies over the picture, the topmost first: the next
+    /// episode's card, a panel's question, then the panel. False when there
+    /// is nothing of the kind.
+    fn close_topmost(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.credits_card().is_some() {
+            self.watch_credits(cx);
+            return true;
+        }
+        if self.panel == Some(Panel::Sources)
+            && let Some(session) = self.session.as_mut()
+            && session.switcher.confirm.take().is_some()
+        {
+            cx.notify();
+            return true;
+        }
+        let closed = self.panel.take().is_some();
+        if closed {
+            cx.notify();
+        }
+        closed
     }
 
     /// The seek or volume slider has the keys.
@@ -698,12 +729,10 @@ impl Shell {
                 // The focused control acts on the key's release; a slider
                 // has no press of its own, so Space still pauses there.
                 "enter" | "space" if !self.slider_focused(window) => return,
-                // Back to the picture's own keys, and the credits card, the
-                // topmost thing, closes with it.
+                // Back to the picture's own keys, and what is open closes
+                // with it.
                 "escape" => {
-                    if self.credits_card().is_some() {
-                        self.watch_credits(cx);
-                    }
+                    self.close_topmost(cx);
                     self.player_focus.focus(window, cx);
                     cx.notify();
                     return;
@@ -712,10 +741,9 @@ impl Shell {
             }
         }
         let credits = self.credits_card().is_some();
-        // The card is the topmost thing: Escape closes it before a panel
-        // or a panel's question.
-        if credits && event.keystroke.key == "escape" {
-            self.watch_credits(cx);
+        // One thing at a time, fullscreen or not, before Escape is for the
+        // window or the page.
+        if event.keystroke.key == "escape" && self.close_topmost(cx) {
             return;
         }
         if self.panel.is_some()
@@ -732,10 +760,6 @@ impl Shell {
             }
             "h" => self.show_home(window, cx),
             "backspace" => self.go_back(window, cx),
-            "escape" if !window.is_fullscreen() && self.panel.is_some() => {
-                self.panel = None;
-                cx.notify();
-            }
             "escape" if !window.is_fullscreen() => self.go_back(window, cx),
             "i" => self.toggle_panel(Panel::Details, window, cx),
             "l" => self.toggle_panel(Panel::Audio, window, cx),
@@ -831,6 +855,14 @@ impl Shell {
             .zip(duration)
             .map(|(at, duration)| (at, clock(f64::from(at) * duration)));
         let engaged = self.chrome.scrub.is_some() || self.chrome.hover.is_some();
+        let ahead = self
+            .session
+            .as_ref()
+            .and_then(|s| s.state.buffered)
+            .zip(duration)
+            .filter(|(_, duration)| *duration > 0.)
+            .map(|(until, duration)| (until / duration).clamp(0., 1.) as f32)
+            .filter(|ahead| *ahead > progress);
         // While dragging, the slider speaks the time it will seek to.
         let position = match (self.chrome.scrub, duration) {
             (Some(at), Some(duration)) => {
@@ -911,6 +943,21 @@ impl Shell {
                     .h(px(if engaged { 6. } else { 4. }))
                     .rounded_full()
                     .bg(rgba(0xffffff40))
+                    // What is read ahead, lighter: up to there a jump goes
+                    // on at once.
+                    .when_some(ahead, |track, ahead| {
+                        track.child(
+                            div()
+                                .debug_selector(|| "seek-buffered".into())
+                                .absolute()
+                                .top_0()
+                                .left(relative(progress))
+                                .h_full()
+                                .rounded_full()
+                                .w(relative(ahead - progress))
+                                .bg(rgba(0xffffff73)),
+                        )
+                    })
                     .child(
                         div()
                             .absolute()
@@ -1658,7 +1705,12 @@ impl Shell {
         panel_frame(id, title, TRACKS_WIDTH, &self.chrome.panel_scroll)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(list)
-            .child(div().text_xs().text_color(rgb(MUTED)).child(PANEL_KEYS))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(self.panel_keys()),
+            )
             .children(series)
             .children(more)
     }
@@ -1686,6 +1738,15 @@ impl Shell {
                 None => format!("{show} · {}", e.name),
             },
             None => show.clone(),
+        })
+    }
+
+    /// The title a pressed Play waits on TMDB for.
+    fn looking(&self) -> Option<&torflix_providers::tmdb::Hit> {
+        self.discover.looking.as_ref().filter(|_| {
+            self.holding.is_some()
+                && self.play_after.is_none()
+                && self.page == crate::ui::home::Page::Player
         })
     }
 
@@ -1741,6 +1802,7 @@ impl Shell {
         Some(
             div()
                 .w_full()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1753,6 +1815,7 @@ impl Shell {
                         .role(Role::List)
                         .aria_label("Which video?")
                         .w_full()
+                        .min_h_0()
                         .max_h(px(320.))
                         .overflow_y_scroll()
                         .track_scroll(&self.chrome.panel_scroll)
@@ -1784,6 +1847,7 @@ impl Shell {
         // Once its page is open under this card: which episode, and how
         // far finding its source has got.
         let what = self.handoff_title();
+        let slow = self.opening_wait(cx) >= crate::ui::playback::STUCK;
         let stage = match self
             .discover
             .title
@@ -1805,6 +1869,7 @@ impl Shell {
                     None => "Finding a source".to_owned(),
                 }
             }
+            None if self.looking().is_some() && slow => "TMDB has not answered yet".to_owned(),
             None if self.holding.is_some() => "Looking it up".to_owned(),
             None => "Looking up the next episode".to_owned(),
         };
@@ -1823,22 +1888,36 @@ impl Shell {
                 .title
                 .as_ref()
                 .is_some_and(|view| view.search.is_some())
-            && self.opening_wait(cx) >= crate::ui::playback::STUCK;
-        let way_on = listed.then(|| {
-            style::tabbable(style::button(
-                "handoff-sources",
-                "Choose a source",
-                files.is_none(),
-            ))
-            .debug_selector(|| "handoff-sources".into())
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .on_click(cx.listener(|this, _, window, cx| {
-                // Stays on its page, at what was found so far.
-                this.hold_here = true;
-                this.end_handoff(window, cx);
-                this.choose_source(window, cx);
-            }))
+            && slow;
+        let again = self.looking().filter(|_| slow).cloned().map(|hit| {
+            style::tabbable(style::button("handoff-again", "Try again", true))
+                .debug_selector(|| "handoff-again".into())
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // Counted from this press.
+                    this.ask(window, cx);
+                    this.player_focus.focus(window, cx);
+                    this.look_up(hit.clone(), true, window, cx);
+                }))
+        });
+        let way_on = again.or_else(|| {
+            listed.then(|| {
+                style::tabbable(style::button(
+                    "handoff-sources",
+                    "Choose a source",
+                    files.is_none(),
+                ))
+                .debug_selector(|| "handoff-sources".into())
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    // Stays on its page, at what was found so far.
+                    this.hold_here = true;
+                    this.end_handoff(window, cx);
+                    this.choose_source(window, cx);
+                }))
+            })
         });
         // Play pressed on a title opens as any title does; the next
         // episode is Up next.
@@ -1920,15 +1999,16 @@ impl Shell {
             }));
         }
         self.chrome.bar_leaving.as_ref()?;
-        Some(
+        let picture = style::picture(|| {
             self.bar(window, cx)
                 .with_animation(
                     "bar-out",
                     gpui::Animation::new(motion::LEAVE),
                     |bar, gone| bar.opacity((1. - gone).clamp(0., 1.)),
                 )
-                .into_any_element(),
-        )
+                .into_any_element()
+        });
+        Some(picture.into_any_element())
     }
 
     /// Pause or play in a moment, unless a second click makes it a double
@@ -2134,7 +2214,8 @@ impl Shell {
     }
 
     pub fn player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(session) = &self.session else {
+        // Another title was chosen: its card is up while this one stops.
+        let Some(session) = self.session.as_ref().filter(|_| self.play_after.is_none()) else {
             return self.handoff_view(window, cx);
         };
         let title = session.title.clone();
@@ -2171,7 +2252,7 @@ impl Shell {
         let panel = self.panel.map(|panel| self.panel_content(panel, keyed, cx));
         let leaving = self
             .leaving_panel(cx)
-            .map(|panel| self.panel_content(panel, None, cx));
+            .map(|panel| style::picture(|| self.panel_content(panel, None, cx)));
         div()
             .id("player")
             .key_context("Player")
@@ -2483,7 +2564,8 @@ fn waiting_pill(selector: &'static str, line: SharedString) -> impl IntoElement 
 
 /// What opens, how far it has got and a way out, in the middle of the
 /// window. The lookup before the player and the player's own opening share
-/// it, so nothing moves when one becomes the other.
+/// it, so nothing moves when one becomes the other: Stop has one place, near
+/// the middle, what is said stands on it and what joins hangs under it.
 #[allow(clippy::too_many_arguments)]
 fn opening_card(
     selector: &'static str,
@@ -2503,46 +2585,61 @@ fn opening_card(
         .aria_label(said)
         .w(px(560.))
         .max_w_full()
+        .h_full()
         .px_8()
         .py_6()
         .flex()
         .flex_col()
         .items_center()
         .gap_4()
-        .when(asked.is_none(), |card| {
-            card.child(motion::spinner("opening-ring", 36., 0xffffff))
-        })
         .child(
             div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .items_center()
+                .gap_4()
+                .when(asked.is_none(), |card| {
+                    card.child(motion::spinner("opening-ring", 36., 0xffffff))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(heading))
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_center()
+                                .child(what),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_center()
+                        .text_color(rgb(MUTED))
+                        .child(stage),
+                ),
+        )
+        .child(stop)
+        .child(
+            div()
+                .flex_none()
+                .h(gpui::relative(0.41))
+                .min_h_0()
+                .w_full()
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_1()
-                .child(div().text_sm().text_color(rgb(MUTED)).child(heading))
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_center()
-                        .child(what),
-                ),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_center()
-                .text_color(rgb(MUTED))
-                .child(stage),
-        )
-        .children(asked)
-        .child(stop)
-        // Its room is kept while there is none, so Stop never moves from
-        // under the pointer.
-        .child(
-            div()
-                .h(gpui::rems(2.25))
-                .flex()
-                .items_center()
+                .gap_4()
+                .children(asked)
                 .children(way_on),
         )
 }
