@@ -84,18 +84,25 @@ fn source_of(r: &Repo, saved: &SavedCatalog, packs: &[Pack], number: Number) -> 
             Provenance::default(),
         );
         listed.pack = true;
-        let Ok(Some(file)) =
-            sources::video_for(&listed, &metainfo.files, &saved.title, Some(episode))
-        else {
-            continue;
-        };
         // The torrent may hold another show as well. Files of this one are
         // named like it, or like the file the series has from there.
         let show = |path: &str| words(&named(path).title);
-        let name = show(&metainfo.files[file].path);
-        if !name.is_empty() && name != show(&source.path) && name != words(&saved.title.name) {
+        let names = [words(&saved.title.name), show(&source.path)];
+        let (indexes, files): (Vec<usize>, Vec<_>) = metainfo
+            .files
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, file)| {
+                let name = show(&file.path);
+                name.is_empty() || names.contains(&name)
+            })
+            .unzip();
+        let Ok(Some(chosen)) = sources::video_for(&listed, &files, &saved.title, Some(episode))
+        else {
             continue;
-        }
+        };
+        let file = indexes[chosen];
         let source = NewSource {
             torrent: NewTorrent {
                 info_hash: metainfo.info_hash.clone(),
@@ -411,6 +418,7 @@ mod tests {
             let both = [
                 "Coastline.S01E01.1080p.mkv",
                 "Ridgeline.S01E02.1080p.mkv",
+                "Ridgeline.S01E03.1080p.mkv",
                 "Coastline.S01E03.1080p.mkv",
             ];
             add(r, catalog, (1, 1), &torrent("Two.Shows", &both))?;
@@ -419,7 +427,7 @@ mod tests {
             r.use_source(work, &torflix_torrent::saved(&better)?.info_hash, 0)?;
             let asked = ask(r, ada, catalog, &[(1, 2), (1, 3)], &root)?;
             assert_eq!((asked.started, asked.searching), (1, 1));
-            assert_eq!(r.downloads()?[0].file, 2);
+            assert_eq!(r.downloads()?[0].file, 3);
             assert_eq!(r.wanted_downloads()?[0].episode, (1, 2));
             Ok(())
         })

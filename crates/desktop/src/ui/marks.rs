@@ -3,7 +3,7 @@
 //! the catalog plays.
 
 use gpui::{Context, FontWeight, MouseMoveEvent, Role, Window, div, prelude::*};
-use torflix_core::policy::marks::{Span, intro};
+use torflix_core::policy::marks::{Span, intro, known_credits};
 use torflix_player::Action;
 use torflix_providers::introdb::{self, Marks};
 
@@ -77,7 +77,9 @@ impl Shell {
         }
         let state = &session.state;
         let duration = state.duration.filter(|_| state.loaded)?;
-        if intro(state.intro, None, duration).is_some() && state.credits.is_some() {
+        if intro(state.intro, None, duration).is_some()
+            && known_credits(state.credits, None, duration).is_some()
+        {
             return None;
         }
         let context = &prepared.context;

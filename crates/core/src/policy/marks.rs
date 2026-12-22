@@ -25,12 +25,16 @@ pub fn intro(chapter: Option<Span>, found: Option<Span>, duration: f64) -> Optio
 /// start: where its chapters say, or else where they were looked up, or else
 /// its last seconds, which in a short episode are its last quarter.
 pub fn credits(chapter: Option<f64>, found: Option<f64>, duration: f64) -> f64 {
+    known_credits(chapter, found, duration).unwrap_or(CREDITS.min(duration / 4.))
+}
+
+/// The same, or None when neither says so in a way that makes sense.
+pub fn known_credits(chapter: Option<f64>, found: Option<f64>, duration: f64) -> Option<f64> {
     [chapter, found]
         .into_iter()
         .flatten()
         .map(|at| duration - at)
         .find(|left| *left > 5. && *left < duration / 2.)
-        .unwrap_or(CREDITS.min(duration / 4.))
 }
 
 #[cfg(test)]

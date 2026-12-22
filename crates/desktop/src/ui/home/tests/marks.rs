@@ -173,6 +173,11 @@ fn only_an_episode_playing_online_is_asked_about(cx: &mut TestAppContext) {
     assert_eq!(asks(an_episode(), false, cx), None, "nothing to ask for");
     file(true, Some((60., 150.)), None, cx);
     assert!(asks(an_episode(), false, cx).is_some(), "but the credits");
+    file(true, Some((60., 150.)), Some(200.), cx);
+    assert!(
+        asks(an_episode(), false, cx).is_some(),
+        "too early for them"
+    );
     file(true, None, Some(500.), cx);
     assert_eq!(
         asks(an_episode(), false, cx),
