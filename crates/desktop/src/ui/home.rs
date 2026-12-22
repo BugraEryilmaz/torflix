@@ -913,6 +913,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if synced.changed {
+            // A series stopped on another device is no longer followed, and
+            // what was watched there need not be made ready here.
+            self.background(crate::background::Command::Reconcile);
+        }
         if self.profile.as_ref().map(|p| p.id) != Some(synced.profile) {
             return;
         }
@@ -920,8 +925,6 @@ impl Shell {
             self.refresh(None, window, cx);
             self.load_marks(cx);
             self.refresh_suggestions(window, cx);
-            // A series stopped on another device is no longer followed.
-            self.background(crate::background::Command::Reconcile);
             self.load_following(cx);
         }
         self.sync_over();
@@ -1196,6 +1199,7 @@ impl Shell {
             .iter()
             .filter_map(|card| Some(card.open.as_ref()?.title.key()))
             .collect();
+        self.marks.stopped = saved.stopped.clone();
         self.all_suggested = saved.recommended.clone();
         self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.

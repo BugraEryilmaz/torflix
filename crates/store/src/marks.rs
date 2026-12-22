@@ -360,12 +360,12 @@ impl Repo<'_> {
         for row in query.query_map([profile.0], read)? {
             played.push(row?);
         }
-        // Played on another device, of titles that are not saved here.
+        // Played on another device: its title, or that episode, may not be
+        // saved here.
         let mut query = self.tx.prepare_cached(
             "SELECT v.key, v.position_ms, v.duration_ms, v.watched, v.activity_ms
              FROM sync_versions v JOIN sync_links l ON l.profile_id = v.profile_id
              WHERE v.profile_id = ?1 AND l.reviewing = 0 AND (v.watched = 1 OR v.position_ms > 0)
-               AND ifnull(v.applied_revision, -1) < v.revision
                AND NOT EXISTS (SELECT 1 FROM sync_outbox o
                                WHERE o.profile_id = v.profile_id AND o.key = v.key)
                AND NOT EXISTS (SELECT 1 FROM sync_conflicts c

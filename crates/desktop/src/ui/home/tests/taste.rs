@@ -270,6 +270,19 @@ fn a_stopped_series_leaves_home(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
     cx.run_until_parked();
     assert_eq!(shelf(&shell, cx, "Up Next"), ["Coastline"]);
+
+    // Watching it again takes it back too, in the menu as on Home.
+    choose(&shell, cx, "Up Next", "Coastline");
+    cx.simulate_keystrokes("y");
+    pick(&shell, cx, "I stopped watching it");
+    shell.read_with(cx, |s, _| assert_eq!(s.marks.stopped.len(), 1));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store
+        .run_blocking(move |r| r.mark_episodes(ada, id, &[(1, 2)], true))
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert!(s.marks.stopped.is_empty()));
 }
 
 /// After the last episode Home asks how the series was, and Y answers. With

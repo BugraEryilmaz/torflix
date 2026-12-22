@@ -350,6 +350,16 @@ fn the_first_merge_is_reviewed_before_anything_moves() {
     assert_eq!(preview.conflicts.len(), 1);
     assert_eq!(preview.conflicts[0].key, MOVIE);
 
+    // What B played long ago is shared as old as it is.
+    b.db.transaction(|r| {
+        r.tx.execute(
+            "UPDATE progress SET watched_ms = 5000, last_played_ms = 5000 WHERE work_id = ?1",
+            [b2.0],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
     // Played during the review, then the space's side is chosen.
     b.play(b.movie, 320_000, false);
     b.db.transaction(|r| r.finish_review(profile, &HashSet::new()))
@@ -368,7 +378,8 @@ fn the_first_merge_is_reviewed_before_anything_moves() {
     b.sync(&mut space);
     assert_eq!(space.records.len(), 3, "B's own episode is uploaded");
     assert_eq!(space.records[MOVIE].position_ms, 2_400_000);
-    assert!(space.records[&protocol::episode_key(SERIES, 1, 2)].watched);
+    let shared = &space.records[&protocol::episode_key(SERIES, 1, 2)];
+    assert_eq!((shared.watched, shared.activity_ms), (true, 5_000));
 }
 
 #[test]

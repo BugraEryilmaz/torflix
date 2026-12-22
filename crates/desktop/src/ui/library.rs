@@ -248,6 +248,8 @@ pub struct Saved {
     pub lesser: Vec<Work>,
     pub watchlist: Vec<Work>,
     pub favorites: Vec<Work>,
+    /// Titles the viewer stopped, and has not watched again since.
+    pub stopped: std::collections::HashSet<torflix_core::policy::suggest::Key>,
     /// A new profile that has not chosen what it likes yet.
     pub fresh: bool,
 }

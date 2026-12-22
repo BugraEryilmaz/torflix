@@ -213,6 +213,21 @@ fn what_was_watched_on_another_device_counts_before_its_title_is_saved() {
         assert_eq!((film.name.as_str(), film.last_ms), ("Known", Some(5_000)));
         assert_eq!(of(&history, (TitleKind::Movie, 604)).part, 0.5);
         assert_eq!(of(&history, DARK).episodes, 2);
+
+        // Once a title is saved, an episode only begun there still counts.
+        let begun = (TitleKind::Series, 9);
+        r.save_catalog(&catalog(begun.0, "Begun", begun.1), &episodes(3))?;
+        let state = protocol::State {
+            revision: 2,
+            records: vec![record(protocol::episode_key(begun.1, 1, 1), 500, false)],
+        };
+        r.sync_merge(ada, &state, None)?;
+        let history = r.history(ada, 6_000)?;
+        let title = of(&history, begun);
+        assert_eq!(
+            (title.episodes, title.part, title.last_ms),
+            (0, 1., Some(5_000))
+        );
         Ok(())
     });
 }

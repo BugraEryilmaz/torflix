@@ -323,6 +323,7 @@ pub(crate) fn load(
             _ => saved.lesser = cards,
         }
     }
+    saved.stopped = stopped;
     saved.fresh = !settings.started && !r.has_history(profile)?;
     Ok(())
 }

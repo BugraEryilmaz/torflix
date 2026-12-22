@@ -1,6 +1,6 @@
 """Weigh the models against each other, and test them on people kept out.
 
-    python evaluate.py WORK blend 1 2    how much each says, then the test
+    python evaluate.py WORK blend 1 2 3  how much each says, then the test
     python evaluate.py WORK new 1        titles kept out of training, as new
                                          releases would be
 
@@ -55,7 +55,7 @@ def blend(titles, args):
     x = train.load_linear(titles, options)
     sets = Sets(titles)
     saved = {k: (parts(titles, nets, x, d), d) for k, d in sets.all("val").items()}
-    tried = [(0.0, 0)] + [(c, p) for c in (0.1, 0.2, 0.4, 0.8, 1.6) for p in (0, 1, 3)]
+    tried = [(0.0, 0)] + [(c, p) for c in (0.1, 0.2, 0.4, 0.8, 1.6) for p in (0, 1, 3, 6)]
     value = {"films": [], "series": []}
     for w in tried:
         weights = dict.fromkeys(value, w)

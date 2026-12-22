@@ -253,7 +253,7 @@ impl Repo<'_> {
         let Some(key) = self.work_key(work)? else {
             return Ok(());
         };
-        self.queue(profile, &key, change)
+        self.queue(profile, &key, change, now_ms())
     }
 
     /// Queue a change to the episode `link` names, which may have no work.
@@ -266,10 +266,10 @@ impl Repo<'_> {
         let Some(key) = self.link_key(link)? else {
             return Ok(());
         };
-        self.queue(profile, &key, change)
+        self.queue(profile, &key, change, now_ms())
     }
 
-    fn queue(&self, profile: ProfileId, key: &str, change: Pending) -> Result<()> {
+    fn queue(&self, profile: ProfileId, key: &str, change: Pending, at_ms: i64) -> Result<()> {
         let device: Option<i64> = self
             .tx
             .query_row(
@@ -282,7 +282,6 @@ impl Repo<'_> {
             return Ok(());
         };
         let generation = self.local_generation(profile, key)?;
-        let now = now_ms();
         match change {
             Pending::Progress {
                 position_ms,
@@ -317,7 +316,7 @@ impl Repo<'_> {
                             position_ms as i64,
                             duration_ms.map(|d| d as i64),
                             completed || done,
-                            now
+                            at_ms
                         ],
                     )?;
                     return Ok(());
@@ -334,7 +333,7 @@ impl Repo<'_> {
                         position_ms as i64,
                         duration_ms.map(|d| d as i64),
                         completed,
-                        now
+                        at_ms
                     ],
                 )?;
             }
@@ -349,7 +348,7 @@ impl Repo<'_> {
                         key,
                         generation as i64 + 1,
                         watched,
-                        now
+                        at_ms
                     ],
                 )?;
             }
@@ -781,6 +780,27 @@ impl Repo<'_> {
         Ok((position > 0 || watched).then_some((position, watched)))
     }
 
+    /// When this device last played or marked what a key names. Linking
+    /// shares it with that time: it was not watched again just now.
+    fn local_activity(&self, profile: ProfileId, key: &str) -> Result<i64> {
+        let Some(link) = self.key_link(key)? else {
+            return Ok(now_ms());
+        };
+        let work = self.work_for(&link)?.map(|work| work.id.0);
+        let (season, number) = link.episode.unzip();
+        let at: Option<i64> = self.tx.query_row(
+            "SELECT max(at) FROM (
+                 SELECT max(ifnull(watched_ms, 0), ifnull(last_played_ms, 0)) AS at
+                 FROM progress WHERE profile_id = ?1 AND work_id = ?2
+                 UNION ALL
+                 SELECT marked_ms FROM episode_marks
+                 WHERE profile_id = ?1 AND catalog_id = ?3 AND season = ?4 AND number = ?5)",
+            params![profile.0, work, link.id, season, number],
+            |r| r.get(0),
+        )?;
+        Ok(at.filter(|at| *at > 0).unwrap_or_else(now_ms))
+    }
+
     /// The space's latest record of a key.
     fn latest(&self, profile: ProfileId, key: &str) -> Result<Option<Record>> {
         Ok(self
@@ -862,9 +882,10 @@ impl Repo<'_> {
         // This device has seen the space's record and overrides it, so its
         // changes are made from that generation.
         self.mark_applied(profile, &remote.key)?;
+        let at = self.local_activity(profile, &remote.key)?;
         // A watched flag in the space is cleared only by a reset.
         if position_ms == 0 || (remote.watched && !watched) {
-            self.queue(profile, &remote.key, Pending::Reset { watched })?;
+            self.queue(profile, &remote.key, Pending::Reset { watched }, at)?;
         }
         if position_ms > 0 {
             self.queue(
@@ -875,6 +896,7 @@ impl Repo<'_> {
                     duration_ms,
                     completed: watched && !remote.watched,
                 },
+                at,
             )?;
         }
         Ok(())
@@ -997,7 +1019,8 @@ impl Repo<'_> {
         };
         for (key, change) in self.local_changes(profile)? {
             if !known.contains(&key) {
-                self.queue(profile, &key, change)?;
+                let at = self.local_activity(profile, &key)?;
+                self.queue(profile, &key, change, at)?;
             }
         }
         self.tx.execute(

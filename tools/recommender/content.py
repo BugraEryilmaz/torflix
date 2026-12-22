@@ -245,10 +245,7 @@ def main():
         key = (title.kind, title.tmdb)
         if key in told.index:
             text = told.loc[key]
-            # "X is a 2019 American drama film directed by" says nothing a
-            # description in the app would.
-            lead = re.sub(r"^.*?\b(?:is|was|are)\b (?:an?|the) .*?[.] ", "", text["intro"], count=1)
-            few = brief(text["intro"], text["plot"]) or lead
+            few = brief(text["intro"], text["plot"])
             short[i] = words.vector(few)
             story[i] = words.vector(text["plot"] or few)
     np.savez(
