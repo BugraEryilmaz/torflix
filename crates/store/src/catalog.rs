@@ -599,6 +599,28 @@ impl Repo<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The sources the saved episodes of a series play from now, one for each
+    /// torrent, the one added last first.
+    pub fn series_sources(&self, catalog: CatalogId) -> Result<Vec<SavedSource>> {
+        let mut statement = self.tx.prepare_cached(
+            "SELECT s.info_hash, s.file_index, s.path, s.size, s.quality, s.height, s.hdr,
+                    s.edition, s.duration_ms, s.provenance, s.verified_ms, s.rate_bps, 1
+             FROM works w
+             JOIN torrent_files t ON t.work_id = w.id
+             JOIN work_sources s ON s.info_hash = t.info_hash AND s.file_index = t.file_index
+             WHERE w.catalog_id = ?1
+             ORDER BY s.added_ms DESC, s.file_index",
+        )?;
+        let mut sources: Vec<SavedSource> = Vec::new();
+        for found in statement.query_map([catalog], source)? {
+            let found = found?;
+            if !sources.iter().any(|s| s.info_hash == found.info_hash) {
+                sources.push(found);
+            }
+        }
+        Ok(sources)
+    }
+
     /// Play `work` from another of its sources from now on.
     pub fn use_source(&self, work: WorkId, info_hash: &str, file: usize) -> Result<Work> {
         self.point_at(work, info_hash, file)?;

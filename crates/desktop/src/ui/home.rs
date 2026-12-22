@@ -917,6 +917,7 @@ impl Shell {
                         }
                         shell.background_changed(window, cx);
                     }
+                    BackgroundEvent::Downloads => shell.reload_downloads(cx),
                     BackgroundEvent::Progress {
                         info_hash,
                         file,

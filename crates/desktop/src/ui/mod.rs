@@ -23,6 +23,7 @@ pub mod nav;
 pub mod playback;
 pub mod poster;
 pub mod profiles;
+pub mod seasons;
 pub mod settings;
 pub mod shortcuts;
 pub mod source_settings;

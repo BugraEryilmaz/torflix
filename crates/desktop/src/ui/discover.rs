@@ -34,6 +34,7 @@ use crate::ui::field::{Field, Outcome as FieldOutcome};
 use crate::ui::home::{Page, Retry, Shell, button_style};
 use crate::ui::menu::{Command, MenuItem};
 use crate::ui::motion;
+use crate::ui::seasons::{Offer, can_download, offer};
 use crate::ui::settings::{TMDB, choices, note, plain_chip as chip, section, setting};
 use crate::ui::style;
 
@@ -321,6 +322,8 @@ pub struct TitleView {
 const BACKDROP: u64 = 1 << 62;
 /// The space at each side of a page's content: `px_6`.
 const PAGE_PAD: f32 = 24.;
+/// What the button that downloads a season takes of its line, in rems.
+const DOWNLOAD_REMS: f32 = 11.;
 /// Shorter than this, in rems, the results page stands its parts closer.
 const SHORT_REMS: f32 = 50.;
 /// A title page lists at most this many titles like it.
@@ -3366,6 +3369,7 @@ impl Shell {
             "enter" | "p" => self.play_title(window, cx),
             "l" => self.toggle_title_favorite(window, cx),
             "v" => self.toggle_title_watchlist(window, cx),
+            "w" if series => self.download_season(window, cx),
             "m" if series => {
                 if let Some(index) = view.episode {
                     let watched = view
@@ -5286,6 +5290,26 @@ impl Shell {
             None,
             Command::SeasonWatched(season, !season_watched),
         ));
+        let now = torflix_store::now_ms();
+        if can_download(episode, now)
+            && !through.is_some_and(|n| view.following.offline.contains(&n))
+        {
+            items.push(MenuItem::new(
+                "Download for offline",
+                None,
+                Command::DownloadEpisode(index),
+            ));
+        }
+        // The season the page shows, which is the one of its rows.
+        if let Some(offer) = offer(&view.catalog.episodes, &view.following, season, now)
+            .filter(|offer| *offer != Offer::Here && view.season == Some(season))
+        {
+            items.push(MenuItem::new(
+                offer.of(season),
+                Some("W"),
+                Command::DownloadSeason,
+            ));
+        }
         if episode.number.is_some() {
             items.push(MenuItem::new(
                 "Choose a source…",
@@ -5951,7 +5975,8 @@ impl Shell {
         // on one line, so the episodes begin as high as they can.
         let room = f32::from(_window.viewport_size().width) - 2. * PAGE_PAD;
         let rem = f32::from(_window.rem_size());
-        let brief = seasons.len() as f32 * 5.75 * rem + 2.5 * rem > room;
+        // Beside them is what downloads the season.
+        let brief = seasons.len() as f32 * 5.75 * rem + 2.5 * rem + DOWNLOAD_REMS * rem > room;
         let mut chips = choices();
         if brief {
             chips = chips
@@ -6227,7 +6252,16 @@ impl Shell {
         }
         // The rows play on a click, as their play marks say, and each has
         // its menu: nothing is left to explain.
-        section("Episodes").child(chips).child(list)
+        section("Episodes")
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(chips.flex_1().min_w_0())
+                    .children(self.season_button(cx)),
+            )
+            .child(list)
     }
 
     fn sources_view(

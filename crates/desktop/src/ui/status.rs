@@ -244,7 +244,7 @@ pub fn day(ms: i64) -> String {
 }
 
 /// A time of day in local time: "21:00".
-fn clock(ms: i64) -> String {
+pub(crate) fn clock(ms: i64) -> String {
     local(ms)
         .map(|z| z.strftime("%H:%M").to_string())
         .unwrap_or_default()

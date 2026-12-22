@@ -109,6 +109,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("L", "Add to Favorites, or remove"),
             ("V", "Add to the watchlist, or remove"),
+            ("W", "Download the season shown for offline viewing"),
             (
                 "R",
                 "To the titles like this one: Left, Right, then Enter opens one",

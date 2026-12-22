@@ -505,6 +505,136 @@ fn a_season_pack_is_prepared_when_the_episode_s_own_torrent_is_gone() {
     block_on(background.stop());
 }
 
+/// A season asked for in one go. Its pack goes before the release of a
+/// single episode, one search settles every episode the pack holds, and the
+/// one it lacks stays wanted. Nothing is followed, and nobody is told of a
+/// new episode.
+#[test]
+fn a_wanted_season_is_downloaded_from_one_pack() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../player/tests/fixtures/languages.mkv");
+    let seeds = tempfile::tempdir().unwrap();
+    let folder = seeds.path().join("Show.S01.1080p.WEB");
+    std::fs::create_dir(&folder).unwrap();
+    for n in 1..=3 {
+        std::fs::copy(
+            &fixture,
+            folder.join(format!("Show.S01E0{n}.1080p.WEB.mkv")),
+        )
+        .unwrap();
+    }
+    let alone = seeds.path().join("Show.S01E01.1080p.WEB.mkv");
+    std::fs::copy(&fixture, &alone).unwrap();
+    let seeder = Engine::new(seeds.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut listed = Vec::new();
+    for (name, seeded) in [
+        ("Show S01E01 1080p WEB-DL", &alone),
+        ("Show S01 1080p WEB", &folder),
+    ] {
+        let metainfo = seeder.seed(seeded).unwrap();
+        let file = data.path().join(format!("{name}.torrent"));
+        std::fs::write(&file, &metainfo).unwrap();
+        let hash = torflix_torrent::saved(&metainfo).unwrap().info_hash;
+        listed.push(listing(
+            name,
+            Locator::File(file.to_string_lossy().into_owned()),
+            "torznab",
+            Some(&hash),
+        ));
+    }
+    listed[1].pack = true;
+    let pack = listed[1].info_hash.clone().unwrap();
+    let config = Config {
+        peers: vec![seeder.listen_addr().unwrap()],
+        cache: Some(data.path().join("media")),
+        limit: None,
+    };
+
+    let store = Store::spawn(Db::open(&data.path().join("torflix.db")).unwrap());
+    let root = data.path().join("downloads");
+    let (ada, asked) = store
+        .run_blocking(move |r| {
+            let (title, mut episodes) = series(now_ms() - 60_000);
+            for number in 3..=4 {
+                episodes.push(CatalogEpisode {
+                    number: Some(number),
+                    name: format!("Part {number}"),
+                    ..episodes[1].clone()
+                });
+            }
+            let catalog = r.save_catalog(&title, &episodes)?;
+            let ada = r.create_profile("Ada")?.id;
+            let season: Vec<_> = (1..=4).map(|n| (1, n)).collect();
+            let asked = crate::seasons::ask(r, ada, catalog, &season, &root)?;
+            Ok((ada, asked))
+        })
+        .unwrap();
+    assert_eq!((asked.started, asked.searching), (0, 4));
+
+    let providers = Arc::new(Fake {
+        listings: vec![("torznab", listed)],
+        searches: AtomicUsize::new(0),
+    });
+    let notifier = Arc::new(Recorded::default());
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        download_folder: Some(data.path().join("downloads")),
+        ..Default::default()
+    };
+    let background = start_on(&store, &providers, &config, &notifier, ada, device);
+    let events = background.events();
+    // The last one is looked for too, and not found.
+    until(
+        "the pack's episodes to be queued and the last looked for",
+        || {
+            store
+                .run_blocking(|r| {
+                    Ok(r.downloads()?.len() == 3
+                        && r.jobs()?.iter().any(|j| j.last_error.is_some()))
+                })
+                .unwrap()
+        },
+    );
+    let (downloads, wanted, jobs) = store
+        .run_blocking(|r| Ok((r.downloads()?, r.wanted_downloads()?, r.jobs()?)))
+        .unwrap();
+    assert!(
+        downloads
+            .iter()
+            .all(|d| d.info_hash == pack && d.kept_by(ada))
+    );
+    assert!(downloads.iter().all(|d| d.root.starts_with(data.path())));
+    let titles: Vec<&str> = downloads.iter().map(|d| d.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Show S01E01 · Part 1",
+            "Show S01E02 · Part 2",
+            "Show S01E03 · Part 3"
+        ]
+    );
+    assert_eq!(wanted.len(), 1);
+    assert_eq!(wanted[0].episode, (1, 4));
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert!(jobs[0].next_ms > now_ms(), "it is looked for again later");
+    assert_eq!(
+        providers.searches.load(Ordering::SeqCst),
+        2,
+        "one search for the pack, one for the episode it lacks"
+    );
+    let mut told = false;
+    while let Ok(event) = events.try_recv() {
+        told |= event == Event::Downloads;
+    }
+    assert!(told, "the window starts the downloads");
+    let news = store
+        .run_blocking(move |r| r.notifications(ada, 10))
+        .unwrap();
+    assert!(news.is_empty(), "{news:?}");
+    block_on(background.stop());
+}
+
 /// A followed episode that aired long ago, reached by catching up. The
 /// releases ranked first never answer: their torrents can no longer be
 /// fetched. They are asked beside the one that is still shared, so the

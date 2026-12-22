@@ -30,10 +30,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, ConnectionOptions,
-    CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerOptions, ManagedTorrent,
-    ManagedTorrentState, OfferedBitVFactory, PeerConnectionOptions, Session, SessionOptions,
-    ValidatedTorrentMetaV1Info, create_torrent, spawn_utils::BlockingSpawner,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions,
+    DhtSessionConfig, ListOnlyResponse, ListenerOptions, ManagedTorrent, ManagedTorrentState,
+    OfferedBitVFactory, PeerConnectionOptions, Session, SessionOptions, ValidatedTorrentMetaV1Info,
+    create_torrent, spawn_utils::BlockingSpawner,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::runtime::{Handle, Runtime};
@@ -141,7 +141,24 @@ impl Metainfo {
     }
 }
 
-fn files(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> Vec<TorrentFile> {
+/// Saved metainfo, read without a session.
+pub fn saved(metainfo: &[u8]) -> anyhow::Result<Metainfo> {
+    let torrent =
+        librqbit::torrent_from_bytes(metainfo).context("cannot read the torrent's metainfo")?;
+    let info = torrent
+        .info
+        .data
+        .validate()
+        .context("the torrent's metainfo is invalid")?;
+    Ok(Metainfo {
+        info_hash: torrent.info_hash.as_string(),
+        name: info.name().map(|n| n.into_owned()).unwrap_or_default(),
+        files: files(&info),
+        bytes: metainfo.to_vec(),
+    })
+}
+
+fn files<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>) -> Vec<TorrentFile> {
     info.iter_file_details()
         .map(|f| TorrentFile::new(f.filename.to_vec().join("/"), f.len))
         .collect()

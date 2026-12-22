@@ -39,6 +39,14 @@ pub struct SubtitleMatch {
     pub body: Vec<u8>,
 }
 
+/// An episode a profile asked to download that no source is known for yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WantedDownload {
+    pub profile: ProfileId,
+    pub catalog: i64,
+    pub episode: (u32, u32),
+}
+
 /// A file saved beside a completed download's video.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadFile {
@@ -462,6 +470,53 @@ impl Repo<'_> {
         Ok((download, existing.is_none()))
     }
 
+    /// Remember that `profile` wants an episode downloaded once a source of
+    /// it is found.
+    pub fn want_download(
+        &self,
+        profile: ProfileId,
+        catalog: i64,
+        episode: (u32, u32),
+    ) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO wanted_downloads (profile_id, catalog_id, season, episode, added_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+            params![profile.0, catalog, episode.0, episode.1, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Every episode wanted that has no source yet, asked for first first.
+    pub fn wanted_downloads(&self) -> Result<Vec<WantedDownload>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT profile_id, catalog_id, season, episode FROM wanted_downloads
+             ORDER BY added_ms, catalog_id, season, episode, profile_id",
+        )?;
+        let rows = query.query_map([], |r| {
+            Ok(WantedDownload {
+                profile: ProfileId(r.get(0)?),
+                catalog: r.get(1)?,
+                episode: (r.get(2)?, r.get(3)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `profile` no longer waits for a source of an episode.
+    pub fn forget_wanted(
+        &self,
+        profile: ProfileId,
+        catalog: i64,
+        episode: (u32, u32),
+    ) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM wanted_downloads
+             WHERE profile_id = ?1 AND catalog_id = ?2 AND season = ?3 AND episode = ?4",
+            params![profile.0, catalog, episode.0, episode.1],
+        )?;
+        Ok(())
+    }
+
     pub fn keep_download(&self, id: i64, profile: ProfileId) -> Result<()> {
         self.tx.execute(
             "INSERT INTO download_owners (download_id, profile_id, added_ms) VALUES (?1, ?2, ?3)
@@ -581,6 +636,55 @@ mod tests {
             video_name("Film: One?.mp4"),
             safe_name("Film: One?") + ".mp4"
         );
+    }
+
+    #[test]
+    fn wanted_episodes_are_kept_for_each_profile_until_they_are_settled() {
+        use torflix_core::catalog::{CatalogTitle, TitleKind};
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let ada = r.create_profile("Ada")?.id;
+            let grace = r.create_profile("Grace")?.id;
+            let series = r.save_catalog(
+                &CatalogTitle {
+                    kind: TitleKind::Series,
+                    name: "Coastline".into(),
+                    original_name: None,
+                    year: None,
+                    original_language: None,
+                    overview: String::new(),
+                    runtime: None,
+                    status: String::new(),
+                    genres: Vec::new(),
+                    poster: None,
+                    ids: Vec::new(),
+                    releases: Vec::new(),
+                    credits: Vec::new(),
+                    seasons: vec![1],
+                    network: None,
+                    timezone: None,
+                },
+                &[],
+            )?;
+            for (who, episode) in [(ada, 2), (ada, 1), (ada, 1), (grace, 1)] {
+                r.want_download(who, series, (1, episode))?;
+            }
+            let of = |who| -> Result<Vec<(u32, u32)>> {
+                let mut wanted: Vec<_> = r
+                    .wanted_downloads()?
+                    .into_iter()
+                    .filter(|w| w.profile == who && w.catalog == series)
+                    .map(|w| w.episode)
+                    .collect();
+                wanted.sort();
+                Ok(wanted)
+            };
+            assert_eq!(of(ada)?, [(1, 1), (1, 2)], "asked for twice, wanted once");
+            r.forget_wanted(ada, series, (1, 1))?;
+            assert_eq!((of(ada)?, of(grace)?), (vec![(1, 2)], vec![(1, 1)]));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

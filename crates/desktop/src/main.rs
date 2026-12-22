@@ -16,6 +16,7 @@ compile_error!("Torflix supports Windows and macOS only.");
 mod background;
 mod downloads;
 mod platform;
+mod seasons;
 mod sources;
 mod subtitles;
 mod sync;

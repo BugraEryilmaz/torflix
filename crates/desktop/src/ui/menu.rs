@@ -40,6 +40,9 @@ pub enum Command {
     EpisodeWatched(usize, bool),
     WatchedThrough(usize),
     SeasonWatched(u32, bool),
+    DownloadEpisode(usize),
+    /// What is offered of the season shown.
+    DownloadSeason,
     ChooseSource(usize),
 }
 
@@ -398,6 +401,8 @@ impl Shell {
             Command::SeasonWatched(season, watched) => {
                 self.mark_season(season, watched, window, cx)
             }
+            Command::DownloadEpisode(index) => self.download_episode(index, window, cx),
+            Command::DownloadSeason => self.download_season(window, cx),
             Command::ChooseSource(index) => self.choose_episode_source(index, window, cx),
         }
         cx.notify();
