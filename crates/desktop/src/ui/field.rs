@@ -74,7 +74,8 @@ pub struct Field {
     /// Where its caret was last drawn: candidates are listed there.
     pub(crate) caret_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The button went down in this field and is still held: moving selects.
-    dragging: Rc<Cell<bool>>,
+    /// Where the press was made a drag selects from, until it is let go.
+    dragging: Rc<Cell<Option<usize>>>,
 }
 
 /// What Undo and Redo go back and forth through: the text and caret
@@ -756,7 +757,6 @@ impl Field {
             let to_text = to_text.clone();
             let dragging = self.dragging.clone();
             move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
-                dragging.set(true);
                 let at = to_text(shown_at(&pieces, end, event.position));
                 let mut cursor = cursor.borrow_mut();
                 let kept = (cursor.edited == text).then_some(cursor.caret);
@@ -769,6 +769,7 @@ impl Field {
                     _ if event.modifiers.shift => (at, cursor.anchor.or(kept)),
                     _ => (at, None),
                 };
+                dragging.set(Some(anchor.unwrap_or(caret)));
                 *cursor = Cursor {
                     caret,
                     anchor: anchor.filter(|a| *a != caret),
@@ -786,17 +787,17 @@ impl Field {
             move |event: &MouseMoveEvent, window: &mut Window| {
                 if event.pressed_button != Some(MouseButton::Left) {
                     // Let go where the field did not hear of it.
-                    dragging.set(false);
+                    dragging.set(None);
                 }
-                if !dragging.get() || !focus.is_focused(window) {
+                // It stays put, also as the drag goes back over it.
+                let Some(anchor) = dragging.get().filter(|_| focus.is_focused(window)) else {
                     return;
-                }
+                };
                 let at = to_text(shown_at(&pieces, end, event.position));
                 let mut cursor = cursor.borrow_mut();
                 if cursor.edited != text || cursor.caret == at {
                     return;
                 }
-                let anchor = cursor.anchor.unwrap_or(cursor.caret);
                 cursor.caret = at;
                 cursor.anchor = Some(anchor).filter(|a| *a != at);
                 window.refresh();
@@ -852,7 +853,7 @@ impl Field {
                         });
                         window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
                             if phase == DispatchPhase::Capture {
-                                dragging.set(false);
+                                dragging.set(None);
                             }
                         });
                     },

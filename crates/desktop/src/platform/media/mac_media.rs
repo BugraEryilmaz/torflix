@@ -85,7 +85,11 @@ impl Session {
         }
         let title = NSString::from_str(&now.title);
         let subtitle = NSString::from_str(&now.subtitle);
-        let rate = NSNumber::new_f64(if now.paused || now.opening { 0. } else { 1. });
+        let rate = NSNumber::new_f64(if now.paused || now.opening || now.waiting {
+            0.
+        } else {
+            1.
+        });
         let position = now.position.map(NSNumber::new_f64);
         let duration = now.duration.map(NSNumber::new_f64);
         let mut keys: Vec<&NSString> = unsafe {

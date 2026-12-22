@@ -256,8 +256,8 @@ fn the_selected_card_stays_in_view_at_any_width(cx: &mut TestAppContext) {
             let shelf = &s.shelves[s.current];
             let (left, viewport) = shelf.viewport();
             assert!(viewport > 0. && viewport < width, "{width}: {viewport}");
-            let card = shelf.selected as f32 * STRIDE;
-            assert!(left <= card && card + CARD_WIDTH <= left + viewport + 0.5);
+            let card = shelf.selected as f32 * shelf.stride();
+            assert!(left <= card && card + shelf.stride() - GAP <= left + viewport + 0.5);
         });
     }
 }
@@ -493,7 +493,7 @@ fn widening_at_the_end_of_a_shelf_renders_the_cards_it_reveals(cx: &mut TestAppC
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
     let left = shell.read_with(cx, |s, _| s.shelves[s.shelves.len() - 1].viewport().0);
-    let first_visible = (left / STRIDE).floor() as usize + 1;
+    let first_visible = (left / (crate::ui::card::CARD_WIDTH + GAP)).floor() as usize + 1;
     // The tree of the last frame drawn, without forcing another one.
     let tree = cx
         .update(|window, _| window.debug_a11y_tree_json())
@@ -4464,6 +4464,7 @@ fn another_cut_asks_before_starting_over(cx: &mut TestAppContext) {
     shell.update(cx, |s, _| {
         let session = s.session.as_mut().unwrap();
         session.switcher.origin = Some(torrent_origin('a'));
+        session.opened = true;
         session.state.time = Some(600.);
         session.state.duration = Some(1500.);
     });
@@ -4774,6 +4775,7 @@ fn sources_open(
     shell.update(cx, |s, _| {
         let session = s.session.as_mut().unwrap();
         session.switcher.origin = Some(torrent_origin('a'));
+        session.opened = true;
         session.state.time = Some(600.);
         session.state.duration = Some(1500.);
     });
@@ -5534,6 +5536,7 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
     assert_eq!(sent.try_iter().count(), 0);
 }
 
+mod exact;
 mod journey;
 mod kept;
 mod motion;

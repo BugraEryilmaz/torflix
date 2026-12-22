@@ -125,6 +125,9 @@ pub struct SettingsPage {
     pub category: Category,
     /// The list of parts, for the keyboard.
     pub tabs: FocusHandle,
+    /// It scrolls to the chosen part where they do not all fit.
+    pub(crate) tabs_scroll: ScrollHandle,
+    tab_rows: crate::ui::discover::Rows,
     pub focus: FocusHandle,
     pub(crate) scroll: ScrollHandle,
     /// The Torznab rows, to keep the focused one in view.
@@ -256,6 +259,8 @@ impl SettingsPage {
         Self {
             category: Category::default(),
             tabs: cx.focus_handle().tab_stop(true).tab_index(0),
+            tabs_scroll: ScrollHandle::new(),
+            tab_rows: Default::default(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             order_rows: Default::default(),
@@ -368,6 +373,35 @@ pub(crate) fn section(title: &'static str) -> gpui::Stateful<gpui::Div> {
 
 /// A named row. Screen readers announce the name with its choices.
 pub(crate) fn setting(name: &'static str, control: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+    setting_from(name, control, BESIDE)
+}
+
+/// A [`setting`] whose controls are few, and stay beside its name in a
+/// narrow window too.
+pub(crate) fn short_setting(
+    name: &'static str,
+    control: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
+    setting_from(name, control, 21.25)
+}
+
+/// A setting that unfolds to a form, which has the whole line once `open`.
+pub(crate) fn folding_setting(
+    open: bool,
+    name: &'static str,
+    control: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
+    match open {
+        true => setting(name, control),
+        false => short_setting(name, control),
+    }
+}
+
+fn setting_from(
+    name: &'static str,
+    control: impl IntoElement,
+    least_rems: f32,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(name)
         .role(Role::Group)
@@ -388,11 +422,14 @@ pub(crate) fn setting(name: &'static str, control: impl IntoElement) -> gpui::St
         )
         // In a narrow window the control goes under its name, with the whole
         // line to itself.
-        .child(div().flex_1().min_w(px(BESIDE)).child(control))
+        .child(div().flex_1().min_w(gpui::rems(least_rems)).child(control))
 }
 
-/// The least a setting's controls need to stand beside its name.
-const BESIDE: f32 = 480.;
+/// The window's least height that holds the list of parts with what each has.
+const ROOMY_REMS: f32 = 38.;
+
+/// The least a setting's controls need to stand beside its name, in rems.
+const BESIDE: f32 = 30.;
 
 /// A named line of text, in the same two columns as [`setting`].
 pub(crate) fn fact(name: &'static str, text: impl IntoElement) -> gpui::Stateful<gpui::Div> {
@@ -500,6 +537,10 @@ impl Shell {
             self.settings_page.category = category;
             self.settings_page.scroll_to_top();
         }
+        let page = &self.settings_page;
+        if let Some(place) = Category::ALL.iter().position(|c| *c == category) {
+            page.tab_rows.show(&page.tabs_scroll, place);
+        }
         cx.notify();
     }
 
@@ -537,7 +578,14 @@ impl Shell {
         use crate::ui::style::{FOCUS, HOVER, SELECTED};
         let shown = self.settings_page.category;
         let focused = self.settings_page.tabs.is_focused(window);
+        // What each part holds is said while there is room for all of them.
+        let roomy = window.viewport_size().height / window.rem_size() >= ROOMY_REMS;
         let mut list = div()
+            .on_children_prepainted(self.settings_page.tab_rows.record())
+            .flex()
+            .flex_col()
+            .gap_1();
+        let frame = div()
             .id("settings-tabs")
             .debug_selector(|| "settings-tabs".into())
             .role(Role::TabList)
@@ -546,9 +594,9 @@ impl Shell {
             .on_key_down(cx.listener(Self::tabs_key))
             .flex_none()
             .w(gpui::rems(15.))
-            .flex()
-            .flex_col()
-            .gap_1()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_page.tabs_scroll)
             .pl_6()
             .pr_2()
             .py_2();
@@ -561,6 +609,8 @@ impl Shell {
                     .role(Role::Tab)
                     .aria_label(category.name())
                     .aria_selected(on)
+                    // Assistive technology follows the arrows.
+                    .when(on && focused, |tab| tab.aria_active_descendant())
                     .px_3()
                     .py_2()
                     .rounded_md()
@@ -578,15 +628,17 @@ impl Shell {
                             .when(on, |name| name.font_weight(FontWeight::SEMIBOLD))
                             .child(category.name()),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(category.hint()),
-                    ),
+                    .when(roomy, |tab| {
+                        tab.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(category.hint()),
+                        )
+                    }),
             );
         }
-        list
+        frame.child(list)
     }
 
     /// Change the active profile's settings and save them.

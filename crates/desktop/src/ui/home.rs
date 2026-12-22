@@ -23,7 +23,7 @@ use crate::Config;
 use crate::background::{Background, Command as BackgroundCommand, Event as BackgroundEvent, Live};
 use crate::platform::credentials::Credentials;
 use crate::platform::paths::Paths;
-use crate::ui::card::{ACCENT, CARD_WIDTH, GAP, MUTED, PosterCard, STRIDE, SURFACE};
+use crate::ui::card::{ACCENT, GAP, MUTED, PosterCard, SURFACE};
 use crate::ui::discover::DiscoverPage;
 use crate::ui::downloads::DownloadsPage;
 use crate::ui::icons::Icon;
@@ -138,9 +138,50 @@ pub struct Shelf {
     scroll: ScrollHandle,
     glide: crate::ui::motion::Glide,
     pub(crate) focus: FocusHandle,
+    /// How wide its cards are at the current text size.
+    card: std::cell::Cell<f32>,
 }
 
 impl Shelf {
+    /// From the left edge of one card to that of the next.
+    pub(crate) fn stride(&self) -> f32 {
+        self.card.get() + GAP
+    }
+
+    /// How long the row is, from the first card to the end of the last.
+    fn length(&self) -> f32 {
+        (self.works.len() as f32 * self.stride() - GAP).max(0.)
+    }
+
+    /// Another text size: the cards are `width` wide. The one at the left
+    /// stays there, unless that would push the chosen one out of view.
+    fn size_cards(&self, width: f32) {
+        let before = self.stride();
+        let (left, room) = self.aimed();
+        let shown = self.showing(left, room) == left;
+        if self.card.replace(width) != width {
+            let left = left / before * self.stride();
+            self.jump_to(match shown {
+                true => self.showing(left, room),
+                false => left,
+            });
+        }
+    }
+
+    /// The left edge nearest to `left` with the whole chosen card in a
+    /// viewport `room` wide.
+    fn showing(&self, left: f32, room: f32) -> f32 {
+        let card = self.selected as f32 * self.stride();
+        let end = card + self.card.get();
+        if card < left {
+            card
+        } else if end > left + room {
+            end - room
+        } else {
+            left
+        }
+    }
+
     /// Left edge of the viewport and its width, in content pixels.
     pub(crate) fn viewport(&self) -> (f32, f32) {
         viewport(&self.scroll)
@@ -153,7 +194,7 @@ impl Shelf {
     }
 
     fn offset_for(&self, left: f32) -> gpui::Point<gpui::Pixels> {
-        let max = (self.works.len() as f32 * STRIDE - GAP - self.viewport().1).max(0.);
+        let max = (self.length() - self.viewport().1).max(0.);
         point(px(-left.clamp(0., max)), px(0.))
     }
 
@@ -170,7 +211,7 @@ impl Shelf {
     /// Whether there is more to the left and to the right.
     fn more(&self) -> (bool, bool) {
         let (left, width) = self.aimed();
-        let end = self.works.len() as f32 * STRIDE - GAP;
+        let end = self.length();
         (left > 0.5, left + width < end - 0.5)
     }
 
@@ -180,11 +221,9 @@ impl Shelf {
         if width <= 0. {
             return;
         }
-        let card = self.selected as f32 * STRIDE;
-        if card < left {
-            self.scroll_to(card);
-        } else if card + CARD_WIDTH > left + width {
-            self.scroll_to(card + CARD_WIDTH - width);
+        let shown = self.showing(left, width);
+        if shown != left {
+            self.scroll_to(shown);
         }
     }
 }
@@ -359,6 +398,10 @@ pub(crate) enum Retry {
     Play(u64),
     /// Search the catalog again.
     Search,
+    /// Browse this genre again.
+    Genre(String),
+    /// Play the file of this finished download again.
+    Download(i64),
     /// Open this magnet link or torrent file again.
     Import(String),
     /// Open this search result again, playing it if Play was pressed.
@@ -417,6 +460,14 @@ pub struct Shell {
     /// The menu as it was last drawn, and once closed, while it fades.
     pub(crate) menu_was: Option<crate::ui::menu::MenuFace>,
     pub(crate) menu_gone: Option<(crate::ui::menu::MenuFace, gpui::Task<()>)>,
+    /// The line of notice as it was last drawn, on which page, and once
+    /// cleared, while it leaves.
+    pub(crate) notice_was: Option<(SharedString, Page)>,
+    pub(crate) notice_gone: Option<(SharedString, gpui::Task<()>)>,
+    /// The finished download whose own file was asked for, where its title
+    /// plays from another source by now.
+    pub(crate) copy_played: Option<i64>,
+    pub(crate) notice_height: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
     /// Where cards, results and episodes were last laid out, so a menu
     /// opened from the keyboard appears beside the selected one.
     pub(crate) card_bounds: crate::ui::style::Laid,
@@ -604,6 +655,10 @@ impl Shell {
             menu: None,
             menu_was: None,
             menu_gone: None,
+            notice_was: None,
+            notice_gone: None,
+            copy_played: None,
+            notice_height: Default::default(),
             card_bounds: Default::default(),
             page_scroll: ScrollHandle::new(),
             page_glide: Default::default(),
@@ -930,6 +985,10 @@ impl Shell {
                     .and_then(|s| s.works.get(s.selected))
                     .and_then(|chosen| data.works.iter().position(|w| w.id == chosen.id))
                     .unwrap_or(0);
+                let card = match &old {
+                    Some(shelf) => shelf.card.get(),
+                    None => crate::ui::card::card_width(window.rem_size()),
+                };
                 let (scroll, glide) = old.map(|s| (s.scroll, s.glide)).unwrap_or_default();
                 Shelf {
                     title: data.title,
@@ -939,6 +998,7 @@ impl Shell {
                     scroll,
                     glide,
                     focus: cx.focus_handle().tab_stop(true).tab_index(i as isize),
+                    card: std::cell::Cell::new(card),
                 }
             })
             .collect();
@@ -1260,9 +1320,9 @@ impl Shell {
             return;
         };
         let from = &self.shelves[self.current];
-        let column = from.selected as f32 * STRIDE - from.aimed().0;
+        let column = from.selected as f32 * from.stride() - from.aimed().0;
         let (left, _) = self.shelves[next].aimed();
-        let item = ((column + left + CARD_WIDTH / 2.) / STRIDE).max(0.) as usize;
+        let item = ((column + left + from.card.get() / 2.) / from.stride()).max(0.) as usize;
         self.select(next, item, window, cx);
     }
 
@@ -1623,19 +1683,18 @@ impl Shell {
         let scale = window.scale_factor();
         let viewport_fallback = f32::from(window.viewport_size().width);
         let shelf = &self.shelves[index];
+        shelf.size_cards(crate::ui::card::card_width(window.rem_size()));
         shelf.glide.advance(&shelf.scroll, window, cx);
+        let (card, stride, length) = (shelf.card.get(), shelf.stride(), shelf.length());
         let count = shelf.works.len();
         let focused = shelf.focus.is_focused(window);
         let used = shelf.viewport();
         let (left, width) = used;
         let width = if width > 0. { width } else { viewport_fallback };
         // Render only the cards in view, plus two on each side.
-        let first = ((left / STRIDE).floor() as usize).saturating_sub(2);
-        let last = (((left + width) / STRIDE).ceil() as usize + 2).min(count);
-        let (poster_w, poster_h) = (
-            (CARD_WIDTH * scale).round() as u32,
-            (crate::ui::card::POSTER_HEIGHT * scale).round() as u32,
-        );
+        let first = ((left / stride).floor() as usize).saturating_sub(2);
+        let last = (((left + width) / stride).ceil() as usize + 2).min(count);
+        let (poster_w, poster_h) = crate::ui::card::poster_size(card, scale);
         let mut cards = Vec::with_capacity(last.saturating_sub(first));
         for item in first..last {
             let mut work = self.shelves[index].works[item].clone();
@@ -1649,9 +1708,10 @@ impl Shell {
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(item as f32 * STRIDE))
+                    .left(px(item as f32 * stride))
                     .child(
                         PosterCard::new(("card", work.id as usize), work.clone(), poster)
+                            .width(card)
                             .plays(plays)
                             .selected(selected, focused)
                             .position(item, count)
@@ -1673,7 +1733,7 @@ impl Shell {
             cx.listener(move |this: &mut Self, _, _, cx| {
                 let shelf = &this.shelves[index];
                 let (left, width) = shelf.aimed();
-                shelf.scroll_to(left + delta * (width - STRIDE).max(STRIDE));
+                shelf.scroll_to(left + delta * (width - stride).max(stride));
                 cx.notify();
             })
         };
@@ -1735,7 +1795,7 @@ impl Shell {
                     )
                     .child(div().flex_1())
                     // Only a shelf with more cards than fit scrolls.
-                    .when(count as f32 * STRIDE - GAP > width + 0.5, |row| {
+                    .when(length > width + 0.5, |row| {
                         row.child(
                             arrow("back", "Scroll back", Icon::Left, more_left).on_click(page(-1.)),
                         )
@@ -1754,7 +1814,7 @@ impl Shell {
                     .aria_orientation(Orientation::Horizontal)
                     .relative()
                     .w_full()
-                    .h(crate::ui::card::card_height(window.rem_size()))
+                    .h(crate::ui::card::card_height(card, window.rem_size()))
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&shelf.scroll)
@@ -1763,7 +1823,7 @@ impl Shell {
                         div()
                             .relative()
                             .h_full()
-                            .w(px((count as f32 * STRIDE - GAP).max(0.)))
+                            .w(px(length))
                             .children(cards)
                             // Layout can resize the viewport or clamp its
                             // offset after the cards were chosen, for example
@@ -1996,7 +2056,7 @@ impl Shell {
             // About 15 cards a second at 120 Hz, wrapping at the end.
             let shelf = &self.shelves[bench.shelf];
             let (left, width) = shelf.viewport();
-            let end = shelf.works.len() as f32 * STRIDE - width;
+            let end = shelf.works.len() as f32 * shelf.stride() - width;
             shelf.jump_to(if left + 24. >= end { 0. } else { left + 24. });
             bench.scrolled += (shelf.viewport().0 - left).abs();
             window.request_animation_frame();
@@ -2082,6 +2142,11 @@ impl Render for Shell {
         if finding_next && !self.player_focus.contains_focused(window, cx) {
             self.player_focus.focus(window, cx);
         }
+        // Before the page is built, which measures by it.
+        let rem = rem_size(self.settings.text_size, window.viewport_size());
+        if window.rem_size() != rem {
+            window.set_rem_size(rem);
+        }
         let page = match self.page {
             Page::Title if finding_next => self.handoff_view(window, cx),
             Page::Home => self.home(window, cx).into_any_element(),
@@ -2094,10 +2159,6 @@ impl Render for Shell {
             Page::Activity => self.activity_view(window, cx),
             Page::Shortcuts => self.shortcuts_view(window, cx),
         };
-        let rem = rem_size(self.settings.text_size, window.viewport_size());
-        if window.rem_size() != rem {
-            window.set_rem_size(rem);
-        }
         if (self.page != Page::Player || self.session.is_none())
             && let Ok(host) = &self.video
         {

@@ -212,8 +212,8 @@ impl Shell {
                 .when(selected, |tile| tile.aria_active_descendant())
                 .aria_position_in_set(id + 1)
                 .aria_size_of_set(count)
-                .w(px(150.))
-                .h(px(150.))
+                // In rems: larger text keeps the name in view.
+                .size(gpui::rems(9.375))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -249,7 +249,8 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| this.choose(i, window, cx)))
                     .child(
                         div()
-                            .size(px(64.))
+                            .flex_none()
+                            .size(gpui::rems(4.))
                             .rounded_full()
                             .flex()
                             .items_center()

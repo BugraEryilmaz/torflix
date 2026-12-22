@@ -4,8 +4,8 @@
 //! player and the profile picker shares the top bar and a page header.
 
 use gpui::{
-    Context, FontWeight, MouseButton, MouseDownEvent, Role, SharedString, Window, div, prelude::*,
-    px, rgb, rgba,
+    AnimationExt, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, Role, SharedString,
+    Window, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
@@ -15,6 +15,8 @@ use crate::ui::style;
 
 /// Narrower than this, in rems, the top bar turns compact.
 const COMPACT_REMS: f32 = 52.;
+/// With something playing, the profile's name needs a bar this wide.
+const NAMED_REMS: f32 = 72.;
 /// Notices longer than this, in characters, take their own line.
 const NOTICE_INLINE: usize = 60;
 
@@ -152,6 +154,53 @@ impl Shell {
     /// The bar at the top of every page but the player's.
     ///
     /// Below this width, in rems, the bar drops its wordmark and labels.
+    /// The line of notice that was just cleared: it folds up as it fades,
+    /// out of reach of the keys and the pointer.
+    fn notice_leaving(&mut self, shown: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.notice.is_empty() {
+            self.notice_was = shown.then(|| (self.notice.clone(), self.page));
+            self.notice_gone = None;
+            return None;
+        }
+        // Another page has its own arrival.
+        if let Some((was, page)) = self.notice_was.take()
+            && page == self.page
+            && !cx.reduce_motion()
+        {
+            let gone = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::ui::motion::LEAVE)
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.notice_gone = None;
+                    cx.notify();
+                });
+            });
+            self.notice_gone = Some((was, gone));
+        }
+        let (was, _) = self.notice_gone.as_ref()?;
+        let height = self.notice_height.get();
+        Some(
+            div()
+                .debug_selector(|| "notice-leaving".into())
+                .w_full()
+                .overflow_hidden()
+                .bg(rgb(style::ROW))
+                .text_sm()
+                .text_color(rgb(style::WARNING))
+                .child(div().px_6().py_2().child(was.clone()))
+                .with_animation(
+                    "notice-out",
+                    gpui::Animation::new(crate::ui::motion::LEAVE),
+                    move |line, gone| {
+                        let left = (1. - gone).clamp(0., 1.);
+                        line.h(height * left).opacity(left)
+                    },
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn nav_bar(
         &mut self,
         window: &mut Window,
@@ -160,6 +209,11 @@ impl Shell {
         // Too narrow for every label: the wordmark goes and the buttons on
         // the right keep only their symbols.
         let compact = window.viewport_size().width / window.rem_size() < COMPACT_REMS;
+        // What is playing takes room that the profile's name otherwise has:
+        // its circle says enough, and a name cut to a letter says nothing.
+        let named = !compact
+            && (self.session.is_none()
+                || window.viewport_size().width / window.rem_size() >= NAMED_REMS);
         // A title page belongs to the tab it was opened from.
         let current = match self.page {
             Page::Title => match self.back_target() {
@@ -259,6 +313,8 @@ impl Shell {
             });
         let long = self.notice.chars().count() > NOTICE_INLINE || compact || failure.is_some();
         let notice = self.notice.clone();
+        let leaving = self.notice_leaving(long, cx);
+        let notice_height = self.notice_height.clone();
         let bar = div()
             .id("top-bar")
             .role(Role::Navigation)
@@ -351,8 +407,10 @@ impl Shell {
                     .role(Role::Status)
                     .aria_label(self.notice.clone())
                     .flex_1()
-                    .min_w(px(40.))
-                    .px_3()
+                    // No room is kept for what is not said here.
+                    .when(!long && !self.notice.is_empty(), |slot| {
+                        slot.min_w(px(40.)).px_3()
+                    })
                     .truncate()
                     .text_sm()
                     .text_color(rgb(style::WARNING))
@@ -385,6 +443,8 @@ impl Shell {
                             "{doing} {playing}. Show the player"
                         )))
                         .aria_keyshortcuts("C")
+                        // Its name in full, which a narrow window cuts.
+                        .tooltip(crate::ui::style::tip(playing.clone()))
                         .max_w(px(320.))
                         .truncate()
                         .rounded_full()
@@ -476,13 +536,16 @@ impl Shell {
                             .font_weight(FontWeight::BOLD)
                             .child(profile.chars().take(1).collect::<String>().to_uppercase()),
                     )
-                    .when(!compact, |button| {
+                    .when(named, |button| {
                         button.child(div().min_w_0().truncate().child(profile.to_string()))
                     })
                     .aria_label(SharedString::from(format!(
                         "Profile {profile}. Switch profile"
                     )))
                     .aria_keyshortcuts("P")
+                    .when(!named, |button| {
+                        button.tooltip(style::tip(format!("{profile}. Switch profile")))
+                    })
                     .debug_selector(|| "profile".into())
                     .ml_1()
                     .max_w(px(200.))
@@ -506,6 +569,7 @@ impl Shell {
                 .size_full(),
             )
             .child(bar)
+            .children(leaving)
             .when(long && !notice.is_empty(), |header| {
                 header.child(crate::ui::motion::fade(
                     "notice-in",
@@ -514,6 +578,19 @@ impl Shell {
                         .debug_selector(|| "notice-line".into())
                         .role(Role::Status)
                         .aria_label(notice.clone())
+                        .relative()
+                        .child(
+                            gpui::canvas(
+                                move |area: gpui::Bounds<gpui::Pixels>, _, _| {
+                                    notice_height.set(area.size.height)
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
                         .w_full()
                         .px_6()
                         .py_2()
@@ -566,7 +643,11 @@ impl Shell {
                             };
                             let action = match &retry {
                                 Retry::Play(_) => Some(("Try again", "Try playing it again")),
+                                Retry::Download(_) => {
+                                    Some(("Try again", "Try playing the download again"))
+                                }
                                 Retry::Search => Some(("Try again", "Search again")),
+                                Retry::Genre(_) => Some(("Try again", "Ask for the genre again")),
                                 Retry::Import(_) => Some(("Try again", "Open the torrent again")),
                                 Retry::OpenHit(_, play) | Retry::OpenCard(_, play) => Some((
                                     "Try again",
@@ -740,7 +821,14 @@ impl Shell {
                     None => self.report("That title is no longer in the library".into(), cx),
                 }
             }
+            Retry::Download(id) => self.play_download(id, window, cx),
             Retry::Search => self.search_titles(window, cx),
+            Retry::Genre(genre) => {
+                if self.page != Page::Discover {
+                    self.show_discover(window, cx);
+                }
+                self.choose_genre(Some(genre), window, cx)
+            }
             Retry::Import(input) => self.resolve_input(input, window, cx),
             Retry::OpenHit(hit, play) => {
                 if play {

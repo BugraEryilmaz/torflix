@@ -156,6 +156,12 @@ pub struct DownloadsPage {
     pub(crate) detail: Option<i64>,
     /// The question's safe answer, which takes the keys when it is asked.
     keep_focus: FocusHandle,
+    /// The rows, to bring one into view.
+    rows: crate::ui::discover::Rows,
+    /// The missing download the viewer was sent to, whose first button has
+    /// `row_focus`.
+    shown: Option<i64>,
+    pub(crate) row_focus: FocusHandle,
 }
 
 impl DownloadsPage {
@@ -172,6 +178,9 @@ impl DownloadsPage {
             starts_over: false,
             detail: None,
             keep_focus: cx.focus_handle(),
+            rows: Default::default(),
+            shown: None,
+            row_focus: cx.focus_handle(),
         }
     }
 
@@ -192,8 +201,75 @@ impl Shell {
             return;
         }
         self.navigate(Page::Downloads);
+        self.downloads.shown = None;
         self.downloads.focus.focus(window, cx);
         self.check_downloads(false, cx);
+    }
+
+    /// The Downloads page at one of them, with the keys on its way back when
+    /// its file is not where it was.
+    pub(crate) fn show_download(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_downloads(window, cx);
+        let me = self.profile.as_ref().map(|p| p.id);
+        let Some((place, d)) = self
+            .downloads
+            .list
+            .iter()
+            .filter(|d| d.owners.is_empty() || me.is_some_and(|p| d.kept_by(p)))
+            .enumerate()
+            .find(|(_, d)| d.id == id)
+        else {
+            return;
+        };
+        self.downloads.rows.show(&self.downloads.scroll, place);
+        if d.state == State::Missing {
+            self.downloads.shown = Some(id);
+            self.downloads.row_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The finished download `work` was asked to play from, when the library
+    /// has its title on another source.
+    pub(crate) fn copy_of(&self, work: &crate::ui::library::Work) -> Option<i64> {
+        let Some(crate::ui::library::Source::Torrent { info_hash, file }) = &work.source else {
+            return None;
+        };
+        if self
+            .card(work.id)
+            .is_none_or(|own| own.source == work.source)
+        {
+            return None;
+        }
+        self.downloads
+            .list
+            .iter()
+            .find(|d| d.info_hash == *info_hash && d.file == *file)
+            .map(|d| d.id)
+    }
+
+    /// Play the file of a finished download, whichever source its title
+    /// plays from by now, also in place of that source when it plays.
+    pub(crate) fn play_download(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.downloads.list.iter().find(|d| d.id == id);
+        let Some((mut card, d)) =
+            found.and_then(|d| Some((self.card(d.work?.0 as u64)?, d.clone())))
+        else {
+            return;
+        };
+        card.source = Some(crate::ui::library::Source::Torrent {
+            info_hash: d.info_hash.clone(),
+            file: d.file,
+        });
+        let elsewhere = self.session.as_ref().is_some_and(|session| {
+            session.card == card.id
+                && !matches!(&session.switcher.origin,
+                    Some(crate::sources::Origin::File(path)) if *path == d.video())
+        });
+        match elsewhere {
+            true => self.play_instead(&card, window, cx),
+            false => self.play_card(&card, window, cx),
+        }
     }
 
     /// Requeue interrupted downloads, notice missing drives and recover
@@ -794,6 +870,9 @@ impl Shell {
                 actions = actions
                     .child(
                         leading("locate", "Locate…", format!("Show where {title} is now"))
+                            .when(self.downloads.shown == Some(id), |first| {
+                                first.track_focus(&self.downloads.row_focus)
+                            })
                             .on_click(
                                 cx.listener(move |this, _, w, cx| this.locate_download(id, w, cx)),
                             ),
@@ -817,12 +896,8 @@ impl Shell {
             }
             State::Complete => {
                 let video = d.video();
-                let own = crate::ui::library::Source::Torrent {
-                    info_hash: d.info_hash.clone(),
-                    file: d.file,
-                };
                 // Its card plays it from disk, where Home would.
-                if let Some(work) = d.work.filter(|w| self.card(w.0 as u64).is_some()) {
+                if d.work.is_some_and(|w| self.card(w.0 as u64).is_some()) {
                     actions = actions.child(
                         button_style(true)
                             .debug_selector(move || format!("download-{id}-play"))
@@ -831,14 +906,9 @@ impl Shell {
                             .aria_label(SharedString::from(format!("Play {title}")))
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if let Some(mut card) = this.card(work.0 as u64) {
-                                    // The file of this row, whichever source
-                                    // its title plays from by now.
-                                    card.source = Some(own.clone());
-                                    this.play_card(&card, w, cx);
-                                }
-                            }))
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.play_download(id, w, cx)),
+                            )
                             .child("▶ Play"),
                     );
                 }
@@ -1197,6 +1267,11 @@ impl Shell {
             .flex_col()
             .gap_3();
         let scale = window.scale_factor();
+        let mut rows = div()
+            .on_children_prepainted(self.downloads.rows.record())
+            .flex()
+            .flex_col()
+            .gap_3();
         for d in &shown {
             // Its title's poster, from the card the library has for it.
             let artwork = d
@@ -1211,7 +1286,10 @@ impl Shell {
                 cx,
             );
             let twin = shown.iter().any(|o| o.id != d.id && o.title == d.title);
-            list = list.child(self.download_row(d, art, twin, cx));
+            rows = rows.child(self.download_row(d, art, twin, cx));
+        }
+        if !shown.is_empty() {
+            list = list.child(rows);
         }
         if shown.is_empty() && self.downloads.loaded {
             let library = self.shelves.iter().any(|shelf| {
@@ -1236,8 +1314,8 @@ impl Shell {
                             .child("Nothing downloaded yet"),
                     )
                     .child(div().text_color(rgb(MUTED)).child(
-                        "Downloads play without a connection. On Home, open a title's menu with \
-                         a right click and choose Download for offline, or select it and press W.",
+                        "Downloads play without a connection. On Home, open a title's ⋯ menu \
+                         and choose Download for offline, or select it and press W.",
                     ))
                     .child(
                         div()

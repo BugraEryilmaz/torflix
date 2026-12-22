@@ -98,6 +98,7 @@ impl Shell {
             // Its source may still be connecting: nothing plays yet.
             opening: self.opening(),
             paused: session.state.paused,
+            waiting: session.state.starving,
             next: session.next.is_some(),
             position: session.state.time,
             duration: session.state.duration,

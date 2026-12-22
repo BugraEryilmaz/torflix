@@ -14,7 +14,7 @@ use crate::sources::{self, Saved, SavedEndpoint, SavedFeed};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::Shell;
-use crate::ui::settings::{chip, choices, note, section, setting};
+use crate::ui::settings::{chip, choices, folding_setting, note, section, short_setting};
 use crate::ui::style;
 use crate::ui::style::tab_button_style as button_style;
 
@@ -479,9 +479,9 @@ impl Shell {
                 "Automatic picks the best this display shows. Without “Only this quality”, a \
                  better-seeded or checked source of another quality can still rank first.",
             ))
-            .child(setting("Quality", quality.child(insist)))
-            .child(setting("HDR", hdr))
-            .child(setting("Release dates for", region))
+            .child(short_setting("Quality", quality.child(insist)))
+            .child(short_setting("HDR", hdr))
+            .child(short_setting("Release dates for", region))
     }
 
     /// Where titles play from, as far as most need: the free films, torrents
@@ -588,8 +588,8 @@ impl Shell {
                 "The free films work as they are. Most other titles come as torrents, from the \
                  sources you add below.",
             ))
-            .child(setting("Free films", choices().child(archive)))
-            .child(setting(
+            .child(short_setting("Free films", choices().child(archive)))
+            .child(short_setting(
                 "Torrents",
                 div()
                     .flex()
@@ -604,7 +604,7 @@ impl Shell {
                          stops and when Torflix quits.",
                     )),
             ))
-            .child(setting("Working now", health))
+            .child(short_setting("Working now", health))
     }
 
     /// The viewer's own sources: what is added in sight, and each form for
@@ -960,7 +960,9 @@ impl Shell {
             ))
             .child(ways)
             .child(
-                setting(
+                // The form it unfolds to has the whole line.
+                folding_setting(
+                    indexer_open || count > 0,
                     "Torrent indexers",
                     // Takes the rest of the line, so the note wraps inside it.
                     div()
@@ -1015,7 +1017,8 @@ impl Shell {
                 )
                 .items_start(),
             )
-            .child(setting(
+            .child(folding_setting(
+                feed_open,
                 "RSS feeds",
                 div()
                     .flex()
@@ -1036,7 +1039,8 @@ impl Shell {
                             )
                     })),
             ))
-            .child(setting(
+            .child(folding_setting(
+                host_open,
                 "PeerTube",
                 div()
                     .flex()

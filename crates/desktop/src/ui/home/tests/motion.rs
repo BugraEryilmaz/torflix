@@ -379,7 +379,9 @@ fn a_title_still_opening_opens_again_from_another_source(cx: &mut TestAppContext
     settle(cx);
     let id = shell.update_in(cx, |s, window, cx| {
         let session = s.session.as_mut().unwrap();
-        session.state.time = None;
+        // A position is known before the first picture, and plays nothing.
+        session.state.time = Some(30.);
+        session.state.presented = false;
         let other = session.switcher.sources.iter().position(|s| !s.current);
         let id = session.id;
         s.switch_to(other.expect("the other source"), false, window, cx);
@@ -794,7 +796,7 @@ fn space_chooses_in_an_open_list(cx: &mut TestAppContext) {
 }
 
 /// The name of what assistive technology follows in the list with the keys.
-fn followed(cx: &mut VisualTestContext) -> String {
+pub(super) fn followed(cx: &mut VisualTestContext) -> String {
     let tree: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
     let Some(id) = tree["active_descendant_focus"].as_str() else {
         return String::new();

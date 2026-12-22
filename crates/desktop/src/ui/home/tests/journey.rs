@@ -3605,7 +3605,9 @@ fn the_player_finds_another_source_while_it_plays(cx: &mut TestAppContext) {
     // The switch stops short of opening the target on a worker, which a
     // deterministic test cannot run: as if playback had not opened yet.
     shell.update(cx, |s, _| {
-        s.session.as_mut().unwrap().switcher.origin = None
+        let session = s.session.as_mut().unwrap();
+        session.opened = true;
+        session.switcher.origin = None
     });
     shell.update_in(cx, |s, window, cx| {
         s.checked(index, pack('c'), 0, window, cx)

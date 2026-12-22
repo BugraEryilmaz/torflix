@@ -96,7 +96,7 @@ fn tmdb_trouble(error: &str) -> Trouble {
     let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
     if says(&["401", "unauthori", "invalid api key"]) {
         Trouble::Token
-    } else if says(&["dns", "connect", "timed out", "network"]) {
+    } else if says(&["dns", "connect", "timed out", "no answer within", "network"]) {
         Trouble::Connection
     } else {
         Trouble::Other
@@ -130,6 +130,9 @@ impl Browse {
         }
     }
 }
+
+/// This many results are in sight together with their heading.
+const ONE_WINDOW: usize = 4;
 
 /// TMDB lists this many titles to a page: fewer are all there is.
 const FULL_PAGE: usize = 20;
@@ -807,6 +810,12 @@ impl Shell {
                 .is_some_and(|k| !k.trim().is_empty())
         {
             self.search_titles(window, cx);
+        } else if let Some(genre) = self.discover.genre.clone()
+            && self.discover.browsing.is_none()
+            && !self.discover.searching
+        {
+            // A genre chosen then, or that did not load, likewise.
+            self.choose_genre(Some(genre), window, cx);
         }
         cx.notify();
     }
@@ -1138,18 +1147,33 @@ impl Shell {
             }
             Err(e) => {
                 self.discover.status = SharedString::default();
-                let (said, retry) = match tmdb_trouble(&e) {
-                    Trouble::Token => (
+                // A genre was asked for, and nothing typed: it is asked again.
+                let genre = self
+                    .discover
+                    .genre
+                    .clone()
+                    .filter(|_| self.discover.asking.is_empty());
+                let (said, retry) = match (tmdb_trouble(&e), genre) {
+                    (Trouble::Connection, Some(genre)) => (
+                        "These titles could not be loaded: TMDB cannot be reached. Check the \
+                         connection and try again.",
+                        Retry::Genre(genre),
+                    ),
+                    (Trouble::Other, Some(genre)) => (
+                        "TMDB did not send these titles. Try again in a moment.",
+                        Retry::Genre(genre),
+                    ),
+                    (Trouble::Token, _) => (
                         "TMDB did not accept the token, so search cannot run. Saved titles \
                          still open from Home.",
                         Retry::Accounts,
                     ),
-                    Trouble::Connection => (
+                    (Trouble::Connection, None) => (
                         "Search could not reach TMDB. Check the connection and try again; \
                          saved titles still open from Home.",
                         Retry::Search,
                     ),
-                    Trouble::Other => (
+                    (Trouble::Other, None) => (
                         "TMDB did not answer the search. Try again in a moment; saved titles \
                          still open from Home.",
                         Retry::Search,
@@ -1512,7 +1536,7 @@ impl Shell {
             "You might also like"
         };
         let room = f32::from(window.viewport_size().width) - 2. * PAGE_PAD;
-        let (per_row, width) = crate::ui::card::fill(room);
+        let (per_row, width) = crate::ui::card::fill(room, window.rem_size());
         let (poster_w, poster_h) = crate::ui::card::poster_size(width, window.scale_factor());
         let (all, total) = (view.related_all, view.related.len());
         let shown = if all { total } else { per_row };
@@ -4029,9 +4053,9 @@ impl Shell {
         // A short window keeps the first row's names in view: closer
         // parts, and cards no wider than a shelf's by more than a little.
         let short = window.viewport_size().height / window.rem_size() < SHORT_REMS;
-        let (_, card_width) = crate::ui::card::fill(room);
+        let (_, card_width) = crate::ui::card::fill(room, window.rem_size());
         let card_width = if short {
-            card_width.min(crate::ui::card::CARD_WIDTH * 1.15)
+            card_width.min(crate::ui::card::card_width(window.rem_size()) * 1.15)
         } else {
             card_width
         };
@@ -4225,6 +4249,43 @@ impl Shell {
             );
         }
         parts.push(heading);
+        // Part of the first page is missing: said where the viewer starts to
+        // read, and again under a list that is longer than the window.
+        let missing = |id: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Status)
+                .aria_label("Some titles did not load.")
+                .text_sm()
+                .text_color(rgb(style::CAUTION))
+                .child("Some titles did not load.")
+        };
+        let told_above = {
+            let browse = &self.discover.browse;
+            browse.failed && browse.page == 0 && !suggesting && !self.discover.searching
+        };
+        if told_above {
+            parts.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(missing("browse-partial"))
+                    .child(
+                        style::tabbable(style::button("browse-again", "Try again", false))
+                            .debug_selector(|| "browse-again".into())
+                            .aria_label("Try again to load the titles that are missing")
+                            .text_sm()
+                            .py_1()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.browse_more(window, cx)),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
         if self.discover.searching {
             // The results before stay until the new ones are in.
             parts.push(
@@ -4326,37 +4387,29 @@ impl Shell {
                     )
                     .into_any_element(),
                 );
-            } else if browse.more {
+            } else if browse.more && !(told_above && count <= ONE_WINDOW) {
                 parts.push(
-                    row.when(browse.failed, |row| {
-                        row.child(
-                            div()
-                                .id("browse-failed")
-                                .role(Role::Status)
-                                .aria_label("Some titles did not load.")
-                                .text_sm()
-                                .text_color(rgb(style::CAUTION))
-                                .child("Some titles did not load."),
+                    row.when(browse.failed, |row| row.child(missing("browse-failed")))
+                        .child(
+                            style::tabbable(style::button(
+                                "browse-more",
+                                if browse.failed {
+                                    "Try again"
+                                } else {
+                                    "Show more"
+                                },
+                                false,
+                            ))
+                            .debug_selector(|| "browse-more".into())
+                            .aria_label(SharedString::from(match browse.failed {
+                                true => format!("Try again to show more {titles}"),
+                                false => format!("Show more {titles}"),
+                            }))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.browse_more(window, cx)),
+                            ),
                         )
-                    })
-                    .child(
-                        style::tabbable(style::button(
-                            "browse-more",
-                            if browse.failed {
-                                "Try again"
-                            } else {
-                                "Show more"
-                            },
-                            false,
-                        ))
-                        .debug_selector(|| "browse-more".into())
-                        .aria_label(SharedString::from(match browse.failed {
-                            true => format!("Try again to show more {titles}"),
-                            false => format!("Show more {titles}"),
-                        }))
-                        .on_click(cx.listener(|this, _, window, cx| this.browse_more(window, cx))),
-                    )
-                    .into_any_element(),
+                        .into_any_element(),
                 );
             } else if browse.ended {
                 let said = SharedString::from(format!("TMDB has no more {titles}."));
@@ -4746,12 +4799,7 @@ impl Shell {
                     .gap_2()
                     .children(rows),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(style::FAINT))
-                    .child("↑ ↓ to move · Enter to play"),
-            );
+            .child(self.chrome.list_hint(cx));
         Some((said, Some(list.into_any_element())))
     }
 
@@ -5568,7 +5616,8 @@ impl Shell {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(44.))
+                        // In rems, so larger text keeps it on one line.
+                        .w(gpui::rems(2.75))
                         .text_color(rgb(style::FAINT))
                         .child(label),
                 )

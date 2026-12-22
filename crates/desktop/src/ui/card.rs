@@ -10,21 +10,33 @@ use crate::ui::poster::Poster;
 
 pub const CARD_WIDTH: f32 = 168.;
 pub const POSTER_HEIGHT: f32 = 252.;
-/// The poster keeps its size; the title and the line under it grow with
-/// the interface text size.
-pub fn card_height(rem: gpui::Pixels) -> gpui::Pixels {
-    px(POSTER_HEIGHT) + rem * (54. / 16.)
-}
 pub const GAP: f32 = 16.;
-pub const STRIDE: f32 = CARD_WIDTH + GAP;
+
+/// How wide a card on a shelf is. Larger text makes it wider by half as
+/// much, so the names and labels on it still fit and a row still holds
+/// several.
+pub fn card_width(rem: Pixels) -> f32 {
+    let text = f32::from(rem) / 16.;
+    (CARD_WIDTH * (1. + (text - 1.).max(0.) / 2.)).round()
+}
+
+fn poster_height(width: f32) -> f32 {
+    (width * POSTER_HEIGHT / CARD_WIDTH).round()
+}
+
+/// The poster and, growing with the text size, the two lines under it.
+pub fn card_height(width: f32, rem: Pixels) -> Pixels {
+    px(poster_height(width)) + rem * (54. / 16.)
+}
 
 /// A grid of cards in a row `room` wide: how many fit, and how wide each is
 /// so that they fill the row to its end. A card is never narrower than on a
 /// shelf, and a lone one in a narrow window does not grow out of proportion.
-pub fn fill(room: f32) -> (usize, f32) {
-    let per_row = (((room + GAP) / STRIDE).floor() as usize).max(1);
+pub fn fill(room: f32, rem: Pixels) -> (usize, f32) {
+    let least = card_width(rem);
+    let per_row = (((room + GAP) / (least + GAP)).floor() as usize).max(1);
     let width = ((room - GAP * (per_row as f32 - 1.)) / per_row as f32).floor();
-    (per_row, width.clamp(CARD_WIDTH, CARD_WIDTH * 1.35))
+    (per_row, width.clamp(least, least * 1.35))
 }
 
 /// The size a poster is decoded at for a card `width` wide at `scale`. It
@@ -215,7 +227,7 @@ impl RenderOnce for PosterCard {
         let progress = self.work.progress();
         let (title, caption) = self.work.lines();
         let width = self.width;
-        let poster_height = (width * POSTER_HEIGHT / CARD_WIDTH).round();
+        let poster_height = poster_height(width);
         let room = px(width);
         let title = fit(title, rem * 0.875, FontWeight::MEDIUM, room, window);
         let caption = fit(caption, rem * 0.75, FontWeight::NORMAL, room, window);
@@ -248,7 +260,7 @@ impl RenderOnce for PosterCard {
             .aria_size_of_set(self.count)
             .when(self.selected, |card| card.aria_active_descendant())
             .w(px(width))
-            .h(card_height(rem) + px(poster_height - POSTER_HEIGHT))
+            .h(card_height(width, rem))
             .flex()
             .flex_col()
             .gap_2()

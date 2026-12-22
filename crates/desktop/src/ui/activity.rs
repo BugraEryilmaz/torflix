@@ -83,8 +83,11 @@ enum Act {
     Work(torflix_core::WorkId),
     /// An episode found through its series' page.
     Open(Open),
-    /// Its download is gone: what there is to see is the list of them.
-    Downloads,
+    /// A finished download, from its own file.
+    Download(i64),
+    /// Its download is gone: what there is to see is the list of them, at
+    /// this one while it is listed.
+    Downloads(i64),
 }
 
 pub struct ActivityPage {
@@ -472,18 +475,18 @@ impl Shell {
             }
             ("download", id) => {
                 let id: i64 = id.parse().ok()?;
-                let work = self
-                    .downloads
-                    .list
-                    .iter()
-                    // Its file moved or was deleted since: Downloads says so,
-                    // and has the way on.
-                    .find(|d| {
-                        d.id == id && d.state == torflix_core::policy::download::State::Complete
-                    })
-                    .and_then(|d| d.work)
-                    .filter(|work| self.card(work.0 as u64).is_some());
-                Some(work.map_or(Act::Downloads, Act::Work))
+                // Its file moved or was deleted since: Downloads says so,
+                // and has the way on.
+                let plays = self.downloads.list.iter().any(|d| {
+                    d.id == id
+                        && d.state == torflix_core::policy::download::State::Complete
+                        && d.work
+                            .is_some_and(|work| self.card(work.0 as u64).is_some())
+                });
+                Some(match plays {
+                    true => Act::Download(id),
+                    false => Act::Downloads(id),
+                })
             }
             _ => None,
         }
@@ -551,7 +554,8 @@ impl Shell {
         match act {
             Act::Work(work) => self.play_show(work, window, cx),
             Act::Open(open) => self.open_card(open, true, window, cx),
-            Act::Downloads => self.show_downloads(window, cx),
+            Act::Download(id) => self.play_download(id, window, cx),
+            Act::Downloads(id) => self.show_download(id, window, cx),
         }
     }
 
@@ -1141,7 +1145,7 @@ impl Shell {
                     )
                     .when_some(act, |row, act| {
                         let (text, said) = match act {
-                            Act::Downloads => (
+                            Act::Downloads(_) => (
                                 "Open Downloads",
                                 format!("Open Downloads. {} is not there any more", n.title),
                             ),

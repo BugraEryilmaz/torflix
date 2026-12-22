@@ -360,6 +360,7 @@ impl Shell {
         let limit = self.config.limit.unwrap_or(self.device.cache_limit_mib);
         let (config, device, store) =
             (self.config.clone(), self.device.clone(), self.store.clone());
+        let opening = self.opening();
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -372,9 +373,10 @@ impl Shell {
             cx.notify();
             return;
         }
-        // Nothing plays yet, so there is no moment to carry over: the title
-        // opens again from the other source.
-        if !target.current && session.state.time.is_none() {
+        // Nothing was shown yet, whatever position is known by now, so there
+        // is no moment to carry over: the title opens again from the other
+        // source.
+        if !target.current && (opening || session.state.time.is_none()) {
             self.open_from(target, window, cx);
             return;
         }

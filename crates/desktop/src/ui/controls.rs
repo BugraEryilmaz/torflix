@@ -153,6 +153,51 @@ fn label(text: &str) -> gpui::Div {
     div().text_color(rgb(MUTED)).child(text.to_owned())
 }
 
+/// There is more of a list than fits, further down.
+fn more_below(scroll: &gpui::ScrollHandle) -> bool {
+    scroll.max_offset().y + scroll.offset().y > px(8.)
+}
+
+/// How long a list is, is known once it is laid out: when that is not what
+/// was `drawn`, it is drawn again. Goes after the list.
+fn drawn_as(
+    scroll: &gpui::ScrollHandle,
+    drawn: bool,
+    cx: &Context<Shell>,
+) -> impl IntoElement + use<> {
+    let (scroll, shell) = (scroll.clone(), cx.entity_id());
+    gpui::canvas(
+        move |_, window, _| {
+            if more_below(&scroll) != drawn {
+                window.on_next_frame(move |_, cx| cx.notify(shell));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .size_0()
+}
+
+impl Chrome {
+    /// Under a list on the opening card: its keys, and whether there is
+    /// more of it than is seen.
+    pub(crate) fn list_hint(&self, cx: &Context<Shell>) -> gpui::Div {
+        let more = more_below(&self.panel_scroll);
+        div()
+            .debug_selector(move || match more {
+                true => "handoff-more".into(),
+                false => "handoff-all".into(),
+            })
+            .flex_none()
+            .text_xs()
+            .text_color(rgb(if more { 0xcfcde6 } else { style::FAINT }))
+            .child(match more {
+                true => "Scroll for more ↓  ·  ↑ ↓ to move  ·  Enter to play",
+                false => "↑ ↓ to move · Enter to play",
+            })
+            .child(drawn_as(&self.panel_scroll, more, cx))
+    }
+}
+
 /// How wide each panel is: what stands beside one keeps clear of it.
 const TRACKS_WIDTH: f32 = 340.;
 const DETAILS_WIDTH: f32 = 460.;
@@ -1824,12 +1869,7 @@ impl Shell {
                         .gap_2()
                         .children(rows),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(style::FAINT))
-                        .child("↑ ↓ to move · Enter to play"),
-                )
+                .child(self.chrome.list_hint(cx))
                 .into_any_element(),
         )
     }
@@ -2293,10 +2333,7 @@ impl Shell {
         let bar = self.bar_layer(window, cx);
         let zone = bar_zone(window);
         let panel_open = self.panel.is_some();
-        let more_below = {
-            let scroll = &self.chrome.panel_scroll;
-            scroll.max_offset().y + scroll.offset().y > px(8.)
-        };
+        let more_below = more_below(&self.chrome.panel_scroll);
         let stage = self.opening_stage(cx);
         let panel_width = self.panel.map(|panel| match panel {
             Panel::Details => DETAILS_WIDTH,
@@ -2563,6 +2600,7 @@ impl Shell {
                             }),
                         )
                         .child(panel)
+                        .child(drawn_as(&self.chrome.panel_scroll, more_below, cx))
                         // More below than fits: said on a line of its own,
                         // so a cut-off panel never looks like all of it and
                         // nothing in it is covered.

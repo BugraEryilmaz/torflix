@@ -31,6 +31,8 @@ pub struct NowPlaying {
     pub paused: bool,
     /// Nothing plays yet: only Stop acts.
     pub opening: bool,
+    /// It waits for data: the position stands still.
+    pub waiting: bool,
     /// A next episode can be played.
     pub next: bool,
     /// Seconds.
@@ -96,7 +98,7 @@ fn same(shown: Option<&(NowPlaying, std::time::Instant)>, now: Option<&NowPlayin
     match (shown, now) {
         (None, None) => true,
         (Some((a, at)), Some(b)) => {
-            let moved = if a.paused {
+            let moved = if a.paused || a.waiting {
                 0.
             } else {
                 at.elapsed().as_secs_f64()
@@ -105,6 +107,7 @@ fn same(shown: Option<&(NowPlaying, std::time::Instant)>, now: Option<&NowPlayin
                 && a.subtitle == b.subtitle
                 && a.paused == b.paused
                 && a.opening == b.opening
+                && a.waiting == b.waiting
                 && a.next == b.next
                 && a.duration == b.duration
                 && match (a.position, b.position) {
@@ -309,6 +312,7 @@ mod tests {
         let title = format!("Torflix check {}", std::process::id());
         let now = NowPlaying {
             opening: false,
+            waiting: false,
             title: title.clone(),
             subtitle: "S1 E3 · The Pier".into(),
             paused: false,
@@ -467,6 +471,7 @@ mod tests {
     fn playing(position: f64) -> NowPlaying {
         NowPlaying {
             opening: false,
+            waiting: false,
             title: "Coastline".into(),
             subtitle: "S1 E3 · The Pier".into(),
             paused: false,

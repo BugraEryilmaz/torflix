@@ -320,7 +320,12 @@ impl Shell {
 
     /// Play `work` in place of what plays now: the player says at once what
     /// is opening, while the other one stops and saves its place.
-    fn play_instead(&mut self, work: &Work, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn play_instead(
+        &mut self,
+        work: &Work,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.play_after = Some((work.clone(), self.from_start));
         self.after_stop = AfterStop::Other;
         self.panel = None;
@@ -357,7 +362,17 @@ impl Shell {
         }
         if let Some(session) = &self.session {
             if session.card == work.id {
-                self.show_controls(window, cx);
+                // The one that plays already: to its player, or from its
+                // beginning where that was asked.
+                if self.from_start && self.opening() {
+                    self.play_instead(work, window, cx);
+                } else {
+                    if self.from_start {
+                        self.perform(Action::SeekTo(0), window, cx);
+                        self.perform(Action::Paused(false), window, cx);
+                    }
+                    self.show_controls(window, cx);
+                }
             } else {
                 self.play_instead(work, window, cx);
             }
@@ -365,6 +380,7 @@ impl Shell {
         }
         self.autoplay = None;
         self.discover.replace = None;
+        self.copy_played = self.copy_of(work);
         let Some(source) = work.source.clone() else {
             self.notice = format!("“{}” is a sample card with no source", work.title).into();
             cx.notify();
@@ -978,7 +994,10 @@ impl Shell {
                     self.notice = format!("Playback failed: {said}.{remedy}").into();
                     self.failure = Some(crate::ui::home::Failure {
                         notice: self.notice.clone(),
-                        retry: crate::ui::home::Retry::Play(session.card),
+                        retry: match self.copy_played {
+                            Some(download) => crate::ui::home::Retry::Download(download),
+                            None => crate::ui::home::Retry::Play(session.card),
+                        },
                         detail: error.to_string(),
                         open: false,
                     });
@@ -996,6 +1015,8 @@ impl Shell {
                 if let Err(error) = &result
                     && (unplayed || sources::gave_up(error))
                     && after == AfterStop::Return
+                    // A download's own file: its title's source is well.
+                    && self.copy_played.is_none()
                 {
                     // The title page takes it from here: where it played
                     // from, or opened for it when it played from Home.
