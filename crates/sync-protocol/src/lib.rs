@@ -5,8 +5,9 @@
 //!
 //! A record is the current watch state of one movie or episode in a space.
 //! Only the work key, position, duration, watched flag, last activity time,
-//! generation and revision are shared. Titles, sources, files, searches and
-//! settings stay on the device.
+//! generation and revision are shared, and for a [`Mark`] its key, kind,
+//! value and times. Titles, sources, files, searches and settings stay on
+//! the device.
 
 use serde::{Deserialize, Serialize};
 
@@ -222,6 +223,96 @@ pub struct State {
     pub records: Vec<Record>,
 }
 
+/// A mark's kind: a rating from 1 to 10.
+pub const RATING: &str = "rating";
+/// A title watched elsewhere: how many episodes, or 1 for a movie.
+pub const SEEN: &str = "seen";
+/// A title the viewer stopped watching.
+pub const STOPPED: &str = "stopped";
+
+/// What a mark is on: a movie, a series, or one of its episodes. A series
+/// is `tmdb:tv:1399`, the others are written as work keys are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkKey {
+    pub movie: bool,
+    pub tmdb: u64,
+    pub episode: Option<(u32, u32)>,
+}
+
+impl MarkKey {
+    pub fn parse(key: &str) -> Option<Self> {
+        let (movie, tmdb, episode) = match Key::parse(key) {
+            Some(Key::Movie(tmdb)) => (true, tmdb, None),
+            Some(Key::Episode {
+                series,
+                season,
+                number,
+            }) => (false, series, Some((season, number))),
+            None => {
+                let id = key.strip_prefix("tmdb:tv:")?;
+                let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+                (false, id.parse().ok().filter(|_| digits)?, None)
+            }
+        };
+        Some(Self {
+            movie,
+            tmdb,
+            episode,
+        })
+    }
+}
+
+impl std::fmt::Display for MarkKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.movie, self.episode) {
+            (true, _) => f.write_str(&movie_key(self.tmdb)),
+            (false, Some((season, number))) => f.write_str(&episode_key(self.tmdb, season, number)),
+            (false, None) => write!(f, "tmdb:tv:{}", self.tmdb),
+        }
+    }
+}
+
+/// What a viewer says of a title: a rating, that they watched it elsewhere,
+/// or that they stopped. Unlike a [`Record`] it has no history to protect,
+/// so of two marks of one kind on one title the newer simply stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub key: String,
+    /// [`RATING`], [`SEEN`], [`STOPPED`], or a kind added later, which a
+    /// device that does not know it leaves alone.
+    pub what: String,
+    /// 0 takes the mark back.
+    pub value: u32,
+    /// When it was rated, last seen or stopped. For display.
+    pub at_ms: i64,
+    /// When the mark was made or changed, which decides between two.
+    pub changed_ms: i64,
+}
+
+impl Mark {
+    /// Why the service refuses it, if it does.
+    pub fn invalid(&self) -> Option<&'static str> {
+        let word = |b: u8| b.is_ascii_lowercase() || b == b'-';
+        if self.key.len() > MAX_KEY || MarkKey::parse(&self.key).is_none() {
+            Some("bad mark key")
+        } else if self.what.is_empty() || self.what.len() > 16 || !self.what.bytes().all(word) {
+            Some("bad mark kind")
+        } else {
+            None
+        }
+    }
+}
+
+/// `GET /v1/marks?after=<revision>`: the marks changed since, and the
+/// revision to ask from next time. `POST /v1/marks` sends up to
+/// [`MAX_CHANGES`] of them, with the revision ignored, and is answered with
+/// no marks. A service from before marks answers 404.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marks {
+    pub marks: Vec<Mark>,
+    pub revision: u64,
+}
+
 /// `POST /v1/changes`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
@@ -392,6 +483,35 @@ mod tests {
         // Progress in the new generation applies.
         let rewatch = apply(Some(&reset), &progress(8, 2, 30_000, false), 9).unwrap();
         assert_eq!((rewatch.generation, rewatch.position_ms), (2, 30_000));
+    }
+
+    #[test]
+    fn marks_are_on_movies_series_and_episodes() {
+        for (text, movie, tmdb, episode) in [
+            ("tmdb:movie:603", true, 603, None),
+            ("tmdb:tv:1399", false, 1399, None),
+            ("tmdb:tv:1399:0:2", false, 1399, Some((0, 2))),
+        ] {
+            let key = MarkKey::parse(text).unwrap();
+            assert_eq!((key.movie, key.tmdb, key.episode), (movie, tmdb, episode));
+            assert_eq!(key.to_string(), text);
+        }
+        for bad in ["tmdb:tv:", "tmdb:tv:1:2", "tmdb:tv:+1", "tmdb:tv:x", "tv:1"] {
+            assert_eq!(MarkKey::parse(bad), None, "{bad}");
+        }
+        let mut mark = Mark {
+            key: "tmdb:tv:1399".into(),
+            what: RATING.into(),
+            value: 8,
+            at_ms: 1,
+            changed_ms: 1,
+        };
+        assert_eq!(mark.invalid(), None);
+        // A kind from a later version is kept for the devices that know it.
+        mark.what = "mood".into();
+        assert_eq!(mark.invalid(), None);
+        mark.what = "a b".into();
+        assert_eq!(mark.invalid(), Some("bad mark kind"));
     }
 
     #[test]

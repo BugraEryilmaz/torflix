@@ -46,6 +46,8 @@ pub struct SyncLink {
     pub failures: u32,
     /// Changes waiting to be sent.
     pub pending: u64,
+    /// Ratings and other marks waiting to be sent.
+    pub marks: u64,
 }
 
 /// A work where this device and the space disagree.
@@ -117,6 +119,11 @@ impl Repo<'_> {
     pub fn unlink_sync(&self, profile: ProfileId) -> Result<()> {
         self.tx
             .execute("DELETE FROM sync_links WHERE profile_id = ?1", [profile.0])?;
+        // The next space has none of the marks yet.
+        self.tx.execute(
+            "UPDATE title_marks SET sent = 0 WHERE profile_id = ?1",
+            [profile.0],
+        )?;
         Ok(())
     }
 
@@ -139,7 +146,9 @@ impl Repo<'_> {
         let mut query = self.tx.prepare_cached(
             "SELECT l.profile_id, l.server, l.space, l.device_id, l.enabled, l.reviewing, l.etag,
                     l.linked_ms, l.last_success_ms, l.last_error, l.failures,
-                    (SELECT count(*) FROM sync_outbox o WHERE o.profile_id = l.profile_id)
+                    (SELECT count(*) FROM sync_outbox o WHERE o.profile_id = l.profile_id),
+                    (SELECT count(*) FROM title_marks m
+                     WHERE m.profile_id = l.profile_id AND m.sent = 0)
              FROM sync_links l ORDER BY l.profile_id",
         )?;
         let rows = query.query_map([], |r| {
@@ -156,6 +165,7 @@ impl Repo<'_> {
                 last_error: r.get(9)?,
                 failures: r.get(10)?,
                 pending: r.get::<_, i64>(11)? as u64,
+                marks: r.get::<_, i64>(12)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

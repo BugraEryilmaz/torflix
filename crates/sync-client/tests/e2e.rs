@@ -457,3 +457,100 @@ fn the_service_stores_no_source_details_or_credentials() {
         assert!(!text.contains(private), "the service stored {private}");
     }
 }
+
+/// Ratings, titles watched elsewhere and titles stopped reach the other
+/// device whether or not the title is saved there, and the last word on
+/// each stands on both.
+#[test]
+fn marks_reach_every_device_and_the_last_one_stands() {
+    use torflix_store::{Mark, What};
+
+    let server = Server::start();
+    let mut desktop = Device::new("Ada");
+    let mut laptop = Device::new("Ada");
+    let mark = |tmdb, episode, what, value| Mark {
+        key: (TitleKind::Series, tmdb),
+        episode,
+        what,
+        value,
+        at_ms: 1_000,
+        name: Some("Private name".into()),
+        year: None,
+    };
+    let set = |device: &Device, mark: Mark| {
+        let profile = device.profile;
+        let run = move |r: &torflix_store::Repo| r.set_mark(profile, &mark);
+        device.store.run_blocking(run).unwrap()
+    };
+    let marks = |device: &Device| {
+        let profile = device.profile;
+        let mut marks: Vec<_> = device
+            .store
+            .run_blocking(move |r| r.marks(profile))
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.key.1, m.episode, m.what.as_str(), m.value))
+            .collect();
+        marks.sort();
+        marks
+    };
+    // Rated before the devices were ever linked: it is sent all the same.
+    set(&desktop, mark(1399, None, What::Rating, 9));
+    let code = server.space("Ada");
+    desktop.pair(&server, &code, "Desktop");
+    desktop.sync().unwrap();
+    let invitation = desktop.client.as_ref().unwrap().invite().unwrap().code;
+    laptop.pair(&server, &invitation, "Laptop");
+    laptop.sync().unwrap();
+    assert_eq!(marks(&laptop), [(1399, None, "rating", 9)]);
+
+    set(&laptop, mark(1399, None, What::Rating, 4));
+    set(&laptop, mark(1399, Some((1, 2)), What::Rating, 10));
+    set(&laptop, mark(7, None, What::Seen, 24));
+    laptop.sync().unwrap();
+    assert!(desktop.sync().unwrap(), "the desktop hears of it");
+    assert_eq!(marks(&desktop), marks(&laptop));
+    assert_eq!(marks(&desktop).len(), 3);
+
+    // Taken back on one, gone from both, and nothing is left to send.
+    set(&desktop, mark(1399, None, What::Rating, 0));
+    desktop.sync().unwrap();
+    laptop.sync().unwrap();
+    assert_eq!(marks(&laptop).len(), 2);
+    assert!(!laptop.sync().unwrap());
+    let profile = laptop.profile;
+    let link = laptop
+        .store
+        .run_blocking(move |r| r.sync_link(profile))
+        .unwrap()
+        .unwrap();
+    assert_eq!((link.marks, link.pending), (0, 0));
+
+    // The space holds numbers, never names.
+    let file = std::fs::read(&server.path).unwrap();
+    let wal = std::fs::read(server.path.with_extension("db-wal")).unwrap_or_default();
+    for bytes in [file, wal] {
+        assert!(!bytes.windows(12).any(|w| w == b"Private name"));
+    }
+}
+
+/// A service from before marks keeps syncing what it knows.
+#[test]
+fn a_service_without_marks_is_no_failure() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let answers = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 2048];
+        let read = stream.read(&mut request).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .unwrap();
+        String::from_utf8_lossy(&request[..read]).into_owned()
+    });
+    let client = Client::new(&url, Some("token".into())).unwrap();
+    assert_eq!(client.marks(3), Ok(None));
+    assert!(answers.join().unwrap().starts_with("GET /v1/marks?after=3"));
+}

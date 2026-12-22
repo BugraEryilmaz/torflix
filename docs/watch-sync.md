@@ -13,7 +13,10 @@ The work is in three new crates and the desktop:
 
 Only movies and episodes matched to TMDB are shared, by key: `tmdb:movie:<id>`, or `tmdb:tv:<series>:<season>:<number>` for an episode. The proposal suggested TMDB episode IDs. Series, season and number are used instead because every saved episode already has them, and an episode marked from a series page may have no library title or episode ID here.
 
-Each record holds the key, the position and length in milliseconds, the watched state, when it last changed by the device's clock (for display only), a revision and a generation. Files, sources, magnets, hashes, searches, follows, settings, keys and play events stay on the device. A test reads the service's database file after a sync and finds no file name, title or credential in it. The service's operator can still see which titles a space has watched.
+Each record holds the key, the position and length in milliseconds, the watched state, when it last changed by the device's clock (for display only), a revision and a generation. 
+What a viewer says of titles is shared too, by the same keys, with `tmdb:tv:<series>` for a series as a whole: their ratings, titles they saw elsewhere (with how many episodes) and titles they stopped, each with its date. That includes a history brought in from another service. It is what [recommendations](recommendations.md) are made from, so they are the same on every linked device that has the same model file.
+
+Files, sources, magnets, hashes, searches, follows, favorites, the watchlist, dismissed suggestions, settings, keys, model files and play events stay on the device. A test reads the service's database file after a sync and finds no file name, title or credential in it. The service's operator can still see which titles a space has watched.
 
 ## Revisions, generations and conflicts
 
@@ -23,6 +26,12 @@ Each record holds the key, the position and length in milliseconds, the watched 
 - A change that does not apply comes back as **stale** with the current record. The device adopts it if it is a newer generation, a completion, or within 30 seconds of its own position. Otherwise the work becomes a **conflict**: both sides are kept, the work is held at this device's state and sends nothing, and Settings asks which to keep against the space's latest record. Other works keep syncing. A mark made while an earlier checkpoint was waiting for its answer is still sent. A record for an episode not yet in the library sets its series-page mark, and its position once the episode is added. A file played before it was matched keeps its own progress; if that differs from the space's record, the work becomes a conflict. Keeping this device's side drops checkpoints held during the conflict, since the kept state already includes them. An episode marked watched from its series page counts as watched even when its library title has no progress.
 
 Progress and its queued change are written in one transaction. Unsent checkpoints of a work collapse into the latest. A change once sent keeps its operation ID and base until answered. The service keeps a receipt of each operation for 30 days, so a request repeated after a lost answer gets the same answer and applies nothing twice. Records received from the space are applied without being queued again.
+
+## Ratings and other marks
+
+A rating, a title seen elsewhere and a stopped title are each one value, so they need no generations and never conflict: the one set last stands, on every device. A mark taken back is kept as 0, so that the others hear of it. If two devices set the same mark, the later change wins by their clocks. A device writes over what it has seen with a later time than that, so what a viewer does last on one device counts even if its clock is behind.
+
+They have their own endpoint, `/v1/marks`, and their own revision in the space. `GET /v1/marks?after=<revision>` answers what changed since the device last read, and `POST /v1/marks` takes up to 200 at a time. A service from before them answers 404: watch state syncs as it did, and the marks wait on the device until the service is updated. A device from before them never asks.
 
 ## Linking and the first merge
 
@@ -68,6 +77,8 @@ There is no public registration. The operator makes a space per viewer and passe
 
 Adds `sync_links` (one per profile: server, space, device, enabled, reviewing, ETag, last success, last error and failures), `sync_versions` (the space's last record of each work and what was applied here), `sync_outbox` (queued changes) and `sync_conflicts`. Unlinking or deleting the profile removes them all.
 
+Migration 11 adds the marks, in `title_marks`, and to `sync_links` the space's last revision of them that was read.
+
 ## Evidence and limits
 
 - `torflix-sync-protocol` tests the merge rule: resets, stale checkpoints, seeks backward, completion and keys.
@@ -94,6 +105,7 @@ Adds `sync_links` (one per profile: server, space, device, enabled, reviewing, E
   - both devices keep playing and marking while the service is stopped, then converge when it returns.
 - Further client tests cover:
   - a lost answer resent and applied once;
+  - ratings and other marks reaching every device, the last one standing, and a service that does not keep them yet;
   - disabled and unlinked profiles that make no connection at all;
   - revocation and deletion;
   - the service storing no source details or credentials.

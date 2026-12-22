@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use axum::extract::{DefaultBodyLimit, MatchedPath, Path as UrlPath, Request, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -27,11 +27,14 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use torflix_sync_protocol as protocol;
 use torflix_sync_protocol::{
-    Change, Changes, DeleteSpace, Device, Invitation, OpResult, Outcome, Pair, Paired, Record,
-    Results, State as SpaceState,
+    Change, Changes, DeleteSpace, Device, Invitation, Mark, Marks, OpResult, Outcome, Pair, Paired,
+    Record, Results, State as SpaceState,
 };
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_marks.sql"),
+];
 
 /// How long an invitation from another device stays valid.
 pub const INVITATION_MS: i64 = 60 * 60 * 1000;
@@ -519,6 +522,89 @@ async fn changes(
     }))
 }
 
+fn marks_revision(db: &Connection, space: i64) -> rusqlite::Result<u64> {
+    db.query_row(
+        "SELECT marks_revision FROM spaces WHERE id = ?1",
+        [space],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|r| r as u64)
+}
+
+async fn marks(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    Query(asked): Query<HashMap<String, u64>>,
+) -> Result<Json<Marks>, Failure> {
+    let caller = authenticate(&service, &headers)?;
+    let after = asked.get("after").copied().unwrap_or(0);
+    let db = service.db();
+    let mut query = db.prepare_cached(
+        "SELECT key, what, value, at_ms, changed_ms FROM marks
+         WHERE space_id = ?1 AND revision > ?2 ORDER BY revision",
+    )?;
+    let marks = query
+        .query_map(params![caller.space, after as i64], |r| {
+            Ok(Mark {
+                key: r.get(0)?,
+                what: r.get(1)?,
+                value: r.get(2)?,
+                at_ms: r.get(3)?,
+                changed_ms: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let revision = marks_revision(&db, caller.space)?;
+    Ok(Json(Marks { marks, revision }))
+}
+
+async fn save_marks(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(sent): Json<Marks>,
+) -> Result<Json<Marks>, Failure> {
+    let caller = authenticate(&service, &headers)?;
+    if sent.marks.len() > protocol::MAX_CHANGES {
+        return Err(Failure(StatusCode::PAYLOAD_TOO_LARGE, "too many marks"));
+    }
+    if let Some(why) = sent.marks.iter().find_map(Mark::invalid) {
+        return Err(Failure(StatusCode::BAD_REQUEST, why));
+    }
+    let mut db = service.db();
+    let tx = db.transaction()?;
+    let mut revision = marks_revision(&tx, caller.space)?;
+    // A clock that runs ahead must not win over every later change.
+    let now = now_ms();
+    for mark in &sent.marks {
+        revision += tx.execute(
+            "INSERT INTO marks (space_id, key, what, value, at_ms, changed_ms, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (space_id, key, what) DO UPDATE SET value = excluded.value,
+                 at_ms = excluded.at_ms, changed_ms = excluded.changed_ms,
+                 revision = excluded.revision
+             WHERE (excluded.changed_ms, excluded.value) > (changed_ms, value)",
+            params![
+                caller.space,
+                mark.key,
+                mark.what,
+                mark.value,
+                mark.at_ms,
+                mark.changed_ms.min(now),
+                revision as i64 + 1
+            ],
+        )? as u64;
+    }
+    tx.execute(
+        "UPDATE spaces SET marks_revision = ?2 WHERE id = ?1",
+        params![caller.space, revision as i64],
+    )?;
+    tx.commit()?;
+    Ok(Json(Marks {
+        marks: Vec::new(),
+        revision,
+    }))
+}
+
 async fn invitations(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
@@ -634,6 +720,7 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/v1/pair", post(pair))
         .route("/v1/state", get(state))
         .route("/v1/changes", post(changes))
+        .route("/v1/marks", get(marks).post(save_marks))
         .route("/v1/invitations", post(invitations))
         .route("/v1/devices", get(devices))
         .route("/v1/devices/{id}", delete(revoke))
