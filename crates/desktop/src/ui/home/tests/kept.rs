@@ -67,16 +67,16 @@ fn part_of_a_search_is_kept_and_the_rest_asked_again(cx: &mut TestAppContext) {
     assert_eq!(shown(cx), 20, "what came is there");
     super::click(cx, "filter-series");
     assert_eq!(shown(cx), 3);
-    assert!(a11y(cx).contains("Some titles did not load."));
+    assert!(a11y(cx).contains("Some series did not load."));
     let more = |cx: &mut VisualTestContext| {
         shell.update_in(cx, |s, window, cx| s.browse_more(window, cx));
         cx.run_until_parked();
         shown(cx)
     };
     assert_eq!(more(cx), 3, "still missing, and said, once a press");
-    assert!(a11y(cx).contains("Some titles did not load."));
+    assert!(a11y(cx).contains("Some series did not load."));
     assert_eq!(more(cx), 20);
-    assert!(!a11y(cx).contains("Some titles did not load."));
+    assert!(!a11y(cx).contains("Some series did not load."));
     assert_eq!(more(cx), 22);
     more(cx);
     assert!(cx.debug_bounds("browse-ended").is_some());

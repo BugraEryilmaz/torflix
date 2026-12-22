@@ -563,6 +563,7 @@ pub struct Shell {
     pub(crate) check_token: crate::ui::settings::CheckToken,
     /// Searches the catalog for Discover.
     pub(crate) search_catalog: crate::ui::discover::SearchCatalog,
+    pub(crate) check_indexer: crate::ui::source_settings::CheckIndexer,
     /// Lists a genre's popular titles for Discover.
     pub(crate) browse_catalog: crate::ui::discover::BrowseCatalog,
     /// Reads what a season's episodes are about, for a series' page.
@@ -716,6 +717,7 @@ impl Shell {
             media: None,
             check_token: crate::ui::settings::check_token,
             search_catalog: crate::ui::discover::search_catalog,
+            check_indexer: crate::ui::source_settings::check_indexer,
             browse_catalog: crate::ui::discover::browse_catalog,
             season_notes: crate::ui::discover::season_notes,
             suggesting: false,
@@ -745,9 +747,9 @@ impl Shell {
         cx.on_focus_lost(window, |this, window, cx| {
             if this.page == Page::Player || this.finding_next() {
                 this.player_focus.focus(window, cx);
-            } else if this.page == Page::Activity {
-                // A row that went, or is at another episode: the page has
-                // the keys, not nothing.
+            } else if matches!(this.page, Page::Activity | Page::Home) {
+                // A row that went, or is at another episode, or a button of
+                // a lead that changed: the page has the keys, not nothing.
                 this.restore_focus(window, cx);
             }
         })
@@ -960,6 +962,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // News from the background, with the keys on a tab or a button: they
+        // stay there, and the shelves only take their new places.
+        let elsewhere = select.is_none() && self.off_shelves(window, cx);
         let select = select.or_else(|| {
             let shelf = self.shelves.get(self.current)?;
             shelf.works.get(shelf.selected).map(|w| w.id)
@@ -1004,7 +1009,7 @@ impl Shell {
             .collect();
         self.current = 0;
         let found = select.and_then(|id| self.find(id));
-        if self.page == Page::Home {
+        if self.page == Page::Home && !elsewhere {
             match found {
                 Some((shelf, item)) => self.select(shelf, item, window, cx),
                 None => self.focus_shelf(window, cx),

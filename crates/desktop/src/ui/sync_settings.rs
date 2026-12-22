@@ -12,7 +12,7 @@ use gpui::{Context, KeyDownEvent, Role, SharedString, Window, div, prelude::*, p
 use torflix_core::ProfileId;
 use torflix_store::{Conflict, Preview, SyncLink, now_ms};
 use torflix_sync_client::{Client, Error};
-use torflix_sync_protocol::{Device, MAX_NAME, Record};
+use torflix_sync_protocol::{Device, Key, MAX_NAME, Record};
 
 use crate::platform::credentials::Storage;
 use crate::sync::{Command, credential_name};
@@ -1015,10 +1015,7 @@ impl Shell {
                     );
                     for (i, conflict) in preview.conflicts.iter().enumerate() {
                         let keep = panel.keep_local.contains(&conflict.key);
-                        let title = conflict
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| conflict.key.clone());
+                        let (title, known_as) = conflict_said(conflict);
                         let (here, there) = (conflict.key.clone(), conflict.key.clone());
                         let choice = |id: String, text: String, on: bool| {
                             crate::ui::settings::chip(id, text, Role::RadioButton, on)
@@ -1026,6 +1023,7 @@ impl Shell {
                         part = part.child(setting_row(
                             i,
                             &title,
+                            known_as,
                             choices()
                                 .child(
                                     choice(
@@ -1107,14 +1105,12 @@ impl Shell {
                 .when(open, |part| part.child(note("sync-error-detail", error)));
         }
         for (i, conflict) in panel.conflicts.iter().enumerate() {
-            let title = conflict
-                .title
-                .clone()
-                .unwrap_or_else(|| conflict.key.clone());
+            let (title, known_as) = conflict_said(conflict);
             let (here, there) = (conflict.key.clone(), conflict.key.clone());
             part = part.child(setting_row(
                 i,
                 &title,
+                known_as,
                 choices()
                     .child(label(format!(
                         "Here {}, on another device {}",
@@ -1291,7 +1287,14 @@ impl Shell {
 }
 
 /// A conflict's row: the title, then its choices.
-fn setting_row(i: usize, title: &str, control: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+/// `known_as` tells a title without a name here from another, for whoever
+/// looks closer.
+fn setting_row(
+    i: usize,
+    title: &str,
+    known_as: Option<String>,
+    control: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(format!("sync-item-{i}")))
         .role(Role::Group)
@@ -1300,13 +1303,81 @@ fn setting_row(i: usize, title: &str, control: impl IntoElement) -> gpui::Statef
         .flex_wrap()
         .items_center()
         .gap_3()
-        .child(div().min_w(px(190.)).child(title.to_owned()))
+        .child(
+            div()
+                .id(SharedString::from(format!("sync-title-{i}")))
+                .min_w(px(190.))
+                .child(title.to_owned())
+                .when_some(known_as, |name, known| {
+                    name.role(Role::Label)
+                        .aria_label(SharedString::from(format!("{title}, {known}")))
+                        .tooltip(crate::ui::style::tip(known))
+                }),
+        )
         .child(control)
+}
+
+/// What a conflict is about. A title this computer has no name for is said
+/// by what it is, and which one it is on TMDB comes beside it.
+fn conflict_said(conflict: &Conflict) -> (String, Option<String>) {
+    if let Some(title) = &conflict.title {
+        return (title.clone(), None);
+    }
+    match Key::parse(&conflict.key) {
+        Some(Key::Movie(id)) => (
+            "A movie not in this library".into(),
+            Some(format!("TMDB movie {id}")),
+        ),
+        Some(Key::Episode {
+            series,
+            season,
+            number,
+        }) => (
+            format!("S{season} E{number} of a series not in this library"),
+            Some(format!("TMDB series {series}")),
+        ),
+        None => (
+            "A title not in this library".into(),
+            Some(conflict.key.clone()),
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A title without a name here is said by what it is.
+    #[test]
+    fn a_conflict_without_a_name_is_said_in_words() {
+        let of = |key: Key| {
+            let key = key.to_string();
+            conflict_said(&Conflict {
+                key: key.clone(),
+                title: None,
+                local: (60_000, false),
+                remote: Record {
+                    key,
+                    revision: 1,
+                    generation: 1,
+                    position_ms: 0,
+                    duration_ms: None,
+                    watched: true,
+                    activity_ms: 0,
+                },
+            })
+        };
+        let (said, known) = of(Key::Episode {
+            series: 1396,
+            season: 1,
+            number: 2,
+        });
+        assert_eq!(said, "S1 E2 of a series not in this library");
+        assert_eq!(known.as_deref(), Some("TMDB series 1396"));
+        let (said, known) = of(Key::Movie(77));
+        assert_eq!(said, "A movie not in this library");
+        assert_eq!(known.as_deref(), Some("TMDB movie 77"));
+    }
 
     #[test]
     fn positions_read_naturally() {

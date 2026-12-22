@@ -478,13 +478,9 @@ impl Shell {
                 // Taken off the list since: its title may still play from
                 // elsewhere, and there is no row to lead to.
                 if self.download_removed(n) {
-                    let title = n.title.strip_prefix("Downloaded: ")?;
-                    let shelves = self.shelves.iter();
-                    return shelves
-                        .flat_map(|shelf| shelf.works.iter().chain(&shelf.folded))
-                        .find(|card| card.work.is_some() && card.title == title)
-                        .and_then(|card| card.work)
-                        .map(Act::Work);
+                    // Known by what it is: names can be shared.
+                    let work: i64 = parts.next()?.parse().ok()?;
+                    return self.card(work as u64)?.work.map(Act::Work);
                 }
                 // Its file moved or was deleted since: Downloads says so,
                 // and has the way on.
@@ -531,7 +527,7 @@ impl Shell {
         let id = n
             .key
             .strip_prefix("download:")
-            .and_then(|id| id.parse().ok());
+            .and_then(|id| id.split(':').next()?.parse().ok());
         id.is_some_and(|id: i64| {
             self.downloads.loaded && !self.downloads.list.iter().any(|d| d.id == id)
         })
@@ -911,7 +907,7 @@ impl Shell {
             let show = &shows[i];
             let part = group(&show.readiness);
             if part == Group::Done {
-                done.push(named(show));
+                done.push((named(show), show.title.clone(), show.follow.catalog));
                 continue;
             }
             let fetched = running
@@ -958,12 +954,38 @@ impl Shell {
             followed = followed.child(self.show_row(i, show, named(show), live, window, cx));
         }
         if !done.is_empty() {
+            // Nothing waits there, and each is still a press from its page.
+            let shows = done.into_iter().enumerate().map(|(i, (name, title, id))| {
+                let Some(title) = title else {
+                    return muted(format!("caught-up-{i}").into(), name).into_any_element();
+                };
+                button_style(false)
+                    .id(SharedString::from(format!("caught-up-{i}")))
+                    .debug_selector(move || format!("caught-up-{i}"))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("{name}, caught up")))
+                    .text_sm()
+                    .py_1()
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let open = Open {
+                            title: title.clone(),
+                            catalog: Some(id),
+                            episode: None,
+                        };
+                        this.open_card(open, false, window, cx)
+                    }))
+                    .into_any_element()
+            });
             followed = followed.child(
-                muted(
-                    "activity-caught-up".into(),
-                    format!("Caught up: {}", done.join(", ")),
-                )
-                .mt_2(),
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(muted("activity-caught-up".into(), "Caught up".into()))
+                    .children(shows),
             );
         }
         let page = &self.activity;
@@ -1285,8 +1307,8 @@ impl Shell {
                     style::size(idle)
                 ),
                 _ => format!(
-                    "Delete {} of cached video, {} of it saved starts? Episodes that started at once \
-                     take a few seconds to start until their starts are saved again.",
+                    "Delete {} of cached video, {} of it saved starts? Episodes that are ready to \
+                     play load from their sources until their starts are saved again.",
                     style::size(idle),
                     style::size(prepared)
                 ),

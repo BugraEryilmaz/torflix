@@ -103,6 +103,10 @@ pub struct Chrome {
     /// A panel that was closed: drawn fading, out of the pointer's way,
     /// until this is done.
     pub panel_leaving: Option<(Panel, Task<()>)>,
+    /// The next episode's card as last drawn, and once it was sent away,
+    /// until it has faded.
+    pub(crate) credits_was: Option<crate::ui::autoplay::CreditsCard>,
+    pub(crate) credits_leaving: Option<(crate::ui::autoplay::CreditsCard, Task<()>)>,
 }
 
 /// What a row of a panel is, however the rows move about it: the keys stay
@@ -773,13 +777,16 @@ impl Shell {
 
     /// The keys of an open panel. The next episode's card, the topmost
     /// thing, takes the first Escape while it is there.
-    pub(crate) fn panel_keys(&self) -> &'static str {
-        match self.credits_card().is_some() {
-            true => {
+    /// `rows`: there is something in it to choose.
+    pub(crate) fn panel_keys(&self, rows: bool) -> &'static str {
+        match (rows, self.credits_card().is_some()) {
+            (true, true) => {
                 "↑ ↓ to move · Enter or Space to choose · Esc hides the next episode's card, then \
                  closes this"
             }
-            false => PANEL_KEYS,
+            (true, false) => PANEL_KEYS,
+            (false, true) => "Esc hides the next episode's card, then closes this",
+            (false, false) => "Esc to close",
         }
     }
 
@@ -1799,17 +1806,13 @@ impl Shell {
                 TrackKind::Subtitle => "No subtitle tracks in this file",
             }));
         }
+        let keys = self.panel_keys(first > 0 || !tracks.is_empty());
         let series = self.series_section(kind, cx);
         let more = (kind == TrackKind::Subtitle).then(|| self.captions_section(cx));
         panel_frame(id, title, TRACKS_WIDTH, &self.chrome.panel_scroll)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(list)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(self.panel_keys()),
-            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(keys))
             .children(series)
             .children(more)
     }
@@ -2295,7 +2298,14 @@ impl Shell {
             }
             return Some((
                 !playing,
-                waiting_pill("player-switching", line).into_any_element(),
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(waiting_pill("player-switching", line))
+                    .children(self.switch_cancel(cx))
+                    .into_any_element(),
             ));
         }
         let line = self.buffering()?;

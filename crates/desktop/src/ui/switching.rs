@@ -7,7 +7,7 @@
 //! if anything fails. This side never marks progress during a switch: the
 //! player reports no time until it settles.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -45,6 +45,11 @@ pub struct Pending {
     pub file: usize,
     /// Known once the target's metainfo is read.
     pub origin: Option<Origin>,
+    /// Stops opening it, and leaves what plays alone.
+    pub cancel: Cancel,
+    /// Set by whichever comes first: the viewer calling it off, or the
+    /// player being handed the source. The other then does nothing.
+    pub settled: Arc<AtomicBool>,
 }
 
 /// How a switch came out, said where the viewer is: over the picture, or
@@ -426,16 +431,21 @@ impl Shell {
         switcher.status = format!("Switching to {label}").into();
         let info_hash = target.info_hash.clone();
         let file = target.file;
+        let (cancel, settled) = (Cancel::new(), Arc::new(AtomicBool::new(false)));
         switcher.pending = Some(Pending {
             token: token.clone(),
             label: label.clone(),
             info_hash: info_hash.clone(),
             file,
             origin: None,
+            cancel: cancel.clone(),
+            settled: settled.clone(),
         });
         let keep = switcher.keep.clone();
         let sender = switcher.sender.clone();
-        let cancel = switcher.cancel.clone();
+        // What takes the picture back if the switch fails lasts as long as
+        // the session, not as the switch.
+        let session_cancel = switcher.cancel.clone();
         let duration = session.state.duration;
         let id = session.id;
         let (send, receive) = async_channel::bounded(1);
@@ -458,7 +468,9 @@ impl Shell {
                     Ok((origin, source))
                 });
             let (origin, source) = match opened {
-                Ok(opened) if !cancel.is_cancelled() => opened,
+                Ok(opened) if !cancel.is_cancelled() && !settled.swap(true, Ordering::AcqRel) => {
+                    opened
+                }
                 Ok(_) => return,
                 Err(e) => {
                     let _ = send.send_blocking(Err(e));
@@ -468,7 +480,7 @@ impl Shell {
             // Before the player has it, so the commit knows what plays.
             let _ = send.send_blocking(Ok(origin));
             let rollback = {
-                let (keep, cancel) = (keep.clone(), cancel.clone());
+                let (keep, cancel) = (keep.clone(), session_cancel);
                 Box::new(move || {
                     sources::open_origin(&current_origin, &config, &device, limit, &keep, &cancel)
                 })
@@ -513,6 +525,45 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Whether the switch under way can still be called off: the player has
+    /// not been handed the other source yet.
+    pub(crate) fn switch_waits(&self) -> bool {
+        let pending = self
+            .session
+            .as_ref()
+            .and_then(|s| s.switcher.pending.as_ref());
+        pending.is_some_and(|p| p.origin.is_none())
+    }
+
+    /// Call the switch off: what plays goes on, and another can be chosen.
+    pub(crate) fn cancel_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(switcher) = self.session.as_mut().map(|s| &mut s.switcher) else {
+            return;
+        };
+        let Some(pending) = switcher
+            .pending
+            .take_if(|p| !p.settled.swap(true, Ordering::AcqRel))
+        else {
+            return;
+        };
+        pending.cancel.cancel();
+        switcher.status = SharedString::default();
+        self.player_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The way to call it off, beside what says it is under way.
+    pub(crate) fn switch_cancel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.switch_waits().then(|| {
+            crate::ui::style::tabbable(crate::ui::style::button("switch-cancel", "Cancel", false))
+                .debug_selector(|| "switch-cancel".into())
+                .aria_label("Cancel the switch and keep the current source")
+                .text_sm()
+                .py_1()
+                .on_click(cx.listener(|this, _, window, cx| this.cancel_switch(window, cx)))
+        })
     }
 
     /// The title still opening opens from `target` instead: this source is
@@ -655,7 +706,7 @@ impl Shell {
         cursor: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let keys = self.panel_keys();
+        let keys = self.panel_keys(true);
         let session = self.session.as_ref().expect("a session");
         let switcher = &session.switcher;
         let busy = switcher.pending.is_some();
@@ -793,8 +844,8 @@ impl Shell {
             &self.chrome.panel_scroll,
         )
         .child(div().font_weight(FontWeight::SEMIBOLD).child("Sources"))
-        // What a switch does to what plays, until sources are looked for here: their own
-        // line says it then.
+        // What a switch does to what plays, until sources are looked for
+        // here: their own line says it then.
         .when(!finding && !self.opening(), |panel| {
             panel.child(div().text_color(rgb(MUTED)).child(
                 "Another encode of the same cut continues at this moment, paused or playing as \
@@ -832,6 +883,10 @@ impl Shell {
                     }),
             )
         })
+        .children(
+            self.switch_cancel(cx)
+                .map(|button| div().flex().child(button)),
+        )
     }
 }
 

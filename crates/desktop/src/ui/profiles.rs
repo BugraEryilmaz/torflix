@@ -241,6 +241,7 @@ impl Shell {
                 }))
                 .hover(|s| s.bg(rgb(0x2a2940)))
         };
+        let room = window.rem_size() * 9.375 - px(28.);
         let mut tiles = Vec::with_capacity(count);
         for (i, profile) in self.profiles.iter().enumerate() {
             let selected = self.picker.selected == i;
@@ -251,8 +252,17 @@ impl Shell {
             } else {
                 profile.name.clone()
             };
+            let name = SharedString::from(profile.name.clone());
+            let size = window.rem_size();
+            let short = crate::ui::card::fit(name.clone(), size, FontWeight::NORMAL, room, window);
+            // One cut short is whole on the tile with the keys or the
+            // pointer: two can begin alike.
+            let whole = (short != name).then_some(name);
             tiles.push(
                 tile(i, selected)
+                    .group(SharedString::from(format!("profile-{i}")))
+                    .relative()
+                    .overflow_hidden()
                     .aria_label(SharedString::from(label))
                     .on_click(cx.listener(move |this, _, window, cx| this.choose(i, window, cx)))
                     .child(
@@ -268,9 +278,27 @@ impl Shell {
                             .font_weight(FontWeight::BOLD)
                             .child(initial.to_uppercase()),
                     )
-                    .child(div().max_w_full().truncate().child(profile.name.clone()))
+                    .child(div().max_w_full().truncate().child(short))
                     .when(current, |t| {
                         t.child(div().text_xs().text_color(rgb(MUTED)).child("Current"))
+                    })
+                    .when_some(whole, |t, name| {
+                        t.child(
+                            div()
+                                .debug_selector(move || format!("profile-full-{i}"))
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .p_2()
+                                .text_center()
+                                .bg(rgb(SURFACE))
+                                .opacity(if selected { 1. } else { 0. })
+                                .group_hover(SharedString::from(format!("profile-{i}")), |s| {
+                                    s.opacity(1.)
+                                })
+                                .child(div().w_full().line_clamp(5).child(name)),
+                        )
                     }),
             );
         }

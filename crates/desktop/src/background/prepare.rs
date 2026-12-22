@@ -165,7 +165,7 @@ fn save(env: &Env, plan: &PrefetchPlan, state: PlanState, done: u64, seconds: u3
                     &key,
                     "ready",
                     &format!("Ready to play: {title}"),
-                    "Its start is saved on this computer: it starts at once.",
+                    "Its start is saved on this computer.",
                 )?
             {
                 fresh.push((owner, title.clone()));
@@ -179,7 +179,7 @@ fn save(env: &Env, plan: &PrefetchPlan, state: PlanState, done: u64, seconds: u3
                 env.notify(
                     owner,
                     &format!("Ready to play: {title}"),
-                    "Its start is saved on this computer: it starts at once.",
+                    "Its start is saved on this computer.",
                 );
             }
         }

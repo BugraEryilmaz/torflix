@@ -111,7 +111,7 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
         Readiness::Waiting(why) if why == "queued" => Said::new(
             "Getting ready",
             Tone::Accent,
-            "Its first minute is saved when its turn comes, so it starts at once.",
+            "Its first minute is saved on this computer when its turn comes.",
         ),
         Readiness::Waiting(why) => match held(why) {
             Some(calm) => Said::new("Available", Tone::Quiet, calm),
@@ -129,19 +129,16 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
             Said::new(
                 format!("Getting ready · {percent}%"),
                 Tone::Accent,
-                "It starts at once when its first minute is saved.",
+                "It is ready when its first minute is saved on this computer.",
             )
         }
         Readiness::Ready { seconds } => Said::new(
             "Ready to play",
             Tone::Good,
             if *seconds < 120 {
-                "Its first minute is saved on this computer: it starts at once.".to_owned()
+                "Its first minute is saved on this computer.".to_owned()
             } else {
-                format!(
-                    "Its first {} are saved on this computer: it starts at once.",
-                    span(*seconds)
-                )
+                format!("Its first {} are saved on this computer.", span(*seconds))
             },
         ),
         Readiness::Partial { seconds } => Said::new(
@@ -371,7 +368,7 @@ mod tests {
         // The number is said once, by the pill.
         assert!(!first.detail.contains("72"), "{}", first.detail);
         assert!(!first.detail.contains("being saved"), "{}", first.detail);
-        assert!(first.detail.starts_with("It starts at once when"));
+        assert!(first.detail.starts_with("It is ready when"));
         show.replaced = true;
         show.readiness = Readiness::Preparing {
             done: 0,

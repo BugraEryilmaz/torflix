@@ -21,6 +21,7 @@ use torflix_core::policy::release::{
 };
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
 use torflix_core::policy::torrent::{named_video, videos};
+use torflix_providers::Kind;
 use torflix_providers::meta::Found;
 use torflix_providers::search::{self, Event as SearchEvent};
 use torflix_providers::tmdb::Hit;
@@ -116,6 +117,10 @@ pub struct Browse {
     pub failed: bool,
     /// More was asked for, and there was no more.
     pub ended: bool,
+    /// What is being read did not come the time before.
+    pub again: bool,
+    /// The one kind the last page lacks, when the other came.
+    pub lacks: Option<Kind>,
 }
 
 impl Browse {
@@ -590,7 +595,6 @@ impl DiscoverPage {
     /// to play once sources arrive.
     pub(crate) fn stop_playing_on_activation(&mut self) {
         self.cancel_adding();
-        self.play_epoch += 1;
         self.direct = None;
         if let Some(view) = self.title.as_mut() {
             view.autoplay = false;
@@ -599,6 +603,7 @@ impl DiscoverPage {
 
     pub(crate) fn cancel_adding(&mut self) {
         self.play_epoch += 1;
+        self.loading_saved = false;
         if let Some(search) = self.title.as_mut().and_then(|t| t.search.as_mut())
             && let Some((_, _, _, cancel)) = search.adding.take()
         {
@@ -994,6 +999,22 @@ impl Shell {
         }
     }
 
+    /// What of the titles shown did not come, as the viewer knows it.
+    fn missing_said(&self) -> &'static str {
+        let browse = &self.discover.browse;
+        let one = match (self.discover.kind, &self.discover.missing[..]) {
+            (Some(TitleKind::Movie), _) => Some(Kind::Movie),
+            (Some(TitleKind::Series), _) => Some(Kind::Series),
+            (None, [kind]) if browse.page == 0 => Some(*kind),
+            (None, _) => browse.lacks,
+        };
+        match one {
+            Some(Kind::Movie) => "Some movies did not load.",
+            Some(Kind::Series) => "Some series did not load.",
+            None => "Some titles did not load.",
+        }
+    }
+
     /// Show movies, series or both. A genre being browsed is read again for
     /// the kind chosen, so its first page is full of them.
     pub(crate) fn choose_kind(
@@ -1020,7 +1041,7 @@ impl Shell {
             if before.asking {
                 self.discover.generation += 1;
                 before.asking = false;
-                before.failed = before.page == 0;
+                before.failed = before.page == 0 || before.again;
             }
             self.discover.aside.push((left, before));
             let place = self.discover.aside.iter().position(|(k, _)| *k == kind);
@@ -1062,6 +1083,7 @@ impl Shell {
         }
         let page = self.discover.browse.page + 1;
         self.discover.browse.asking = true;
+        self.discover.browse.again = self.discover.browse.failed;
         self.discover.browse.failed = false;
         let generation = self.discover.generation;
         let http = self.http.clone();
@@ -1099,6 +1121,10 @@ impl Shell {
                         // again, and what did come is shown.
                         state.page = if partial { page - 1 } else { page };
                         state.failed = partial;
+                        state.lacks = match missing[..] {
+                            [kind] if partial => Some(kind),
+                            _ => None,
+                        };
                         let ended = hits.is_empty();
                         // A title may have moved to a later page since.
                         let new: Vec<Hit> = hits
@@ -1140,6 +1166,7 @@ impl Shell {
                     Err(e) => {
                         log::warn!("Cannot read more titles: {e}");
                         state.failed = true;
+                        state.lacks = None;
                     }
                 }
                 cx.notify();
@@ -3125,14 +3152,19 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| {
-                shell.discover.loading_saved = false;
+                // Another Play, or a way out of this one, came since: what
+                // opens now is not this answer's to select, end or explain.
+                let current = shell.discover.play_epoch == epoch;
+                if current {
+                    shell.discover.loading_saved = false;
+                }
+                let wanted = current
+                    && shell.page == Page::Title
+                    && shell.discover.title.as_ref().map(|t| t.link()) == link;
                 match saved {
                     Ok(saved) => {
                         let data = crate::ui::library::shelves(&saved, shell.samples);
-                        shell.set_shelves(data, Some(card), window, cx);
-                        let wanted = shell.discover.play_epoch == epoch
-                            && shell.page == Page::Title
-                            && shell.discover.title.as_ref().map(|t| t.link()) == link;
+                        shell.set_shelves(data, wanted.then_some(card), window, cx);
                         if !wanted {
                             cx.notify();
                             return;
@@ -3142,6 +3174,7 @@ impl Shell {
                             None => shell.report("The new title is not in the library".into(), cx),
                         }
                     }
+                    Err(e) if !wanted => log::warn!("Cannot load the library: {e:#}"),
                     Err(e) => {
                         shell.end_handoff(window, cx);
                         shell.report(format!("Cannot load the library: {e:#}"), cx)
@@ -4314,19 +4347,24 @@ impl Shell {
         parts.push(heading);
         // Part of the first page is missing: said where the viewer starts to
         // read, and again under a list that is longer than the window.
+        let lacking = self.missing_said();
         let missing = |id: &'static str| {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
                 .role(Role::Status)
-                .aria_label("Some titles did not load.")
+                .aria_label(lacking)
                 .text_sm()
                 .text_color(rgb(style::CAUTION))
-                .child("Some titles did not load.")
+                .child(lacking)
         };
-        let told_above = {
+        let (told_above, again) = {
             let browse = &self.discover.browse;
-            browse.failed && browse.page == 0 && !suggesting && !self.discover.searching
+            let first = browse.page == 0 && !suggesting && !self.discover.searching;
+            (
+                first && (browse.failed || (browse.asking && browse.again)),
+                browse.asking,
+            )
         };
         if told_above {
             parts.push(
@@ -4336,8 +4374,17 @@ impl Shell {
                     .items_center()
                     .gap_3()
                     .child(missing("browse-partial"))
-                    .child(
-                        style::tabbable(style::button("browse-again", "Try again", false))
+                    // Under way where it was pressed.
+                    .child(match again {
+                        true => style::busy(
+                            "browse-again",
+                            "Trying again…",
+                            "Unavailable while the missing titles are asked for",
+                        )
+                        .debug_selector(|| "browse-again-busy".into())
+                        .text_sm()
+                        .py_1(),
+                        false => style::tabbable(style::button("browse-again", "Try again", false))
                             .debug_selector(|| "browse-again".into())
                             .aria_label("Try again to load the titles that are missing")
                             .text_sm()
@@ -4345,7 +4392,7 @@ impl Shell {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.browse_more(window, cx)),
                             ),
-                    )
+                    })
                     .into_any_element(),
             );
         }
@@ -4438,7 +4485,9 @@ impl Shell {
         if let Some(titles) = paged {
             let browse = &self.discover.browse;
             let row = div().flex().flex_wrap().items_center().gap_3();
-            if browse.asking {
+            if browse.asking && told_above && count <= ONE_WINDOW {
+                // Its line above says so, in the same view.
+            } else if browse.asking {
                 parts.push(
                     row.child(
                         style::busy(

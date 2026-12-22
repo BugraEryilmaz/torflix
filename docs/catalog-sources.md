@@ -25,7 +25,7 @@ Each lookup is saved (migration 3, below). If TMDB cannot be reached, the last s
 | Feeds | None by default | The items of each RSS or Atom feed the viewer adds |
 | Your own source | Always | A magnet link or `http(s)` `.torrent` address pasted on the page |
 
-Torznab addresses, their keys and feed addresses can contain secrets, so Settings stores them as one entry in the system credential store and shows only each one's name and host. They never reach the database or the logs.
+Torznab addresses, their keys and feed addresses can contain secrets, so Settings stores them as one entry in the system credential store and shows only each one's name and host. They never reach the database or the logs. An indexer is asked for an answer when it is added: one that does not answer is not added, with why under the form, unless the viewer presses **Add anyway**.
 
 The same torrent from more than one provider becomes one row, keyed by info hash or by its whole address, that names every provider that listed it. Different files of one torrent, each PeerTube resolution and listings that state different info hashes stay separate rows. Saved provenance holds no address, page or reply of a private Torznab endpoint or feed: their listings are named by the label given in Settings. The addresses themselves stay in the system credential store.
 
@@ -67,7 +67,7 @@ It then asks the eight best releases for their torrents at once (`sources::choos
 3. **The player's transaction.** libmpv loads the target at the last confirmed position while the old file's state is kept: position, pause, speed, the audio language and the subtitle choice by language and forced flag. Once the target shows its first frame the player checks its runtime and that it resumed within 2 seconds. Then it chooses the matching audio and subtitle tracks, restores speed, keeps the crop only if the frame size is unchanged and resumes only if it was playing.
 4. **Rollback.** If the target cannot be read, shows no picture within 30 seconds, is another cut or resumes elsewhere, the old source reopens at the saved position, still paused if it was, and the notice says why.
 
-Only a switch the player confirms changes the title's saved source. No position is reported while a switch is in progress, so a switch can never complete or mark a title watched. The player tags each switch with its own label, so the status of an earlier switch is never taken for the current one.
+Until the player is handed the target, **Cancel** beside the switch's status calls it off and the current source plays on. Only a switch the player confirms changes the title's saved source. No position is reported while a switch is in progress, so a switch can never complete or mark a title watched. The player tags each switch with its own label, so the status of an earlier switch is never taken for the current one.
 
 The measured runtime of each source is saved for later compatibility checks.
 

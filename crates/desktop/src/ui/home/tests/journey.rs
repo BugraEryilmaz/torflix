@@ -383,8 +383,8 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
     // gives the rate: no second count that reads otherwise.
     assert!(
         tree.contains(
-            "Coastline · S1 E2 · Lies. Getting ready · 40%. It starts at once when its first \
-             minute is saved. Being saved now · "
+            "Coastline · S1 E2 · Lies. Getting ready · 40%. It is ready when its first \
+             minute is saved on this computer. Being saved now · "
         ),
         "{tree}"
     );
@@ -412,8 +412,8 @@ fn activity_shows_the_episode_being_saved_once(cx: &mut TestAppContext) {
     // that it waits, and not that it is being saved.
     assert!(
         tree.contains(
-            "It starts at once when its first minute is saved. Waiting its turn, after \
-             Harbour S01E01"
+            "It is ready when its first minute is saved on this computer. Waiting its \
+             turn, after Harbour S01E01"
         ),
         "{tree}"
     );
@@ -2444,7 +2444,7 @@ fn downloads_and_activity_plays_are_answered_within_100_ms(cx: &mut TestAppConte
                 &format!("ready:{coastline}:1:2"),
                 "ready",
                 "Ready to play: Coastline S1 E2",
-                "Its start is saved on this computer: it starts at once.",
+                "Its first minute is saved on this computer.",
             )?;
             Ok((done.video(), done.size))
         })
@@ -3459,7 +3459,7 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
                 &format!("ready:{coastline}:1:2"),
                 "ready",
                 "Ready to play: Coastline S1 E2",
-                "Its start is saved on this computer: it starts at once.",
+                "Its first minute is saved on this computer.",
             )?;
             // About something no longer here: nothing to play.
             r.notify(ada, "download:999", "download", "Downloaded: Gone", "")?;

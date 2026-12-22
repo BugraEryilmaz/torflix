@@ -835,7 +835,10 @@ impl Field {
             .relative()
             .debug_selector(move || selector)
             .track_focus(&self.focus)
-            .role(Role::TextInput)
+            .role(match self.secret {
+                true => Role::PasswordInput,
+                false => Role::TextInput,
+            })
             .aria_label(SharedString::from(label.to_owned()))
             .aria_placeholder(SharedString::from(placeholder.to_owned()))
             .when(!self.secret && !self.private, |field| {

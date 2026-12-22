@@ -471,18 +471,19 @@ impl Shell {
                     .take()
                     .map_or(After::Pause, |job| job.after);
                 self.downloads.live = None;
-                let (title, owners) = self
+                let (title, work, owners) = self
                     .downloads
                     .list
                     .iter()
                     .find(|d| d.id == id)
-                    .map(|d| (d.title.clone(), d.owners.clone()))
+                    .map(|d| (d.title.clone(), d.work, d.owners.clone()))
                     .unwrap_or_default();
                 let (state, error) = match *result {
                     Ok(_) => {
                         self.notice = format!("Downloaded “{title}”").into();
                         self.background(crate::background::Command::Downloaded {
                             id,
+                            work,
                             owners,
                             title: title.clone(),
                         });

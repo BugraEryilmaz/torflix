@@ -874,6 +874,9 @@ impl Shell {
                 }
                 // A switch target still opening stops, and releases the engine.
                 session.switcher.cancel.cancel();
+                if let Some(pending) = &session.switcher.pending {
+                    pending.cancel.cancel();
+                }
                 if let Err(error) = &result {
                     log::warn!("Playback failed: {error}");
                     if self.quit_after_play {

@@ -54,6 +54,14 @@ pub struct SourceFields {
     pub feed_label: Field,
     pub feed_url: Field,
     pub status: SharedString,
+    /// The indexer being asked whether it answers, before it is added.
+    pub checking: Option<SavedEndpoint>,
+    /// The one that did not: it can be added all the same.
+    pub silent: Option<SavedEndpoint>,
+    /// The form the status is about: it is said under that one.
+    said_at: &'static str,
+    /// Brings what is said into sight.
+    said_rows: crate::ui::discover::Rows,
     /// What the credential store holds, read when Settings opens.
     pub saved: Saved,
     /// Why the store could not be read. Saving then would replace sources
@@ -64,7 +72,51 @@ pub struct SourceFields {
     pub order: Vec<FocusHandle>,
 }
 
+/// Asks an indexer whether it answers. Tests answer without the network.
+pub type CheckIndexer =
+    fn(&torflix_providers::Http, &str, Option<String>) -> torflix_providers::Result<()>;
+
+#[cfg(not(test))]
+pub fn check_indexer(
+    http: &torflix_providers::Http,
+    url: &str,
+    key: Option<String>,
+) -> torflix_providers::Result<()> {
+    torflix_providers::torznab::Torznab::new(http, url, key).check()
+}
+
+#[cfg(test)]
+pub fn check_indexer(
+    _: &torflix_providers::Http,
+    _: &str,
+    _: Option<String>,
+) -> torflix_providers::Result<()> {
+    Ok(())
+}
+
+/// Why an indexer did not answer, and what to look at.
+fn indexer_said(failure: &torflix_providers::Failure) -> &'static str {
+    use torflix_providers::Failure;
+    match failure {
+        Failure::Unauthorized => "it refused the API key.",
+        Failure::RateLimited(_) => "it has had too many requests for now.",
+        Failure::NotFound => "there is no indexer at that address.",
+        Failure::Network(_) => "nothing answers at that address. Is Prowlarr or Jackett running?",
+        Failure::Timeout(_) => "it took too long to answer.",
+        Failure::Status(_) => "it answered with an error.",
+        Failure::Parse(_) => "what answers at that address is not an indexer.",
+    }
+}
+
 impl SourceFields {
+    /// The indexer that did not answer, while the form still holds it.
+    fn silent_here(&self) -> Option<SavedEndpoint> {
+        let one = self.silent.as_ref()?;
+        let same = self.torznab_url.text.trim() == one.url
+            && self.torznab_key.text.trim() == one.key.as_deref().unwrap_or_default();
+        same.then(|| one.clone())
+    }
+
     pub fn new(cx: &mut App) -> Self {
         Self {
             peertube: Field::new(cx.focus_handle(), 253, false),
@@ -75,6 +127,10 @@ impl SourceFields {
             feed_label: Field::new(cx.focus_handle(), 40, false),
             feed_url: Field::new(cx.focus_handle(), 2048, true),
             status: SharedString::default(),
+            checking: None,
+            silent: None,
+            said_at: "",
+            said_rows: Default::default(),
             saved: Saved::default(),
             unreadable: None,
             order: Vec::new(),
@@ -197,6 +253,7 @@ impl Shell {
         if index >= saved.torznab.len() {
             return;
         }
+        self.settings_page.sources.said_at = "";
         saved.torznab.swap(index, to);
         // The moved row keeps the keys, in view.
         self.settings_page.sources.order.swap(index, to);
@@ -236,6 +293,7 @@ impl Shell {
     }
 
     fn add_peertube(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.said_under("add-site");
         let host = self
             .settings_page
             .sources
@@ -261,22 +319,100 @@ impl Shell {
         cx.notify();
     }
 
+    /// What is said next is about the form folded under `form`, and is
+    /// brought into sight there.
+    fn said_under(&mut self, form: &'static str) {
+        let page = &mut self.settings_page;
+        page.sources.said_at = form;
+        page.sources.said_rows.show(&page.scroll, 0);
+    }
+
+    /// What came of the last change to the sources, under the form `form`,
+    /// or at the end of them for "".
+    fn sources_said(
+        &self,
+        form: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let page = &self.settings_page;
+        let fields = &page.sources;
+        let at = match page.unfolded.contains(fields.said_at) {
+            true => fields.said_at,
+            false => "",
+        };
+        if fields.status.is_empty() || at != form {
+            return None;
+        }
+        let anyway = fields.silent_here().filter(|_| form == "add-indexer");
+        let anyway = anyway.map(|one| {
+            crate::ui::style::tabbable(button_style(false).id("add-torznab-anyway"))
+                .debug_selector(|| "add-torznab-anyway".into())
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "Add {} without an answer",
+                    one.label
+                )))
+                .text_sm()
+                .py_1()
+                .child("Add anyway")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.keep_torznab(one.clone(), false);
+                    cx.notify();
+                }))
+        });
+        let said = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_3()
+            .gap_y_2()
+            .pb_2()
+            .child(
+                div()
+                    .id("sources-settings-status")
+                    .debug_selector(|| "sources-settings-status".into())
+                    .role(Role::Status)
+                    .aria_label(fields.status.clone())
+                    .text_sm()
+                    .text_color(rgb(0xff956b))
+                    .child(fields.status.clone()),
+            )
+            .children(anyway);
+        Some(
+            div()
+                .w_full()
+                .on_children_prepainted(fields.said_rows.record())
+                .child(said),
+        )
+    }
+
     /// A source was added: how to tell that titles play from it, after
     /// where it is kept when that is not for good.
-    fn say_added(&mut self, label: &str) {
+    /// `answers`: it was asked, and did.
+    fn say_added(&mut self, label: &str, answers: bool) {
         let fields = &mut self.settings_page.sources;
         let kept = match fields.status.starts_with("Kept until") {
             true => format!(" {}", fields.status),
             false => String::new(),
         };
-        fields.status = format!(
-            "{label} is added. Play any title to try it: “Working now” above then says whether \
-             it answers.{kept}"
-        )
-        .into();
+        let tried = match answers {
+            true => "is added, and it answers. Titles are looked for there from now on.",
+            false => {
+                "is added. Play any title to try it: “Working now” above then says whether it \
+                 answers."
+            }
+        };
+        fields.status = format!("{label} {tried}{kept}").into();
     }
 
-    fn add_torznab(&mut self, cx: &mut Context<Self>) {
+    /// Add the indexer typed in, once it has answered: one that does not is
+    /// said here, with what was typed still there to correct.
+    pub(crate) fn add_torznab(&mut self, cx: &mut Context<Self>) {
+        let fields = &self.settings_page.sources;
+        if fields.checking.is_some() {
+            return;
+        }
+        self.said_under("add-indexer");
         let fields = &self.settings_page.sources;
         let taken: Vec<&str> = fields
             .saved
@@ -299,22 +435,62 @@ impl Shell {
             return;
         }
         let key = Some(fields.torznab_key.text.trim().to_owned()).filter(|k| !k.is_empty());
-        let mut saved = fields.saved.clone();
-        let added = label.clone();
-        saved.torznab.push(SavedEndpoint { label, url, key });
-        if !self.save_sources(saved) {
-            cx.notify();
-            return;
-        }
-        self.say_added(&added);
+        let endpoint = SavedEndpoint { label, url, key };
         let fields = &mut self.settings_page.sources;
-        fields.torznab_label.text.clear();
-        fields.torznab_url.text.clear();
-        fields.torznab_key.text.clear();
+        fields.silent = None;
+        fields.status = format!("Asking {} whether it answers…", endpoint.label).into();
+        fields.checking = Some(endpoint.clone());
+        let (http, check) = (self.http.clone(), self.check_indexer);
+        let (url, key) = (endpoint.url.clone(), endpoint.key.clone());
+        let asked = cx.background_spawn(async move { check(&http, &url, key) });
+        cx.spawn(async move |this, cx| {
+            let answer = asked.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.said_under("add-indexer");
+                let fields = &mut shell.settings_page.sources;
+                fields.checking = None;
+                match answer {
+                    Ok(()) => shell.keep_torznab(endpoint, true),
+                    Err(e) => {
+                        fields.status = format!(
+                            "{} was not added: {} Correct it and press Add again.",
+                            endpoint.label,
+                            indexer_said(&e.failure)
+                        )
+                        .into();
+                        fields.silent = Some(endpoint);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
+    /// Save indexer `endpoint`, and clear the form if it still holds it.
+    fn keep_torznab(&mut self, endpoint: SavedEndpoint, answers: bool) {
+        let fields = &mut self.settings_page.sources;
+        fields.silent = None;
+        let mut saved = fields.saved.clone();
+        if saved.torznab.iter().any(|e| e.label == endpoint.label) {
+            return;
+        }
+        saved.torznab.push(endpoint.clone());
+        if !self.save_sources(saved) {
+            return;
+        }
+        self.say_added(&endpoint.label, answers);
+        let fields = &mut self.settings_page.sources;
+        if fields.torznab_url.text.trim() == endpoint.url {
+            fields.torznab_label.text.clear();
+            fields.torznab_url.text.clear();
+            fields.torznab_key.text.clear();
+        }
+    }
+
     fn add_feed(&mut self, cx: &mut Context<Self>) {
+        self.said_under("add-rss");
         let fields = &self.settings_page.sources;
         let taken: Vec<&str> = fields
             .saved
@@ -343,7 +519,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        self.say_added(&added);
+        self.say_added(&added, false);
         let fields = &mut self.settings_page.sources;
         fields.feed_label.text.clear();
         fields.feed_url.text.clear();
@@ -756,6 +932,7 @@ impl Shell {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut saved = this.settings_page.sources.saved.clone();
                                 if i < saved.torznab.len() {
+                                    this.settings_page.sources.said_at = "";
                                     saved.torznab.remove(i);
                                 }
                                 let _ = this.save_sources(saved);
@@ -783,6 +960,7 @@ impl Shell {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let mut saved = this.settings_page.sources.saved.clone();
                                 if i < saved.feeds.len() {
+                                    this.settings_page.sources.said_at = "";
                                     saved.feeds.remove(i);
                                 }
                                 let _ = this.save_sources(saved);
@@ -1010,17 +1188,26 @@ impl Shell {
                                         ))
                                         .child(indexer_step(
                                             4,
-                                            "Paste both here, with a name to know it by.",
+                                            "Paste both here, with a name to know it by. Add asks it \
+                                             for an answer first.",
                                         )),
                                 )
                                 .child(torznab_label.min_w(px(120.)).w(px(130.)))
                                 .child(torznab_url.min_w(px(190.)).flex_1())
                                 .child(torznab_key.min_w(px(190.)).flex_1())
-                                .child(
-                                    add("add-torznab", "Add Torznab endpoint").on_click(
-                                        cx.listener(|this, _, _, cx| this.add_torznab(cx)),
+                                .child(match &self.settings_page.sources.checking {
+                                    Some(_) => crate::ui::style::busy(
+                                        "add-torznab",
+                                        "Checking…",
+                                        "Unavailable while the indexer is asked",
                                     ),
-                                )
+                                    None => add("add-torznab", "Add Torznab endpoint")
+                                        .debug_selector(|| "add-torznab".into())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.add_torznab(cx)),
+                                        ),
+                                })
+                                .children(self.sources_said("add-indexer", cx))
                                 })),
                         )
                         .items_start(),
@@ -1046,6 +1233,7 @@ impl Shell {
                                 add("add-feed", "Add feed")
                                     .on_click(cx.listener(|this, _, _, cx| this.add_feed(cx))),
                             )
+                            .children(self.sources_said("add-rss", cx))
                     })),
             ))
             .child(folding_setting(
@@ -1061,19 +1249,10 @@ impl Shell {
                             add("add-peertube", "Add PeerTube instance")
                                 .on_click(cx.listener(|this, _, w, cx| this.add_peertube(w, cx))),
                         )
+                        .children(self.sources_said("add-site", cx))
                     })),
             ))
-            .when(!self.settings_page.sources.status.is_empty(), |section| {
-                section.child(
-                    div()
-                        .id("sources-settings-status")
-                        .role(Role::Status)
-                        .aria_label(self.settings_page.sources.status.clone())
-                        .text_sm()
-                        .text_color(rgb(0xff956b))
-                        .child(self.settings_page.sources.status.clone()),
-                )
-            })
+            .children(self.sources_said("", cx))
             .child(note(
                 "providers-private",
                 "Addresses and keys are kept in the system credential store and never written to \

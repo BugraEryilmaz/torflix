@@ -1359,6 +1359,8 @@ fn a_switch_is_never_an_opening_again(cx: &mut TestAppContext) {
         let switcher = &mut s.session.as_mut().unwrap().switcher;
         switcher.status = "Opening 1080p WEB".into();
         switcher.pending = Some(crate::ui::switching::Pending {
+            cancel: Default::default(),
+            settled: Default::default(),
             token: "switch-x".into(),
             label: "1080p WEB".into(),
             info_hash: "e".repeat(40),

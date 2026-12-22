@@ -4355,6 +4355,8 @@ fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
     assert!(tree.contains(", playing"));
 
     let pending = |token: &str| crate::ui::switching::Pending {
+        cancel: Default::default(),
+        settled: Default::default(),
         token: token.into(),
         label: "2160p · HEVC".into(),
         info_hash: "b".repeat(40),
@@ -5540,6 +5542,7 @@ mod exact;
 mod held;
 mod journey;
 mod kept;
+mod last;
 mod motion;
 mod ways_on;
 

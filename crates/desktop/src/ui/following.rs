@@ -520,7 +520,7 @@ impl Shell {
                         note(
                             "follow-choices-note",
                             "Ready means its first minutes are saved on this computer while \
-                             Torflix runs, so it starts at once.",
+                             Torflix runs.",
                         )
                         .text_xs(),
                     ),

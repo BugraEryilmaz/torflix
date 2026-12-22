@@ -112,6 +112,8 @@ pub enum Command {
     /// A download finished. Its owners hear of it if they want to.
     Downloaded {
         id: i64,
+        /// The library title it is of.
+        work: Option<WorkId>,
         owners: Vec<ProfileId>,
         title: String,
     },
@@ -495,9 +497,14 @@ impl Coordinator {
                         checking = false;
                     }
                 }
-                Some(Command::Downloaded { id, owners, title }) => {
+                Some(Command::Downloaded {
+                    id,
+                    work,
+                    owners,
+                    title,
+                }) => {
                     let env = self.env.clone();
-                    std::thread::spawn(move || downloaded(&env, id, &owners, &title));
+                    std::thread::spawn(move || downloaded(&env, id, work, &owners, &title));
                 }
                 Some(Command::Quit(done)) => {
                     checks_cancel.cancel();
@@ -702,8 +709,12 @@ impl Coordinator {
 }
 
 /// Notify the owners of a finished download that want it, once each.
-fn downloaded(env: &Env, id: i64, owners: &[ProfileId], title: &str) {
-    let key = format!("download:{id}");
+/// Its library title is kept with the notice, which can outlive the download.
+fn downloaded(env: &Env, id: i64, work: Option<WorkId>, owners: &[ProfileId], title: &str) {
+    let key = match work {
+        Some(work) => format!("download:{id}:{}", work.0),
+        None => format!("download:{id}"),
+    };
     let headline = format!("Downloaded: {title}");
     let body = "It plays without the network";
     let (owners, saved) = (owners.to_vec(), headline.clone());
