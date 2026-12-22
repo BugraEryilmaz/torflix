@@ -87,13 +87,13 @@ pub enum ProviderState {
 }
 
 /// What kept TMDB from answering, as far as the viewer can act on it.
-enum Trouble {
+pub(crate) enum Trouble {
     Token,
     Connection,
     Other,
 }
 
-fn tmdb_trouble(error: &str) -> Trouble {
+pub(crate) fn tmdb_trouble(error: &str) -> Trouble {
     let lower = error.to_lowercase();
     let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
     if says(&["401", "unauthori", "invalid api key"]) {
@@ -6957,6 +6957,19 @@ pub fn search_catalog(
     _: u32,
 ) -> torflix_providers::Result<Found> {
     Ok(Found::default())
+}
+
+#[cfg(not(test))]
+pub use torflix_providers::meta::lookup as look_up_catalog;
+
+#[cfg(test)]
+pub fn look_up_catalog(
+    _: &torflix_providers::Http,
+    _: &str,
+    _: TitleKind,
+    _: u64,
+) -> torflix_providers::Result<(torflix_core::catalog::CatalogTitle, Vec<CatalogEpisode>)> {
+    unreachable!("a test that looks a title up answers it itself")
 }
 
 /// Lists a genre's popular titles from TMDB. Tests answer without the

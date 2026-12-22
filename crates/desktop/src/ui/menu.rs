@@ -29,6 +29,8 @@ pub enum Command {
     Dismiss(u64),
     Download(u64),
     Correct(u64),
+    /// Say which film or episode of the catalog it is.
+    Match(u64),
     /// Discover's results, by position and the identity of the result
     /// there when the menu opened: results replaced since are not acted on.
     PlayResult(usize, u64),
@@ -213,6 +215,14 @@ pub fn card_items(work: &Work, favorite: bool, later: bool) -> Vec<MenuItem> {
             Command::Download(card),
         ));
     }
+    // A matched one is matched to another on the Correct page.
+    if work.work.is_some() && work.source.is_some() && work.open.is_none() {
+        items.push(MenuItem::new(
+            "Match to a film or series…",
+            None,
+            Command::Match(card),
+        ));
+    }
     if work.work.is_some() && work.source.is_some() {
         items.push(MenuItem::new(
             "Correct title or source…",
@@ -379,6 +389,7 @@ impl Shell {
                 self.on_card(card, window, cx, |this, _, cx| this.download_selected(cx))
             }
             Command::Correct(card) => self.on_card(card, window, cx, Self::correct_selected),
+            Command::Match(card) => self.on_card(card, window, cx, Self::match_selected),
             Command::PlayResult(index, id)
             | Command::OpenResult(index, id)
             | Command::ChooseResultSource(index, id)

@@ -580,6 +580,8 @@ pub struct Shell {
     pub(crate) check_token: crate::ui::settings::CheckToken,
     /// Searches the catalog for Discover.
     pub(crate) search_catalog: crate::ui::discover::SearchCatalog,
+    /// Looks up the title a saved one is matched to.
+    pub(crate) look_up_catalog: crate::ui::matching::LookUp,
     pub(crate) check_indexer: crate::ui::source_settings::CheckIndexer,
     /// Lists a genre's popular titles for Discover.
     pub(crate) browse_catalog: crate::ui::discover::BrowseCatalog,
@@ -738,6 +740,7 @@ impl Shell {
             media: None,
             check_token: crate::ui::settings::check_token,
             search_catalog: crate::ui::discover::search_catalog,
+            look_up_catalog: crate::ui::discover::look_up_catalog,
             check_indexer: crate::ui::source_settings::check_indexer,
             browse_catalog: crate::ui::discover::browse_catalog,
             season_notes: crate::ui::discover::season_notes,
@@ -1548,13 +1551,20 @@ impl Shell {
                     )),
                 }
             }
-            Ok((added, skipped))
+            let show = crate::matching::unmatched_show(r, &added)?;
+            Ok((added, skipped, show))
         });
         cx.spawn_in(window, async move |this, cx| {
             let added = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match added {
-                Ok((added, skipped)) => {
-                    let said = skipped_notice(added.len(), &skipped);
+                Ok((added, skipped, show)) => {
+                    let mut said = skipped_notice(added.len(), &skipped);
+                    if let Some(show) = show {
+                        said.push_str(&format!(
+                            " They are episodes of “{show}”: match one from its ⋯ menu, and \
+                             all of them share one card."
+                        ));
+                    }
                     // Every name and why it was left out is a click away.
                     let all = skipped
                         .iter()

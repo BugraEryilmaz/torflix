@@ -33,7 +33,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("U", "Bring back the last dismissed suggestion"),
             ("M", "Mark watched or unwatched"),
             ("W", "Download for offline viewing"),
-            ("E", "Correct the title or replace its source"),
+            (
+                "E",
+                "Correct the title, match it to a film or series, or replace its source",
+            ),
             ("Escape", "Cancel the next episode's countdown"),
             ("D", "Discover"),
             ("O", "Add files"),

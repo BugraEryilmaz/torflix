@@ -16,6 +16,14 @@ This is stage 2 of the [roadmap](roadmap.md#2-first-torrent-playback). A magnet 
 
 E on Home opens the selected title for correction. **Save title** renames it for every profile and clears the provisional mark. A new magnet link or `.torrent` file replaces its source: choose the file, then **Use this source**. History, progress and the watched flag stay. A source that another title already uses is refused, and so is replacing the source of the title that is playing.
 
+**Film or series** on the same page matches the title to the TMDB catalog, which files and magnet links added by hand are not. A card that is not matched also has **Match to a film or series…** in its ⋯ menu, which opens the page and searches at once.
+
+- The name searched for and the episode come from the file's path, such as `Coastline.S01E02.mkv` or `Coastline/Season 1/S01E02.mkv`. Both can be edited before choosing a result.
+- The title gets its catalog page, poster and episode name, and keeps its history. The other files of the same show, told by the name before their numbers, are matched with it. They then share one card on Home, and the series' page lists them.
+- A file whose episode TMDB does not list, or that another title already is, stays as it was, and the notice says how many did. A name without a number needs one typed in.
+- A wrong match is put right the same way: matching again moves the title and the files matched with it.
+- Nothing is matched, or looked up from a file's name, unless the viewer asks. The search needs the TMDB token from Settings.
+
 ## Peers and limits
 
 Nothing connects to the public swarm until **Allow torrent transfers** is checked, on the import page or in Settings. Both say what it means: peers and trackers see this computer's address and what it plays, and it uploads pieces while a title plays. Transfers run only while a title is opening or playing, and stop when playback stops or Torflix quits. Withdrawing the allowance stops a torrent that is playing.

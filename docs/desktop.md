@@ -91,7 +91,7 @@ On Home, in addition to the [GPUI probe keys](gpui-probe.md#keys):
 | S | Settings. Escape returns to Home. |
 | M | Mark the selected title watched or unwatched |
 | I | Add a torrent or magnet link |
-| E | Correct the selected title or replace its torrent |
+| E | Correct the selected title, match it to a film or series, or replace its torrent |
 | D | Discover movies and series, and their sources ([stage 3](catalog-sources.md)) |
 | W | Download the selected torrent title for offline viewing ([stage 4](languages-downloads.md#downloads)) |
 | G | Downloads |

@@ -2,6 +2,7 @@
 //! files, the default choice, matching subtitle sidecars and a provisional
 //! title from the release name.
 
+use crate::policy::names::episode_in;
 use crate::settings::{LANGUAGES, normalize_language};
 
 /// Containers the player opens.
@@ -342,6 +343,65 @@ pub fn provisional_title(name: &str) -> String {
     title
 }
 
+/// What a video's path says it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    /// The film or series to look for, without a year. Empty when nothing
+    /// names it.
+    pub title: String,
+    pub episode: Option<(u32, u32)>,
+}
+
+/// Read a video's film or series and episode out of its path. The folders
+/// name the series of a file that has only its number: `Show/Season 1/
+/// S01E02.mkv`.
+pub fn named(path: &str) -> Named {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let Some((file, folders)) = parts.split_last() else {
+        return Named {
+            title: String::new(),
+            episode: None,
+        };
+    };
+    let episode = episode_in(file);
+    let mut title = before_number(file);
+    if episode.is_some() && title.is_empty() {
+        title = folders
+            .iter()
+            .rev()
+            .take(2)
+            .map(|folder| before_number(folder))
+            .find(|title| !title.is_empty())
+            .unwrap_or_default();
+    }
+    Named { title, episode }
+}
+
+/// The name a file or folder starts with, before its year, season or
+/// episode.
+fn before_number(name: &str) -> String {
+    let title = provisional_title(name);
+    let tokens: Vec<&str> = title.split_whitespace().collect();
+    let numbered = |at: usize| {
+        let token = tokens[at].to_ascii_lowercase();
+        let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+        episode_in(&token).is_some()
+            || token.strip_prefix('s').is_some_and(digits)
+            || (token == "season" && tokens.get(at + 1).is_some_and(|n| digits(n)))
+            || token
+                .strip_prefix('(')
+                .and_then(|t| t.strip_suffix(')'))
+                .is_some_and(is_year)
+    };
+    let end = (0..tokens.len())
+        .find(|&at| numbered(at))
+        .unwrap_or(tokens.len());
+    tokens[..end]
+        .join(" ")
+        .trim_end_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '!' | '?' | '.'))
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +534,55 @@ mod tests {
         ]);
         let languages: Vec<_> = sidecars(&list, 0).into_iter().map(|s| s.language).collect();
         assert_eq!(languages, [Some("en".into()), Some("tr".into()), None]);
+    }
+
+    #[test]
+    fn a_path_names_its_series_and_episode() {
+        for (path, title, episode) in [
+            (
+                "D:\\Series\\Coastline\\Coastline.2019.S01E02.720p.mkv",
+                "Coastline",
+                Some((1, 2)),
+            ),
+            (
+                "Coastline.S01/The_Coast.s01e03.mkv",
+                "The Coast",
+                Some((1, 3)),
+            ),
+            (
+                "[grp] Coastline - 1x04 - Ebb.mkv",
+                "Coastline",
+                Some((1, 4)),
+            ),
+            ("Coastline - S01 E05.mkv", "Coastline", Some((1, 5))),
+            // Only the folders name the series.
+            (
+                "/tv/Coastline/Season 1/S01E06.mkv",
+                "Coastline",
+                Some((1, 6)),
+            ),
+            (
+                "/tv/Coastline Season 1/S01E06.mkv",
+                "Coastline",
+                Some((1, 6)),
+            ),
+            ("S01E07.mkv", "", Some((1, 7))),
+            // A number that is part of a name stays.
+            ("24.S02E01.mkv", "24", Some((2, 1))),
+            ("1917.2019.2160p.UHD.mkv", "1917", None),
+            (
+                "Night.of.the.Living.Dead.1968.mkv",
+                "Night of the Living Dead",
+                None,
+            ),
+        ] {
+            let read = named(path);
+            assert_eq!(
+                (read.title.as_str(), read.episode),
+                (title, episode),
+                "{path}"
+            );
+        }
     }
 
     #[test]

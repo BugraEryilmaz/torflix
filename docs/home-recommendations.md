@@ -15,7 +15,7 @@ Shelves appear in this order, and only when they have cards. Library is always s
 - **Coming Soon**: next episodes that have not aired yet, soonest first, with their air time.
 - **Recommended**: suggestions, each with its reason.
 - **Favorites**: titles marked with **F**.
-- **Library**: every saved title, as before.
+- **Library**: every saved title, a series once. Episodes added from files share a card once one of them is [matched to its series](torrent-playback.md#correcting-a-title).
 
 Cards for a catalog title use its cached TMDB poster. A cached poster that no longer decodes is deleted and fetched again once, if TMDB is set up. Without TMDB the card falls back to its generated art.
 
