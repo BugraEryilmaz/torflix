@@ -63,6 +63,7 @@ actions!(
         ShowActivity,
         ShowDetails,
         ToggleFavorite,
+        ToggleWatchlist,
         DismissSelected,
         UndoDismiss,
         ShowShortcuts,
@@ -114,6 +115,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("a", ShowActivity, home),
         KeyBinding::new("t", ShowDetails, home),
         KeyBinding::new("f", ToggleFavorite, home),
+        KeyBinding::new("v", ToggleWatchlist, home),
         KeyBinding::new("x", DismissSelected, home),
         KeyBinding::new("u", UndoDismiss, home),
         KeyBinding::new("escape", CancelAutoplay, home),
@@ -589,6 +591,8 @@ pub struct Shell {
     pub(crate) suggest_again: bool,
     /// The active profile's favorites.
     pub(crate) favorites: std::collections::HashSet<torflix_core::policy::suggest::Key>,
+    /// The titles it keeps for later.
+    pub(crate) watchlist: std::collections::HashSet<torflix_core::policy::suggest::Key>,
     /// Suggestions dismissed this session, last first out, for U.
     pub(crate) dismissed: Vec<torflix_store::TitleRef>,
     /// Home's suggestions, which Discover lists before a search.
@@ -740,6 +744,7 @@ impl Shell {
             suggesting: false,
             suggest_again: false,
             favorites: Default::default(),
+            watchlist: Default::default(),
             dismissed: Vec::new(),
             suggested: Vec::new(),
             all_suggested: Vec::new(),
@@ -1140,7 +1145,7 @@ impl Shell {
         if self.welcome.is_some() {
             self.focus_welcome(window, cx);
         }
-        self.load_favorite(cx);
+        self.load_marks(cx);
         self.activity.unread = 0;
         self.count_unread(cx);
         self.refresh_suggestions(window, cx);
@@ -2027,6 +2032,9 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ShowActivity, w, cx| this.show_activity(w, cx)))
             .on_action(cx.listener(|this, _: &ShowDetails, w, cx| this.details_selected(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleFavorite, w, cx| this.favorite_selected(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleWatchlist, w, cx| this.watchlist_selected(w, cx)),
+            )
             .on_action(cx.listener(|this, _: &DismissSelected, w, cx| this.dismiss_selected(w, cx)))
             .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &CancelAutoplay, w, cx| {

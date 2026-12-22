@@ -56,6 +56,8 @@ pub struct Feedback {
     pub title: TitleRef,
     pub favorite: bool,
     pub dismissed: bool,
+    /// When it was put on the watchlist, while it is on it.
+    pub watchlist: Option<i64>,
     pub updated_ms: i64,
 }
 
@@ -127,36 +129,98 @@ impl Repo<'_> {
                 now_ms(),
             ],
         )?;
-        // Nothing left to remember.
+        self.forget_empty_feedback(profile, title)
+    }
+
+    /// Put a title on the watchlist, or take it off. When it was liked stays
+    /// what it was.
+    pub fn set_watchlist(&self, profile: ProfileId, title: &TitleRef, on: bool) -> Result<()> {
+        let now = now_ms();
+        self.tx.execute(
+            "INSERT INTO title_feedback (profile_id, kind, tmdb_id, watchlist_ms, name, year,
+                                         poster, genres, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT DO UPDATE SET
+                 watchlist_ms = excluded.watchlist_ms, name = excluded.name,
+                 year = excluded.year, poster = excluded.poster, genres = excluded.genres",
+            params![
+                profile.0,
+                title.kind.as_str(),
+                title.tmdb_id as i64,
+                on.then_some(now),
+                title.name,
+                title.year,
+                title.poster,
+                serde_json::to_string(&title.genres)?,
+                now,
+            ],
+        )?;
+        self.forget_empty_feedback(profile, title)
+    }
+
+    /// Drop what is remembered of `title` once nothing is marked on it.
+    fn forget_empty_feedback(&self, profile: ProfileId, title: &TitleRef) -> Result<()> {
         self.tx.execute(
             "DELETE FROM title_feedback WHERE profile_id = ?1 AND kind = ?2 AND tmdb_id = ?3
-                 AND favorite = 0 AND dismissed = 0",
+                 AND favorite = 0 AND dismissed = 0 AND watchlist_ms IS NULL",
             params![profile.0, title.kind.as_str(), title.tmdb_id as i64],
         )?;
         Ok(())
     }
 
-    /// The profile's favorites and dismissals, most recent first.
+    /// When the profile last finished each title it finished one of.
+    fn finished_at(&self, profile: ProfileId) -> Result<HashMap<Key, i64>> {
+        let mut identity = self.tx.prepare_cached(
+            "SELECT c.kind, i.value FROM catalog_titles c JOIN catalog_ids i ON i.title_id = c.id
+                 AND i.provider = CASE c.kind WHEN 'movie' THEN 'tmdb-movie' ELSE 'tmdb-tv' END
+             WHERE c.id = ?1",
+        )?;
+        let mut finished = HashMap::new();
+        for (catalog, at) in self.finished_titles(profile)? {
+            let key = identity
+                .query_row([catalog], |r| {
+                    Ok((kind(&r.get::<_, String>(0)?)?, r.get::<_, String>(1)?))
+                })
+                .optional()?;
+            if let Some((kind, id)) = key
+                && let Ok(id) = id.parse()
+            {
+                finished.insert((kind, id), at);
+            }
+        }
+        Ok(finished)
+    }
+
+    /// What the profile marked titles as, most recent first. A title is off
+    /// the watchlist once it, or an episode of it, was watched since it was
+    /// put there: from then on it is in Up Next, or done with.
     pub fn feedback(&self, profile: ProfileId) -> Result<Vec<Feedback>> {
+        let finished = self.finished_at(profile)?;
         let mut query = self.tx.prepare_cached(
-            "SELECT kind, tmdb_id, name, year, poster, genres, favorite, dismissed, updated_ms
+            "SELECT kind, tmdb_id, name, year, poster, genres, favorite, dismissed, updated_ms,
+                    watchlist_ms
              FROM title_feedback WHERE profile_id = ?1
              ORDER BY updated_ms DESC, tmdb_id",
         )?;
         let rows = query.query_map([profile.0], |r| {
+            let title = TitleRef {
+                kind: kind(&r.get::<_, String>(0)?)?,
+                tmdb_id: r.get::<_, i64>(1)? as u64,
+                name: r.get(2)?,
+                year: r.get(3)?,
+                overview: String::new(),
+                poster: r.get(4)?,
+                genres: genres(&r.get::<_, String>(5)?),
+            };
+            let watched = finished.get(&title.key()).copied();
             Ok(Feedback {
-                title: TitleRef {
-                    kind: kind(&r.get::<_, String>(0)?)?,
-                    tmdb_id: r.get::<_, i64>(1)? as u64,
-                    name: r.get(2)?,
-                    year: r.get(3)?,
-                    overview: String::new(),
-                    poster: r.get(4)?,
-                    genres: genres(&r.get::<_, String>(5)?),
-                },
                 favorite: r.get(6)?,
                 dismissed: r.get(7)?,
                 updated_ms: r.get(8)?,
+                watchlist: r
+                    .get::<_, Option<i64>>(9)?
+                    .filter(|put| watched.is_none_or(|at| at < *put)),
+                title,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -429,9 +493,50 @@ mod tests {
             assert!(row.favorite && row.dismissed);
             r.set_feedback(ada, &film, Some(false), Some(false))?;
             assert!(r.feedback(ada)?.is_empty());
+            // The watchlist is a mark of its own.
+            r.set_watchlist(ada, &film, true)?;
+            let row = &r.feedback(ada)?[0];
+            assert!(row.watchlist.is_some() && !row.favorite && !row.dismissed);
+            r.set_feedback(ada, &film, Some(true), None)?;
+            r.set_watchlist(ada, &film, false)?;
+            let row = &r.feedback(ada)?[0];
+            assert!(row.watchlist.is_none() && row.favorite);
+            r.set_feedback(ada, &film, Some(false), None)?;
+            assert!(r.feedback(ada)?.is_empty());
             // A series with the same number is another title.
             r.set_feedback(bo, &title(TitleKind::Series, 603, "Show"), Some(true), None)?;
             assert_eq!(r.feedback(bo)?.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A series leaves the watchlist once an episode is watched, and not for
+    /// one watched before it was put there.
+    #[test]
+    fn a_watched_title_leaves_the_watchlist() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let ada = r.create_profile("Ada")?.id;
+            let (show, episodes) = series("Coastline", "77");
+            let coastline = r.save_catalog(&show, &episodes)?;
+            let title = title(TitleKind::Series, 77, "Coastline");
+            let listed = |r: &Repo| -> Result<bool> {
+                Ok(r.feedback(ada)?.iter().any(|f| f.watchlist.is_some()))
+            };
+            let marked = |r: &Repo, at: i64| {
+                r.tx.execute("UPDATE episode_marks SET marked_ms = ?1", [at])
+            };
+            r.mark_episodes(ada, coastline, &[(1, 1)], true)?;
+            marked(r, now_ms() - 1_000)?;
+            r.set_watchlist(ada, &title, true)?;
+            assert!(listed(r)?, "watched before");
+            r.mark_episodes(ada, coastline, &[(1, 2)], true)?;
+            marked(r, now_ms() + 1_000)?;
+            assert!(!listed(r)?, "an episode was watched since");
+            // Watched by mistake: it is back.
+            r.mark_episodes(ada, coastline, &[(1, 1), (1, 2)], false)?;
+            assert!(listed(r)?);
             Ok(())
         })
         .unwrap();

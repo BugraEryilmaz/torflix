@@ -706,6 +706,26 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
             .any(|f| f.title.name == "Wing It" && f.favorite)
     );
 
+    // V keeps a title for later: it moves to Watchlist, without a word on
+    // what the viewer likes.
+    choose(&shell, cx, "Recommended", "Spring");
+    cx.simulate_keystrokes("v");
+    cx.run_until_parked();
+    assert!(card(&shell, cx, "Recommended", "Spring").is_none());
+    let kept = card(&shell, cx, "Watchlist", "Spring").expect("kept for later");
+    assert!(card(&shell, cx, "Favorites", "Spring").is_none());
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice.as_ref(), "Added “Spring” to the watchlist");
+        assert_eq!(s.watchlist.len(), 1);
+    });
+    shell.update_in(cx, |s, window, cx| {
+        let kept = s.shelves[kept.0].works[kept.1].id;
+        s.run_command(crate::ui::menu::Command::Watchlist(kept), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(card(&shell, cx, "Watchlist", "Spring").is_none());
+    assert!(card(&shell, cx, "Recommended", "Spring").is_some());
+
     // Discover suggests the same titles before anything is searched.
     cx.simulate_keystrokes("d");
     let tree = a11y(cx);

@@ -3365,6 +3365,7 @@ impl Shell {
             },
             "enter" | "p" => self.play_title(window, cx),
             "l" => self.toggle_title_favorite(window, cx),
+            "v" => self.toggle_title_watchlist(window, cx),
             "m" if series => {
                 if let Some(index) = view.episode {
                     let watched = view
@@ -3814,7 +3815,7 @@ impl Shell {
             ));
             if let Some(work) = &saved {
                 items.extend(
-                    crate::ui::menu::card_items(work, false)
+                    crate::ui::menu::card_items(work, false, false)
                         .into_iter()
                         .filter(|i| {
                             matches!(i.command, Command::Watched(..) | Command::ClearPosition(_))
@@ -3831,7 +3832,11 @@ impl Shell {
         if !self.showing_hits()
             && let Some(card) = self.suggested.get(index)
         {
-            if card.open.as_ref().is_some_and(|o| o.title.tmdb_id != 0) {
+            if let Some(open) = card.open.as_ref().filter(|o| o.title.tmdb_id != 0) {
+                items.push(crate::ui::menu::watchlist_item(
+                    card.id,
+                    self.watchlist.contains(&open.title.key()),
+                ));
                 items.push(MenuItem::new(
                     "Add to favorites",
                     Some("F"),
@@ -3932,6 +3937,16 @@ impl Shell {
         };
         let on = !self.favorites.contains(&title.key());
         self.set_favorite(title, on, window, cx);
+    }
+
+    /// V on a title page: keep the title for later, or no longer.
+    pub(crate) fn toggle_title_watchlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.discover.title.as_ref();
+        if let Some(title) =
+            view.and_then(|v| torflix_store::TitleRef::of_catalog(&v.catalog.title))
+        {
+            self.toggle_watchlist(title, window, cx);
+        }
     }
 
     pub(crate) fn query_key(
@@ -4119,6 +4134,9 @@ impl Shell {
                 };
                 if self.favorites.contains(&(kind, hit.id)) {
                     detail.push("★ Favorite".into());
+                }
+                if self.watchlist.contains(&(kind, hit.id)) {
+                    detail.push("On the watchlist".into());
                 }
                 let title = torflix_store::TitleRef {
                     kind,
@@ -5677,6 +5695,22 @@ impl Shell {
             .children(follow);
         if let Some(title) = torflix_store::TitleRef::of_catalog(t) {
             let liked = self.favorites.contains(&title.key());
+            let later = self.watchlist.contains(&title.key());
+            actions = actions.child(
+                style::toggle(
+                    "watchlist",
+                    "Watchlist",
+                    if later {
+                        crate::ui::icons::Icon::Check
+                    } else {
+                        crate::ui::icons::Icon::Plus
+                    },
+                    "Watchlist",
+                    later,
+                )
+                .aria_keyshortcuts("V")
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_title_watchlist(w, cx))),
+            );
             actions = actions.child(
                 style::toggle(
                     "favorite",

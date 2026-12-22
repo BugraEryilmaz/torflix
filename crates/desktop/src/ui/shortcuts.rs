@@ -28,6 +28,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Space", "Play the card"),
             ("T", "The card's title page"),
             ("F", "Add to Favorites, or remove"),
+            ("V", "Add to the watchlist, or remove"),
             ("X", "Dismiss a suggestion"),
             ("U", "Bring back the last dismissed suggestion"),
             ("M", "Mark watched or unwatched"),
@@ -107,6 +108,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Play the source, or add it to the library",
             ),
             ("L", "Add to Favorites, or remove"),
+            ("V", "Add to the watchlist, or remove"),
             (
                 "R",
                 "To the titles like this one: Left, Right, then Enter opens one",

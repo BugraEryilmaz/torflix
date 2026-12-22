@@ -25,6 +25,7 @@ pub enum Command {
     Watched(u64, bool),
     ClearPosition(u64),
     Favorite(u64),
+    Watchlist(u64),
     Dismiss(u64),
     Download(u64),
     Correct(u64),
@@ -133,7 +134,8 @@ fn menu_row(item: &MenuItem, selected: bool) -> gpui::Div {
 pub type MenuFace = (Point<Pixels>, Vec<MenuItem>, usize);
 
 /// What a card offers. Items that cannot apply are left out.
-pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
+/// `favorite` and `later`: its title is one, and is on the watchlist.
+pub fn card_items(work: &Work, favorite: bool, later: bool) -> Vec<MenuItem> {
     let card = work.id;
     let mut items = Vec::new();
     let resumes = work.played > 0. && !work.watched;
@@ -182,6 +184,7 @@ pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
         ));
     }
     if work.open.as_ref().is_some_and(|o| o.title.tmdb_id != 0) {
+        items.push(watchlist_item(card, later));
         items.push(MenuItem::new(
             if favorite {
                 "Remove from favorites"
@@ -215,6 +218,19 @@ pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
         ));
     }
     items
+}
+
+/// Keep a card's title for later, or no longer.
+pub fn watchlist_item(card: u64, on: bool) -> MenuItem {
+    MenuItem::new(
+        if on {
+            "Remove from watchlist"
+        } else {
+            "Add to watchlist"
+        },
+        Some("V"),
+        Command::Watchlist(card),
+    )
 }
 
 impl Shell {
@@ -270,11 +286,11 @@ impl Shell {
         let Some(work) = self.card(card) else {
             return;
         };
-        let favorite = work
-            .open
-            .as_ref()
-            .is_some_and(|o| self.favorites.contains(&o.title.key()));
-        let mut items = card_items(&work, favorite);
+        let on = |marked: &std::collections::HashSet<_>| {
+            let open = work.open.as_ref();
+            open.is_some_and(|o| marked.contains(&o.title.key()))
+        };
+        let mut items = card_items(&work, on(&self.favorites), on(&self.watchlist));
         // What is playing keeps its place until it stops.
         if self.session.as_ref().is_some_and(|s| s.card == card) {
             items.retain(|i| !matches!(i.command, Command::ClearPosition(_)));
@@ -348,6 +364,11 @@ impl Shell {
                 if let Some(open) = self.card(card).and_then(|w| w.open) {
                     let on = !self.favorites.contains(&open.title.key());
                     self.set_favorite(open.title, on, window, cx);
+                }
+            }
+            Command::Watchlist(card) => {
+                if let Some(open) = self.card(card).and_then(|w| w.open) {
+                    self.toggle_watchlist(open.title, window, cx);
                 }
             }
             Command::Dismiss(card) => self.on_card(card, window, cx, Self::dismiss_selected),
