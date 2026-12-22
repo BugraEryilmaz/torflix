@@ -13,6 +13,7 @@ use torflix_providers::tmdb::Hit;
 use super::journey::*;
 use super::motion::{followed, press};
 use super::*;
+use crate::ui::settings::Category;
 
 fn settle(store: &Store, cx: &mut VisualTestContext) {
     for _ in 0..3 {
@@ -228,6 +229,35 @@ fn every_part_of_settings_is_in_reach_of_large_text(cx: &mut TestAppContext) {
         assert!(followed(cx).contains("This device"), "{}", followed(cx));
         super::click(cx, "settings-tab-sync");
         assert!(followed(cx).contains("\"Sync\""), "{}", followed(cx));
+    }
+}
+
+/// Nothing in Settings runs past the page's side at the largest text.
+#[gpui::test]
+fn settings_stay_inside_their_page_at_large_text(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 0);
+    shell.update_in(cx, |s, window, cx| {
+        s.settings.text_size = 175;
+        s.show_settings(window, cx);
+    });
+    for (width, height) in [(900., 640.), (1280., 820.), (640., 480.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        for (category, name) in [
+            (Category::Playback, "setting-Spoken languages"),
+            (Category::Home, "setting-Genres I like"),
+            (Category::Sources, "setting-Torrents"),
+            (Category::Following, "setting-Notify me of"),
+            (Category::Sync, "setting-Server"),
+        ] {
+            shell.update(cx, |s, cx| s.choose_category(category, cx));
+            cx.run_until_parked();
+            let line = cx.debug_bounds(name).expect(name);
+            // The panel's own edge and the page's stay clear.
+            assert!(
+                line.right() <= px(width - 30.) && line.size.width > px(100.),
+                "{name} at {width}: {line:?}"
+            );
+        }
     }
 }
 

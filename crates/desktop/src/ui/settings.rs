@@ -422,7 +422,16 @@ fn setting_from(
         )
         // In a narrow window the control goes under its name, with the whole
         // line to itself.
-        .child(div().flex_1().min_w(gpui::rems(least_rems)).child(control))
+        .child(
+            div()
+                .flex_grow(1.)
+                .flex_basis(gpui::rems(least_rems))
+                // A line narrower than that is still wide enough.
+                .max_w_full()
+                .min_w_0()
+                .debug_selector(move || format!("setting-{name}"))
+                .child(control),
+        )
 }
 
 /// The window's least height that holds the list of parts with what each has.
