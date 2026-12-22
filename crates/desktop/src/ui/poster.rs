@@ -33,6 +33,9 @@ const RETRY: Duration = Duration::from_secs(300);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
     id: u64,
+    /// The path of its TMDB artwork, hashed: a title matched to the catalog
+    /// gets another picture.
+    artwork: Option<u64>,
     width: u32,
     height: u32,
     /// Out of focus, for a backdrop.
@@ -143,6 +146,7 @@ impl Posters {
         self.load(
             Key {
                 id,
+                artwork: artwork.map(hash),
                 width,
                 height,
                 soft: false,
@@ -166,6 +170,7 @@ impl Posters {
         self.load(
             Key {
                 id,
+                artwork: artwork.map(hash),
                 width: round(width),
                 height: round(height),
                 soft: true,
@@ -181,6 +186,7 @@ impl Posters {
             width,
             height,
             soft,
+            ..
         } = key;
         self.seen.insert(key);
         match self.slots.get_mut(&key) {
@@ -341,6 +347,13 @@ fn soften(image: RenderImage) -> Option<RenderImage> {
     )?;
     let blurred = image::imageops::blur(&pixels, 3.);
     Some(RenderImage::new(vec![Frame::new(blurred)]))
+}
+
+fn hash(text: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn mix(mut x: u64) -> u64 {

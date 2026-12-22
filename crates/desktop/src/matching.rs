@@ -53,7 +53,8 @@ fn name_of(work: &Work) -> Named {
 }
 
 /// The other files of the show `work` is of, with their numbers: those not
-/// matched, or matched to the title it is matched to now.
+/// matched, or matched to the title it is matched to now. These keep the
+/// number they are matched to, which the viewer may have put right.
 fn others(r: &Repo, profile: ProfileId, work: &Work) -> Result<Vec<(WorkId, Number)>> {
     let own = name_of(work);
     let show = words(&own.title);
@@ -64,12 +65,13 @@ fn others(r: &Repo, profile: ProfileId, work: &Work) -> Result<Vec<(WorkId, Numb
     let titles = r.work_titles()?;
     let mut found = Vec::new();
     for (other, _) in r.library(profile)? {
-        let link = titles.get(&other.id).map(|(link, _)| link.id);
-        if other.id == work.id || (link.is_some() && link != now) {
+        let link = titles.get(&other.id).map(|(link, _)| link);
+        if other.id == work.id || link.is_some_and(|link| Some(link.id) != now) {
             continue;
         }
         let name = name_of(&other);
-        if let Some(number) = name.episode.filter(|_| words(&name.title) == show) {
+        let number = link.and_then(|link| link.episode).or(name.episode);
+        if let Some(number) = number.filter(|_| words(&name.title) == show) {
             found.push((other.id, number));
         }
     }

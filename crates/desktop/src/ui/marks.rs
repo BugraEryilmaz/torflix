@@ -17,7 +17,7 @@ const OFFERED: f64 = 10.;
 /// What is known of where the playing episode's intro and credits are.
 #[derive(Default)]
 pub struct EpisodeMarks {
-    /// IntroDB was asked, or there is nothing to ask it.
+    /// IntroDB was asked.
     asked: bool,
     /// What it answered.
     pub found: Marks,
@@ -67,11 +67,17 @@ impl Shell {
     }
 
     /// What to ask IntroDB, if anything: an episode it can know, playing
-    /// with the network, for a profile that allows it.
+    /// with the network, for a profile that allows it. It is not told of one
+    /// whose own chapters say it all, which they do once the file is open.
     pub(crate) fn marks_to_ask(&self) -> Option<Asked> {
         let session = self.session.as_ref()?;
         let prepared = session.captions.prepared.as_ref()?;
         if session.marks.asked || prepared.offline || !self.settings.online_marks {
+            return None;
+        }
+        let state = &session.state;
+        let duration = state.duration.filter(|_| state.loaded)?;
+        if intro(state.intro, None, duration).is_some() && state.credits.is_some() {
             return None;
         }
         let context = &prepared.context;

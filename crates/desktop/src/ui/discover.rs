@@ -3171,6 +3171,8 @@ impl Shell {
                     cx.notify();
                     return;
                 };
+                // A download of it may be waiting for a source.
+                shell.background(crate::background::Command::Reconcile);
                 let card = imported.work().id.0 as u64;
                 let playing = shell.session.as_ref().is_some_and(|s| s.card == card);
                 if play && current && playing {

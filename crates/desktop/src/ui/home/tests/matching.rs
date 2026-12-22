@@ -183,6 +183,30 @@ fn a_wrong_match_is_put_right(cx: &mut TestAppContext) {
     assert_eq!(title_of(&store, works[2]), "Coastline S01E03 · Ebb");
 }
 
+/// An episode put right by hand stays what it is when another file of the
+/// show is matched again.
+#[gpui::test]
+fn a_corrected_episode_stays(cx: &mut TestAppContext) {
+    let (store, works) = season_of_files();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    fake_tmdb(&shell, cx);
+    for (work, number) in [(works[1], "s1 e3"), (works[0], "s1 e1")] {
+        shell.update_in(cx, |s, window, cx| {
+            s.run_command(Command::Match(work.0 as u64), window, cx)
+        });
+        cx.run_until_parked();
+        shell.update_in(cx, |s, window, cx| {
+            s.import.matching.number.focus.focus(window, cx)
+        });
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.simulate_input(number);
+        cx.run_until_parked();
+        click(cx, "match-0");
+        cx.run_until_parked();
+        assert_eq!(title_of(&store, works[1]), "Coastline S01E03 · Ebb");
+    }
+}
+
 /// A series is matched to an episode of it: without a number, or with one
 /// TMDB does not list, nothing changes and the page says why.
 #[gpui::test]

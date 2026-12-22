@@ -87,6 +87,9 @@ fn a_season_is_asked_for_in_one_go(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(wanted(&store).is_empty());
     assert!(cx.debug_bounds("downloads-home").is_some(), "empty again");
+    shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("\"label\": \"Download season 1\""));
 }
 
 /// An episode's menu has the episode and the rest of its season, and what

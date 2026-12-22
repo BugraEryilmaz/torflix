@@ -1169,6 +1169,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A title leaves the watchlist by itself once it is watched.
+        self.watchlist = saved
+            .watchlist
+            .iter()
+            .filter_map(|card| Some(card.open.as_ref()?.title.key()))
+            .collect();
         self.all_suggested = saved.recommended.clone();
         self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.

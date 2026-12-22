@@ -9,6 +9,7 @@ use torflix_core::catalog::{TitleKind, ids};
 use torflix_core::policy::download::{Removal, State, removal, safe_name};
 use torflix_core::{ProfileId, TrackRule, WorkId, WorkKind};
 
+use crate::catalog::CatalogLink;
 use crate::repo::{Repo, now_ms};
 
 /// What playback and subtitle lookups need to know about a work's catalog
@@ -464,6 +465,15 @@ impl Repo<'_> {
             }
         };
         self.keep_download(id, profile)?;
+        // It is no longer waited for. Left there, it would start again once
+        // the viewer cancels it.
+        if let Some(CatalogLink {
+            id: catalog,
+            episode: Some(episode),
+        }) = self.work_link(work)?
+        {
+            self.forget_wanted(profile, catalog, episode)?;
+        }
         let download = self
             .download(id)?
             .ok_or_else(|| anyhow!("The download was not saved"))?;

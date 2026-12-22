@@ -422,6 +422,8 @@ impl Shell {
                     Err(e) => shell.report(format!("Cannot stop looking for them: {e:#}"), cx),
                 }
                 shell.reload_downloads(cx);
+                // The way back may lead to its page.
+                shell.load_following(cx);
             });
         })
         .detach();

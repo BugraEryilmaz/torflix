@@ -718,6 +718,21 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
         assert_eq!(s.notice.as_ref(), "Added “Spring” to the watchlist");
         assert_eq!(s.watchlist.len(), 1);
     });
+    // It leaves the list by itself once it is watched. Whatever Home is
+    // read again for, its menus and pages know.
+    let spring = shell.read_with(cx, |s, _| {
+        s.shelves[kept.0].works[kept.1].open.clone().unwrap().title
+    });
+    for on in [false, true] {
+        let title = spring.clone();
+        store
+            .run_blocking(move |r| r.set_watchlist(ada, &title, on))
+            .unwrap();
+        shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| assert_eq!(s.watchlist.len(), usize::from(on)));
+    }
+    let kept = card(&shell, cx, "Watchlist", "Spring").unwrap();
     shell.update_in(cx, |s, window, cx| {
         let kept = s.shelves[kept.0].works[kept.1].id;
         s.run_command(crate::ui::menu::Command::Watchlist(kept), window, cx)

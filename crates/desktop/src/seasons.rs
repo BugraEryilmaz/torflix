@@ -10,8 +10,9 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use torflix_core::policy::follow::{Number, find};
 use torflix_core::policy::jobs::Job;
+use torflix_core::policy::names::words;
 use torflix_core::policy::release::{Candidate, Locator, Provenance};
-use torflix_core::policy::torrent::videos;
+use torflix_core::policy::torrent::{named, videos};
 use torflix_core::{ProfileId, WorkId, WorkKind};
 use torflix_store::{CatalogLink, NewSource, NewTorrent, Repo, SavedCatalog, SavedSource, now_ms};
 use torflix_torrent::Metainfo;
@@ -88,6 +89,13 @@ fn source_of(r: &Repo, saved: &SavedCatalog, packs: &[Pack], number: Number) -> 
         else {
             continue;
         };
+        // The torrent may hold another show as well. Files of this one are
+        // named like it, or like the file the series has from there.
+        let show = |path: &str| words(&named(path).title);
+        let name = show(&metainfo.files[file].path);
+        if !name.is_empty() && name != show(&source.path) && name != words(&saved.title.name) {
+            continue;
+        }
         let source = NewSource {
             torrent: NewTorrent {
                 info_hash: metainfo.info_hash.clone(),
@@ -184,6 +192,25 @@ pub fn lookup(catalog: i64, number: Number) -> Job {
     }
 }
 
+/// Save the source found for a wanted episode, and return its library title.
+/// None when nobody wants it any more: the viewer stopped looking while it
+/// was searched for.
+pub fn save_found(
+    r: &Repo,
+    link: &CatalogLink,
+    title: &str,
+    source: &NewSource,
+) -> Result<Option<WorkId>> {
+    let wanted = r.wanted_downloads()?;
+    if !wanted
+        .iter()
+        .any(|w| (w.catalog, Some(w.episode)) == (link.id, link.episode))
+    {
+        return Ok(None);
+    }
+    Ok(Some(r.add_catalog_torrent(link, title, source)?.work().id))
+}
+
 /// Start the downloads of the wanted episodes that have a source by now.
 /// Returns how many were settled.
 pub fn settle(r: &Repo, root: &Path) -> Result<usize> {
@@ -268,6 +295,13 @@ mod tests {
     }
 
     fn add(r: &Repo, catalog: i64, number: Number, metainfo: &[u8]) -> Result<WorkId> {
+        let (link, source) = found(catalog, number, metainfo)?;
+        Ok(r.add_catalog_torrent(&link, "Coastline", &source)?
+            .work()
+            .id)
+    }
+
+    fn found(catalog: i64, number: Number, metainfo: &[u8]) -> Result<(CatalogLink, NewSource)> {
         let read = torflix_torrent::saved(metainfo)?;
         let file = read
             .files
@@ -294,9 +328,7 @@ mod tests {
             provenance: "torznab".into(),
             verified: None,
         };
-        Ok(r.add_catalog_torrent(&link, "Coastline", &source)?
-            .work()
-            .id)
+        Ok((link, source))
     }
 
     /// One episode of a pack is in the library. Asking for the season
@@ -354,6 +386,59 @@ mod tests {
             assert_eq!(r.downloads()?.len(), 3);
             let left: Vec<_> = r.wanted_downloads()?.iter().map(|w| w.episode).collect();
             assert_eq!(left, [(1, 4)]);
+
+            // Downloaded by hand, it is not waited for: cancelling that
+            // download must not start it again.
+            let fourth = torrent("Coastline.S01E04", &["Coastline.S01E04.720p.mkv"]);
+            let work = add(r, catalog, (1, 4), &fourth)?;
+            r.start_download(ada, work, &root)?;
+            assert!(r.wanted_downloads()?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A torrent can hold more than one show. Only the files named like the
+    /// one the series has from it are its episodes, also once the series
+    /// plays that episode from somewhere else.
+    #[test]
+    fn a_pack_of_two_shows_serves_only_its_own() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let ada = r.create_profile("Ada")?.id;
+            let root = std::env::temp_dir().join("torflix-no-such-root");
+            let catalog = save(r)?;
+            let both = [
+                "Coastline.S01E01.1080p.mkv",
+                "Ridgeline.S01E02.1080p.mkv",
+                "Coastline.S01E03.1080p.mkv",
+            ];
+            add(r, catalog, (1, 1), &torrent("Two.Shows", &both))?;
+            let better = torrent("Coastline.S01E01", &["Coastline.S01E01.2160p.mkv"]);
+            let work = add(r, catalog, (1, 1), &better)?;
+            r.use_source(work, &torflix_torrent::saved(&better)?.info_hash, 0)?;
+            let asked = ask(r, ada, catalog, &[(1, 2), (1, 3)], &root)?;
+            assert_eq!((asked.started, asked.searching), (1, 1));
+            assert_eq!(r.downloads()?[0].file, 2);
+            assert_eq!(r.wanted_downloads()?[0].episode, (1, 2));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// What is found after the viewer stopped looking is not saved.
+    #[test]
+    fn a_source_nobody_waits_for_is_not_saved() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let ada = r.create_profile("Ada")?.id;
+            let catalog = save(r)?;
+            let one = torrent("Coastline.S01E01", &["Coastline.S01E01.720p.mkv"]);
+            let (link, source) = found(catalog, (1, 1), &one)?;
+            assert_eq!(save_found(r, &link, "Coastline", &source)?, None);
+            assert!(r.work_for(&link)?.is_none());
+            r.want_download(ada, catalog, (1, 1))?;
+            assert!(save_found(r, &link, "Coastline", &source)?.is_some());
             Ok(())
         })
         .unwrap();

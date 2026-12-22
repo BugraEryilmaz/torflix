@@ -599,17 +599,19 @@ impl Repo<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The sources the saved episodes of a series play from now, one for each
-    /// torrent, the one added last first.
+    /// The sources of the saved episodes of a series, one for each torrent:
+    /// those they play from now first, then the one added last.
     pub fn series_sources(&self, catalog: CatalogId) -> Result<Vec<SavedSource>> {
         let mut statement = self.tx.prepare_cached(
             "SELECT s.info_hash, s.file_index, s.path, s.size, s.quality, s.height, s.hdr,
-                    s.edition, s.duration_ms, s.provenance, s.verified_ms, s.rate_bps, 1
+                    s.edition, s.duration_ms, s.provenance, s.verified_ms, s.rate_bps,
+                    t.work_id IS NOT NULL AS current
              FROM works w
-             JOIN torrent_files t ON t.work_id = w.id
-             JOIN work_sources s ON s.info_hash = t.info_hash AND s.file_index = t.file_index
+             JOIN work_sources s ON s.work_id = w.id
+             LEFT JOIN torrent_files t ON t.work_id = s.work_id
+                 AND t.info_hash = s.info_hash AND t.file_index = s.file_index
              WHERE w.catalog_id = ?1
-             ORDER BY s.added_ms DESC, s.file_index",
+             ORDER BY current DESC, s.added_ms DESC, s.file_index",
         )?;
         let mut sources: Vec<SavedSource> = Vec::new();
         for found in statement.query_map([catalog], source)? {

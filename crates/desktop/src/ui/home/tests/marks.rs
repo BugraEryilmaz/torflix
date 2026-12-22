@@ -155,6 +155,25 @@ fn only_an_episode_playing_online_is_asked_about(cx: &mut TestAppContext) {
             s.marks_to_ask()
         })
     };
+    // Its chapters are known once the file is open, and may say it all.
+    let file = |loaded, intro, credits, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, _| {
+            s.session.as_mut().unwrap().state = Snapshot {
+                duration: Some(600.),
+                loaded,
+                intro,
+                credits,
+                ..Default::default()
+            };
+        })
+    };
+    file(false, None, None, cx);
+    assert_eq!(asks(an_episode(), false, cx), None, "not open yet");
+    file(true, Some((60., 150.)), Some(500.), cx);
+    assert_eq!(asks(an_episode(), false, cx), None, "nothing to ask for");
+    file(true, Some((60., 150.)), None, cx);
+    assert!(asks(an_episode(), false, cx).is_some(), "but the credits");
+    file(true, None, Some(500.), cx);
     assert_eq!(
         asks(an_episode(), false, cx),
         Some(("tt0000001".to_owned(), (1, 2)))

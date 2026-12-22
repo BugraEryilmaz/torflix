@@ -17,7 +17,7 @@ use std::time::Duration;
 use gpui::{
     AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, FontWeight,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    RenderImage, Role, SharedString, Size, Task, Toggled, Window, canvas, div, img,
+    RenderImage, Role, SharedString, Size, Task, Toggled, Window, canvas, deferred, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size,
 };
 use torflix_core::policy::tracks::SubtitleControl;
@@ -1111,8 +1111,10 @@ impl Shell {
                     .rounded_full()
                     .bg(rgb(0xffffff)),
             )
+            // Over Skip intro and the next episode's card, which stand where
+            // it does.
             .children(tip.map(|(at, left, width, time, picture)| {
-                div()
+                let tip = div()
                     .debug_selector(|| "seek-tip".into())
                     .absolute()
                     .bottom(px(24.))
@@ -1147,7 +1149,8 @@ impl Shell {
                             .text_xs()
                             .text_center()
                             .child(time),
-                    )
+                    );
+                deferred(tip)
             }))
             // Records where the bar is, and while scrubbing follows the
             // pointer anywhere in the window until the button comes up.

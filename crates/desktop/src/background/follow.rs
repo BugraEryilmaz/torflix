@@ -824,10 +824,11 @@ fn find_download(
     let title = sources::work_title(&saved.title, Some(episode));
     let added = env
         .store
-        .run_blocking(move |r| r.add_catalog_torrent(&link, &title, &source));
+        .run_blocking(move |r| crate::seasons::save_found(r, &link, &title, &source));
     match added {
-        Ok(added) => {
-            let _ = env.events.try_send(Event::Library(added.work().id));
+        Ok(None) => Outcome::Done(None),
+        Ok(Some(work)) => {
+            let _ = env.events.try_send(Event::Library(work));
             match reconcile(env) {
                 Ok(()) => Outcome::Done(None),
                 Err(e) => Outcome::Retry(format!("{e:#}"), retry_delay),

@@ -6,9 +6,10 @@ use std::time::Duration;
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point};
 use torflix_player::{NoPicture, Picture};
 
-use super::{fake_session, open, snapshot, torrent_origin};
+use super::{fake_session, open, open_store, snapshot, torrent_origin};
 use crate::sources::Origin;
 use crate::ui::home::Shell;
+use crate::ui::poster::Poster;
 
 thread_local! {
     /// The seconds a picture was taken of, in turn.
@@ -113,6 +114,18 @@ fn the_seek_bar_shows_the_picture_under_the_pointer(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("seek-picture").is_none());
     assert!(cx.debug_bounds("seek-tip").is_none());
+}
+
+/// A title that gets artwork, or another, shows it without a wait: matching
+/// it to the catalog does that to a card on screen.
+#[gpui::test]
+fn new_artwork_shows_at_once(cx: &mut TestAppContext) {
+    let (shell, cx) = open_store(cx, super::journey::ada_store(false).0, 0, Some("Ada"));
+    shell.update(cx, |s, cx| {
+        let mut get = |artwork| s.posters.get(7, artwork, 20, 30, cx);
+        assert!(matches!(get(None), Poster::Missing));
+        assert!(matches!(get(Some("/a.jpg")), Poster::Pending));
+    });
 }
 
 #[gpui::test]
