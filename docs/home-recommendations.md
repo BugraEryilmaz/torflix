@@ -13,7 +13,7 @@ Shelves appear in this order, and only when they have cards. Library is always s
 - **Newly Available**: episodes of followed series that aired in the last 14 days and have a source found, apart from the next one and those already watched. The card names the quality found.
 - **Watchlist**: titles kept for later with **V**, the ones added last first. A film leaves it once it is watched, and a series once an episode of it is, when Up Next takes over. One put back after that stays until it is watched again.
 - **Coming Soon**: next episodes that have not aired yet, soonest first, with their air time.
-- **Recommended**: suggestions, each with its reason.
+- **Recommended**, **New for You** and **Lesser Known**: suggestions, each with its reason.
 - **Favorites**: titles marked with **F**.
 - **Library**: every saved title, a series once. Episodes added from files share a card once one of them is [matched to its series](torrent-playback.md#correcting-a-title).
 
@@ -25,24 +25,17 @@ Keys on Home:
 - **T** opens the selected card's title page, at its episode.
 - **F** adds the card's title to Favorites or removes it.
 - **V** puts the card's title on the watchlist or takes it off.
+- **Y** opens the rating menu: a rating from 1 to 10 with **1** to **9** and **0** for 10, or that the title was seen elsewhere or stopped.
 - **X** dismisses a suggestion. **U** brings back the last one dismissed in this session.
 - **F1** or **?** lists every shortcut.
 
 ## Recommendations
 
-Suggestions are built on the computer from three kinds of seed: favorites, titles the profile finished, and series it follows. Finishing counts a watched library title or a watched episode mark. The six strongest seeds are used. A favorite counts more than a finished title, which counts more than a follow, and each seed's weight halves every 60 days.
+Suggestions are made on this computer from the profile's whole history: every movie and series it watched here or elsewhere, how it rated them, and what it gave up on. [Recommendations](recommendations.md) describes what counts, the model that can be chosen for them, and what they are made from without one.
 
-For each seed, Torflix asks TMDB for related titles every 3 days, and for the week's trending titles once a day. The lists are kept in the `suggestions` table, so Recommended works offline with the last lists fetched. Nothing is fetched without a TMDB token, and a failed fetch keeps the saved lists. TMDB sees which titles the lists are for, as it does for any title page.
+There are up to three shelves. **Recommended** is always there. With a model there are also **New for You**, for what came out lately, and **Lesser Known**, for what goes with the history and few people have seen. No title is on two of them. Each card says which titles of the history speak for it, such as **Like Dark, Severance and 12 more**, and the title's own page says so too.
 
-Each candidate scores for the seeds that list it, weighted by the seed and by its place in the list, for overlap with the genres the profile likes, and a little for popularity. Favorites, titles on the watchlist, dismissed titles and finished titles are left out. The watchlist is not a seed: it says what the viewer means to try, not what they like. The list is then spread out: each further pick from the same seed or the same main genre counts for less, so one series cannot fill the shelf. Ties break by title so the shelf does not shuffle between refreshes. At most 40 cards are shown.
-
-Each card says why it is there:
-
-- **Because you like** a favorite, **Because you finished** a title or **Because you follow** a series, for related titles.
-- **Popular in** a genre the profile likes, or **Popular now**, for trending titles.
-- **Matches genres you watch**, for anything else.
-
-Favorites, the watchlist and dismissals are kept per profile in `title_feedback` by TMDB identity, so they apply whether or not the title is saved. Discover's results page shows the same suggestions under **Suggested for you** before anything is searched.
+They are saved when they are made, so Home shows the same ones offline. Favorites, titles on the watchlist, dismissed titles and everything watched are left out. Favorites, the watchlist and dismissals are kept per profile in `title_feedback` by TMDB identity, so they apply whether or not the title is saved. Discover's results page shows the same suggestions under **Suggested for you** before anything is searched.
 
 ## A new profile
 
@@ -52,6 +45,7 @@ A profile that has never played anything and has not seen it yet gets a welcome 
 
 - **L** adds the title to Favorites, as does its **Favorite** button.
 - **V** puts it on the watchlist, as does its **Watchlist** button.
+- **Y** rates it, as does its **Rate** button. The menu of an episode rates that episode, and its row shows the rating.
 - A series' episode list marks the next episode with ▶ and watched ones with ✓, and names each episode's state: **Watched**, **Next · 40% watched**, **In the library** or **Source found**.
 - **Up** and **Down** choose an episode, **[** and **]** change season, **F** finds sources, **B** plays the best one, and **Enter** plays the selected episode from the library or finds sources for it.
 - On the results page, **Down** from the search field moves into the results, **Up** and **Down** choose one and **Enter** opens it.
@@ -103,6 +97,7 @@ Window tests on GPUI's test platform, with no network:
 - The countdown, playing on its own after 10 s, Escape cancelling it, stopping early, and autoplay off waiting for Enter.
 - The player's controls stay inside the window at 175% text in a narrow, 4:3, 21:9 and portrait window. This test failed before text size was limited by the window.
 - A three-hour session keeps its place within one checkpoint, and a slow search answer does not replace a newer one.
+- A rating from a card, a title page, an episode and the notice after a last episode; a stopped series leaving Home and coming back; the recommendation settings.
 - Unit tests cover the scoring and reasons, atypical season numbering such as year-numbered seasons, gaps and specials, a crop removed when the picture changes shape, stale artwork, the TMDB trending and recommendations parsers, and the store's feedback and suggestion lists.
 
 The real binary was also run on Windows with a seeded data folder. It showed Up Next and Newly Available for a followed series, and the welcome with Recommended for a new profile.

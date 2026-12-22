@@ -242,6 +242,10 @@ pub struct Saved {
     pub newly: Vec<Work>,
     pub coming: Vec<Work>,
     pub recommended: Vec<Work>,
+    /// New releases that go with what was watched.
+    pub new: Vec<Work>,
+    /// Suggestions few people have watched.
+    pub lesser: Vec<Work>,
     pub watchlist: Vec<Work>,
     pub favorites: Vec<Work>,
     /// A new profile that has not chosen what it likes yet.
@@ -377,6 +381,8 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
             ("Watchlist", saved.watchlist.clone()),
             ("Coming Soon", saved.coming.clone()),
             ("Recommended", saved.recommended.clone()),
+            ("New for You", saved.new.clone()),
+            ("Lesser Known", saved.lesser.clone()),
             ("Favorites", saved.favorites.clone()),
         ] {
             if !works.is_empty() {

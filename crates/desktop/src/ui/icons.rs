@@ -32,6 +32,8 @@ pub enum Icon {
     Star,
     /// A star filled in: a favorite.
     Starred,
+    /// Bars that rise: how good it was.
+    Rating,
     /// Add something.
     Plus,
     /// It is on: followed.
@@ -180,6 +182,11 @@ fn shapes(icon: Icon) -> &'static [Shape] {
         ],
         Icon::Star => &[Line(STAR_LINE)],
         Icon::Starred => &[Fill(STAR), Line(STAR_LINE)],
+        Icon::Rating => &[
+            Fill(&[(4., 13.5), (8., 13.5), (8., 19.5), (4., 19.5)]),
+            Fill(&[(10., 9.), (14., 9.), (14., 19.5), (10., 19.5)]),
+            Fill(&[(16., 4.5), (20., 4.5), (20., 19.5), (16., 19.5)]),
+        ],
         Icon::Plus => &[
             Line(&[(12., 5.), (12., 19.)]),
             Line(&[(5., 12.), (19., 12.)]),

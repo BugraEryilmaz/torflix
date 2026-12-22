@@ -8,10 +8,13 @@ use gpui::{
     SharedString, Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 
+use torflix_store::What;
+
 use crate::ui::card::MUTED;
 use crate::ui::home::{Page, Shell};
 use crate::ui::library::{Source, Work};
 use crate::ui::style;
+use crate::ui::taste::rate_item;
 
 /// What a menu item does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +29,13 @@ pub enum Command {
     ClearPosition(u64),
     Favorite(u64),
     Watchlist(u64),
+    /// Open the rating menu for a card, or an episode by index.
+    Rate(u64),
+    RateEpisode(usize),
+    /// What the rating menu chose; 0 takes the rating back.
+    Rating(u8),
+    Seen(bool),
+    Stopped(bool),
     Dismiss(u64),
     Download(u64),
     Correct(u64),
@@ -36,6 +46,7 @@ pub enum Command {
     PlayResult(usize, u64),
     OpenResult(usize, u64),
     ChooseResultSource(usize, u64),
+    RateResult(usize, u64),
     ChooseCardSource(u64),
     /// Episodes of the open series, by index into its catalog episodes.
     PlayEpisode(usize),
@@ -85,7 +96,8 @@ impl Menu {
         self.items.iter().find_map(|item| match item.command {
             Command::PlayResult(_, id)
             | Command::OpenResult(_, id)
-            | Command::ChooseResultSource(_, id) => Some(id),
+            | Command::ChooseResultSource(_, id)
+            | Command::RateResult(_, id) => Some(id),
             _ => None,
         })
     }
@@ -95,7 +107,8 @@ impl Menu {
         for item in &mut self.items {
             if let Command::PlayResult(at, _)
             | Command::OpenResult(at, _)
-            | Command::ChooseResultSource(at, _) = &mut item.command
+            | Command::ChooseResultSource(at, _)
+            | Command::RateResult(at, _) = &mut item.command
             {
                 *at = now;
             }
@@ -140,7 +153,8 @@ pub type MenuFace = (Point<Pixels>, Vec<MenuItem>, usize);
 
 /// What a card offers. Items that cannot apply are left out.
 /// `favorite` and `later`: its title is one, and is on the watchlist.
-pub fn card_items(work: &Work, favorite: bool, later: bool) -> Vec<MenuItem> {
+/// `rating`: what the viewer gave it.
+pub fn card_items(work: &Work, favorite: bool, later: bool, rating: Option<u8>) -> Vec<MenuItem> {
     let card = work.id;
     let mut items = Vec::new();
     let resumes = work.played > 0. && !work.watched;
@@ -199,6 +213,7 @@ pub fn card_items(work: &Work, favorite: bool, later: bool) -> Vec<MenuItem> {
             Some("F"),
             Command::Favorite(card),
         ));
+        items.push(rate_item(rating, Command::Rate(card)));
     }
     if work.suggestion {
         items.push(MenuItem::new(
@@ -303,7 +318,9 @@ impl Shell {
             let open = work.open.as_ref();
             open.is_some_and(|o| marked.contains(&o.title.key()))
         };
-        let mut items = card_items(&work, on(&self.favorites), on(&self.watchlist));
+        let open = work.open.as_ref();
+        let rating = open.and_then(|o| self.marks.rating(o.title.key(), None));
+        let mut items = card_items(&work, on(&self.favorites), on(&self.watchlist), rating);
         // What is playing keeps its place until it stops.
         if self.session.as_ref().is_some_and(|s| s.card == card) {
             items.retain(|i| !matches!(i.command, Command::ClearPosition(_)));
@@ -349,12 +366,22 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A menu that leads to another opens it in its own place.
+        let at = match &self.menu {
+            Some(menu) => menu.position,
+            None => gpui::point(px(200.), px(200.)),
+        };
         // Focus goes back where the menu opened before the command moves it.
         match self.menu.take() {
             Some(menu) => self.leave_menu(menu, window, cx),
             None => self.restore_focus(window, cx),
         }
         match command {
+            Command::Rate(card) => self.rate_card(card, at, window, cx),
+            Command::RateEpisode(index) => self.rate_episode(index, at, window, cx),
+            Command::Rating(rating) => self.mark_rated(What::Rating, u32::from(rating), window, cx),
+            Command::Seen(on) => self.mark_rated(What::Seen, u32::from(on), window, cx),
+            Command::Stopped(on) => self.mark_rated(What::Stopped, u32::from(on), window, cx),
             Command::AddFiles => self.open_file(window, cx),
             Command::AddTorrent => self.show_import(window, cx),
             Command::Play(card) => {
@@ -393,6 +420,7 @@ impl Shell {
             Command::PlayResult(index, id)
             | Command::OpenResult(index, id)
             | Command::ChooseResultSource(index, id)
+            | Command::RateResult(index, id)
                 if self.result_identity(index) != Some(id) =>
             {
                 self.report("The results changed. Choose the title again.".into(), cx)
@@ -400,6 +428,15 @@ impl Shell {
             Command::PlayResult(index, _) => self.activate_result(index, true, window, cx),
             Command::OpenResult(index, _) => self.activate_result(index, false, window, cx),
             Command::ChooseResultSource(index, _) => self.choose_result_source(index, window, cx),
+            Command::RateResult(index, _) => {
+                if let Some(title) = self.hit_title(index) {
+                    let of = crate::ui::taste::Rated {
+                        title,
+                        episode: None,
+                    };
+                    self.rate(of, at, window, cx);
+                }
+            }
             Command::ChooseCardSource(card) => match self.card(card).and_then(|w| w.open) {
                 Some(open) => self.choose_card_source(open, window, cx),
                 None => self.report("This title has no page".into(), cx),

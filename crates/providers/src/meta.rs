@@ -177,6 +177,30 @@ pub fn popular(http: &Http, key: &str) -> Result<Vec<tmdb::Suggested>> {
     Tmdb::new(http, key.to_owned()).trending()
 }
 
+/// Titles of a kind that came out lately, most popular first: movies new in
+/// theaters since the first of `days` that could be watched at home between
+/// the other two, or series that began between those. Days are YYYY-MM-DD.
+pub fn released(
+    http: &Http,
+    key: &str,
+    kind: Kind,
+    days: [&str; 3],
+    page: u32,
+) -> Result<Vec<tmdb::Suggested>> {
+    let [premiered, since, until] = days;
+    Tmdb::new(http, key.to_owned()).released(kind, premiered, since, until, page)
+}
+
+/// The TMDB number of a title with an IMDb ID.
+pub fn by_imdb(http: &Http, key: &str, imdb: &str, kind: Kind) -> Result<Option<u64>> {
+    Tmdb::new(http, key.to_owned()).find(imdb, kind)
+}
+
+/// What TMDB says of a title, without its episodes.
+pub fn details(http: &Http, key: &str, kind: Kind, tmdb_id: u64) -> Result<tmdb::Title> {
+    Tmdb::new(http, key.to_owned()).details(kind, tmdb_id)
+}
+
 /// A title and, for a series, its episodes merged across providers.
 pub fn lookup(
     http: &Http,

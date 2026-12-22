@@ -532,7 +532,7 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
     cx.simulate_accessibility_activation();
     assert_eq!(shelf_titles(&shell, cx), ["Recommended", "Library"]);
     let wing = label(&shell, cx, "Recommended", "Wing It");
-    assert!(wing.contains("Because you finished Coastline"), "{wing}");
+    assert!(wing.contains("Like Coastline"), "{wing}");
     assert!(label(&shell, cx, "Recommended", "Spring").contains("Popular now"));
     assert!(card(&shell, cx, "Recommended", "Coastline").is_none());
 
@@ -3329,6 +3329,7 @@ fn pairing_codes_stay_out_of_the_accessibility_tree(cx: &mut TestAppContext) {
             last_error: None,
             failures: 0,
             pending: 0,
+            marks: 0,
         });
         sync.invitation_code =
             Some("Invitation ZZ9-CODE-7781: enter it on the other device within 9 min.".into());

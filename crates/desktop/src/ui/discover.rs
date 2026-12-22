@@ -309,6 +309,8 @@ pub struct TitleView {
     pub related: Vec<crate::ui::library::Work>,
     /// They were saved as related to this very title.
     pub related_own: bool,
+    /// Why it is suggested, if it is.
+    pub why: Option<SharedString>,
     /// The card of that row the keys are on, once R moved them there.
     pub related_at: Option<usize>,
     /// How many of them the row shows at this width.
@@ -1559,6 +1561,7 @@ impl Shell {
             season_picked: false,
             related: Vec::new(),
             related_own: false,
+            why: None,
             related_at: None,
             related_shown: 0,
             related_all: false,
@@ -1599,6 +1602,9 @@ impl Shell {
             return;
         };
         let catalog = view.catalog.id;
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
         let key = title.key();
         let genres = view.catalog.title.genres.clone();
         let alike: Vec<Work> = self
@@ -1639,7 +1645,7 @@ impl Shell {
                     break;
                 }
             }
-            Ok(cards)
+            Ok((cards, crate::recommend::why(r, profile, key)?))
         });
         cx.spawn(async move |this, cx| {
             let read = reply.await;
@@ -1653,10 +1659,12 @@ impl Shell {
                     return;
                 };
                 match read {
-                    Ok(cards) if !cards.is_empty() => {
-                        (view.related, view.related_own) = (cards, true);
+                    Ok((cards, why)) => {
+                        let own = !cards.is_empty();
+                        view.related = if own { cards } else { alike };
+                        view.related_own = own;
+                        view.why = why.map(SharedString::from);
                     }
-                    Ok(_) => (view.related, view.related_own) = (alike, false),
                     Err(e) => log::warn!("Cannot read the titles like this one: {e:#}"),
                 }
                 cx.notify();
@@ -3371,6 +3379,7 @@ impl Shell {
             "enter" | "p" => self.play_title(window, cx),
             "l" => self.toggle_title_favorite(window, cx),
             "v" => self.toggle_title_watchlist(window, cx),
+            "y" => self.rate_selected(window, cx),
             "w" if series => self.download_season(window, cx),
             "m" if series => {
                 if let Some(index) = view.episode {
@@ -3821,7 +3830,7 @@ impl Shell {
             ));
             if let Some(work) = &saved {
                 items.extend(
-                    crate::ui::menu::card_items(work, false, false)
+                    crate::ui::menu::card_items(work, false, false, None)
                         .into_iter()
                         .filter(|i| {
                             matches!(i.command, Command::Watched(..) | Command::ClearPosition(_))
@@ -3833,6 +3842,14 @@ impl Shell {
                 "Open episodes",
                 Some("Enter"),
                 Command::OpenResult(index, id),
+            ));
+        }
+        if self.showing_hits()
+            && let Some(title) = self.hit_title(index)
+        {
+            items.push(crate::ui::taste::rate_item(
+                self.marks.rating(title.key(), None),
+                Command::RateResult(index, id),
             ));
         }
         if !self.showing_hits()
@@ -3848,6 +3865,10 @@ impl Shell {
                     Some("F"),
                     Command::Favorite(card.id),
                 ));
+                items.push(crate::ui::taste::rate_item(
+                    self.marks.rating(open.title.key(), None),
+                    Command::Rate(card.id),
+                ));
             }
             if card.suggestion {
                 items.push(MenuItem::new(
@@ -3858,6 +3879,23 @@ impl Shell {
             }
         }
         self.open_menu(position, items, window, cx);
+    }
+
+    /// The title of a search result.
+    pub(crate) fn hit_title(&self, index: usize) -> Option<torflix_store::TitleRef> {
+        let hit = self.discover.hits.get(index)?;
+        Some(torflix_store::TitleRef {
+            kind: match hit.kind {
+                torflix_providers::Kind::Movie => TitleKind::Movie,
+                torflix_providers::Kind::Series => TitleKind::Series,
+            },
+            tmdb_id: hit.id,
+            name: hit.name.clone(),
+            year: hit.year,
+            overview: hit.overview.clone(),
+            poster: hit.poster.clone(),
+            genres: Vec::new(),
+        })
     }
 
     /// The library's card for the film with TMDB ID `tmdb`, if saved.
@@ -5275,6 +5313,18 @@ impl Shell {
                     Command::EpisodeWatched(index, true),
                 )
             });
+            let number = through.and_then(|number| {
+                let title = torflix_store::TitleRef::of_catalog(&view.catalog.title)?;
+                self.marks.rating(title.key(), Some(number))
+            });
+            items.push(MenuItem::new(
+                match number {
+                    Some(rating) => format!("Rated {rating} of 10…"),
+                    None => "Rate this episode…".into(),
+                },
+                None,
+                Command::RateEpisode(index),
+            ));
             if season > 0 && through_changes {
                 items.push(MenuItem::new(
                     "Mark watched up to here",
@@ -5752,6 +5802,42 @@ impl Shell {
                 .aria_keyshortcuts("L")
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_title_favorite(w, cx))),
             );
+            let rating = self.marks.rating(title.key(), None);
+            let shown = match rating {
+                Some(rating) => format!("{rating} of 10"),
+                None if self.marks.stopped.contains(&title.key()) => "Stopped".into(),
+                None if self.marks.seen.contains(&title.key()) => "Seen".into(),
+                None => "Rate".into(),
+            };
+            let name = match rating {
+                Some(rating) => format!("Your rating: {rating} of 10. Change it"),
+                None if shown == "Rate" => "Rate it, or say you have seen or stopped it".into(),
+                None => format!("{shown}. Rate it or change that"),
+            };
+            let bounds = self.card_bounds.clone();
+            actions = actions.child(
+                style::toggle(
+                    "rate",
+                    &name,
+                    crate::ui::icons::Icon::Rating,
+                    &shown,
+                    shown != "Rate",
+                )
+                .role(Role::Button)
+                .aria_keyshortcuts("Y")
+                .child(
+                    // Where its menu opens.
+                    gpui::canvas(
+                        move |laid, _, _| {
+                            bounds.borrow_mut().insert(crate::ui::taste::RATE_KEY, laid);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.rate_selected(w, cx))),
+            );
         }
         // Offered once: while the banner above says Play did not start,
         // it is the banner's own next step. S chooses a source either way.
@@ -5790,6 +5876,18 @@ impl Shell {
             .children(lead)
             .child(actions)
             .children(after)
+            .when_some(view.why.clone(), |about, why| {
+                about.child(
+                    div()
+                        .id("title-why")
+                        .debug_selector(|| "title-why".into())
+                        .role(Role::Paragraph)
+                        .aria_label(why.clone())
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(why),
+                )
+            })
             .child(
                 div()
                     .id("title-overview")
@@ -6071,6 +6169,11 @@ impl Shell {
             // far from the page's own; its label says it either way.
             let mut detail = vec![when];
             detail.extend(runtime.clone());
+            let rated = e.number.and_then(|n| {
+                let title = torflix_store::TitleRef::of_catalog(&view.catalog.title)?;
+                self.marks.rating(title.key(), Some((e.season, n)))
+            });
+            detail.extend(rated.map(|rating| format!("You rated it {rating} of 10")));
             let mut said = detail.clone();
             if let Some(conflict) = &e.conflict {
                 said.push(other_dates(conflict));

@@ -29,6 +29,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("T", "The card's title page"),
             ("F", "Add to Favorites, or remove"),
             ("V", "Add to the watchlist, or remove"),
+            (
+                "Y",
+                "Rate the title, or say you have seen or stopped it; then 1 to 9, or 0 for 10",
+            ),
             ("X", "Dismiss a suggestion"),
             ("U", "Bring back the last dismissed suggestion"),
             ("M", "Mark watched or unwatched"),
@@ -112,6 +116,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("L", "Add to Favorites, or remove"),
             ("V", "Add to the watchlist, or remove"),
+            ("Y", "Rate the title, or say you have seen or stopped it"),
             ("W", "Download the season shown for offline viewing"),
             (
                 "R",
