@@ -34,6 +34,7 @@ use crate::ui::field::{Field, Outcome as FieldOutcome};
 use crate::ui::home::{Page, Retry, Shell, button_style};
 use crate::ui::menu::{Command, MenuItem};
 use crate::ui::motion;
+use crate::ui::seasons::{Offer, can_download, offer};
 use crate::ui::settings::{TMDB, choices, note, plain_chip as chip, section, setting};
 use crate::ui::style;
 
@@ -86,13 +87,13 @@ pub enum ProviderState {
 }
 
 /// What kept TMDB from answering, as far as the viewer can act on it.
-enum Trouble {
+pub(crate) enum Trouble {
     Token,
     Connection,
     Other,
 }
 
-fn tmdb_trouble(error: &str) -> Trouble {
+pub(crate) fn tmdb_trouble(error: &str) -> Trouble {
     let lower = error.to_lowercase();
     let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
     if says(&["401", "unauthori", "invalid api key"]) {
@@ -321,6 +322,8 @@ pub struct TitleView {
 const BACKDROP: u64 = 1 << 62;
 /// The space at each side of a page's content: `px_6`.
 const PAGE_PAD: f32 = 24.;
+/// What the button that downloads a season takes of its line, in rems.
+const DOWNLOAD_REMS: f32 = 11.;
 /// Shorter than this, in rems, the results page stands its parts closer.
 const SHORT_REMS: f32 = 50.;
 /// A title page lists at most this many titles like it.
@@ -3168,6 +3171,8 @@ impl Shell {
                     cx.notify();
                     return;
                 };
+                // A download of it may be waiting for a source.
+                shell.background(crate::background::Command::Reconcile);
                 let card = imported.work().id.0 as u64;
                 let playing = shell.session.as_ref().is_some_and(|s| s.card == card);
                 if play && current && playing {
@@ -3365,6 +3370,8 @@ impl Shell {
             },
             "enter" | "p" => self.play_title(window, cx),
             "l" => self.toggle_title_favorite(window, cx),
+            "v" => self.toggle_title_watchlist(window, cx),
+            "w" if series => self.download_season(window, cx),
             "m" if series => {
                 if let Some(index) = view.episode {
                     let watched = view
@@ -3814,7 +3821,7 @@ impl Shell {
             ));
             if let Some(work) = &saved {
                 items.extend(
-                    crate::ui::menu::card_items(work, false)
+                    crate::ui::menu::card_items(work, false, false)
                         .into_iter()
                         .filter(|i| {
                             matches!(i.command, Command::Watched(..) | Command::ClearPosition(_))
@@ -3831,7 +3838,11 @@ impl Shell {
         if !self.showing_hits()
             && let Some(card) = self.suggested.get(index)
         {
-            if card.open.as_ref().is_some_and(|o| o.title.tmdb_id != 0) {
+            if let Some(open) = card.open.as_ref().filter(|o| o.title.tmdb_id != 0) {
+                items.push(crate::ui::menu::watchlist_item(
+                    card.id,
+                    self.watchlist.contains(&open.title.key()),
+                ));
                 items.push(MenuItem::new(
                     "Add to favorites",
                     Some("F"),
@@ -3932,6 +3943,16 @@ impl Shell {
         };
         let on = !self.favorites.contains(&title.key());
         self.set_favorite(title, on, window, cx);
+    }
+
+    /// V on a title page: keep the title for later, or no longer.
+    pub(crate) fn toggle_title_watchlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.discover.title.as_ref();
+        if let Some(title) =
+            view.and_then(|v| torflix_store::TitleRef::of_catalog(&v.catalog.title))
+        {
+            self.toggle_watchlist(title, window, cx);
+        }
     }
 
     pub(crate) fn query_key(
@@ -4119,6 +4140,9 @@ impl Shell {
                 };
                 if self.favorites.contains(&(kind, hit.id)) {
                     detail.push("★ Favorite".into());
+                }
+                if self.watchlist.contains(&(kind, hit.id)) {
+                    detail.push("On the watchlist".into());
                 }
                 let title = torflix_store::TitleRef {
                     kind,
@@ -5268,6 +5292,26 @@ impl Shell {
             None,
             Command::SeasonWatched(season, !season_watched),
         ));
+        let now = torflix_store::now_ms();
+        if can_download(episode, now)
+            && !through.is_some_and(|n| view.following.offline.contains(&n))
+        {
+            items.push(MenuItem::new(
+                "Download for offline",
+                None,
+                Command::DownloadEpisode(index),
+            ));
+        }
+        // The season the page shows, which is the one of its rows.
+        if let Some(offer) = offer(&view.catalog.episodes, &view.following, season, now)
+            .filter(|offer| *offer != Offer::Here && view.season == Some(season))
+        {
+            items.push(MenuItem::new(
+                offer.of(season),
+                Some("W"),
+                Command::DownloadSeason,
+            ));
+        }
         if episode.number.is_some() {
             items.push(MenuItem::new(
                 "Choose a source…",
@@ -5677,6 +5721,22 @@ impl Shell {
             .children(follow);
         if let Some(title) = torflix_store::TitleRef::of_catalog(t) {
             let liked = self.favorites.contains(&title.key());
+            let later = self.watchlist.contains(&title.key());
+            actions = actions.child(
+                style::toggle(
+                    "watchlist",
+                    "Watchlist",
+                    if later {
+                        crate::ui::icons::Icon::Check
+                    } else {
+                        crate::ui::icons::Icon::Plus
+                    },
+                    "Watchlist",
+                    later,
+                )
+                .aria_keyshortcuts("V")
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_title_watchlist(w, cx))),
+            );
             actions = actions.child(
                 style::toggle(
                     "favorite",
@@ -5917,7 +5977,8 @@ impl Shell {
         // on one line, so the episodes begin as high as they can.
         let room = f32::from(_window.viewport_size().width) - 2. * PAGE_PAD;
         let rem = f32::from(_window.rem_size());
-        let brief = seasons.len() as f32 * 5.75 * rem + 2.5 * rem > room;
+        // Beside them is what downloads the season.
+        let brief = seasons.len() as f32 * 5.75 * rem + 2.5 * rem + DOWNLOAD_REMS * rem > room;
         let mut chips = choices();
         if brief {
             chips = chips
@@ -6193,7 +6254,16 @@ impl Shell {
         }
         // The rows play on a click, as their play marks say, and each has
         // its menu: nothing is left to explain.
-        section("Episodes").child(chips).child(list)
+        section("Episodes")
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(chips.flex_1().min_w_0())
+                    .children(self.season_button(cx)),
+            )
+            .child(list)
     }
 
     fn sources_view(
@@ -6889,6 +6959,19 @@ pub fn search_catalog(
     _: u32,
 ) -> torflix_providers::Result<Found> {
     Ok(Found::default())
+}
+
+#[cfg(not(test))]
+pub use torflix_providers::meta::lookup as look_up_catalog;
+
+#[cfg(test)]
+pub fn look_up_catalog(
+    _: &torflix_providers::Http,
+    _: &str,
+    _: TitleKind,
+    _: u64,
+) -> torflix_providers::Result<(torflix_core::catalog::CatalogTitle, Vec<CatalogEpisode>)> {
+    unreachable!("a test that looks a title up answers it itself")
 }
 
 /// Lists a genre's popular titles from TMDB. Tests answer without the

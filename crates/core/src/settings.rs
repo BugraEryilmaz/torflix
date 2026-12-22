@@ -341,6 +341,9 @@ pub struct ProfileSettings {
     pub autoplay: bool,
     /// Seconds of that countdown, from [`AUTOPLAY_SECONDS`].
     pub autoplay_seconds: u8,
+    /// Ask IntroDB where an episode's intro and end credits are, when the
+    /// file's own chapters do not say.
+    pub online_marks: bool,
     /// Subtitle size, percent of the default, from [`SUBTITLE_SIZES`].
     pub subtitle_size: u8,
     /// Interface text and spacing, percent, from [`TEXT_SIZES`]. The
@@ -374,6 +377,7 @@ impl Default for ProfileSettings {
             started: false,
             autoplay: true,
             autoplay_seconds: 10,
+            online_marks: true,
             subtitle_size: 100,
             text_size: 100,
         }
@@ -857,7 +861,8 @@ mod tests {
         );
         // Settings saved before these fields existed read as defaults.
         let old: ProfileSettings = serde_json::from_str(r#"{"volume": 80}"#).unwrap();
-        assert!(old.autoplay && !old.started && old.genres.is_empty());
+        assert!(old.autoplay && old.online_marks);
+        assert!(!old.started && old.genres.is_empty());
         assert_eq!(old.volume, 80);
     }
 

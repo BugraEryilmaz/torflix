@@ -63,6 +63,7 @@ actions!(
         ShowActivity,
         ShowDetails,
         ToggleFavorite,
+        ToggleWatchlist,
         DismissSelected,
         UndoDismiss,
         ShowShortcuts,
@@ -114,6 +115,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("a", ShowActivity, home),
         KeyBinding::new("t", ShowDetails, home),
         KeyBinding::new("f", ToggleFavorite, home),
+        KeyBinding::new("v", ToggleWatchlist, home),
         KeyBinding::new("x", DismissSelected, home),
         KeyBinding::new("u", UndoDismiss, home),
         KeyBinding::new("escape", CancelAutoplay, home),
@@ -578,17 +580,25 @@ pub struct Shell {
     pub(crate) check_token: crate::ui::settings::CheckToken,
     /// Searches the catalog for Discover.
     pub(crate) search_catalog: crate::ui::discover::SearchCatalog,
+    /// Looks up the title a saved one is matched to.
+    pub(crate) look_up_catalog: crate::ui::matching::LookUp,
     pub(crate) check_indexer: crate::ui::source_settings::CheckIndexer,
     /// Lists a genre's popular titles for Discover.
     pub(crate) browse_catalog: crate::ui::discover::BrowseCatalog,
     /// Reads what a season's episodes are about, for a series' page.
     pub(crate) season_notes: crate::ui::discover::SeasonNotes,
+    /// Takes a picture for the seek bar.
+    pub(crate) take_picture: crate::ui::preview::TakePicture,
+    /// The pictures it has of what plays.
+    pub(crate) previews: crate::ui::preview::Previews,
     /// Suggestions are being fetched.
     pub(crate) suggesting: bool,
     /// Seeds changed while suggestions were being fetched.
     pub(crate) suggest_again: bool,
     /// The active profile's favorites.
     pub(crate) favorites: std::collections::HashSet<torflix_core::policy::suggest::Key>,
+    /// The titles it keeps for later.
+    pub(crate) watchlist: std::collections::HashSet<torflix_core::policy::suggest::Key>,
     /// Suggestions dismissed this session, last first out, for U.
     pub(crate) dismissed: Vec<torflix_store::TitleRef>,
     /// Home's suggestions, which Discover lists before a search.
@@ -734,12 +744,16 @@ impl Shell {
             media: None,
             check_token: crate::ui::settings::check_token,
             search_catalog: crate::ui::discover::search_catalog,
+            look_up_catalog: crate::ui::discover::look_up_catalog,
             check_indexer: crate::ui::source_settings::check_indexer,
             browse_catalog: crate::ui::discover::browse_catalog,
             season_notes: crate::ui::discover::season_notes,
+            take_picture: crate::ui::preview::take_picture,
+            previews: Default::default(),
             suggesting: false,
             suggest_again: false,
             favorites: Default::default(),
+            watchlist: Default::default(),
             dismissed: Vec::new(),
             suggested: Vec::new(),
             all_suggested: Vec::new(),
@@ -912,6 +926,7 @@ impl Shell {
                         }
                         shell.background_changed(window, cx);
                     }
+                    BackgroundEvent::Downloads => shell.reload_downloads(cx),
                     BackgroundEvent::Progress {
                         info_hash,
                         file,
@@ -1140,7 +1155,7 @@ impl Shell {
         if self.welcome.is_some() {
             self.focus_welcome(window, cx);
         }
-        self.load_favorite(cx);
+        self.load_marks(cx);
         self.activity.unread = 0;
         self.count_unread(cx);
         self.refresh_suggestions(window, cx);
@@ -1154,6 +1169,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A title leaves the watchlist by itself once it is watched.
+        self.watchlist = saved
+            .watchlist
+            .iter()
+            .filter_map(|card| Some(card.open.as_ref()?.title.key()))
+            .collect();
         self.all_suggested = saved.recommended.clone();
         self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.
@@ -1542,13 +1563,20 @@ impl Shell {
                     )),
                 }
             }
-            Ok((added, skipped))
+            let show = crate::matching::unmatched_show(r, &added)?;
+            Ok((added, skipped, show))
         });
         cx.spawn_in(window, async move |this, cx| {
             let added = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match added {
-                Ok((added, skipped)) => {
-                    let said = skipped_notice(added.len(), &skipped);
+                Ok((added, skipped, show)) => {
+                    let mut said = skipped_notice(added.len(), &skipped);
+                    if let Some(show) = show {
+                        said.push_str(&format!(
+                            " They are episodes of “{show}”: match one from its ⋯ menu, and \
+                             all of them share one card."
+                        ));
+                    }
                     // Every name and why it was left out is a click away.
                     let all = skipped
                         .iter()
@@ -2027,6 +2055,9 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ShowActivity, w, cx| this.show_activity(w, cx)))
             .on_action(cx.listener(|this, _: &ShowDetails, w, cx| this.details_selected(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleFavorite, w, cx| this.favorite_selected(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleWatchlist, w, cx| this.watchlist_selected(w, cx)),
+            )
             .on_action(cx.listener(|this, _: &DismissSelected, w, cx| this.dismiss_selected(w, cx)))
             .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &CancelAutoplay, w, cx| {
@@ -2187,6 +2218,7 @@ impl Render for Shell {
             host.hide();
         }
         self.posters.finish_frame(window);
+        self.finish_previews(window, cx);
         self.bench_frame(rendered, window, cx);
         // The player leaves the window transparent so the video shows.
         let backdrop = self.page != Page::Player || self.session.is_none();

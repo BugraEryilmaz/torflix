@@ -269,6 +269,19 @@ impl ManagedTorrent {
         })
     }
 
+    /// Torflix: whether `piece` is here, written and checked. False when
+    /// the torrent is neither running nor paused.
+    pub fn has_piece(&self, piece: u32) -> bool {
+        self.with_chunk_tracker(|chunks| {
+            chunks
+                .get_have_pieces()
+                .as_slice()
+                .get(piece as usize)
+                .is_some_and(|have| *have)
+        })
+        .unwrap_or(false)
+    }
+
     /// Torflix: tell a running torrent of a peer, as a tracker would. False
     /// when the torrent is not running or knew the peer.
     pub fn add_peer(&self, addr: SocketAddr) -> bool {
@@ -297,6 +310,8 @@ impl ManagedTorrent {
                 .lock_read("chunk_tracker")
                 .get_chunks()
                 .context("error getting chunks")?)),
+            // Torflix: a reader is told what went wrong.
+            ManagedTorrentState::Error(e) => bail!("the torrent stopped: {e:#}"),
             _ => bail!("no chunk tracker, torrent neither paused nor live"),
         }
     }
@@ -325,8 +340,12 @@ impl ManagedTorrent {
     fn stop_with_error(&self, error: anyhow::Error) {
         let mut g = self.locked.write();
 
+        // Torflix: whoever reads the torrent waits for a piece that will not
+        // come any more, see below.
+        let mut streams = None;
         match g.state.take() {
             ManagedTorrentState::Live(live) => {
+                streams = Some(live.streams.clone());
                 if let Err(err) = live.pause() {
                     warn!(
                         id = self.shared.id,
@@ -354,7 +373,13 @@ impl ManagedTorrent {
 
         self.state_change_notify.notify_waiters();
 
-        g.state = ManagedTorrentState::Error(error)
+        g.state = ManagedTorrentState::Error(error);
+        drop(g);
+        // Torflix: a reader is woken only when its piece arrives, so without
+        // this it waited forever and nobody heard of the error.
+        if let Some(streams) = streams {
+            streams.wake_all();
+        }
     }
 
     /// peer_rx: the peer stream. If start_paused=false, must be set.

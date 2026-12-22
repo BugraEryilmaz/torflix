@@ -12,6 +12,7 @@ use gpui::{
     AnimationExt, Context, FontWeight, Role, SharedString, Task, Window, div, prelude::*, rgb,
 };
 use torflix_core::policy::follow::{available_from, episode_after, find, next_episode};
+use torflix_core::policy::marks;
 use torflix_core::{ProfileId, WorkId};
 use torflix_player::Action;
 use torflix_store::{CatalogLink, Repo, TitleRef};
@@ -19,10 +20,6 @@ use torflix_store::{CatalogLink, Repo, TitleRef};
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{AfterStop, Page, Shell, button_style};
 use crate::ui::library::{Open, Work};
-
-/// The player offers the next episode over this many final seconds of an
-/// episode: where end credits run.
-pub(crate) const CREDITS: f64 = 40.;
 
 /// The next episode's card over the end credits, in a playing session.
 #[derive(Default)]
@@ -171,13 +168,7 @@ impl Shell {
         if session.next.is_none() {
             return;
         }
-        // A short episode's credits are short too: its last quarter.
-        let short = CREDITS.min(duration / 4.);
-        // The file's own chapter for them, in its second half, knows best.
-        let marked = session.state.credits.map(|at| duration - at);
-        let window = marked
-            .filter(|left| *left > 5. && *left < duration / 2.)
-            .unwrap_or(short);
+        let window = marks::credits(session.state.credits, session.marks.found.credits, duration);
         let left = duration - time;
         let credits = &mut session.credits;
         if left > window + 5. {

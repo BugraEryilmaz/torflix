@@ -19,6 +19,7 @@ use crate::torrents;
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Retry, Shell, button_style};
+use crate::ui::matching::Matching;
 use crate::ui::settings::{choices, note, plain_chip as chip, section, setting};
 
 /// What the page is for.
@@ -66,6 +67,8 @@ pub struct ImportPage {
     /// What had the keys when it was opened: they move to what was found
     /// only if they are still there.
     from: Option<FocusHandle>,
+    /// The film or series it is matched to.
+    pub(crate) matching: Matching,
 }
 
 impl ImportPage {
@@ -83,6 +86,7 @@ impl ImportPage {
             waiting: None,
             from: None,
             cancel: None,
+            matching: Matching::new(cx),
         }
     }
 
@@ -96,6 +100,7 @@ impl ImportPage {
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
+        self.matching.reset();
         self.link.text.clear();
         self.title.text = match &target {
             Target::New => String::new(),
@@ -150,6 +155,7 @@ impl Shell {
         self.import.reset(target);
         self.navigate(Page::Import);
         self.import.title.focus.focus(window, cx);
+        self.load_guess(false, window, cx);
         cx.notify();
     }
 
@@ -754,6 +760,7 @@ impl Shell {
                             ),
                     ),
             );
+            body = body.child(self.match_section(window, cx));
             if !torrent {
                 let Target::Correct { work, .. } = self.import.target else {
                     unreachable!("a correction")

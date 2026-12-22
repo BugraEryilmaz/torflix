@@ -706,6 +706,41 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
             .any(|f| f.title.name == "Wing It" && f.favorite)
     );
 
+    // V keeps a title for later: it moves to Watchlist, without a word on
+    // what the viewer likes.
+    choose(&shell, cx, "Recommended", "Spring");
+    cx.simulate_keystrokes("v");
+    cx.run_until_parked();
+    assert!(card(&shell, cx, "Recommended", "Spring").is_none());
+    let kept = card(&shell, cx, "Watchlist", "Spring").expect("kept for later");
+    assert!(card(&shell, cx, "Favorites", "Spring").is_none());
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.notice.as_ref(), "Added “Spring” to the watchlist");
+        assert_eq!(s.watchlist.len(), 1);
+    });
+    // It leaves the list by itself once it is watched. Whatever Home is
+    // read again for, its menus and pages know.
+    let spring = shell.read_with(cx, |s, _| {
+        s.shelves[kept.0].works[kept.1].open.clone().unwrap().title
+    });
+    for on in [false, true] {
+        let title = spring.clone();
+        store
+            .run_blocking(move |r| r.set_watchlist(ada, &title, on))
+            .unwrap();
+        shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| assert_eq!(s.watchlist.len(), usize::from(on)));
+    }
+    let kept = card(&shell, cx, "Watchlist", "Spring").unwrap();
+    shell.update_in(cx, |s, window, cx| {
+        let kept = s.shelves[kept.0].works[kept.1].id;
+        s.run_command(crate::ui::menu::Command::Watchlist(kept), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(card(&shell, cx, "Watchlist", "Spring").is_none());
+    assert!(card(&shell, cx, "Recommended", "Spring").is_some());
+
     // Discover suggests the same titles before anything is searched.
     cx.simulate_keystrokes("d");
     let tree = a11y(cx);
@@ -3407,11 +3442,10 @@ fn the_player_works_from_the_keyboard_and_a_click(cx: &mut TestAppContext) {
         modifiers: Modifiers::default(),
         click_count: 1,
     });
-    cx.executor().advance_clock(Duration::from_millis(250));
-    cx.run_until_parked();
+    // At once, not after waiting for a second click.
     let actions: Vec<Action> = sent.try_iter().collect();
     assert_eq!(actions, [Action::Pause]);
-    // A double click is fullscreen and leaves playback alone.
+    // A double click is fullscreen and leaves playback as it was.
     for click_count in [1, 2] {
         cx.simulate_event(MouseDownEvent {
             button: MouseButton::Left,
@@ -3431,7 +3465,8 @@ fn the_player_works_from_the_keyboard_and_a_click(cx: &mut TestAppContext) {
     }
     cx.executor().advance_clock(Duration::from_millis(400));
     cx.run_until_parked();
-    assert_eq!(sent.try_iter().count(), 0, "neither paused nor resumed");
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert_eq!(actions, [Action::Pause; 2], "the second undoes the first");
     assert!(cx.update(|window, _| window.is_fullscreen()));
 }
 

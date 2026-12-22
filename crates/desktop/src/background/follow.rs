@@ -1,5 +1,6 @@
 //! Following: planning what background work the follows need, refreshing
-//! schedules, checking feeds and searching for aired episodes.
+//! schedules, checking feeds and searching for aired episodes. Episodes a
+//! viewer asked to download are searched for the same way, followed or not.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -14,14 +15,16 @@ use torflix_core::policy::health::Health;
 use torflix_core::policy::jobs::{Job, retry_delay};
 use torflix_core::policy::names::contains_title;
 use torflix_core::policy::prefetch;
-use torflix_core::policy::release::{Capability, Verified, automatic, confident, merge, rank};
-use torflix_core::{ProfileId, Work, WorkKind};
+use torflix_core::policy::release::{
+    Candidate, Capability, Verified, automatic, confident, merge, rank,
+};
+use torflix_core::{ProfileId, ProfileSettings, Work, WorkKind};
 use torflix_providers::search::Event as SearchEvent;
 use torflix_store::{CatalogLink, Find, Follow, PlanState, Repo, SavedCatalog, now_ms};
 use torflix_torrent::Cancel;
 
 use super::{Env, Event, Outcome};
-use crate::{sources, torrents};
+use crate::{downloads, seasons, sources, torrents};
 
 /// A source whose start failed this many times for another reason than
 /// its swarm gives way to another.
@@ -37,6 +40,11 @@ const REPLACED_BEHIND: i64 = 100_000_000_000;
 /// watched or aired years before, and ahead of the ones whose source was
 /// given up.
 pub(super) const SILENT_BEHIND: i64 = REPLACED_BEHIND / 2;
+/// With this many episodes of a season wanted, a season pack goes before the
+/// releases of single ones: it settles them all, in one quality.
+const PACK_FROM: usize = 3;
+/// What puts a pack before them, above any score of [`rank`].
+const PACK_FIRST: i64 = 1 << 40;
 
 /// The order a start is prepared in, higher first: the series watched most
 /// recently, then the newest release, each behind the ones whose first
@@ -128,9 +136,13 @@ struct Wanted {
 pub fn reconcile(env: &Env) -> Result<()> {
     let feeds = env.providers.feeds();
     let allowed = env.transfers_allowed();
+    let root = downloads::root(&env.device);
     let now = now_ms();
     env.store
         .run_blocking(move |r| {
+            // Episodes wanted for downloading: the ones with a source by
+            // now start, whoever found it.
+            let settled = seasons::settle(r, &root)?;
             let follows = r.all_follows()?;
             let mut catalogs: Vec<i64> = follows.iter().map(|f| f.catalog).collect();
             catalogs.sort();
@@ -242,6 +254,14 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     }
                 }
             }
+            for want in r.wanted_downloads()? {
+                if !allowed {
+                    break;
+                }
+                let job = seasons::lookup(want.catalog, want.episode);
+                r.ensure_job(&job, now, 0)?;
+                keep.insert(job.key());
+            }
             let mut planned: BTreeSet<(String, usize)> = BTreeSet::new();
             for ((info_hash, file), want) in wanted {
                 let piece = torflix_torrent::piece_length(&r.metainfo(&info_hash)?)?;
@@ -302,11 +322,14 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     r.drop_job(&queued.job)?;
                 }
             }
-            Ok(dropped)
+            Ok((dropped, settled))
         })
-        .map(|dropped| {
+        .map(|(dropped, settled)| {
             if !dropped.is_empty() {
                 log::info!("Stopped preparing {} starts nobody needs", dropped.len());
+            }
+            if settled > 0 {
+                let _ = env.events.try_send(Event::Downloads);
             }
         })
 }
@@ -434,6 +457,23 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         };
         let find = r.finds(catalog)?.remove(&number);
         let health = r.health()?;
+        let wanted: Vec<_> = r
+            .wanted_downloads()?
+            .into_iter()
+            .filter(|w| w.catalog == catalog)
+            .collect();
+        let wanting = wanted.iter().find(|w| w.episode == number);
+        let seek = match wanting {
+            Some(want) => Some(Seek {
+                settings: r.profile_settings(want.profile)?,
+                packs: wanted
+                    .iter()
+                    .filter(|w| w.profile == want.profile && w.episode.0 == number.0)
+                    .count()
+                    >= PACK_FROM,
+            }),
+            None => None,
+        };
         let mut settings = HashMap::new();
         for person in &people {
             settings.insert(
@@ -441,9 +481,11 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
                 r.profile_settings(person.follow.profile)?,
             );
         }
-        Ok(Some((saved, people, work, failed, find, health, settings)))
+        Ok(Some((
+            saved, people, work, failed, find, health, settings, seek,
+        )))
     });
-    let (saved, people, work, failed, find, health, settings) = match state {
+    let (saved, people, work, failed, find, health, settings, seek) = match state {
         Ok(Some(state)) => state,
         Ok(None) => return Outcome::Done(None),
         Err(e) => return Outcome::Retry(format!("{e:#}"), retry_delay),
@@ -452,6 +494,22 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     let Some(episode) = torflix_core::policy::follow::find(&saved.episodes, number).cloned() else {
         return Outcome::Done(None);
     };
+    // Asked for by the viewer, whatever is known of when it aired.
+    if let Some(seek) = seek.filter(|_| env.transfers_allowed()) {
+        let outcome = match work {
+            // It got a source meanwhile.
+            Some(_) => match reconcile(env) {
+                Ok(()) => Outcome::Done(None),
+                Err(e) => Outcome::Retry(format!("{e:#}"), retry_delay),
+            },
+            None => find_download(env, &saved, &episode, number, &seek, &health, cancel),
+        };
+        return match outcome {
+            // What following wants of it comes next.
+            Outcome::Done(_) if !people.is_empty() => Outcome::Done(Some(now_ms())),
+            outcome => outcome,
+        };
+    }
     match available_from(&episode) {
         None => return Outcome::Done(None),
         Some(at) if at > now => return Outcome::Done(Some(at)),
@@ -468,52 +526,10 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     if find.is_some() && !replacing && (preparers.is_empty() || work.is_some()) {
         return Outcome::Done(None);
     }
-    let skip: Vec<String> = health
-        .iter()
-        .filter(|h| h.cooling(now))
-        .map(|h| h.provider.clone())
-        .collect();
-    let request = sources::request(&saved.title, Some(&episode));
-    let mut candidates = Vec::new();
-    let mut healths: Vec<Health> = Vec::new();
-    for event in env.providers.search(&request, &skip) {
-        let (provider, outcome, answered) = match event {
-            SearchEvent::Results {
-                provider,
-                candidates: found,
-                elapsed,
-            } => {
-                candidates.extend(found);
-                let ok = torflix_core::policy::health::Outcome::Ok;
-                (provider, ok, Some(elapsed))
-            }
-            SearchEvent::Failed {
-                provider, outcome, ..
-            } => (provider, outcome, None),
-            SearchEvent::Done => continue,
-        };
-        let mut record = health
-            .iter()
-            .find(|h| h.provider == provider)
-            .cloned()
-            .unwrap_or_else(|| Health::new(&provider));
-        record.record(&outcome, now_ms());
-        // Play does not wait for an indexer that is always slow.
-        if let Some(elapsed) = answered {
-            record.answered(elapsed.as_millis() as i64);
-        }
-        healths.push(record);
-    }
-    let _ = env.store.run_blocking(move |r| {
-        for health in &healths {
-            r.save_health(health)?;
-        }
-        Ok(())
-    });
+    let mut candidates = search(env, &saved, &episode, &health);
     if cancel.is_cancelled() {
         return Outcome::Yield(now_ms(), None);
     }
-    let mut candidates = merge(candidates);
     let failed = failed.filter(|_| replacing).unwrap_or_default();
     for candidate in &mut candidates {
         if candidate
@@ -727,6 +743,155 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     }
 }
 
+/// How to look for an episode a viewer asked to download.
+struct Seek {
+    settings: ProfileSettings,
+    /// Enough of its season is wanted for a season pack to go first.
+    packs: bool,
+}
+
+/// Find a source of an episode a viewer asked to download: the best
+/// confident match that answers. Its downloads start as reconcile settles
+/// it, with those of every other wanted episode its torrent holds. How fast
+/// it sends is not measured: a download has the time playback has not.
+fn find_download(
+    env: &Env,
+    saved: &SavedCatalog,
+    episode: &CatalogEpisode,
+    number: Number,
+    seek: &Seek,
+    health: &[Health],
+    cancel: &Cancel,
+) -> Outcome {
+    let candidates = search(env, saved, episode, health);
+    if cancel.is_cancelled() {
+        return Outcome::Yield(now_ms(), None);
+    }
+    let mut prefs = sources::preferences(&seek.settings);
+    prefs.trusted = env.providers.trusted();
+    let ranked = rank(
+        &candidates,
+        &prefs,
+        &Capability::default(),
+        &sources::want(&saved.title),
+    );
+    let mut picks: Vec<(usize, i64)> = confident(&ranked)
+        .map(|r| match seek.packs && candidates[r.index].pack {
+            true => (r.index, r.score + PACK_FIRST),
+            false => (r.index, r.score),
+        })
+        .collect();
+    picks.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+    picks.truncate(sources::ASK_MAX);
+    if picks.is_empty() {
+        let why = match candidates.is_empty() {
+            true => "No source is listed",
+            false => "No listed source is surely this episode",
+        };
+        return Outcome::Retry(why.into(), lookup_delay);
+    }
+    let engine = match torrents::engine(&env.config, &env.device) {
+        Ok(engine) => Arc::new(engine),
+        Err(e) => return Outcome::Retry(e, retry_delay),
+    };
+    let mut race = sources::Race::start(
+        &engine,
+        &picks,
+        &candidates,
+        &saved.title,
+        Some(episode),
+        &env.http,
+        &env.config,
+        cancel,
+    );
+    let found = race.next(cancel);
+    drop(race);
+    sources::stop(engine);
+    let (index, metainfo, file) = match found {
+        Err(()) => return Outcome::Yield(now_ms(), None),
+        Ok(None) => {
+            return Outcome::Retry("None of the listed sources had it".into(), lookup_delay);
+        }
+        Ok(Some(found)) => found,
+    };
+    let Some(source) = sources::new_source(&candidates[index], &metainfo, file) else {
+        return Outcome::Done(None);
+    };
+    let link = CatalogLink {
+        id: saved.id,
+        episode: Some(number),
+    };
+    let title = sources::work_title(&saved.title, Some(episode));
+    let added = env
+        .store
+        .run_blocking(move |r| crate::seasons::save_found(r, &link, &title, &source));
+    match added {
+        Ok(None) => Outcome::Done(None),
+        Ok(Some(work)) => {
+            let _ = env.events.try_send(Event::Library(work));
+            match reconcile(env) {
+                Ok(()) => Outcome::Done(None),
+                Err(e) => Outcome::Retry(format!("{e:#}"), retry_delay),
+            }
+        }
+        Err(e) => Outcome::Retry(format!("Cannot save it: {e:#}"), retry_delay),
+    }
+}
+
+/// Ask every enabled provider for an episode, except the ones that failed
+/// lately, and remember how each answered.
+fn search(
+    env: &Env,
+    saved: &SavedCatalog,
+    episode: &CatalogEpisode,
+    health: &[Health],
+) -> Vec<Candidate> {
+    let now = now_ms();
+    let skip: Vec<String> = health
+        .iter()
+        .filter(|h| h.cooling(now))
+        .map(|h| h.provider.clone())
+        .collect();
+    let request = sources::request(&saved.title, Some(episode));
+    let mut candidates = Vec::new();
+    let mut healths: Vec<Health> = Vec::new();
+    for event in env.providers.search(&request, &skip) {
+        let (provider, outcome, answered) = match event {
+            SearchEvent::Results {
+                provider,
+                candidates: found,
+                elapsed,
+            } => {
+                candidates.extend(found);
+                let ok = torflix_core::policy::health::Outcome::Ok;
+                (provider, ok, Some(elapsed))
+            }
+            SearchEvent::Failed {
+                provider, outcome, ..
+            } => (provider, outcome, None),
+            SearchEvent::Done => continue,
+        };
+        let mut record = health
+            .iter()
+            .find(|h| h.provider == provider)
+            .cloned()
+            .unwrap_or_else(|| Health::new(&provider));
+        record.record(&outcome, now_ms());
+        // Play does not wait for an indexer that is always slow.
+        if let Some(elapsed) = answered {
+            record.answered(elapsed.as_millis() as i64);
+        }
+        healths.push(record);
+    }
+    let _ = env.store.run_blocking(move |r| {
+        for health in &healths {
+            r.save_health(health)?;
+        }
+        Ok(())
+    });
+    merge(candidates)
+}
+
 /// Record the find and notify each profile that follows the series and
 /// wants release notifications, once per profile and episode. Only `news`
 /// is announced: an episode that aired long ago and that a profile has
@@ -735,7 +900,7 @@ fn announce(
     env: &Env,
     catalog: i64,
     number: Number,
-    candidate: &torflix_core::policy::release::Candidate,
+    candidate: &Candidate,
     title: &str,
     people: &[Follower],
     news: bool,

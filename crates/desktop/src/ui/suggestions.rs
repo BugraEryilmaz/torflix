@@ -1,5 +1,5 @@
 //! Home beyond the library: Up Next, Newly Available, Coming Soon,
-//! Recommended and Favorites, favorites and dismissals, opening a card's
+//! Recommended, Watchlist and Favorites, the marks on titles, opening a card's
 //! title page, and fetching TMDB's suggestions in the background.
 //!
 //! Everything Home shows is read from the database, so it works offline.
@@ -260,25 +260,36 @@ pub(crate) fn load(
     newly.sort_by_key(|(at, card)| (std::cmp::Reverse(*at), card.id));
     saved.newly = newly.into_iter().map(|(_, c)| c).collect();
 
-    // Recommended and Favorites.
+    // Watchlist, Favorites and Recommended.
     let feedback = r.feedback(profile)?;
     let catalog_of = |title: &TitleRef| -> anyhow::Result<Option<i64>> {
         r.catalog_by_id(ids::tmdb(title.kind), &title.tmdb_id.to_string())
     };
-    for f in feedback.iter().filter(|f| f.favorite) {
-        let year = f.title.year.map(|y| format!(" · {y}")).unwrap_or_default();
+    let marked = |shelf: u64, title: &TitleRef| -> anyhow::Result<Work> {
+        let year = title.year.map(|y| format!(" · {y}")).unwrap_or_default();
         let mut card = Work::opening(
-            card_id(5, f.title.key(), None),
-            &f.title.name,
-            format!("{}{year}", kind_name(f.title.kind)),
+            card_id(shelf, title.key(), None),
+            &title.name,
+            format!("{}{year}", kind_name(title.kind)),
             Open {
-                title: f.title.clone(),
-                catalog: catalog_of(&f.title)?,
+                title: title.clone(),
+                catalog: catalog_of(title)?,
                 episode: None,
             },
         );
         card.suggestion = false;
-        saved.favorites.push(card);
+        Ok(card)
+    };
+    for f in feedback.iter().filter(|f| f.favorite) {
+        saved.favorites.push(marked(5, &f.title)?);
+    }
+    let mut watchlist: Vec<_> = feedback
+        .iter()
+        .filter_map(|f| Some((f.watchlist?, &f.title)))
+        .collect();
+    watchlist.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    for (_, title) in watchlist {
+        saved.watchlist.push(marked(7, title)?);
     }
     let seeds = taste_seeds(r, profile)?;
     let mut names: Vec<String> = seeds.iter().map(|s| seed_name(s.key)).collect();
@@ -305,7 +316,7 @@ pub(crate) fn load(
     }
     let mut exclude: HashSet<Key> = feedback
         .iter()
-        .filter(|f| f.favorite || f.dismissed)
+        .filter(|f| f.favorite || f.dismissed || f.watchlist.is_some())
         .map(|f| f.title.key())
         .collect();
     for (catalog, _) in r.finished_titles(profile)? {
@@ -678,7 +689,7 @@ impl Shell {
                     shell.refresh(None, window, cx);
                     // Liking a title adds a seed: fetch its related titles.
                     shell.refresh_suggestions(window, cx);
-                    shell.load_favorite(cx);
+                    shell.load_marks(cx);
                 }
                 Err(e) => shell.report(format!("Not saved: {e:#}"), cx),
             });
@@ -718,6 +729,52 @@ impl Shell {
         self.feedback(title, Some(on), None, done, window, cx);
     }
 
+    /// V on Home: keep the selected card's title for later, or no longer.
+    pub(crate) fn watchlist_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((open, _)) = self.selected_open().filter(|(o, _)| o.title.tmdb_id != 0) else {
+            self.notice = "Only TMDB catalog titles can be on the watchlist".into();
+            cx.notify();
+            return;
+        };
+        self.toggle_watchlist(open.title, window, cx);
+    }
+
+    /// Put `title` on the watchlist, or take it off. It says nothing of what
+    /// the viewer likes, so suggestions stay as they are.
+    pub(crate) fn toggle_watchlist(
+        &mut self,
+        title: TitleRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let on = !self.watchlist.contains(&title.key());
+        if on {
+            self.watchlist.insert(title.key());
+            self.notice = format!("Added “{}” to the watchlist", title.name).into();
+        } else {
+            self.watchlist.remove(&title.key());
+            self.notice = format!("Removed “{}” from the watchlist", title.name).into();
+        }
+        let reply = self
+            .store
+            .run(move |r| r.set_watchlist(profile, &title, on));
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                match saved {
+                    Ok(()) => shell.refresh(None, window, cx),
+                    Err(e) => shell.report(format!("Not saved: {e:#}"), cx),
+                }
+                shell.load_marks(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// X on Home: hide the selected suggestion. U brings it back.
     pub(crate) fn dismiss_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((open, true)) = self.selected_open() else {
@@ -741,8 +798,8 @@ impl Shell {
         self.feedback(title, None, Some(false), done, window, cx);
     }
 
-    /// Read which titles the active profile likes.
-    pub(crate) fn load_favorite(&mut self, cx: &mut Context<Self>) {
+    /// Read which titles the active profile likes, and keeps for later.
+    pub(crate) fn load_marks(&mut self, cx: &mut Context<Self>) {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
@@ -758,6 +815,11 @@ impl Shell {
                 shell.favorites = feedback
                     .iter()
                     .filter(|f| f.favorite)
+                    .map(|f| f.title.key())
+                    .collect();
+                shell.watchlist = feedback
+                    .iter()
+                    .filter(|f| f.watchlist.is_some())
                     .map(|f| f.title.key())
                     .collect();
                 cx.notify();

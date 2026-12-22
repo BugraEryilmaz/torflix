@@ -521,7 +521,7 @@ impl WebSeed {
         (WINDOW / self.layout.piece_length).max(1) as u32
     }
 
-    fn has(&self, piece: u32) -> bool {
+    pub fn has(&self, piece: u32) -> bool {
         self.have.lock().unwrap()[piece as usize]
     }
 

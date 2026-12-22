@@ -7,13 +7,17 @@
 //! download fetches one whole file into a folder of its own instead.
 mod cache;
 mod download;
+mod held;
 mod space;
+#[cfg(test)]
+mod stalls;
 mod webseed;
 
 pub use cache::{Cache, Entry};
 pub use download::{
     Downloaded, Verification, cached_bytes, file_path_in, piece_length, promote, verify_file,
 };
+pub use held::Held;
 pub use space::free_space;
 pub use torflix_core::policy::torrent::TorrentFile;
 
@@ -28,10 +32,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, ConnectionOptions,
-    CreateTorrentOptions, DhtSessionConfig, ListOnlyResponse, ListenerOptions, ManagedTorrent,
-    ManagedTorrentState, OfferedBitVFactory, PeerConnectionOptions, Session, SessionOptions,
-    ValidatedTorrentMetaV1Info, create_torrent, spawn_utils::BlockingSpawner,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions,
+    DhtSessionConfig, ListOnlyResponse, ListenerOptions, ManagedTorrent, ManagedTorrentState,
+    OfferedBitVFactory, PeerConnectionOptions, Session, SessionOptions, ValidatedTorrentMetaV1Info,
+    create_torrent, spawn_utils::BlockingSpawner,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::runtime::{Handle, Runtime};
@@ -139,7 +143,24 @@ impl Metainfo {
     }
 }
 
-fn files(info: &ValidatedTorrentMetaV1Info<ByteBufOwned>) -> Vec<TorrentFile> {
+/// Saved metainfo, read without a session.
+pub fn saved(metainfo: &[u8]) -> anyhow::Result<Metainfo> {
+    let torrent =
+        librqbit::torrent_from_bytes(metainfo).context("cannot read the torrent's metainfo")?;
+    let info = torrent
+        .info
+        .data
+        .validate()
+        .context("the torrent's metainfo is invalid")?;
+    Ok(Metainfo {
+        info_hash: torrent.info_hash.as_string(),
+        name: info.name().map(|n| n.into_owned()).unwrap_or_default(),
+        files: files(&info),
+        bytes: metainfo.to_vec(),
+    })
+}
+
+fn files<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>) -> Vec<TorrentFile> {
     info.iter_file_details()
         .map(|f| TorrentFile::new(f.filename.to_vec().join("/"), f.len))
         .collect()
@@ -163,6 +184,15 @@ pub struct Engine {
     have: Arc<OfferedBitVFactory>,
     /// The cache entry of each torrent this engine opened, by info hash.
     kept: Mutex<HashMap<String, Kept>>,
+    /// The files it streams, by info hash and index: see [`Engine::held`].
+    streamed: Mutex<HashMap<(String, usize), Streamed>>,
+}
+
+/// A file an engine streams, for reading what is here of it.
+struct Streamed {
+    pieces: held::Pieces,
+    layout: webseed::Layout,
+    folder: PathBuf,
 }
 
 /// A cache entry an engine has open: its folder, and the pieces that were
@@ -298,6 +328,7 @@ impl Engine {
             gate: Arc::default(),
             have,
             kept: Mutex::default(),
+            streamed: Mutex::default(),
         })
     }
 
@@ -534,6 +565,17 @@ impl Engine {
             let opened = self
                 .open_in(&listing, index, peers, &folder, false, cancel)
                 .await?;
+            self.streamed.lock().unwrap().insert(
+                (listing.info_hash.as_string(), index),
+                Streamed {
+                    pieces: match &opened.source {
+                        Source::Swarm { handle, .. } => held::Pieces::Swarm(Arc::downgrade(handle)),
+                        Source::Web { seed, .. } => held::Pieces::Web(Arc::downgrade(seed)),
+                    },
+                    layout: layout(&listing.info),
+                    folder: folder.clone(),
+                },
+            );
             Ok(Stream {
                 name: file.path,
                 size: file.size,
@@ -546,6 +588,23 @@ impl Engine {
                 state: opened.state,
             })
         })
+    }
+
+    /// What is on disk of file `index` of `info_hash`, which this engine
+    /// streams: a reader that never waits and never has anything fetched.
+    /// None when it does not stream that file. It fails once the engine has
+    /// stopped.
+    pub fn held(&self, info_hash: &str, index: usize) -> Option<Held> {
+        let streamed = self.streamed.lock().unwrap();
+        let of = streamed.get(&(info_hash.to_owned(), index))?;
+        // Checked here because reads below index by piece.
+        of.layout.check().ok()?;
+        Some(Held::new(
+            of.pieces.clone(),
+            of.layout.clone(),
+            index,
+            &of.folder,
+        ))
     }
 
     /// Open a stream of file `index` with the torrent's files below
@@ -2000,6 +2059,20 @@ mod tests {
         std::thread::sleep(Duration::from_secs(12));
         let peers = handle.stats().live.map(|l| l.snapshot.peer_stats.live);
         assert_eq!(peers, Some(1));
+        // What is here can be read beside the stream, across pieces. What
+        // is not is refused at once, and nothing is fetched for it.
+        let mut held = leecher.held(&handle.info_hash().as_string(), 0).unwrap();
+        assert_eq!(held.size(), bytes.len() as u64);
+        let mut part = vec![0; 3 << 20];
+        held.seek(SeekFrom::Start(1000)).unwrap();
+        held.read_exact(&mut part).unwrap();
+        assert!(part == bytes[1000..1000 + part.len()]);
+        held.seek(SeekFrom::End(-4096)).unwrap();
+        let missing = held.read(&mut part).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(verified(&handle, index), fetched);
+        assert!(leecher.held(&"0".repeat(40), 0).is_none());
         // Playing data may exceed the target, but trimming must leave it.
         cache.trim().unwrap();
         let folders = std::fs::read_dir(dir.path()).unwrap();
@@ -2013,6 +2086,9 @@ mod tests {
         reader.read_exact(&mut head).unwrap();
         drop((reader, handle));
         drop(leecher);
+        held.seek(SeekFrom::Start(0)).unwrap();
+        assert!(held.read(&mut head).is_err(), "the engine has stopped");
+        drop(held);
         // A trim measures the closed entry after flushing it, then removes it.
         let all = Cache::open(dir.path(), u64::MAX).unwrap().trim().unwrap();
         assert!(all >= fetched, "{all} < {fetched}");
@@ -2217,9 +2293,27 @@ mod tests {
         reader.read_exact(&mut tail).unwrap();
         assert_eq!(tail, video[video.len() - 4096..]);
         assert_eq!(reader.read(&mut tail).unwrap(), 0);
+        // The end is here to read beside the stream. The middle is not, and
+        // stays that way.
+        let hash = engine
+            .read(&std::fs::read(&torrent).unwrap())
+            .unwrap()
+            .info_hash;
+        let mut held = engine.held(&hash, 2).unwrap();
+        held.seek(SeekFrom::End(-4096)).unwrap();
+        tail.fill(0);
+        held.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, video[video.len() - 4096..]);
+        assert_eq!(held.read(&mut tail).unwrap(), 0);
+        held.seek(SeekFrom::Start(1 << 20)).unwrap();
+        assert!(held.read(&mut tail).is_err());
         let mut all = Vec::new();
         reader.seek(SeekFrom::Start(0)).unwrap();
         reader.read_to_end(&mut all).unwrap();
+        assert!(all == video);
+        all.clear();
+        held.seek(SeekFrom::Start(0)).unwrap();
+        held.read_to_end(&mut all).unwrap();
         assert!(all == video);
         assert!(
             status(false).starts_with("Web seed   3.1 of 3.1 MB verified"),

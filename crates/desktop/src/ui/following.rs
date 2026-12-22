@@ -31,6 +31,9 @@ pub struct Following {
     pub progress: HashMap<Number, (u64, Option<u64>)>,
     /// Episodes with a confident source found by background searches.
     pub found: HashSet<Number>,
+    /// Episodes that are files here, or among the profile's downloads or
+    /// what it waits to download.
+    pub offline: HashSet<Number>,
 }
 
 impl Following {
@@ -127,6 +130,7 @@ impl Shell {
                     .map(|(n, (_, position, duration))| (n, (position, duration)))
                     .collect(),
                 found: r.finds(catalog)?.into_keys().collect(),
+                offline: crate::seasons::held(r, profile, catalog)?,
             })
         });
         cx.spawn(async move |this, cx| {

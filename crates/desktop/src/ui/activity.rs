@@ -227,6 +227,7 @@ impl Shell {
             Page::Home => self.refresh(None, window, cx),
             Page::Activity => self.reload_activity(false, cx),
             Page::Title => self.load_following(cx),
+            Page::Downloads => self.wanted_changed(cx),
             _ => {}
         }
     }

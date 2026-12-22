@@ -88,6 +88,8 @@ pub enum Event {
     Changed,
     /// A library title was added for an episode.
     Library(WorkId),
+    /// Episodes that were wanted have a source: their downloads are queued.
+    Downloads,
     /// A preparation fetched `done` of `total` bytes.
     Progress {
         info_hash: String,

@@ -25,9 +25,12 @@ pub enum Command {
     Watched(u64, bool),
     ClearPosition(u64),
     Favorite(u64),
+    Watchlist(u64),
     Dismiss(u64),
     Download(u64),
     Correct(u64),
+    /// Say which film or episode of the catalog it is.
+    Match(u64),
     /// Discover's results, by position and the identity of the result
     /// there when the menu opened: results replaced since are not acted on.
     PlayResult(usize, u64),
@@ -39,6 +42,9 @@ pub enum Command {
     EpisodeWatched(usize, bool),
     WatchedThrough(usize),
     SeasonWatched(u32, bool),
+    DownloadEpisode(usize),
+    /// What is offered of the season shown.
+    DownloadSeason,
     ChooseSource(usize),
 }
 
@@ -133,7 +139,8 @@ fn menu_row(item: &MenuItem, selected: bool) -> gpui::Div {
 pub type MenuFace = (Point<Pixels>, Vec<MenuItem>, usize);
 
 /// What a card offers. Items that cannot apply are left out.
-pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
+/// `favorite` and `later`: its title is one, and is on the watchlist.
+pub fn card_items(work: &Work, favorite: bool, later: bool) -> Vec<MenuItem> {
     let card = work.id;
     let mut items = Vec::new();
     let resumes = work.played > 0. && !work.watched;
@@ -182,6 +189,7 @@ pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
         ));
     }
     if work.open.as_ref().is_some_and(|o| o.title.tmdb_id != 0) {
+        items.push(watchlist_item(card, later));
         items.push(MenuItem::new(
             if favorite {
                 "Remove from favorites"
@@ -207,6 +215,14 @@ pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
             Command::Download(card),
         ));
     }
+    // A matched one is matched to another on the Correct page.
+    if work.work.is_some() && work.source.is_some() && work.open.is_none() {
+        items.push(MenuItem::new(
+            "Match to a film or series…",
+            None,
+            Command::Match(card),
+        ));
+    }
     if work.work.is_some() && work.source.is_some() {
         items.push(MenuItem::new(
             "Correct title or source…",
@@ -215,6 +231,19 @@ pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
         ));
     }
     items
+}
+
+/// Keep a card's title for later, or no longer.
+pub fn watchlist_item(card: u64, on: bool) -> MenuItem {
+    MenuItem::new(
+        if on {
+            "Remove from watchlist"
+        } else {
+            "Add to watchlist"
+        },
+        Some("V"),
+        Command::Watchlist(card),
+    )
 }
 
 impl Shell {
@@ -270,11 +299,11 @@ impl Shell {
         let Some(work) = self.card(card) else {
             return;
         };
-        let favorite = work
-            .open
-            .as_ref()
-            .is_some_and(|o| self.favorites.contains(&o.title.key()));
-        let mut items = card_items(&work, favorite);
+        let on = |marked: &std::collections::HashSet<_>| {
+            let open = work.open.as_ref();
+            open.is_some_and(|o| marked.contains(&o.title.key()))
+        };
+        let mut items = card_items(&work, on(&self.favorites), on(&self.watchlist));
         // What is playing keeps its place until it stops.
         if self.session.as_ref().is_some_and(|s| s.card == card) {
             items.retain(|i| !matches!(i.command, Command::ClearPosition(_)));
@@ -350,11 +379,17 @@ impl Shell {
                     self.set_favorite(open.title, on, window, cx);
                 }
             }
+            Command::Watchlist(card) => {
+                if let Some(open) = self.card(card).and_then(|w| w.open) {
+                    self.toggle_watchlist(open.title, window, cx);
+                }
+            }
             Command::Dismiss(card) => self.on_card(card, window, cx, Self::dismiss_selected),
             Command::Download(card) => {
                 self.on_card(card, window, cx, |this, _, cx| this.download_selected(cx))
             }
             Command::Correct(card) => self.on_card(card, window, cx, Self::correct_selected),
+            Command::Match(card) => self.on_card(card, window, cx, Self::match_selected),
             Command::PlayResult(index, id)
             | Command::OpenResult(index, id)
             | Command::ChooseResultSource(index, id)
@@ -377,6 +412,8 @@ impl Shell {
             Command::SeasonWatched(season, watched) => {
                 self.mark_season(season, watched, window, cx)
             }
+            Command::DownloadEpisode(index) => self.download_episode(index, window, cx),
+            Command::DownloadSeason => self.download_season(window, cx),
             Command::ChooseSource(index) => self.choose_episode_source(index, window, cx),
         }
         cx.notify();

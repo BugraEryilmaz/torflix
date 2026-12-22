@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Poll, Waker},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -34,6 +34,8 @@ struct StreamState {
     file_abs_offset: u64,
     position: u64,
     waker: Option<Waker>,
+    /// Torflix: when its reader was stopped at the piece it waits for.
+    stopped: Option<Instant>,
 }
 
 impl StreamState {
@@ -65,7 +67,9 @@ impl TorrentStreams {
     fn register_waker(&self, stream_id: StreamId, waker: Waker) {
         if let Some(mut s) = self.streams.get_mut(&stream_id) {
             let vm = s.value_mut();
-            vm.waker = Some(waker);
+            if vm.waker.replace(waker).is_none() {
+                vm.stopped = Some(Instant::now());
+            }
         }
     }
 
@@ -142,6 +146,23 @@ impl TorrentStreams {
     /// Torflix: whether any reader is stopped at a piece.
     pub(crate) fn any_blocked(&self) -> bool {
         self.streams.iter().any(|stream| stream.waker.is_some())
+    }
+
+    /// Torflix: whether a reader has been stopped at one piece for this long.
+    pub(crate) fn any_blocked_for(&self, long: Duration) -> bool {
+        self.streams.iter().any(|stream| {
+            stream.waker.is_some() && stream.stopped.is_some_and(|since| since.elapsed() >= long)
+        })
+    }
+
+    /// Torflix: wake every reader, to find that the torrent has failed. No
+    /// piece will come to wake them.
+    pub(crate) fn wake_all(&self) {
+        for mut stream in self.streams.iter_mut() {
+            if let Some(waker) = stream.value_mut().waker.take() {
+                waker.wake();
+            }
+        }
     }
 
     pub(crate) fn wake_streams_on_piece_completed(
@@ -412,6 +433,7 @@ impl ManagedTorrent {
                 file_id,
                 position: 0,
                 waker: None,
+                stopped: None,
                 file_len: fd_len,
                 file_abs_offset: fd_offset,
             },

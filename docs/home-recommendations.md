@@ -11,10 +11,11 @@ Shelves appear in this order, and only when they have cards. Library is always s
 - **Continue Watching**: titles started and not finished, as before.
 - **Up Next**: the next episode of each series the profile has started or follows, once it has aired. An episode in the library plays from its card. Otherwise Enter opens its page at that episode, and the card shows its readiness from stage 5 or **Find sources**. A card of a series that is not followed says **Not followed**: nothing prepares its episodes, and Play looks for a source when it is pressed. Episodes that play at once come first, then the ones being made ready, then the ones of series that are not followed, then the ones whose source gave out or was never found. An episode already in Continue Watching is not repeated.
 - **Newly Available**: episodes of followed series that aired in the last 14 days and have a source found, apart from the next one and those already watched. The card names the quality found.
+- **Watchlist**: titles kept for later with **V**, the ones added last first. A film leaves it once it is watched, and a series once an episode of it is, when Up Next takes over. One put back after that stays until it is watched again.
 - **Coming Soon**: next episodes that have not aired yet, soonest first, with their air time.
 - **Recommended**: suggestions, each with its reason.
 - **Favorites**: titles marked with **F**.
-- **Library**: every saved title, as before.
+- **Library**: every saved title, a series once. Episodes added from files share a card once one of them is [matched to its series](torrent-playback.md#correcting-a-title).
 
 Cards for a catalog title use its cached TMDB poster. A cached poster that no longer decodes is deleted and fetched again once, if TMDB is set up. Without TMDB the card falls back to its generated art.
 
@@ -23,6 +24,7 @@ Keys on Home:
 - **Enter** or **Space** plays a card that has a source and opens the title page of one that does not.
 - **T** opens the selected card's title page, at its episode.
 - **F** adds the card's title to Favorites or removes it.
+- **V** puts the card's title on the watchlist or takes it off.
 - **X** dismisses a suggestion. **U** brings back the last one dismissed in this session.
 - **F1** or **?** lists every shortcut.
 
@@ -32,7 +34,7 @@ Suggestions are built on the computer from three kinds of seed: favorites, title
 
 For each seed, Torflix asks TMDB for related titles every 3 days, and for the week's trending titles once a day. The lists are kept in the `suggestions` table, so Recommended works offline with the last lists fetched. Nothing is fetched without a TMDB token, and a failed fetch keeps the saved lists. TMDB sees which titles the lists are for, as it does for any title page.
 
-Each candidate scores for the seeds that list it, weighted by the seed and by its place in the list, for overlap with the genres the profile likes, and a little for popularity. Favorites, dismissed titles and finished titles are left out. The list is then spread out: each further pick from the same seed or the same main genre counts for less, so one series cannot fill the shelf. Ties break by title so the shelf does not shuffle between refreshes. At most 40 cards are shown.
+Each candidate scores for the seeds that list it, weighted by the seed and by its place in the list, for overlap with the genres the profile likes, and a little for popularity. Favorites, titles on the watchlist, dismissed titles and finished titles are left out. The watchlist is not a seed: it says what the viewer means to try, not what they like. The list is then spread out: each further pick from the same seed or the same main genre counts for less, so one series cannot fill the shelf. Ties break by title so the shelf does not shuffle between refreshes. At most 40 cards are shown.
 
 Each card says why it is there:
 
@@ -40,7 +42,7 @@ Each card says why it is there:
 - **Popular in** a genre the profile likes, or **Popular now**, for trending titles.
 - **Matches genres you watch**, for anything else.
 
-Favorites and dismissals are kept per profile in `title_feedback` by TMDB identity, so they apply whether or not the title is saved. Discover's results page shows the same suggestions under **Suggested for you** before anything is searched.
+Favorites, the watchlist and dismissals are kept per profile in `title_feedback` by TMDB identity, so they apply whether or not the title is saved. Discover's results page shows the same suggestions under **Suggested for you** before anything is searched.
 
 ## A new profile
 
@@ -49,11 +51,26 @@ A profile that has never played anything and has not seen it yet gets a welcome 
 ## Title pages
 
 - **L** adds the title to Favorites, as does its **Favorite** button.
+- **V** puts it on the watchlist, as does its **Watchlist** button.
 - A series' episode list marks the next episode with ▶ and watched ones with ✓, and names each episode's state: **Watched**, **Next · 40% watched**, **In the library** or **Source found**.
 - **Up** and **Down** choose an episode, **[** and **]** change season, **F** finds sources, **B** plays the best one, and **Enter** plays the selected episode from the library or finds sources for it.
 - On the results page, **Down** from the search field moves into the results, **Up** and **Down** choose one and **Enter** opens it.
 
 A search that answers after a newer search started, or after a title was opened, is dropped. A failed search says what failed, that Enter tries again and that saved titles still open from Home.
+
+## Intros and credits
+
+While an episode's intro plays, the player offers **Skip intro**, which **Enter** or a click takes to where the intro ends. The button stands for the first 10 seconds of the intro and then comes and goes with the bar. Nothing is skipped on its own, and a film's opening credits are left alone. Over the end credits the player offers the next episode.
+
+Where the intro and the credits are comes from, best first (`policy::marks`, `ui/marks.rs`):
+
+1. **The file's chapters**, when one is named for the intro (Intro, Opening, OP, Main titles) or for the credits.
+2. **[IntroDB](https://introdb.app)**, a free database that viewers fill in. It is asked once per episode played, without a key, by the series' IMDb ID, the season and the episode number, and nothing else is sent. A series that is not matched to the catalog has no IMDb ID and is not asked about, and nothing is asked when an episode plays from a download. **Settings › Home and reading › Intros and credits** turns it off.
+3. For the credits alone, **the last 40 seconds**, or a short episode's last quarter. An intro nothing is known about is not guessed at.
+
+Times that cannot be this file's are passed over for the next best: an intro must be 5 seconds to 4 minutes long and end in the first half, and credits must start in the second half with more than 5 seconds left. IntroDB's times belong to one cut of an episode, so in another cut they can be off by a little.
+
+The picture and sound are not analysed to find the credits: while a torrent plays, the end of the file is not on the disk yet, and decoding it would take bandwidth and time from what is being watched.
 
 ## The next episode
 
@@ -73,6 +90,8 @@ A crop or zoom set for one picture shape is removed when the decoded frame size 
 ## Migration 6
 
 Migration 6 adds `title_feedback` for favorites and dismissals, and `suggestions` with `suggestion_seeds` for the fetched lists. Profile settings gain `genres`, `started`, `autoplay`, `autoplay_seconds`, `subtitle_size` and `text_size`, with defaults for existing profiles. An existing profile with a history does not see the welcome.
+
+Migration 9 adds `watchlist_ms` to `title_feedback`: when a title was put on the watchlist, apart from when it was liked.
 
 ## Evidence and limits
 

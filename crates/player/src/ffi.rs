@@ -3,6 +3,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::{ptr, sync::Mutex};
 
+use crate::pictures::Picture;
 use crate::stream::Input;
 
 #[repr(C)]
@@ -25,6 +26,38 @@ struct StartFile {
     playlist_entry_id: i64,
 }
 
+/// `mpv_node`, for the reply of a command that has one.
+#[repr(C)]
+struct Node {
+    value: Value,
+    format: c_int,
+}
+
+#[repr(C)]
+union Value {
+    int64: i64,
+    list: *const NodeList,
+    bytes: *const ByteArray,
+}
+
+#[repr(C)]
+struct NodeList {
+    num: c_int,
+    values: *const Node,
+    keys: *const *const c_char,
+}
+
+#[repr(C)]
+struct ByteArray {
+    data: *const u8,
+    size: usize,
+}
+
+/// `mpv_format`s of a [`Node`].
+const FORMAT_INT64: c_int = 4;
+const FORMAT_NODE_MAP: c_int = 8;
+const FORMAT_BYTE_ARRAY: c_int = 9;
+
 #[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
 #[cfg_attr(not(windows), link(name = "mpv"))]
 unsafe extern "C" {
@@ -34,6 +67,8 @@ unsafe extern "C" {
     fn mpv_error_string(code: c_int) -> *const c_char;
     fn mpv_set_option_string(ctx: *mut c_void, key: *const c_char, value: *const c_char) -> c_int;
     fn mpv_command(ctx: *mut c_void, args: *const *const c_char) -> c_int;
+    fn mpv_command_ret(ctx: *mut c_void, args: *const *const c_char, result: *mut Node) -> c_int;
+    fn mpv_free_node_contents(node: *mut Node);
     fn mpv_get_property_string(ctx: *mut c_void, name: *const c_char) -> *mut c_char;
     fn mpv_free(data: *mut c_void);
     fn mpv_wait_event(ctx: *mut c_void, timeout: f64) -> *const Event;
@@ -56,6 +91,8 @@ pub enum Update {
     },
     /// The current file was opened and its tracks are known.
     Loaded,
+    /// A seek began.
+    Seek,
     /// Playback (re)started after loading or seeking: a frame is ready.
     Restart,
     Other,
@@ -110,6 +147,21 @@ impl Mpv {
             .map_err(|e| format!("{}: {e}", args[0]))
     }
 
+    /// The frame being shown, as the filters left it.
+    pub fn frame(&self) -> Result<Picture, String> {
+        let args = [c"screenshot-raw".as_ptr(), c"video".as_ptr(), ptr::null()];
+        let mut reply = Node {
+            value: Value { int64: 0 },
+            format: 0,
+        };
+        check(unsafe { mpv_command_ret(self.0, args.as_ptr(), &mut reply) })
+            .map_err(|e| format!("screenshot-raw: {e}"))?;
+        // libmpv filled the reply in, and it stays until it is freed below.
+        let picture = unsafe { picture(&reply) };
+        unsafe { mpv_free_node_contents(&mut reply) };
+        picture.ok_or_else(|| "screenshot-raw: not a picture".into())
+    }
+
     pub fn get(&self, name: &str) -> String {
         let key = CString::new(name).unwrap();
         let data = unsafe { mpv_get_property_string(self.0, key.as_ptr()) };
@@ -142,6 +194,7 @@ impl Mpv {
                 }
             }
             8 => Update::Loaded,
+            20 => Update::Seek,
             21 => Update::Restart,
             _ => Update::Other,
         }
@@ -152,4 +205,51 @@ impl Drop for Mpv {
     fn drop(&mut self) {
         unsafe { mpv_terminate_destroy(self.0) };
     }
+}
+
+/// The picture in a reply of `screenshot-raw`: a map with its size, `bgr0`
+/// rows and how many bytes apart they start.
+///
+/// # Safety
+///
+/// `reply` must be as libmpv filled it in, and not freed yet.
+unsafe fn picture(reply: &Node) -> Option<Picture> {
+    if reply.format != FORMAT_NODE_MAP {
+        return None;
+    }
+    let list = unsafe { &*reply.value.list };
+    let find = |name: &CStr, format: c_int| {
+        (0..usize::try_from(list.num).ok()?)
+            .find(|i| unsafe { CStr::from_ptr(*list.keys.add(*i)) } == name)
+            .map(|i| unsafe { &*list.values.add(i) })
+            .filter(|node| node.format == format)
+    };
+    let number = |name| {
+        let node = find(name, FORMAT_INT64)?;
+        usize::try_from(unsafe { node.value.int64 }).ok()
+    };
+    let (width, height, stride) = (number(c"w")?, number(c"h")?, number(c"stride")?);
+    let bytes = unsafe { &*find(c"data", FORMAT_BYTE_ARRAY)?.value.bytes };
+    let row = width.checked_mul(4)?;
+    // The last row may end with its last pixel.
+    let needed = stride
+        .checked_mul(height.checked_sub(1)?)?
+        .checked_add(row)?;
+    if width == 0 || stride < row || bytes.size < needed {
+        return None;
+    }
+    let data = unsafe { std::slice::from_raw_parts(bytes.data, bytes.size) };
+    let mut bgra = Vec::with_capacity(row * height);
+    for line in data.chunks(stride).take(height) {
+        bgra.extend_from_slice(&line[..row]);
+    }
+    // The fourth byte of `bgr0` means nothing.
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    Some(Picture {
+        width: width as u32,
+        height: height as u32,
+        bgra,
+    })
 }

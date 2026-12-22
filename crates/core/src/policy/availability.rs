@@ -72,6 +72,12 @@ const STALLED_MS: u64 = 2_000;
 /// is over. Minutes later, at the end of what was saved, an engine that sat
 /// idle meanwhile is not judged by how fast a new one answers.
 pub const START_PREPARED_MS: u64 = 20_000;
+/// A source that played from what was prepared and has never sent a byte is
+/// given up once playback has stood still for it this long. Its engine sat
+/// idle until now and gets longer than one that is asked at the start, time
+/// for peers that left to be tried again; but nothing else would ever end
+/// the wait.
+pub const SAVED_SILENCE_MS: u64 = 25_000;
 /// A read that waits this long is the player waiting for the network, not a
 /// read from the disk.
 const PREPARED_WAIT_MS: u64 = 1_000;

@@ -269,6 +269,17 @@ impl ChunkTracker {
         }
     }
 
+    /// Torflix: nobody brings this piece any more. What has arrived of it is
+    /// kept, and whoever takes it next is asked for the rest. A piece of a
+    /// file that is not selected is not queued: a stream asks for it as long
+    /// as it wants it.
+    pub(crate) fn requeue_piece(&mut self, index: ValidPieceIndex) {
+        let id = index.get() as usize;
+        if !self.have.as_slice()[id] && self.selected[id] {
+            self.queue_pieces.set(id, true);
+        }
+    }
+
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
         let id = idx.get() as usize;
         // While its hash was being checked the piece was neither in-flight nor have, and

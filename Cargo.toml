@@ -22,7 +22,7 @@ debug = 0
 # vendor/README.md.
 [patch.crates-io]
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
-# librqbit with two changes for streams: a piece a stream waits for is taken
+# librqbit with changes for streams, among them: a piece a stream waits for is taken
 # over from a peer that is slow with it within a second or two, and a stream
 # that is opened or seeks is noticed at once. See vendor/README.md.
 librqbit = { path = "vendor/librqbit" }

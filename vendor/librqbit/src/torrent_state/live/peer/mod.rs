@@ -358,6 +358,17 @@ impl LivePeerState {
         }
     }
 
+    /// Torflix: a peer that chokes drops everything it was asked for (BEP 3),
+    /// so none of it is waited for any more, and none of it counts against
+    /// what the peer may be asked next.
+    pub fn forget_inflight_requests(&mut self) {
+        let dropped = std::mem::take(&mut self.inflight_requests).len();
+        // A peer that sends some of it all the same is not disconnected for it.
+        self.late_cancelled_request_tolerance = self
+            .late_cancelled_request_tolerance
+            .saturating_add(dropped.try_into().unwrap_or(u32::MAX));
+    }
+
     pub fn inflight_requests(&self) -> impl Iterator<Item = &InflightRequest> {
         self.inflight_requests.iter()
     }

@@ -18,12 +18,15 @@ use crate::downloads::{self, Stopped};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell};
 use crate::ui::poster::Poster;
+use crate::ui::seasons::WantedSeason;
 use crate::ui::settings::size;
 use crate::ui::style;
 use crate::ui::style::tab_button_style as button_style;
 
 /// The poster cache's ID space for this page's thumbnails.
 const THUMB: u64 = 1 << 58;
+/// Among them, those of series, by catalog ID.
+const WANTED: u64 = 1 << 57;
 const THUMB_WIDTH: f32 = 46.;
 /// Opens the file manager at a download's video.
 #[cfg(target_os = "macos")]
@@ -150,6 +153,8 @@ pub struct DownloadsPage {
     pub focus: FocusHandle,
     scroll: ScrollHandle,
     pub list: Vec<Download>,
+    /// Seasons with episodes the profile wants that have no source yet.
+    pub(crate) wanted: Vec<WantedSeason>,
     /// The running download's latest progress.
     pub live: Option<(i64, Downloaded)>,
     /// Unfinished downloads whose title plays from another source by now:
@@ -181,6 +186,7 @@ impl DownloadsPage {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             list: Vec::new(),
+            wanted: Vec::new(),
             live: None,
             replaced: HashSet::new(),
             job: None,
@@ -311,8 +317,13 @@ impl Shell {
     }
 
     pub(crate) fn reload_downloads(&mut self, cx: &mut Context<Self>) {
-        let reply = self.store.run(|r| {
+        let me = self.profile.as_ref().map(|p| p.id);
+        let reply = self.store.run(move |r| {
             let list = r.downloads()?;
+            let wanted = match me {
+                Some(me) => crate::ui::seasons::wanted(r, me)?,
+                None => Vec::new(),
+            };
             let mut replaced = HashSet::new();
             for d in list.iter().filter(|d| d.state != State::Complete) {
                 let Some(work) = d.work else { continue };
@@ -324,13 +335,14 @@ impl Shell {
                     replaced.insert(d.id);
                 }
             }
-            Ok((list, replaced))
+            Ok((list, replaced, wanted))
         });
         cx.spawn(async move |this, cx| {
             let read = reply.await;
             let _ = this.update(cx, |shell, cx| match read {
-                Ok((list, replaced)) => {
+                Ok((list, replaced, wanted)) => {
                     shell.downloads.list = list;
+                    shell.downloads.wanted = wanted;
                     shell.downloads.replaced = replaced;
                     shell.downloads.loaded = true;
                     shell.pump_downloads(cx);
@@ -1323,7 +1335,25 @@ impl Shell {
         if !shown.is_empty() {
             list = list.child(rows);
         }
-        if shown.is_empty() && self.downloads.loaded {
+        // What waits for a source comes after what has one.
+        let waiting: Vec<WantedSeason> = self
+            .downloads
+            .wanted
+            .iter()
+            .filter(|w| Some(w.profile) == me)
+            .cloned()
+            .collect();
+        for season in &waiting {
+            let art = self.posters.get(
+                THUMB | WANTED | season.catalog as u64,
+                season.title.poster.as_deref(),
+                (THUMB_WIDTH * scale).round() as u32,
+                (THUMB_HEIGHT * scale).round() as u32,
+                cx,
+            );
+            list = list.child(self.wanted_row(season, art, (THUMB_WIDTH, THUMB_HEIGHT), cx));
+        }
+        if shown.is_empty() && waiting.is_empty() && self.downloads.loaded {
             let library = self.shelves.iter().any(|shelf| {
                 shelf
                     .works
@@ -1347,7 +1377,8 @@ impl Shell {
                     )
                     .child(div().text_color(rgb(MUTED)).child(
                         "Downloads play without a connection. On Home, open a title's ⋯ menu \
-                         and choose Download for offline, or select it and press W.",
+                         and choose Download for offline, or select it and press W. On a \
+                         series' page, W downloads the season shown.",
                     ))
                     .child(
                         div()

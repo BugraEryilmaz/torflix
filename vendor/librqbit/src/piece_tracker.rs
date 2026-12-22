@@ -503,6 +503,33 @@ impl PieceTracker {
         count
     }
 
+    /// Torflix: `peer` choked, so it brings nothing until it unchokes, and what
+    /// it was asked for before never comes. A piece it owned goes to a peer
+    /// that helps with it, or back to whoever asks next, with the chunks that
+    /// have arrived. Returns whether a piece is free to take.
+    pub fn let_go_by(&mut self, peer: PeerHandle) -> bool {
+        let Self {
+            chunks, inflight, ..
+        } = self;
+        let mut freed = false;
+        inflight.retain(|piece, info| {
+            info.helpers.retain(|helper| *helper != peer);
+            if info.peer != peer {
+                return true;
+            }
+            if info.helpers.is_empty() {
+                chunks.requeue_piece(*piece);
+                freed = true;
+                return false;
+            }
+            info.peer = info.helpers.remove(0);
+            info.started = Instant::now();
+            info.had = chunks.piece_chunks_arrived(*piece).0;
+            true
+        });
+        freed
+    }
+
     // === QUERIES ===
 
     /// Get the inflight info for a piece, if it's currently being downloaded.

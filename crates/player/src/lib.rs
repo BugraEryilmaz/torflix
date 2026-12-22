@@ -2,6 +2,7 @@
 mod dxgi;
 mod ffi;
 mod framing;
+mod pictures;
 mod stream;
 
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use ffi::{END_EOF, Mpv, Update};
 pub use framing::{Action, Edge, Framing};
+pub use pictures::{NoPicture, Picture, Pictures};
 use stream::{Input, ReadFailure};
 pub use stream::{Progress, ReadSeek, Source};
 use torflix_core::policy::switch::{self, Compat, Handoff};
@@ -237,6 +239,8 @@ pub struct Snapshot {
     pub muted: bool,
     /// Where the file's own chapters say the end credits start, in seconds.
     pub credits: Option<f64>,
+    /// Where they say the intro starts and ends.
+    pub intro: Option<(f64, f64)>,
 }
 
 fn mapping(source: &str, target: &str) -> &'static str {
@@ -305,6 +309,7 @@ fn sample(
     };
     let source = get("video-params/gamma");
     let target = get("video-target-params/gamma");
+    let chapters = chapters(mpv);
     Snapshot {
         clock,
         source: format!(
@@ -377,7 +382,8 @@ fn sample(
             .ok()
             .map(|v| v.round().clamp(0., 100.) as u8),
         muted: get("mute") == "yes",
-        credits: credits_chapter(&chapters(mpv)),
+        credits: credits_chapter(&chapters),
+        intro: intro_chapter(&chapters),
     }
 }
 
@@ -409,6 +415,31 @@ fn credits_chapter(chapters: &[(f64, String)]) -> Option<f64> {
         })
         .map(|(_, (at, _))| *at)
         .next_back()
+}
+
+/// The chapter named for the intro, up to where the next one starts. "Intro"
+/// may also be the whole first act, or what comes before the titles: whether
+/// one is of an intro's length is for the caller to judge, so the last of
+/// several is not looked for.
+fn intro_chapter(chapters: &[(f64, String)]) -> Option<(f64, f64)> {
+    chapters.windows(2).find_map(|pair| {
+        let title = pair[0].1.to_lowercase();
+        let words: Vec<&str> = title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        // An opening scene is the story.
+        let story = ["scene", "act", "part"].iter().any(|w| words.contains(w));
+        let named = words.iter().any(|w| {
+            matches!(*w, "intro" | "opening" | "op")
+                // OP1, OP2: an anime's openings.
+                || w.strip_prefix("op")
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        }) || ["title sequence", "main title", "theme song"]
+            .iter()
+            .any(|name| title.contains(name));
+        (named && !story).then_some((pair[0].0, pair[1].0))
+    })
 }
 
 /// Set how loud it plays, from 0 to 100 percent. Changing it turns the
@@ -1097,6 +1128,35 @@ mod tests {
             Some(1800.)
         );
         assert_eq!(at(&["Credits"]), None, "the whole file");
+        assert_eq!(at(&[]), None);
+    }
+
+    /// The intro is the chapter named for it, up to the next one.
+    #[test]
+    fn the_intro_is_read_from_the_files_chapters() {
+        let at = |names: &[&str]| {
+            intro_chapter(
+                &names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| (i as f64 * 90., (*name).to_owned()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(at(&["Prologue", "Intro", "Part A"]), Some((90., 180.)));
+        assert_eq!(at(&["Avant", "OP", "Part A", "ED"]), Some((90., 180.)));
+        assert_eq!(at(&["OP2", "Part A"]), Some((0., 90.)));
+        assert_eq!(
+            at(&["Cold open", "Opening Credits", "Act 1"]),
+            Some((90., 180.))
+        );
+        assert_eq!(
+            at(&["Chapter 1", "Main Titles", "Chapter 3"]),
+            Some((90., 180.))
+        );
+        assert_eq!(at(&["Opening scene", "Part A"]), None);
+        assert_eq!(at(&["Option", "Operation", "Introspection"]), None);
+        assert_eq!(at(&["Part A", "Intro"]), None, "nothing says where it ends");
         assert_eq!(at(&[]), None);
     }
 

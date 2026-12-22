@@ -44,6 +44,15 @@ Quotas: SubDL needs the viewer's own API key. OpenSubtitles searches with Torfli
 
 **W** on Home downloads the selected torrent title for offline viewing. The notice gives its size and folder. **G**, or **Downloads** in the header, opens the Downloads page.
 
+**W** on a series' page, or the button beside its seasons, downloads the season shown. An episode's ⋯ menu has the same, and downloads that episode alone.
+
+- **Which episodes.** Those that aired. When the profile watched some of the season but not all, the button offers the unwatched ones and says how many. Episodes already kept as downloads or as files of the viewer's own are left out. Specials are not searched for, so they are not offered.
+- **With a source.** An episode that has a source in the library is queued at once. So is one that a torrent saved for the series holds under a name that passes the checks of [season packs](catalog-sources.md#ranking): it gets its library title from there, without a search.
+- **Without one.** The others are written down as wanted, per profile, and the background looks for each: the best confident match that answers is saved as the episode's source and its download is queued. With three or more episodes of a season wanted, a season pack goes before the releases of single episodes, and every wanted episode it holds is queued with it. How fast a source sends is not measured, since a download need not keep up with playback. A search that finds nothing is repeated after 30 minutes, then less often, up to every 6 hours.
+- **What the page shows.** The Downloads page lists each season that waits, with its episodes, how the last search went and when the next one is. **Stop looking** drops them, and **Choose a source yourself** opens the series. A source chosen by hand settles its episode too. Searching needs torrent transfers to be allowed and waits while background work is paused, and the row says so.
+
+What a download does from there is the same for all:
+
 - **Folder.** Downloads go to the folder chosen in Settings › This device › Downloads, by default `Torflix` in the Videos folder. Each download gets its own folder named after the title, with a number added if the name is taken. Changing the folder applies to new downloads.
 - **Space.** A download will not start unless its remaining size and 16 MiB of subtitles and details fit on the drive above the free-space floor.
 - **One at a time.** Downloads run in the order they were added, one at a time, through their own torrent engine, so they never disturb the title playing. They need torrent transfers to be allowed, like playback. Withdrawing the allowance stops the running download, and the queue waits until it is given again.
@@ -64,9 +73,11 @@ Downloads belong to the computer, and each profile that downloads a title keeps 
 - **Cancel** on an unfinished download lets it go and deletes its partial data, unless another profile keeps it.
 - A torrent that a download still uses stays in the database even when no title uses it.
 
-## Migration 4
+## Migrations 4 and 10
 
 Migration 4 adds `track_rules`, `subtitle_delays`, `subtitle_matches`, `downloads`, `download_owners` and `download_files`, and turns the single languages into lists as above.
+
+Migration 10 adds `wanted_downloads`, the episodes each profile asked for that have no source yet.
 
 ## Evidence and limits
 
@@ -75,5 +86,6 @@ Migration 4 adds `track_rules`, `subtitle_delays`, `subtitle_matches`, `download
 - `crates/providers` tests cover both providers' responses, deduplication, ranking and its reasons, quotas, archive limits and encodings with sample responses.
 - `crates/torrent` tests download a file from a local seeder and a web seed, pause, resume after a restart with a truncated file, cancel while waiting, promote from a playback cache and catch corrupt, short and long files.
 - `crates/desktop/src/downloads.rs` has the pass criterion. It seeds the fixture from a local engine, streams it once into the media cache, then downloads it with the seeder gone, from the promoted pieces alone, with a French subtitle kept for the title. It closes the database, deletes the media cache, reopens with torrent transfers not allowed and no peers, and plays the download headless with libmpv. The profile's Japanese audio and the French subtitle file are selected, and no cache folder is created. Other tests cover missing and returning drives, finding a moved download and deleting only Torflix's files.
+- `crates/desktop/src/background/tests.rs` asks for a season of four episodes with no window and nothing followed. A local seeder has the first episode alone and a pack of three. One search takes the pack, its three downloads are queued, and the fourth stays wanted with a later search. `crates/desktop/src/seasons.rs` checks that a pack already saved serves the rest of its season without a search.
 - `crates/desktop/src/ui/home/tests.rs` checks in the window that switching spoken language updates Auto subtitles and keeps an explicit Off, that delays are kept per subtitle, that a series rule is saved and applied to the next episode, the ordered language lists in Settings, and that a shared download keeps its files until its last profile deletes them.
 - Not yet checked: the new pages on a real display and on macOS, the file and folder pickers, live OpenSubtitles and SubDL searches from the running app, a public-swarm download and a removable drive. Posters are not saved with a download, and a torrent's own sidecar files are not downloaded with it. Subtitle provider failures are logged but not yet shown with provider health.
