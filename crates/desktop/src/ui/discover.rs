@@ -6885,12 +6885,6 @@ enum Cursor {
     Focused,
 }
 
-/// One release: what it is (quality, size, seeders, indexer) in aligned
-/// columns, its actions, then its release name and why it ranks where it
-/// does. Only a row that stands out carries a pill: the best match, the one
-/// being started, and what a check found (it plays, at what rate; it is
-/// too slow, by how much; it did not answer).
-#[allow(clippy::too_many_arguments)]
 /// A source offered over the picture or on the opening screen: how good it
 /// is, then its size, how well it is shared and where it is from. `keyed`
 /// is where the arrows are; `taking` while it is being checked.
@@ -6949,6 +6943,12 @@ fn source_offer(
         )
 }
 
+/// One release: what it is (quality, size, seeders, indexer) in aligned
+/// columns, its actions, then its release name and why it ranks where it
+/// does. Only a row that stands out carries a pill: the best match, the one
+/// being started, and what a check found (it plays, at what rate; it is
+/// too slow, by how much; it did not answer).
+#[allow(clippy::too_many_arguments)]
 fn source_row(
     ranked: &Ranked,
     candidate: &Candidate,

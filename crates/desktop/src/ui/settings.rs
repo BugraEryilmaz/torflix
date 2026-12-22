@@ -1360,12 +1360,12 @@ impl Shell {
                 ),
             ))
             .child(setting("Spoken languages", spoken))
-            .child(setting("Accessible audio", description))
+            .child(setting("Accessible audio", choices().child(description)))
             .child(setting("Languages I understand", understood))
             .child(setting("Subtitles", mode))
             .child(setting("Subtitle languages", subtitle_language))
-            .child(setting("Accessible subtitles", accessibility))
-            .child(setting("Online subtitles", online))
+            .child(setting("Accessible subtitles", choices().child(accessibility)))
+            .child(setting("Online subtitles", choices().child(online)))
             .child(note(
                 "languages-note",
                 "Torflix plays the first spoken language a file has, and Original is the language \
@@ -1651,7 +1651,7 @@ impl Shell {
                  the first minutes of the next one into the media cache. Nothing runs while it \
                  is closed.",
             ))
-            .child(setting("Preparation", prepare))
+            .child(setting("Preparation", choices().child(prepare)))
             .child(setting("Minutes to prepare", minutes))
             .child(setting("Notify me of", notify))
             .child(setting("Background work", background))
