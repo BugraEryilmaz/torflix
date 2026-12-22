@@ -272,7 +272,7 @@ impl Raw {
             return;
         }
         let watched = row.watched_at.as_ref().or(row.last_watched_at.as_ref());
-        if watched.is_none() && row.seasons.is_empty() {
+        if watched.is_none() {
             // Kept for later, or collected.
             return;
         }
@@ -489,6 +489,10 @@ mod tests {
             ("me/watched-history-1.json", &history_file),
             ("me/watched-shows.json", &watched),
             ("me/ratings-shows.json", &ratings),
+            (
+                "me/collection-shows.json",
+                r#"[{"last_collected_at":"2024-01-01T10:00:00.000Z","show":{"title":"Bought","year":2020,"ids":{"tmdb":6}},"seasons":[{"number":1,"episodes":[{"number":1,"collected_at":"2024-01-01T10:00:00.000Z"}]}]}]"#,
+            ),
             (
                 "me/user-settings.json",
                 r#"{"user":{"username":"someone"}}"#,

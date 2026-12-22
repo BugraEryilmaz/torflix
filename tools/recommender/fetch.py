@@ -192,8 +192,8 @@ def descriptions(work):
     known = known[["kind", "tmdb", "language", "intro", "plot"]].astype({"tmdb": "int64"})
     known.to_parquet(out)
     return (
-        f"descriptions: {(known.intro != '').sum()} of {len(wanted)} titles, "
-        f"{(known.plot != '').sum()} with a story, {(known.language != '').sum()} with a language"
+        f"descriptions: {(known["intro"] != "").sum()} of {len(wanted)} titles, "
+        f"{(known["plot"] != "").sum()} with a story, {(known["language"] != "").sum()} with a language"
     )
 
 

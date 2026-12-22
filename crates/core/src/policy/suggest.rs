@@ -133,8 +133,13 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
             .iter()
             .find(|g| candidate.genres.contains(g))
             .cloned();
+        // What another device sent may have no name here.
+        let named = speak.iter().filter(|(_, p)| !p.name.is_empty());
+        let because: Vec<String> = named.take(NAMES).map(|(_, p)| p.name.clone()).collect();
         let note = match (speak.is_empty(), chosen) {
-            (false, _) => None,
+            (false, _) => because
+                .is_empty()
+                .then(|| "Goes with what you watched".into()),
             (true, Some(genre)) => Some(format!("Popular in {genre}")),
             (true, None) if candidate.popular.is_some() => Some("Popular now".into()),
             (true, None) => Some("Matches genres you watch".into()),
@@ -142,11 +147,7 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
         scored.push((
             Suggestion {
                 key: candidate.key,
-                because: speak
-                    .iter()
-                    .take(NAMES)
-                    .map(|(_, p)| p.name.clone())
-                    .collect(),
+                because,
                 speak: speak.len(),
                 note,
                 score,
@@ -252,6 +253,22 @@ mod tests {
         assert_eq!(picked[0].speak, 10);
         assert_eq!(picked[0].because, ["Film 1", "Film 2", "Film 3"]);
         assert_eq!(picked[0].note, None);
+    }
+
+    #[test]
+    fn a_title_without_a_name_speaks_and_is_not_named() {
+        let taste = Taste {
+            history: vec![past(1, "", 0., 1., &[]), past(2, "Named", 0., 0., &[])],
+            ..Default::default()
+        };
+        let candidates = [
+            candidate(100, &[], &[(1, 0), (2, 0)], None),
+            candidate(101, &[], &[(1, 5)], None),
+        ];
+        let picked = recommend(&candidates, &taste, 10);
+        assert_eq!((picked[0].because.len(), picked[0].speak), (1, 2));
+        assert_eq!(picked[0].because, ["Named"]);
+        assert!(picked[1].because.is_empty() && picked[1].note.is_some());
     }
 
     #[test]

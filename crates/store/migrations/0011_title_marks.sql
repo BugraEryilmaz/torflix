@@ -47,6 +47,10 @@ CREATE TABLE title_cards (
     PRIMARY KEY (kind, tmdb_id)
 ) WITHOUT ROWID;
 
+-- A title is looked up among the suggestions by its number, whichever title
+-- it was suggested for.
+CREATE INDEX suggestions_by_title ON suggestions (kind, tmdb_id);
+
 -- What was last suggested to a profile on each of Home's shelves, best first.
 CREATE TABLE picks (
     profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,

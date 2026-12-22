@@ -573,8 +573,8 @@ async fn save_marks(
     let mut db = service.db();
     let tx = db.transaction()?;
     let mut revision = marks_revision(&tx, caller.space)?;
-    // A clock that runs ahead must not win over every later change.
-    let now = now_ms();
+    // Its time is kept as sent, even from a clock that runs ahead: the
+    // device goes by it too, and what is set over it takes a later one.
     for mark in &sent.marks {
         revision += tx.execute(
             "INSERT INTO marks (space_id, key, what, value, at_ms, changed_ms, revision)
@@ -589,7 +589,7 @@ async fn save_marks(
                 mark.what,
                 mark.value,
                 mark.at_ms,
-                mark.changed_ms.min(now),
+                mark.changed_ms,
                 revision as i64 + 1
             ],
         )? as u64;

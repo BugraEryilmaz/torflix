@@ -340,8 +340,8 @@ pub async fn make(
             Ok((Input::read(r, profile, now)?, r.suggestions_changed()?))
         })
         .await?;
-    // With a model, what is related to what does not matter.
-    let stamp = input.stamp(profile, mark, if mark.is_some() { 0 } else { lists });
+    // The lists matter with a model too: it may turn out to be damaged.
+    let stamp = input.stamp(profile, mark, lists);
     if last == Some(stamp) {
         return Ok(None);
     }

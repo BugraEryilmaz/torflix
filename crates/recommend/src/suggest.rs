@@ -291,10 +291,17 @@ impl Reading<'_> {
             .filter(|i| says[*i] > 0.)
             .collect();
         order.sort_by(|a, b| says[*b].total_cmp(&says[*a]));
-        let reasons = order.iter().take(REASONS).map(|i| Reason {
-            key: self.history[*i].key,
-            name: self.history[*i].name.clone(),
-            share: says[*i] / total,
+        // What another device sent has no name here, unless the model knows it.
+        let name = |i: usize| match (self.history[i].name.as_str(), self.entries[i].known) {
+            ("", Some(known)) => self.model.name(known).to_owned(),
+            (name, _) => name.to_owned(),
+        };
+        let named = order.iter().map(|i| (*i, name(*i)));
+        let named = named.filter(|(_, name)| !name.is_empty());
+        let reasons = named.take(REASONS).map(|(i, name)| Reason {
+            key: self.history[i].key,
+            name,
+            share: says[i] / total,
         });
         // A share under a hundredth is not worth counting.
         let speak = order.iter().filter(|i| says[**i] > total / 100.).count();

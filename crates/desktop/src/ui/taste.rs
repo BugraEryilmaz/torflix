@@ -52,12 +52,16 @@ impl Rated {
 pub(crate) struct Marks {
     pub ratings: HashMap<(Key, Option<Number>), u8>,
     pub seen: HashSet<Key>,
+    /// Stopped, and not watched again since.
     pub stopped: HashSet<Key>,
 }
 
 impl Marks {
-    pub(crate) fn of(marks: Vec<Mark>) -> Self {
-        let mut all = Self::default();
+    pub(crate) fn of(marks: Vec<Mark>, stopped: HashSet<Key>) -> Self {
+        let mut all = Self {
+            stopped,
+            ..Self::default()
+        };
         for mark in marks.into_iter().filter(|m| m.value > 0) {
             match mark.what {
                 What::Rating => {
@@ -67,9 +71,7 @@ impl Marks {
                 What::Seen => {
                     all.seen.insert(mark.key);
                 }
-                What::Stopped => {
-                    all.stopped.insert(mark.key);
-                }
+                What::Stopped => {}
             }
         }
         all
@@ -425,12 +427,17 @@ impl Shell {
         };
         let reply = self.store.run(move |r| {
             let history = r.history(profile, torflix_store::now_ms())?;
-            Ok((history.len(), r.count_marks(profile)?))
+            let mut counts = r.count_marks(profile)?;
+            // One watched again since is not stopped.
+            counts.stopped = history.iter().filter(|t| t.stopped).count();
+            Ok((history.len(), counts))
         });
         cx.spawn(async move |this, cx| {
             let read = reply.await;
             let _ = this.update(cx, |shell, cx| {
-                if let Ok((titles, counts)) = read {
+                if let Ok((titles, counts)) = read
+                    && shell.profile.as_ref().is_some_and(|p| p.id == profile)
+                {
                     let panel = &mut shell.settings_page.taste;
                     (panel.titles, panel.counts) = (titles, counts);
                     cx.notify();
@@ -557,7 +564,10 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let done = Self::import(&this, profile, paths, cx).await;
             let _ = this.update_in(cx, |shell, window, cx| {
+                // Another profile has nothing to do with what came of it.
+                let here = shell.profile.as_ref().is_some_and(|p| p.id == profile);
                 shell.settings_page.taste.import = match done {
+                    _ if !here => Import::None,
                     Ok(outcome) => {
                         shell.history_changed(window, cx);
                         Import::Done(outcome)

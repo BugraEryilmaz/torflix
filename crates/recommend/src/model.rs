@@ -130,9 +130,12 @@ impl Reader<'_> {
     fn texts(&self, name: &str, count: usize) -> Result<Vec<String>> {
         let all = std::str::from_utf8(self.bytes(name, Dtype::U8)?)
             .with_context(|| format!("{name} is not text"))?;
-        let texts: Vec<String> = all.split('\n').map(str::to_owned).collect();
-        ensure!(texts.len() == count, "{name} is of the wrong size");
-        Ok(texts)
+        // Counted before any is copied: a damaged file may have millions.
+        ensure!(
+            all.split('\n').count() == count,
+            "{name} is of the wrong size"
+        );
+        Ok(all.split('\n').map(str::to_owned).collect())
     }
 }
 

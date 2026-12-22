@@ -35,7 +35,7 @@ class Titles:
         self.count = len(self.vocab)
         self.slices = {"films": slice(0, self.films), "series": slice(self.films, self.count)}
         with np.load(self.work / "content.npz") as z:
-            self.story, self.intro = z["story"], z["intro"]
+            self.story, self.brief = z["story"], z["brief"]
             self.at, self.feature, self.group = z["at"], z["feature"], z["group"]
         self.names = json.loads((self.work / "features.json").read_text(encoding="utf-8"))
 
@@ -100,7 +100,7 @@ class Net(nn.Module):
         self.bias_kind = nn.Parameter(torch.zeros(2))
         story = torch.as_tensor(titles.story)
         self.register_buffer("story", story, persistent=False)
-        self.register_buffer("intro", torch.as_tensor(titles.intro), persistent=False)
+        self.register_buffer("brief", torch.as_tensor(titles.brief), persistent=False)
         rows = np.repeat(np.arange(m), np.diff(titles.at))
         self.register_buffer("row", torch.as_tensor(rows), persistent=False)
         self.register_buffer("col", torch.as_tensor(titles.feature.astype(np.int64)), persistent=False)
@@ -116,9 +116,9 @@ class Net(nn.Module):
         words = self.story
         weight = torch.ones(len(self.row), device=words.device)
         if drop:
-            # The app will describe a title in a few lines, not by its plot:
-            # half the time an article's introduction stands in for them.
-            words = torch.where(torch.rand(m, 1, device=words.device) < 0.5, words, self.intro)
+            # The app will describe a title in a sentence or two, not by its
+            # plot: half the time it is told so here.
+            words = torch.where(torch.rand(m, 1, device=words.device) < 0.5, words, self.brief)
             words = words * (torch.rand(m, 1, device=words.device) > 0.1)
             weight = weight * (torch.rand(len(self.row), device=words.device) > 0.15)
         # Six cast names must not outweigh one genre: each group of features
@@ -191,15 +191,14 @@ class Sets:
         size = max(len(r[0]) for r in rows)
         item = torch.zeros(len(rows), size, dtype=torch.long)
         rating, age = torch.zeros(len(rows), size), torch.full((len(rows), size), -1.0)
-        mask, few = torch.zeros(len(rows), size, dtype=torch.bool), torch.zeros(len(rows), size)
-        for b, (i, r, a, e) in enumerate(rows):
+        mask = torch.zeros(len(rows), size, dtype=torch.bool)
+        for b, (i, r, a) in enumerate(rows):
             n = len(i)
             item[b, :n] = torch.as_tensor(np.asarray(i).astype(np.int64))
             rating[b, :n] = torch.as_tensor(np.asarray(r).astype(np.float32))
             age[b, :n] = torch.as_tensor(np.asarray(a).astype(np.float32))
-            few[b, :n] = torch.as_tensor(np.asarray(e).astype(np.float32))
             mask[b, :n] = True
-        return dict(item=item, rating=rating, age=age, mask=mask, episodes=few, liked=liked, disliked=disliked)
+        return dict(item=item, rating=rating, age=age, mask=mask, liked=liked, disliked=disliked)
 
     def known(self, items):
         return np.ones(len(items), bool) if self.hidden is None else ~self.hidden[items]
@@ -213,9 +212,9 @@ class Sets:
             seen = seen[self.known(seen.i.values)].tail(self.LONGEST)
             if len(seen) == 0:
                 continue
-            now = seen["last"].max()
-            age = np.where(seen["last"] > 0, (now - seen["last"].values) / 86_400, -1)
-            histories.append((seen.i.values, seen.r.values, age, seen.episodes.values))
+            last = seen.last_then.values
+            age = np.where(last > 0, (last.max() - last) / 86_400, -1)
+            histories.append((seen.i.values, seen.r_then.values, age))
             liked.append(after.i.values[after.like.values])
             disliked.append(after.i.values[(after.r.values > 0) & (after.r.values <= 5)])
         return self.pad(histories, liked, disliked)
@@ -235,7 +234,7 @@ class Sets:
             seen = mixed[:cut]
             seen = seen[self.known(film[seen])][: most or 256]
             after = mixed[cut:]
-            histories.append((film[seen], rating[seen], np.full(len(seen), -1.0), np.ones(len(seen))))
+            histories.append((film[seen], rating[seen], np.full(len(seen), -1.0)))
             liked.append(film[after][rating[after] >= 8])
             disliked.append(film[after][rating[after] <= 5])
             if len(histories) == people:

@@ -585,7 +585,9 @@ impl Repo<'_> {
             }
             self.save_version(profile, record, false)?;
             if !link.reviewing && !self.held(profile, &record.key)? {
-                changed |= self.apply_record(profile, record)?;
+                self.apply_record(profile, record)?;
+                // It is part of the history even if its title is not saved.
+                changed = true;
             }
         }
         changed |= self.apply_waiting(profile)?;

@@ -117,6 +117,43 @@ class Words:
         return mean / max(np.linalg.norm(mean), 1e-6)
 
 
+# Sentences that say what happens in a title, and those about how it was made
+# and received, which no description in the app has.
+TELLS = re.compile(
+    r"\b(follow(s|ing)|tell(s|ing)|cent(er|re)s|revolv\w+|set (in|on|during|against)|depict\w*|focus\w*"
+    r"|chronicl\w+|explor\w+|portray\w*|concerns|in which|(is|are|story) about|story of|premise)\b",
+    re.I,
+)
+AROUND = re.compile(
+    r"\b(award\w*|nominat\w+|gross\w*|box office|premiered|critic\w*|theatrical\w*|budget|sequel|prequel"
+    r"|remake|soundtrack|ratings|renewed|cancell?ed|streaming|network|filming|photography|media)\b",
+    re.I,
+)
+
+
+def sentences(text):
+    return [s for s in re.split(r"(?<=[a-z0-9)\"”][.!?])\s+(?=[\"“A-Z])", text) if s]
+
+
+def brief(intro, plot):
+    """What a title is about in a sentence or two, as the app will have it."""
+    told = []
+    for s in sentences(intro):
+        if not TELLS.search(s) or AROUND.search(s):
+            continue
+        # "X is a 2019 American drama film directed by Y that follows Z"
+        if re.match(r".{0,80}?\b(is|was|are) (an?|the)\b", s):
+            tail = re.search(r"\b(about|follow\w*|set|that|which|in which)\b.*", s)
+            s = tail[0] if tail else ""
+        told.append(s)
+    text = ""
+    for s in filter(None, told + sentences(plot)):
+        if text and len(text) + len(s) > 300:
+            break
+        text = f"{text} {s}".strip()
+    return text[:600]
+
+
 def imdb(work, wanted):
     """Genres, creators and cast of the wanted IMDb numbers."""
     options = dict(
@@ -203,7 +240,7 @@ def main():
 
     words = Words(work)
     story = np.zeros((len(vocab), WORDS), np.float32)
-    intro = np.zeros((len(vocab), WORDS), np.float32)
+    short = np.zeros((len(vocab), WORDS), np.float32)
     for i, title in enumerate(vocab.itertuples()):
         key = (title.kind, title.tmdb)
         if key in told.index:
@@ -211,12 +248,13 @@ def main():
             # "X is a 2019 American drama film directed by" says nothing a
             # description in the app would.
             lead = re.sub(r"^.*?\b(?:is|was|are)\b (?:an?|the) .*?[.] ", "", text["intro"], count=1)
-            intro[i] = words.vector(lead)
-            story[i] = words.vector(text["plot"] or lead)
+            few = brief(text["intro"], text["plot"]) or lead
+            short[i] = words.vector(few)
+            story[i] = words.vector(text["plot"] or few)
     np.savez(
         work / "content.npz",
         story=story,
-        intro=intro,
+        brief=short,
         at=np.concatenate([[0], np.cumsum([len(r) for r in rows])]),
         feature=np.concatenate(rows).astype(np.int32),
         group=np.array(groups, np.int8),

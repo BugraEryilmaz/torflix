@@ -534,6 +534,64 @@ fn marks_reach_every_device_and_the_last_one_stands() {
     }
 }
 
+/// Neither a clock that runs ahead nor an old rating brought in late wins
+/// over what the viewer said since.
+#[test]
+fn a_fast_clock_and_a_late_import_do_not_win() {
+    use torflix_store::{Mark, What};
+
+    let server = Server::start();
+    let mut desktop = Device::new("Ada");
+    let mut laptop = Device::new("Ada");
+    let rating = |tmdb, value, at_ms| Mark {
+        key: (TitleKind::Movie, tmdb),
+        episode: None,
+        what: What::Rating,
+        value,
+        at_ms,
+        name: None,
+        year: None,
+    };
+    let ratings = |device: &Device| {
+        let profile = device.profile;
+        let marks = device.store.run_blocking(move |r| r.marks(profile));
+        let mut ratings: Vec<_> = marks.unwrap().iter().map(|m| (m.key.1, m.value)).collect();
+        ratings.sort();
+        ratings
+    };
+    let code = server.space("Ada");
+    desktop.pair(&server, &code, "Desktop");
+    let (ada, now) = (desktop.profile, torflix_store::now_ms());
+    desktop
+        .store
+        .run_blocking(move |r| {
+            r.set_mark(ada, &rating(1, 9, now))?;
+            // As if set with a clock ten minutes ahead.
+            r.import_marks(ada, &[rating(2, 9, now + 600_000)])
+        })
+        .unwrap();
+    desktop.sync().unwrap();
+
+    // The laptop brings in what was rated in 2020, then links.
+    let ada = laptop.profile;
+    laptop
+        .store
+        .run_blocking(move |r| r.import_marks(ada, &[rating(1, 3, 1_577_836_800_000)]))
+        .unwrap();
+    let invitation = desktop.client.as_ref().unwrap().invite().unwrap().code;
+    laptop.pair(&server, &invitation, "Laptop");
+    assert_eq!(ratings(&laptop), [(1, 9), (2, 9)]);
+    // And takes the other rating back.
+    laptop
+        .store
+        .run_blocking(move |r| r.set_mark(ada, &rating(2, 0, now)))
+        .unwrap();
+    laptop.sync().unwrap();
+    desktop.sync().unwrap();
+    assert_eq!(ratings(&laptop), [(1, 9)]);
+    assert_eq!(ratings(&desktop), ratings(&laptop));
+}
+
 /// A service from before marks keeps syncing what it knows.
 #[test]
 fn a_service_without_marks_is_no_failure() {

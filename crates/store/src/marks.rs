@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::ProfileId;
-use torflix_core::catalog::TitleKind;
+use torflix_core::catalog::{TitleKind, ids};
 use torflix_core::policy::follow::{Number, available_from, next_episode};
 use torflix_core::policy::suggest::Key;
 use torflix_core::policy::taste::{RATINGS, Watched};
@@ -94,6 +94,10 @@ fn mark(row: &Row) -> rusqlite::Result<Option<Mark>> {
 impl Repo<'_> {
     /// Write a mark over what was there. A value of 0 takes it back.
     pub fn set_mark(&self, profile: ProfileId, mark: &Mark) -> Result<()> {
+        self.write_mark(profile, mark, now_ms())
+    }
+
+    fn write_mark(&self, profile: ProfileId, mark: &Mark, changed_ms: i64) -> Result<()> {
         let (kind, tmdb, season, episode, what) = place(mark);
         // Later than anything this device has seen of it, whatever the
         // clocks of the others say: the viewer means what they did last.
@@ -106,17 +110,8 @@ impl Repo<'_> {
                  changed_ms = max(excluded.changed_ms, changed_ms + 1),
                  name = ifnull(excluded.name, name), year = ifnull(excluded.year, year)",
             params![
-                profile.0,
-                kind,
-                tmdb,
-                season,
-                episode,
-                what,
-                mark.value,
-                mark.at_ms,
-                now_ms(),
-                mark.name,
-                mark.year,
+                profile.0, kind, tmdb, season, episode, what, mark.value, mark.at_ms, changed_ms,
+                mark.name, mark.year,
             ],
         )?;
         Ok(())
@@ -140,6 +135,9 @@ impl Repo<'_> {
     /// stays, and a title seen in both is as much and as lately seen as
     /// either says. Returns how many marks were new or changed, so bringing
     /// in the same file again gives 0.
+    ///
+    /// Between devices a mark brought in is as old as it is there, not as
+    /// the import: it must not win over a rating given in Torflix since.
     pub fn import_marks(&self, profile: ProfileId, marks: &[Mark]) -> Result<usize> {
         let mut changed = 0;
         for mark in marks {
@@ -155,7 +153,7 @@ impl Repo<'_> {
                 Some((value, at)) if value == mark.value || at >= mark.at_ms => continue,
                 _ => {}
             }
-            self.set_mark(profile, &mark)?;
+            self.write_mark(profile, &mark, mark.at_ms)?;
             changed += 1;
         }
         Ok(changed)
@@ -248,16 +246,18 @@ impl Repo<'_> {
     }
 
     /// Take in marks from the space: of two on the same title the newer
-    /// stands. Returns whether anything here changed.
+    /// stands. A series stopped on another device is no longer followed here
+    /// either. Returns whether anything here changed.
     pub fn receive_marks(&self, profile: ProfileId, marks: &protocol::Marks) -> Result<bool> {
         let mut changed = false;
+        let mut stops = HashSet::new();
         for sent in &marks.marks {
             // A kind of mark this version does not know is left alone.
             let Some((mark, at)) = received(sent) else {
                 continue;
             };
             let (kind, tmdb, season, episode, what) = place(&mark);
-            changed |= self.tx.execute(
+            let new = self.tx.execute(
                 "INSERT INTO title_marks (profile_id, kind, tmdb_id, season, episode, what, value,
                                           at_ms, changed_ms, sent)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
@@ -268,6 +268,22 @@ impl Repo<'_> {
                     profile.0, kind, tmdb, season, episode, what, mark.value, mark.at_ms, at
                 ],
             )? > 0;
+            changed |= new;
+            if new && mark.what == What::Stopped && mark.value > 0 {
+                stops.insert(mark.key);
+            }
+        }
+        if !stops.is_empty() {
+            for title in self.history(profile, now_ms())? {
+                if title.stopped
+                    && title.following
+                    && stops.contains(&title.key)
+                    && let Some(id) =
+                        self.catalog_by_id(ids::tmdb(title.key.0), &title.key.1.to_string())?
+                {
+                    self.unfollow(profile, id)?;
+                }
+            }
         }
         self.tx.execute(
             "UPDATE sync_links SET marks_revision = ?2 WHERE profile_id = ?1",
@@ -282,7 +298,7 @@ impl Repo<'_> {
     /// or elsewhere, each once.
     pub fn history(&self, profile: ProfileId, now: i64) -> Result<Vec<Watched>> {
         let mut titles: HashMap<Key, Watched> = HashMap::new();
-        let mut of = |key: Key, name: Option<&str>, year: Option<i32>, at: Option<i64>| {
+        let mut of = |key: Key, name: Option<&str>, year: Option<i32>| {
             let title = titles
                 .entry(key)
                 .or_insert_with(|| Watched::new(key, name.unwrap_or_default(), year));
@@ -290,7 +306,6 @@ impl Repo<'_> {
                 title.name = name.to_owned();
             }
             title.year = title.year.or(year);
-            title.last_ms = title.last_ms.max(at);
             // The borrow ends with each use of the title below.
             key
         };
@@ -298,7 +313,7 @@ impl Repo<'_> {
         // Played here.
         struct Played {
             key: Option<Key>,
-            catalog: i64,
+            catalog: Option<i64>,
             name: String,
             year: Option<i32>,
             episode: Option<Number>,
@@ -313,7 +328,6 @@ impl Repo<'_> {
         let read = |r: &Row| {
             let kind: String = r.get(0)?;
             let id: Option<String> = r.get(1)?;
-            let (position, duration): (i64, Option<i64>) = (r.get(7)?, r.get(8)?);
             let (season, episode): (Option<u32>, Option<u32>) = (r.get(5)?, r.get(6)?);
             Ok(Played {
                 key: TitleKind::parse(&kind).zip(id.and_then(|i| i.parse().ok())),
@@ -321,9 +335,7 @@ impl Repo<'_> {
                 name: r.get(3)?,
                 year: r.get(4)?,
                 episode: season.zip(episode),
-                part: duration
-                    .filter(|d| *d > 0)
-                    .map_or(0., |d| (position as f64 / d as f64) as f32),
+                part: share(r.get(7)?, r.get(8)?),
                 watched: r.get(9)?,
                 at: r.get(10)?,
             })
@@ -348,14 +360,48 @@ impl Repo<'_> {
         for row in query.query_map([profile.0], read)? {
             played.push(row?);
         }
-        let mut episodes: HashMap<Key, (i64, HashSet<Number>)> = HashMap::new();
+        // Played on another device, of titles that are not saved here.
+        let mut query = self.tx.prepare_cached(
+            "SELECT v.key, v.position_ms, v.duration_ms, v.watched, v.activity_ms
+             FROM sync_versions v JOIN sync_links l ON l.profile_id = v.profile_id
+             WHERE v.profile_id = ?1 AND l.reviewing = 0 AND (v.watched = 1 OR v.position_ms > 0)
+               AND ifnull(v.applied_revision, -1) < v.revision
+               AND NOT EXISTS (SELECT 1 FROM sync_outbox o
+                               WHERE o.profile_id = v.profile_id AND o.key = v.key)
+               AND NOT EXISTS (SELECT 1 FROM sync_conflicts c
+                               WHERE c.profile_id = v.profile_id AND c.key = v.key)",
+        )?;
+        let rows = query.query_map([profile.0], |r| {
+            let key = protocol::MarkKey::parse(&r.get::<_, String>(0)?);
+            Ok(Played {
+                key: key.map(|k| (title_kind(&k), k.tmdb)),
+                catalog: None,
+                name: String::new(),
+                year: None,
+                episode: key.and_then(|k| k.episode),
+                part: share(r.get(1)?, r.get(2)?),
+                watched: r.get(3)?,
+                at: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            played.push(row?);
+        }
+        // When each was last watched, which rating it does not change.
+        let mut viewed: HashMap<Key, i64> = HashMap::new();
+        let mut episodes: HashMap<Key, (Option<i64>, HashSet<Number>)> = HashMap::new();
         let mut films: Vec<(Key, bool, f32)> = Vec::new();
         for p in played {
             let Some(key) = p.key else { continue };
-            of(key, Some(&p.name), p.year, p.at);
+            of(key, Some(&p.name), p.year);
+            if let Some(at) = p.at {
+                let last = viewed.entry(key).or_insert(at);
+                *last = at.max(*last);
+            }
             match p.episode {
                 Some(number) => {
-                    let seen = episodes.entry(key).or_insert((p.catalog, HashSet::new()));
+                    let seen = episodes.entry(key).or_default();
+                    seen.0 = seen.0.or(p.catalog);
                     if p.watched {
                         seen.1.insert(number);
                     }
@@ -367,19 +413,22 @@ impl Repo<'_> {
         // Marks: ratings, titles seen elsewhere and titles stopped.
         let marks = self.marks(profile)?;
         for m in &marks {
-            of(m.key, m.name.as_deref(), m.year, Some(m.at_ms));
+            of(m.key, m.name.as_deref(), m.year);
+            if m.what == What::Seen {
+                let last = viewed.entry(m.key).or_insert(m.at_ms);
+                *last = m.at_ms.max(*last);
+            }
         }
         let feedback = self.feedback(profile)?;
         for f in feedback.iter().filter(|f| f.favorite || f.dismissed) {
-            // When it was liked is not when it was watched.
-            of(f.title.key(), Some(&f.title.name), f.title.year, None);
+            of(f.title.key(), Some(&f.title.name), f.title.year);
         }
         let mut following = Vec::new();
         for follow in self.follows(profile)? {
             if let Some(saved) = self.catalog(follow.catalog)?
                 && let Some(title) = crate::TitleRef::of_catalog(&saved.title)
             {
-                following.push(of(title.key(), Some(&title.name), title.year, None));
+                following.push(of(title.key(), Some(&title.name), title.year));
             }
         }
 
@@ -395,7 +444,7 @@ impl Repo<'_> {
                 title.episodes = seen.len() as u32;
                 // A first episode started counts as a try of the series.
                 title.part = 1.;
-                if let Some(saved) = self.catalog(catalog)? {
+                if let Some(saved) = catalog.map(|id| self.catalog(id)).transpose()?.flatten() {
                     title.caught_up = !seen.is_empty()
                         && next_episode(&saved.episodes, &seen).is_none_or(|next| {
                             torflix_core::policy::follow::find(&saved.episodes, next)
@@ -411,6 +460,10 @@ impl Repo<'_> {
             let Some(title) = titles.get_mut(&m.key) else {
                 continue;
             };
+            // Marks come latest first. One rated without a date of watching
+            // counts from then.
+            let last = viewed.get(&m.key).copied();
+            title.last_ms = title.last_ms.or(last).or(Some(m.at_ms));
             match (m.what, m.episode) {
                 (What::Rating, None) => {
                     title.rating = Some(m.value.clamp(1, u32::from(*RATINGS.end())) as f32);
@@ -423,7 +476,7 @@ impl Repo<'_> {
                 (What::Seen, _) if m.key.0 == TitleKind::Movie => title.finished = true,
                 (What::Seen, _) => title.episodes = title.episodes.max(m.value),
                 // Watching it again takes the word back.
-                (What::Stopped, _) => title.stopped = title.last_ms <= Some(m.at_ms),
+                (What::Stopped, _) => title.stopped = last.is_none_or(|at| at <= m.at_ms),
             }
         }
         for (key, (sum, count)) in parts {
@@ -442,22 +495,50 @@ impl Repo<'_> {
                 title.following = true;
             }
         }
+        for title in titles.values_mut() {
+            title.last_ms = title.last_ms.or(viewed.get(&title.key).copied());
+            // Another device sends numbers, and no names.
+            if title.name.is_empty() {
+                let number = title.key.1.to_string();
+                let known = match self.catalog_by_id(ids::tmdb(title.key.0), &number)? {
+                    Some(id) => self.catalog(id)?.map(|c| (c.title.name, c.title.year)),
+                    None => self.suggested_title(title.key)?.map(|t| (t.name, t.year)),
+                };
+                if let Some((name, year)) = known {
+                    title.name = name;
+                    title.year = title.year.or(year);
+                }
+            }
+        }
         let mut history: Vec<Watched> = titles.into_values().collect();
         history.sort_by_key(|t| (std::cmp::Reverse(t.last_ms), t.key.0.as_str(), t.key.1));
         Ok(history)
     }
 }
 
-/// A mark as the space sent it, with when it was changed, if this version
-/// knows its kind.
-fn received(sent: &protocol::Mark) -> Option<(Mark, i64)> {
-    let key = protocol::MarkKey::parse(&sent.key)?;
-    let kind = match key.movie {
+fn title_kind(key: &protocol::MarkKey) -> TitleKind {
+    match key.movie {
         true => TitleKind::Movie,
         false => TitleKind::Series,
-    };
+    }
+}
+
+/// How much of a duration a position is.
+fn share(position: i64, duration: Option<i64>) -> f32 {
+    duration
+        .filter(|d| *d > 0)
+        .map_or(0., |d| (position as f64 / d as f64) as f32)
+}
+
+/// A mark as the space sent it, with when it was changed, if it is sound
+/// and this version knows its kind.
+fn received(sent: &protocol::Mark) -> Option<(Mark, i64)> {
+    if sent.invalid().is_some() {
+        return None;
+    }
+    let key = protocol::MarkKey::parse(&sent.key)?;
     let mark = Mark {
-        key: (kind, key.tmdb),
+        key: (title_kind(&key), key.tmdb),
         episode: key.episode,
         what: What::parse(&sent.what)?,
         value: sent.value,

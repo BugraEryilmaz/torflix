@@ -57,7 +57,7 @@ def invented(rng):
         count=FILMS + SERIES,
         slices={"films": slice(0, FILMS), "series": slice(FILMS, FILMS + SERIES)},
         story=story,
-        intro=story,
+        brief=story,
         at=np.concatenate([[0], np.cumsum([len(r) for _, r in rows])]),
         feature=np.concatenate([r for _, r in rows]),
         group=np.array([order.index(n.split(":")[0]) for n in names]),

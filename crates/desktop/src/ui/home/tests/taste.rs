@@ -371,7 +371,10 @@ fn a_chosen_model_makes_the_suggestions(cx: &mut TestAppContext) {
     let after = store
         .run_blocking(move |r| r.picks(ada, recommend::FOR_YOU))
         .unwrap();
-    assert!(after.iter().any(|p| !p.because.names.is_empty()));
+    let mut names = after.iter().flat_map(|p| &p.because.names).peekable();
+    assert!(names.peek().is_some());
+    // The marks came without names, as from another device: the model has them.
+    assert!(names.all(|name| !name.is_empty()));
     assert!(after.iter().all(|p| !matches!(p.key.1, 103 | 108 | 541)));
     let order = |picks: &[torflix_store::Picked]| picks.iter().map(|p| p.key).collect::<Vec<_>>();
     assert_ne!(order(&first), order(&after));
@@ -429,13 +432,16 @@ fn new_releases_have_a_shelf_and_say_why(cx: &mut TestAppContext) {
                 ada,
                 recommend::NEW,
                 &[picked(100, "Coastline"), picked(200, "Unseen")],
-            )
+            )?;
+            // One held back for this shelf is on the other already.
+            r.save_picks(ada, recommend::LESSER_KNOWN, &[picked(200, "Unseen")])
         })
         .unwrap();
     shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
     cx.run_until_parked();
     let new = labels(&shell, cx, "New for You");
     assert_eq!(new.len(), 2, "{new:?}");
+    assert!(shelf(&shell, cx, "Lesser Known").is_empty());
     let like = "Like Harbour, Night Train and 5 more";
     assert!(new.iter().all(|x| x.contains(like)), "{new:?}");
     shell.update_in(cx, |s, window, cx| {
@@ -451,11 +457,77 @@ fn new_releases_have_a_shelf_and_say_why(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("title-why").is_some());
 }
 
+/// A model that got damaged where Torflix keeps it does not hold back what
+/// TMDB's lists have to say.
+#[gpui::test]
+fn a_damaged_model_leaves_the_lists_to_speak(cx: &mut TestAppContext) {
+    let (store, _) = popular_store();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let folder = own_folder(&shell, cx, "damaged");
+    let kept = shell.read_with(cx, |s, _| recommend::model_file(&s.paths.data));
+    std::fs::write(&kept, &TINY[..TINY.len() / 2]).unwrap();
+    let suggest = |cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| s.refresh_suggestions(window, cx));
+        cx.run_until_parked();
+    };
+    suggest(cx);
+    assert!(shell.read_with(cx, |s, _| s.taste.failed.is_some()));
+    assert!(shelf(&shell, cx, "Recommended").contains(&"Spring".to_owned()));
+    // A later answer from TMDB is put to use.
+    store
+        .run_blocking(|r| {
+            r.save_suggestions(POPULAR, &[suggested(TitleKind::Movie, 5, "Harvest")])?;
+            // The clock may not have moved since the first ones.
+            r.save_suggestions("popular-later", &[])
+        })
+        .unwrap();
+    suggest(cx);
+    assert_eq!(shelf(&shell, cx, "Recommended"), ["Harvest"]);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Every title of a history is asked about in the end, however long it is,
+/// and none of them twice.
+#[test]
+fn a_long_history_is_asked_about_to_its_end() {
+    let (store, ada) = ada_store(false);
+    let asked = store
+        .run_blocking(move |r| {
+            let marks: Vec<torflix_store::Mark> = (1..=5_000)
+                .map(|id| torflix_store::Mark {
+                    key: (TitleKind::Movie, id),
+                    episode: None,
+                    what: What::Seen,
+                    value: 1,
+                    at_ms: 1_000 * id as i64,
+                    name: None,
+                    year: None,
+                })
+                .collect();
+            r.import_marks(ada, &marks)?;
+            let mut asked = std::collections::HashSet::new();
+            loop {
+                let batch = recommend::due(r, ada, false, &[], &asked, now_ms())?;
+                if batch.is_empty() {
+                    return Ok(asked);
+                }
+                assert!(batch.iter().all(|fetch| asked.insert(*fetch)));
+            }
+        })
+        .unwrap();
+    let related = |f: &&recommend::Fetch| matches!(f, recommend::Fetch::Related(_));
+    assert_eq!(asked.iter().filter(related).count(), 5_000);
+}
+
 /// A history from another service is brought in from its file, once: its
 /// titles count, and the page says what it did not find.
 #[gpui::test]
 fn a_history_is_brought_in_from_a_file(cx: &mut TestAppContext) {
     let (store, ada) = ada_store(false);
+    let grace = store
+        .run_blocking(|r| r.create_profile("Grace"))
+        .unwrap()
+        .id;
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     let folder = own_folder(&shell, cx, "import");
@@ -487,6 +559,19 @@ fn a_history_is_brought_in_from_a_file(cx: &mut TestAppContext) {
     }
     let nine = (TitleKind::Series, 100, None, What::Rating, 9);
     assert_eq!(said(&store, ada), [nine]);
+    // What came of it is not told to a profile that was switched to since.
+    for to in [grace, ada] {
+        shell.update_in(cx, |s, window, cx| {
+            s.bring_in(vec![file.clone()], window, cx);
+            s.switch_profile(to, window, cx);
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.profile.as_ref().unwrap().id, to);
+            let import = &s.settings_page.taste.import;
+            assert_eq!(*import, Import::None);
+        });
+    }
     std::fs::write(&file, "{}").unwrap();
     shell.update_in(cx, |s, window, cx| s.bring_in(vec![file], window, cx));
     cx.run_until_parked();

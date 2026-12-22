@@ -920,6 +920,9 @@ impl Shell {
             self.refresh(None, window, cx);
             self.load_marks(cx);
             self.refresh_suggestions(window, cx);
+            // A series stopped on another device is no longer followed.
+            self.background(crate::background::Command::Reconcile);
+            self.load_following(cx);
         }
         self.sync_over();
         if self.page == Page::Settings {

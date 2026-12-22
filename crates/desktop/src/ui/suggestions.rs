@@ -21,9 +21,6 @@ use crate::ui::settings::TMDB;
 use crate::ui::status::{day, of};
 use crate::ui::style::Tone;
 
-/// Batches asked of TMDB before the next start or change asks for more.
-const ROUNDS: usize = 20;
-
 /// What the shell knows of the suggestions it makes.
 #[derive(Default)]
 pub(crate) struct Tasting {
@@ -31,6 +28,8 @@ pub(crate) struct Tasting {
     pub stamp: Option<u64>,
     /// They were made with the recommendation model.
     pub model: bool,
+    /// Titles of the history that TMDB has yet to describe to it.
+    pub unknown: Vec<Key>,
     /// Why the chosen model could not be used.
     pub failed: Option<SharedString>,
     /// What TMDB said it does not have, not asked for again until Torflix
@@ -274,7 +273,7 @@ pub(crate) fn load(
     }
     // What was made in the background, without what has been watched, liked
     // or turned down since.
-    let left_out = recommend::left_out(r, profile, &history)?;
+    let mut left_out = recommend::left_out(r, profile, &history)?;
     for (number, shelf, shown) in [
         (4, recommend::FOR_YOU, recommend::SHOWN),
         (8, recommend::NEW, recommend::SHOWN_NEW),
@@ -282,7 +281,8 @@ pub(crate) fn load(
     ] {
         let mut cards = Vec::new();
         for pick in r.picks(profile, shelf)? {
-            if left_out.contains(&pick.key) {
+            // Nor on two shelves.
+            if !left_out.insert(pick.key) {
                 continue;
             }
             // TMDB may not have been asked about it yet.
@@ -392,10 +392,12 @@ impl Shell {
         profile: ProfileId,
         cx: &mut gpui::AsyncWindowContext,
     ) -> anyhow::Result<()> {
-        let mut unknown = Vec::new();
         let mut waiting = false;
-        for _ in 0..ROUNDS {
-            let (store, file, last, key, http, apart) = this.update(cx, |shell, _| {
+        // Nothing is asked for twice, so this comes to an end.
+        let mut asked: HashSet<recommend::Fetch> = HashSet::new();
+        let mut last_round = false;
+        loop {
+            let (store, file, last, key, http, mut apart) = this.update(cx, |shell, _| {
                 (
                     shell.store.clone(),
                     recommend::model_file(&shell.paths.data),
@@ -407,11 +409,11 @@ impl Shell {
             })?;
             let executor = cx.background_executor().clone();
             if let Some(made) = recommend::make(&store, &executor, file, profile, last).await? {
-                unknown = made.unknown;
                 waiting |= made.changed;
                 this.update_in(cx, |shell, window, cx| {
                     shell.taste.stamp = Some(made.stamp);
                     shell.taste.model = made.model;
+                    shell.taste.unknown = made.unknown;
                     if let Some(why) = &made.failed {
                         log::warn!("The recommendation model was not used: {why}");
                     }
@@ -423,15 +425,21 @@ impl Shell {
                     }
                 })?;
             }
-            let model = this.update(cx, |shell, _| shell.taste.model)?;
-            let Some(key) = key else { break };
-            let (asked, now) = (unknown.clone(), torflix_store::now_ms());
+            let (model, unknown) = this.update(cx, |shell, _| {
+                (shell.taste.model, shell.taste.unknown.clone())
+            })?;
+            let Some(key) = key.filter(|_| !last_round) else {
+                break;
+            };
+            apart.extend(&asked);
+            let now = torflix_store::now_ms();
             let batch = store
-                .run(move |r| recommend::due(r, profile, model, &asked, &apart, now))
+                .run(move |r| recommend::due(r, profile, model, &unknown, &apart, now))
                 .await?;
             if batch.is_empty() {
                 break;
             }
+            asked.extend(&batch);
             // Their posters are all that Home lacks.
             let faces = batch.iter().all(|f| matches!(f, recommend::Fetch::Card(_)));
             let (send, receive) = async_channel::bounded(1);
@@ -449,7 +457,8 @@ impl Shell {
             })?;
             if let Some(why) = fetched.failure {
                 log::info!("Suggestions not refreshed: {why}");
-                break;
+                // What did come is put to use.
+                last_round = true;
             }
             if !active {
                 break;
@@ -775,9 +784,12 @@ impl Shell {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
-        let reply = self
-            .store
-            .run(move |r| Ok((r.feedback(profile)?, r.marks(profile)?)));
+        let reply = self.store.run(move |r| {
+            let history = r.history(profile, torflix_store::now_ms())?;
+            let stopped = history.iter().filter(|t| t.stopped).map(|t| t.key);
+            let marks = crate::ui::taste::Marks::of(r.marks(profile)?, stopped.collect());
+            Ok((r.feedback(profile)?, marks))
+        });
         cx.spawn(async move |this, cx| {
             let Ok((feedback, marks)) = reply.await else {
                 return;
@@ -786,7 +798,7 @@ impl Shell {
                 if shell.profile.as_ref().map(|p| p.id) != Some(profile) {
                     return;
                 }
-                shell.marks = crate::ui::taste::Marks::of(marks);
+                shell.marks = marks;
                 shell.favorites = feedback
                     .iter()
                     .filter(|f| f.favorite)

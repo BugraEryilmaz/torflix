@@ -13,7 +13,8 @@ The work is in three new crates and the desktop:
 
 Only movies and episodes matched to TMDB are shared, by key: `tmdb:movie:<id>`, or `tmdb:tv:<series>:<season>:<number>` for an episode. The proposal suggested TMDB episode IDs. Series, season and number are used instead because every saved episode already has them, and an episode marked from a series page may have no library title or episode ID here.
 
-Each record holds the key, the position and length in milliseconds, the watched state, when it last changed by the device's clock (for display only), a revision and a generation. 
+Each record holds the key, the position and length in milliseconds, the watched state, when it last changed by the device's clock (for display only), a revision and a generation.
+
 What a viewer says of titles is shared too, by the same keys, with `tmdb:tv:<series>` for a series as a whole: their ratings, titles they saw elsewhere (with how many episodes) and titles they stopped, each with its date. That includes a history brought in from another service. It is what [recommendations](recommendations.md) are made from, so they are the same on every linked device that has the same model file.
 
 Files, sources, magnets, hashes, searches, follows, favorites, the watchlist, dismissed suggestions, settings, keys, model files and play events stay on the device. A test reads the service's database file after a sync and finds no file name, title or credential in it. The service's operator can still see which titles a space has watched.
@@ -29,7 +30,7 @@ Progress and its queued change are written in one transaction. Unsent checkpoint
 
 ## Ratings and other marks
 
-A rating, a title seen elsewhere and a stopped title are each one value, so they need no generations and never conflict: the one set last stands, on every device. A mark taken back is kept as 0, so that the others hear of it. If two devices set the same mark, the later change wins by their clocks. A device writes over what it has seen with a later time than that, so what a viewer does last on one device counts even if its clock is behind.
+A rating, a title seen elsewhere and a stopped title are each one value, so they need no generations and never conflict: the one set last stands, on every device. A mark taken back is kept as 0, so that the others hear of it. If two devices set the same mark, the later change wins by their clocks. A device writes over what it has seen with a later time than that, so what a viewer does last on one device counts whichever clock is ahead. A mark brought in from another service is as old as it is there, so an old rating does not replace one given in Torflix since. A series stopped on one device is no longer followed on the others, unless it was watched there later.
 
 They have their own endpoint, `/v1/marks`, and their own revision in the space. `GET /v1/marks?after=<revision>` answers what changed since the device last read, and `POST /v1/marks` takes up to 200 at a time. A service from before them answers 404: watch state syncs as it did, and the marks wait on the device until the service is updated. A device from before them never asks.
 
@@ -105,7 +106,7 @@ Migration 11 adds the marks, in `title_marks`, and to `sync_links` the space's l
   - both devices keep playing and marking while the service is stopped, then converge when it returns.
 - Further client tests cover:
   - a lost answer resent and applied once;
-  - ratings and other marks reaching every device, the last one standing, and a service that does not keep them yet;
+  - ratings and other marks reaching every device, the last one standing whatever the clocks say, and a service that does not keep them yet;
   - disabled and unlinked profiles that make no connection at all;
   - revocation and deletion;
   - the service storing no source details or credentials.

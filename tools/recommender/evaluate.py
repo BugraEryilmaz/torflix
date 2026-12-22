@@ -84,8 +84,8 @@ def new(titles, args):
     """How well titles that nobody was seen watching are placed among each
     other, from what they are alone."""
     hidden = train.held_out(titles)
-    # The app has a few lines about a new title, not its whole plot.
-    titles.story[hidden] = titles.intro[hidden]
+    # The app has a sentence or two about a new title, not its whole plot.
+    titles.story[hidden] = titles.brief[hidden]
     net = train.load_net(titles, SimpleNamespace(new=True, everyone=False), args.seeds[0])
     with torch.no_grad():
         read, _, _ = net.tables()

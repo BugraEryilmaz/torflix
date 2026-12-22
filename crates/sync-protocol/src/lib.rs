@@ -254,7 +254,8 @@ impl MarkKey {
                 (false, id.parse().ok().filter(|_| digits)?, None)
             }
         };
-        Some(Self {
+        // What SQLite can hold, and TMDB counts from 1.
+        (1..=i64::MAX as u64).contains(&tmdb).then_some(Self {
             movie,
             tmdb,
             episode,
@@ -271,6 +272,9 @@ impl std::fmt::Display for MarkKey {
         }
     }
 }
+
+/// No clock says more: the last millisecond of the year 9999.
+const LATEST_MS: i64 = 253_402_300_799_999;
 
 /// What a viewer says of a title: a rating, that they watched it elsewhere,
 /// or that they stopped. Unlike a [`Record`] it has no history to protect,
@@ -297,6 +301,11 @@ impl Mark {
             Some("bad mark key")
         } else if self.what.is_empty() || self.what.len() > 16 || !self.what.bytes().all(word) {
             Some("bad mark kind")
+        } else if ![self.at_ms, self.changed_ms]
+            .iter()
+            .all(|at| (0..=LATEST_MS).contains(at))
+        {
+            Some("bad mark time")
         } else {
             None
         }
@@ -496,7 +505,16 @@ mod tests {
             assert_eq!((key.movie, key.tmdb, key.episode), (movie, tmdb, episode));
             assert_eq!(key.to_string(), text);
         }
-        for bad in ["tmdb:tv:", "tmdb:tv:1:2", "tmdb:tv:+1", "tmdb:tv:x", "tv:1"] {
+        for bad in [
+            "tmdb:tv:",
+            "tmdb:tv:1:2",
+            "tmdb:tv:+1",
+            "tmdb:tv:x",
+            "tv:1",
+            "tmdb:tv:0",
+            "tmdb:movie:0",
+            "tmdb:movie:18446744073709551615",
+        ] {
             assert_eq!(MarkKey::parse(bad), None, "{bad}");
         }
         let mut mark = Mark {
@@ -512,6 +530,9 @@ mod tests {
         assert_eq!(mark.invalid(), None);
         mark.what = "a b".into();
         assert_eq!(mark.invalid(), Some("bad mark kind"));
+        mark.what = RATING.into();
+        mark.changed_ms = i64::MAX;
+        assert_eq!(mark.invalid(), Some("bad mark time"));
     }
 
     #[test]

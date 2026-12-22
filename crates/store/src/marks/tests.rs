@@ -156,12 +156,122 @@ fn stopping_a_series_stands_until_it_is_watched_again() {
         r.set_mark(ada, &stopped)?;
         let abandoned = |now| -> Result<bool> { Ok(r.history(ada, now)?[0].abandoned(now)) };
         assert!(abandoned(now_ms())?);
+        // Saying how it was is not watching it.
+        r.set_mark(ada, &rating(DARK, None, 3, now_ms() + 1_500))?;
+        assert!(abandoned(now_ms())?);
         r.mark_episodes(ada, dark, &[(1, 5)], true)?;
         r.tx.execute(
             "UPDATE episode_marks SET marked_ms = ?1 WHERE number = 5",
             [now_ms() + 2_000],
         )?;
         assert!(!abandoned(now_ms())?);
+        Ok(())
+    });
+}
+
+fn linked(r: &Repo) -> Result<ProfileId> {
+    let ada = r.create_profile("Ada")?.id;
+    r.link_sync(ada, "https://sync.example", "Home", 1)?;
+    Ok(ada)
+}
+
+/// A new computer has the space's records, and not one title saved.
+#[test]
+fn what_was_watched_on_another_device_counts_before_its_title_is_saved() {
+    in_db(|r| {
+        let ada = linked(r)?;
+        let record = |key: String, position_ms, watched| protocol::Record {
+            key,
+            revision: 1,
+            generation: 0,
+            position_ms,
+            duration_ms: Some(1_000),
+            watched,
+            activity_ms: 5_000,
+        };
+        let state = protocol::State {
+            revision: 1,
+            records: vec![
+                record(protocol::movie_key(603), 0, true),
+                record(protocol::movie_key(604), 500, false),
+                record(protocol::episode_key(DARK.1, 1, 1), 0, true),
+                record(protocol::episode_key(DARK.1, 1, 2), 0, true),
+                record(protocol::movie_key(605), 0, false),
+            ],
+        };
+        r.sync_merge(ada, &state, None)?;
+        assert!(r.history(ada, 6_000)?.is_empty(), "not agreed to yet");
+        r.finish_review(ada, &HashSet::new())?;
+        r.save_suggestions(
+            "popular",
+            &[TitleRef::of_catalog(&catalog(FILM.0, "Known", 603)).unwrap()],
+        )?;
+        let history = r.history(ada, 6_000)?;
+        assert_eq!(history.len(), 3);
+        let film = of(&history, FILM);
+        assert!(film.finished);
+        assert_eq!((film.name.as_str(), film.last_ms), ("Known", Some(5_000)));
+        assert_eq!(of(&history, (TitleKind::Movie, 604)).part, 0.5);
+        assert_eq!(of(&history, DARK).episodes, 2);
+        Ok(())
+    });
+}
+
+#[test]
+fn a_series_stopped_elsewhere_is_no_longer_followed_unless_watched_since() {
+    in_db(|r| {
+        let ada = linked(r)?;
+        r.finish_review(ada, &HashSet::new())?;
+        let (now, other) = (now_ms(), (TitleKind::Series, 9));
+        for key in [DARK, other] {
+            let id = r.save_catalog(&catalog(key.0, "Series", key.1), &episodes(3))?;
+            r.follow(ada, id)?;
+            r.mark_episodes(ada, id, &[(1, 1)], true)?;
+        }
+        let stop = |key: Key, at_ms| protocol::Mark {
+            key: format!("tmdb:tv:{}", key.1),
+            what: protocol::STOPPED.into(),
+            value: 1,
+            at_ms,
+            changed_ms: at_ms,
+        };
+        let marks = protocol::Marks {
+            marks: vec![stop(DARK, now + 60_000), stop(other, now - 60_000)],
+            revision: 2,
+        };
+        assert!(r.receive_marks(ada, &marks)?);
+        let history = r.history(ada, now)?;
+        let left = |key| (of(&history, key).stopped, of(&history, key).following);
+        assert_eq!(left(DARK), (true, false));
+        assert_eq!(left(other), (false, true));
+        Ok(())
+    });
+}
+
+/// One bad mark must not keep the others from arriving.
+#[test]
+fn an_unsound_mark_is_passed_over() {
+    in_db(|r| {
+        let ada = linked(r)?;
+        let mark = |tmdb: u64, changed_ms| protocol::Mark {
+            key: format!("tmdb:movie:{tmdb}"),
+            what: protocol::RATING.into(),
+            value: 8,
+            at_ms: 1,
+            changed_ms,
+        };
+        let marks = protocol::Marks {
+            marks: vec![
+                mark(0, 1),
+                mark(u64::MAX, 1),
+                mark(5, i64::MAX),
+                mark(603, 1),
+            ],
+            revision: 4,
+        };
+        assert!(r.receive_marks(ada, &marks)?);
+        assert_eq!(r.marks(ada)?.len(), 1);
+        assert_eq!(r.marks_revision(ada)?, 4);
         Ok(())
     });
 }
