@@ -1882,7 +1882,8 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
 
     // No provider is enabled, so the search says so and asks nothing.
     shell.update_in(cx, |s, window, cx| s.find_sources(window, cx));
-    assert!(a11y(cx).contains("No source providers are turned on"));
+    assert!(a11y(cx).contains("Torflix has no site to search yet"));
+    assert!(cx.debug_bounds("sources-add-link").is_some());
     assert!(
         cx.debug_bounds("sources-settings").is_some(),
         "with Settings beside it"
@@ -2137,6 +2138,16 @@ fn a_play_request_belongs_to_its_episode(cx: &mut TestAppContext) {
 }
 
 /// A film title asked to play, with two confident releases found.
+/// How the row of the release called `name` begins for a screen reader:
+/// what a viewer chooses by, not its file name.
+fn facts_of(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) -> String {
+    shell.read_with(cx, |s, _| {
+        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        let candidate = search.candidates.iter().find(|c| c.name == name);
+        crate::ui::discover::source_facts(candidate.expect(name))
+    })
+}
+
 fn film_with_sources(
     cx: &mut TestAppContext,
 ) -> (
@@ -2372,7 +2383,7 @@ fn the_star_follows_the_source_that_plays(cx: &mut TestAppContext) {
     let row = |cx: &mut VisualTestContext, name: &str| {
         let tree = a11y(cx);
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2451,7 +2462,7 @@ fn a_start_still_being_read_says_another_started_first(cx: &mut TestAppContext) 
     let row = |cx: &mut VisualTestContext, name: &str| {
         let tree = a11y(cx);
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2520,7 +2531,7 @@ fn a_start_found_too_slow_is_not_the_one_being_started(cx: &mut TestAppContext) 
     let row = |cx: &mut VisualTestContext, name: &str| {
         let tree = a11y(cx);
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2572,7 +2583,7 @@ fn only_the_sources_play_asked_say_they_are_checked(cx: &mut TestAppContext) {
     let row = |cx: &mut VisualTestContext, name: &str| {
         let tree = a11y(cx);
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2610,7 +2621,7 @@ fn only_the_sources_play_asked_say_they_are_checked(cx: &mut TestAppContext) {
     // It says what happened to it, in a mark and in a sentence.
     let failed = row(cx, best);
     assert!(!failed.contains("Checking…"), "{failed}");
-    assert!(failed.contains("WEB. No answer. "), "{failed}");
+    assert!(failed.contains(". No answer. "), "{failed}");
     assert!(failed.contains("No answer in 20 s"), "{failed}");
     assert!(!failed.contains("Not offered"), "{failed}");
 }
@@ -2658,9 +2669,9 @@ fn a_release_set_aside_says_why_in_its_mark(cx: &mut TestAppContext) {
     cx.simulate_accessibility_activation();
     cx.run_until_parked();
     let tree = a11y(cx);
-    let row = |name: &str| {
+    let mut row = |name: &str| {
         let at = tree
-            .find(&format!("\"label\": \"{name}."))
+            .find(&format!("\"label\": \"{}. ", facts_of(&shell, cx, name)))
             .unwrap_or_else(|| panic!("no row for {name}: {tree}"));
         tree[at..].lines().next().unwrap().to_owned()
     };
@@ -2945,13 +2956,14 @@ fn a_source_row_is_short_until_more_is_asked(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1280.), px(900.)));
     cx.run_until_parked();
     let tree = a11y(cx);
-    // Its name stays the row's accessible name.
-    assert!(tree.contains("Sprite.Fright.2021.1080p.WEB"), "{tree}");
+    // A reader hears what a viewer chooses by, not the file's name, which
+    // comes with the details.
+    assert!(!tree.contains("Sprite.Fright.2021.1080p.WEB"), "{tree}");
     // Play is a row's one action: saving without playing comes with the
     // details, and health is a word, not a count.
-    assert!(!tree.contains("save it to your library"), "{tree}");
+    assert!(!tree.contains("Save to your library"), "{tree}");
     assert!(
-        tree.contains("Check and play Sprite.Fright.2021.1080p.WEB"),
+        tree.contains("Play 1080p · WEB-DL, 1.2 GB, 40 seeders, from "),
         "{tree}"
     );
 
@@ -2959,9 +2971,10 @@ fn a_source_row_is_short_until_more_is_asked(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let tree = a11y(cx);
     assert!(
-        tree.contains("Check Sprite.Fright.2021.1080p.WEB and save it to your library"),
+        tree.contains("Save to your library without playing: 1080p · WEB-DL, 1.2 GB"),
         "{tree}"
     );
+    assert!(tree.contains("Release Sprite.Fright.2021.1080p.WEB"));
     assert!(cx.debug_bounds(name(first)).is_some());
     assert!(cx.debug_bounds(name(second)).is_some());
     click(cx, "release-names");
@@ -3539,10 +3552,13 @@ fn a_card_whose_source_went_silent_plays_from_another(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let tree = a11y(cx);
     let at = tree
-        .find("\"label\": \"Sprite.Fright.2021.1080p.WEB.")
+        .find(&format!(
+            "\"label\": \"{}. ",
+            facts_of(&shell, cx, "Sprite.Fright.2021.1080p.WEB")
+        ))
         .unwrap_or_else(|| panic!("no row for the saved source: {tree}"));
     let row = tree[at..].lines().next().unwrap();
-    assert!(row.contains("WEB. Did not play. "), "{row}");
+    assert!(row.contains(". Did not play. "), "{row}");
     assert!(row.contains("nobody is sharing it right now"), "{row}");
     assert!(!row.contains("no data in 15 s"), "{row}");
     // Play asks the one that is left, and the chooser read its start: it

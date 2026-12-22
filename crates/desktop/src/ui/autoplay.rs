@@ -537,8 +537,6 @@ impl Shell {
         self.handoff
             && self.session.is_none()
             && self.page == Page::Title
-            // A question about its files is asked on the page.
-            && !self.asking_file()
             && (self.starting() || self.discover.loading_saved)
     }
 
@@ -565,6 +563,7 @@ impl Shell {
             self.page = self.previous();
             self.restore_focus(window, cx);
         } else if self.session.is_none() && self.page == Page::Player {
+            self.drop_opening();
             self.page = self.previous();
             self.restore_focus(window, cx);
         }

@@ -843,6 +843,13 @@ impl Shell {
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
+                                .child(div().w_full().child(note(
+                                    "add-indexer-where",
+                                    "In Jackett: Copy Torznab Feed beside the indexer gives the \
+                                     address, and the API key is at the top of the same page. In \
+                                     Prowlarr: the indexer's details show its Torznab address, \
+                                     and Settings, General has the API key.",
+                                )))
                                 .child(torznab_label.min_w(px(120.)).w(px(130.)))
                                 .child(torznab_url.min_w(px(190.)).flex_1())
                                 .child(torznab_key.min_w(px(190.)).flex_1())

@@ -1271,22 +1271,17 @@ impl Shell {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.clone()),
         };
-        div()
-            .id("bar")
-            .role(Role::Toolbar)
-            .aria_label("Playback")
+        let rows = div()
+            .id("bar-rows")
+            // Between the controls a click does nothing; above them it is
+            // on the picture.
+            .on_click(|_, _, cx| cx.stop_propagation())
             .w_full()
             .flex()
             .flex_col()
             .gap_1()
             .px(px(if tight { 10. } else { 20. }))
-            .pt_10()
             .pb_3()
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(rgba(0x05040a00), 0.),
-                linear_color_stop(rgba(0x05040ae6), 0.55),
-            ))
             .child(
                 div()
                     .flex()
@@ -1304,7 +1299,8 @@ impl Shell {
                     .child(
                         div()
                             .id("position")
-                            .role(Role::Status)
+                            // Read when asked for, not every second.
+                            .role(Role::Label)
                             .aria_label(SharedString::from(position.clone()))
                             .flex_none()
                             .text_sm()
@@ -1438,7 +1434,19 @@ impl Shell {
                             .aria_keyshortcuts("Q")
                             .tooltip(tip("Stop (Q)")),
                     ),
-            )
+            );
+        div()
+            .id("bar")
+            .role(Role::Toolbar)
+            .aria_label("Playback")
+            .w_full()
+            .pt_10()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x05040a00), 0.),
+                linear_color_stop(rgba(0x05040ae6), 0.55),
+            ))
+            .child(rows)
     }
 
     fn details_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1681,9 +1689,95 @@ impl Shell {
         })
     }
 
+    /// The videos of the source being opened, when it is for the viewer to
+    /// say which one to play.
+    fn file_choice(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::ui::discover::Adding;
+        let search = self.discover.title.as_ref()?.search.as_ref()?;
+        let (
+            _,
+            _,
+            Adding::ChoosingFile {
+                metainfo,
+                videos,
+                at,
+            },
+            _,
+        ) = search.adding.as_ref()?
+        else {
+            return None;
+        };
+        let keys_here = self.player_focus.is_focused(window);
+        let rows = videos.iter().enumerate().map(|(place, &index)| {
+            let file = &metainfo.files[index];
+            let keyed = place == *at;
+            let name = file.path.rsplit(['/', '\\']).next().unwrap_or(&file.path);
+            let size = style::size(file.size);
+            style::tabbable(style::chip_style(false))
+                .id(("handoff-file", index))
+                .debug_selector(move || format!("handoff-file-{index}"))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("Play {name}, {size}")))
+                .aria_selected(keyed)
+                .when(keyed && keys_here, |row| {
+                    row.border_color(rgb(style::FOCUS)).aria_active_descendant()
+                })
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().child(name.to_owned()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(size),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.choose_candidate_file(index, window, cx)
+                }))
+        });
+        let rows = rows.collect::<Vec<_>>();
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .on_children_prepainted(self.chrome.panel_rows.record())
+                        .id("handoff-files")
+                        .debug_selector(|| "handoff-files".into())
+                        .role(Role::List)
+                        .aria_label("Which video?")
+                        .w_full()
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.chrome.panel_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(rows),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(style::FAINT))
+                        .child("↑ ↓ to move · Enter to play"),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Between one episode and the next: the player's black, saying what
     /// is happening, until the next one opens. Escape stops here instead.
-    pub(crate) fn handoff_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn handoff_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if !self.handoff {
             return div().into_any_element();
         }
@@ -1714,7 +1808,13 @@ impl Shell {
             None if self.holding.is_some() => "Looking it up".to_owned(),
             None => "Looking up the next episode".to_owned(),
         };
-        let stage = self.counted(stage, cx);
+        // A question for the viewer is no wait: it is asked here, where
+        // they are looking.
+        let files = self.file_choice(window, cx);
+        let stage = match files.is_some() {
+            true => "It holds several videos. Choose the one to play.".to_owned(),
+            false => self.counted(stage, cx),
+        };
         // Trying sources one after another can take a while: the list of
         // them is another way.
         let listed = self.page == crate::ui::home::Page::Title
@@ -1725,16 +1825,20 @@ impl Shell {
                 .is_some_and(|view| view.search.is_some())
             && self.opening_wait(cx) >= crate::ui::playback::STUCK;
         let way_on = listed.then(|| {
-            style::tabbable(style::button("handoff-sources", "Choose a source", true))
-                .debug_selector(|| "handoff-sources".into())
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    // Stays on its page, at what was found so far.
-                    this.hold_here = true;
-                    this.end_handoff(window, cx);
-                    this.choose_source(window, cx);
-                }))
+            style::tabbable(style::button(
+                "handoff-sources",
+                "Choose a source",
+                files.is_none(),
+            ))
+            .debug_selector(|| "handoff-sources".into())
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .on_click(cx.listener(|this, _, window, cx| {
+                // Stays on its page, at what was found so far.
+                this.hold_here = true;
+                this.end_handoff(window, cx);
+                this.choose_source(window, cx);
+            }))
         });
         // Play pressed on a title opens as any title does; the next
         // episode is Up next.
@@ -1767,11 +1871,18 @@ impl Shell {
             .items_center()
             .justify_center()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if matches!(
-                    event.keystroke.key.as_str(),
-                    "escape" | "q" | "backspace" | "h"
-                ) {
+                let key = event.keystroke.key.as_str();
+                if matches!(key, "escape" | "q" | "backspace" | "h") {
                     this.end_handoff(window, cx);
+                } else if this.asking_file()
+                    && !event.keystroke.modifiers.modified()
+                    && this.player_focus.is_focused(window)
+                {
+                    // A button with the keys takes Enter and Space itself.
+                    let key = if key == "space" { "enter" } else { key };
+                    if this.file_key(key, window, cx) {
+                        cx.notify();
+                    }
                 }
             }))
             .child(opening_card(
@@ -1780,6 +1891,7 @@ impl Shell {
                 what.unwrap_or_else(|| "Opening the next episode".into()),
                 stage,
                 said,
+                files,
                 way_on,
                 // Stopping is a click away as well as a key.
                 style::tabbable(style::button("handoff-stop", "Stop · Esc", false))
@@ -1819,8 +1931,6 @@ impl Shell {
         )
     }
 
-    /// The panel just closed, while it fades. With reduced motion it is gone
-    /// at once.
     /// Pause or play in a moment, unless a second click makes it a double
     /// one. The bar answers the click at once.
     fn pause_unless_double(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1836,6 +1946,32 @@ impl Shell {
         }));
     }
 
+    /// A click on the picture: pauses or plays, or closes an open panel. A
+    /// double click is fullscreen and leaves playback alone; the first of a
+    /// slow one has paused by then, which the second undoes.
+    fn picture_clicked(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.click_count() {
+            1 => {
+                let closing = self.panel.take().is_some();
+                self.chrome.click_closed_panel = closing;
+                if !closing {
+                    self.pause_unless_double(window, cx);
+                }
+                cx.notify();
+            }
+            2 => {
+                let waiting = self.chrome.click_pause.take().is_some();
+                if !waiting && !self.chrome.click_closed_panel {
+                    self.perform(Action::Pause, window, cx);
+                }
+                self.perform(Action::Fullscreen, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// The panel just closed, while it fades. With reduced motion it is gone
+    /// at once.
     fn leaving_panel(&mut self, cx: &mut Context<Self>) -> Option<Panel> {
         if let Some(open) = self.panel {
             self.chrome.panel_was = Some(open);
@@ -1999,7 +2135,7 @@ impl Shell {
 
     pub fn player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(session) = &self.session else {
-            return self.handoff_view(cx);
+            return self.handoff_view(window, cx);
         };
         let title = session.title.clone();
         let video = match &self.video {
@@ -2123,31 +2259,7 @@ impl Shell {
                             .absolute()
                             .inset_0()
                             .occlude()
-                            // A click pauses or plays, or closes an open
-                            // panel; a double click is fullscreen and
-                            // leaves playback alone. The first of a slow
-                            // one has paused by then, which the second
-                            // undoes.
-                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                match event.click_count() {
-                                    1 => {
-                                        let closing = this.panel.take().is_some();
-                                        this.chrome.click_closed_panel = closing;
-                                        if !closing {
-                                            this.pause_unless_double(window, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                    2 => {
-                                        let waiting = this.chrome.click_pause.take().is_some();
-                                        if !waiting && !this.chrome.click_closed_panel {
-                                            this.perform(Action::Pause, window, cx);
-                                        }
-                                        this.perform(Action::Fullscreen, window, cx);
-                                    }
-                                    _ => {}
-                                }
-                            }))
+                            .on_click(cx.listener(Self::picture_clicked))
                             .on_mouse_move(cx.listener(|this, _, window, cx| {
                                 this.pointer_moved(false, window, cx)
                             })),
@@ -2172,12 +2284,29 @@ impl Shell {
                     .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                         this.pointer_moved(*hovered, window, cx)
                     }))
-                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                        if event.click_count() == 2 && !this.bar_visible(window, cx) {
-                            this.perform(Action::Fullscreen, window, cx);
-                        }
-                    }))
-                    .children(bar),
+                    // What the bar's own controls do not take is the
+                    // picture's.
+                    .on_click(cx.listener(Self::picture_clicked))
+                    .children(bar)
+                    // A bar on its way out takes nothing: a click where a
+                    // control was is on the picture.
+                    .when(self.chrome.bar_leaving.is_some(), |zone| {
+                        zone.child(
+                            div()
+                                .id("bar-gone")
+                                .debug_selector(|| "bar-gone".into())
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .on_mouse_move(cx.listener(|this, _, window, cx| {
+                                    this.pointer_moved(true, window, cx)
+                                }))
+                                .on_click(cx.listener(|this, event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.picture_clicked(event, window, cx)
+                                })),
+                        )
+                    }),
             )
             // Mid-play, waiting for data: said over the picture, with who
             // sends and how fast, until playback goes on.
@@ -2238,6 +2367,7 @@ impl Shell {
                             title.to_string(),
                             stage,
                             said.into(),
+                            None,
                             // A source that has sent nothing for this long
                             // may never: there is another way on.
                             (self.opening_wait(cx) >= crate::ui::playback::STUCK)
@@ -2360,6 +2490,8 @@ fn opening_card(
     what: String,
     stage: String,
     said: SharedString,
+    // A question in place of the wait: the ring stops for it.
+    asked: Option<AnyElement>,
     way_on: Option<gpui::Stateful<gpui::Div>>,
     stop: gpui::Stateful<gpui::Div>,
 ) -> impl IntoElement {
@@ -2376,7 +2508,9 @@ fn opening_card(
         .flex_col()
         .items_center()
         .gap_4()
-        .child(motion::spinner("opening-ring", 36., 0xffffff))
+        .when(asked.is_none(), |card| {
+            card.child(motion::spinner("opening-ring", 36., 0xffffff))
+        })
         .child(
             div()
                 .flex()
@@ -2399,6 +2533,7 @@ fn opening_card(
                 .text_color(rgb(MUTED))
                 .child(stage),
         )
+        .children(asked)
         .child(stop)
         // Its room is kept while there is none, so Stop never moves from
         // under the pointer.

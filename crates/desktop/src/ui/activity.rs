@@ -84,6 +84,8 @@ enum Act {
     Work(torflix_core::WorkId),
     /// An episode found through its series' page.
     Open(Open),
+    /// Its download is gone: what there is to see is the list of them.
+    Downloads,
 }
 
 pub struct ActivityPage {
@@ -440,7 +442,7 @@ impl Shell {
     }
 
     /// What a notification's Play does: the episode it announced, or the
-    /// download that finished. None when it is about something gone.
+    /// download that finished, or the Downloads page when that is gone.
     fn notification_act(&self, n: &Notification) -> Option<Act> {
         let mut parts = n.key.split(':');
         match (parts.next()?, parts.next()?) {
@@ -471,8 +473,14 @@ impl Shell {
             }
             ("download", id) => {
                 let id: i64 = id.parse().ok()?;
-                let work = self.downloads.list.iter().find(|d| d.id == id)?.work?;
-                self.card(work.0 as u64).map(|_| Act::Work(work))
+                let work = self
+                    .downloads
+                    .list
+                    .iter()
+                    .find(|d| d.id == id)
+                    .and_then(|d| d.work)
+                    .filter(|work| self.card(work.0 as u64).is_some());
+                Some(work.map_or(Act::Downloads, Act::Work))
             }
             _ => None,
         }
@@ -482,6 +490,7 @@ impl Shell {
         match act {
             Act::Work(work) => self.play_show(work, window, cx),
             Act::Open(open) => self.open_card(open, true, window, cx),
+            Act::Downloads => self.show_downloads(window, cx),
         }
     }
 
@@ -584,8 +593,11 @@ impl Shell {
             _ => None,
         };
         let page = open.clone();
+        // Rows change places as the page is read again: a control that has
+        // the keys goes with its series, not with its place.
+        let which = show.follow.catalog as usize;
         div()
-            .id(("activity-show", index))
+            .id(("activity-show", which))
             .role(Role::ListItem)
             .aria_label(SharedString::from(label))
             .flex()
@@ -678,7 +690,7 @@ impl Shell {
             })
             .when(startable, |row| {
                 row.child(
-                    style::tab_button(("activity-play", index), play, true)
+                    style::tab_button(("activity-play", which), play, true)
                         .aria_label(SharedString::from(format!("{verb} {heading}")))
                         .text_sm()
                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -693,7 +705,7 @@ impl Shell {
             })
             .when(tryable, |row| {
                 row.child(
-                    style::tab_button(("activity-try", index), "Try now", false)
+                    style::tab_button(("activity-try", which), "Try now", false)
                         .aria_label(SharedString::from(format!(
                             "Try now: look for a source of {heading} and play it"
                         )))
@@ -970,6 +982,8 @@ impl Shell {
                 .join(" · ");
             let before = (!before.is_empty()).then(|| format!("Earlier: {before}"));
             let act = self.notification_act(n);
+            // By what it is about, not its place: newer news moves it down.
+            let which = about(&n.key).unwrap_or_else(|| n.key.clone());
             let new = if read { "" } else { "New · " };
             let text = format!(
                 "{new}{} · {} · {}{}",
@@ -984,7 +998,7 @@ impl Shell {
             let row = (
                 read,
                 div()
-                    .id(("notification", i))
+                    .id(SharedString::from(format!("notification-{which}")))
                     .role(Role::ListItem)
                     .aria_label(SharedString::from(text))
                     .flex()
@@ -1029,9 +1043,16 @@ impl Shell {
                             .child(ago(n.created_ms, clock)),
                     )
                     .when_some(act, |row, act| {
-                        let said = format!("Play {}", n.title);
+                        let (text, said) = match act {
+                            Act::Downloads => (
+                                "Open Downloads",
+                                format!("Open Downloads. {} is not there any more", n.title),
+                            ),
+                            _ => ("▶ Play", format!("Play {}", n.title)),
+                        };
+                        let id = SharedString::from(format!("notification-play-{which}"));
                         row.child(
-                            style::tab_button(("notification-play", i), "▶ Play", false)
+                            style::tab_button(id, text, false)
                                 .debug_selector(move || format!("notification-play-{i}"))
                                 .aria_label(SharedString::from(said))
                                 .text_sm()

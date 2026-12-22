@@ -361,7 +361,8 @@ impl Shell {
                     _ => None,
                 },
                 |lead, image| {
-                    lead.child(
+                    lead.child(crate::ui::motion::fade(
+                        ("lead-art", id as usize),
                         img(image)
                             .absolute()
                             .top_0()
@@ -369,7 +370,7 @@ impl Shell {
                             .size_full()
                             .rounded_xl()
                             .object_fit(ObjectFit::Cover),
-                    )
+                    ))
                 },
             )
             // The page's colour over the art: nearly solid under the words,

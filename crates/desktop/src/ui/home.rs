@@ -2030,7 +2030,7 @@ impl Render for Shell {
             self.player_focus.focus(window, cx);
         }
         let page = match self.page {
-            Page::Title if finding_next => self.handoff_view(cx),
+            Page::Title if finding_next => self.handoff_view(window, cx),
             Page::Home => self.home(window, cx).into_any_element(),
             Page::Player => self.player(window, cx),
             Page::Profiles => self.profiles_page(window, cx),

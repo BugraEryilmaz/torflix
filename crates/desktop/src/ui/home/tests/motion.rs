@@ -11,7 +11,7 @@ use torflix_store::CatalogLink;
 use super::journey::{
     ada_store, end, episode, fake_player, find_and_save, play_work, playing, series, two_episodes,
 };
-use super::{a11y, candidate, open, open_store, pack, play_through};
+use super::{a11y, candidate, metainfo, open, open_store, pack, play_through};
 use crate::ui::home::{Page, Shell};
 use crate::ui::playback::Event;
 
@@ -360,6 +360,187 @@ fn stop_stays_put_and_takes_the_keys_from_lookup_to_player(cx: &mut TestAppConte
         press(cx, key);
         assert!(!shell.read_with(cx, |s, _| s.handoff), "{key} stops it");
     }
+}
+
+/// The next episode's source holds two videos and none is clearly it: the
+/// question is asked on the player's own card, in fullscreen, and answered
+/// with the arrows and Enter. The page under it is never shown.
+#[gpui::test]
+fn which_file_is_asked_over_the_player(cx: &mut TestAppContext) {
+    use torflix_providers::search::Event as SearchEvent;
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let id = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "Lies", Some("2020-01-08"), None),
+                ],
+            )?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let _sent = fake_player(&shell, cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    find_and_save(&shell, cx, 1, 0);
+    cx.update(|window, _| window.toggle_fullscreen());
+    let (_answer, events) = async_channel::unbounded();
+    shell.update(cx, |s, _| {
+        s.discover.fake_sources = Some((vec!["torznab:Home".into()], events));
+        s.discover.mute_sources = true;
+    });
+    let mut clock = 0.;
+    play_through(&shell, cx, &mut clock, 0., 600.);
+    end(&shell, cx, End::Natural);
+    shell.update_in(cx, |s, window, cx| {
+        let found = candidate(
+            "Coastline.S01.EXTRAS.1080p.WEB",
+            'b',
+            "torznab",
+            40,
+            torflix_core::policy::release::Confidence::High,
+        );
+        s.apply_search(
+            SearchEvent::Results {
+                provider: "torznab:Home".into(),
+                candidates: vec![found],
+                elapsed: Duration::from_millis(500),
+            },
+            window,
+            cx,
+        );
+        let two = metainfo(
+            'b',
+            &[("One night.mkv", 900_000_000), ("Another.mkv", 900_000_000)],
+        );
+        s.resolved_candidate(0, two, window, cx);
+    });
+    cx.run_until_parked();
+    let held = |cx: &mut VisualTestContext| {
+        assert!(cx.debug_bounds("player-up-next").is_some(), "on its card");
+        assert!(cx.debug_bounds("title-play").is_none(), "not on the page");
+        assert!(cx.update(|window, _| window.is_fullscreen()));
+        shell.update_in(cx, |s, window, cx| {
+            assert!(s.player_focus.contains_focused(window, cx))
+        });
+    };
+    held(cx);
+    assert!(cx.debug_bounds("handoff-files").is_some());
+    let tree = a11y(cx);
+    assert!(tree.contains("Choose the one to play"), "{tree}");
+    assert!(tree.contains("Play Another.mkv, 900 MB"), "{tree}");
+    let at = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+            match &search.adding {
+                Some((_, _, crate::ui::discover::Adding::ChoosingFile { at, .. }, _)) => Some(*at),
+                _ => None,
+            }
+        })
+    };
+    assert_eq!(at(cx), Some(0));
+    cx.simulate_keystrokes("down down");
+    assert_eq!(at(cx), Some(1));
+    // On Stop, Enter is Stop's: it chooses nothing.
+    cx.simulate_keystrokes("shift-tab enter");
+    assert_eq!(at(cx), Some(1), "a button's Enter is its own");
+    shell.update_in(cx, |s, window, cx| s.player_focus.focus(window, cx));
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert_eq!(at(cx), None, "chosen");
+    held(cx);
+    assert!(cx.debug_bounds("handoff-files").is_none());
+    // Escape gives up, and only then the screen is given back.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| window.is_fullscreen()));
+}
+
+/// The bar takes only what its controls are for: a click on its shade is
+/// on the picture, one between its controls does nothing, and once it is
+/// on its way out a click where a control was is on the picture too.
+#[gpui::test]
+fn a_leaving_bar_takes_no_click(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    let mut clock = 0.;
+    play_work(&shell, cx, first);
+    play_through(&shell, cx, &mut clock, 0., 30.);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    shell.update_in(cx, |s, window, cx| s.show_controls(window, cx));
+    cx.run_until_parked();
+    sent.try_iter().count();
+    let seek = cx.debug_bounds("seek").expect("the bar");
+    let clicked = |at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        sent.try_iter().collect::<Vec<_>>()
+    };
+    let shade = gpui::point(seek.center().x, seek.top() - gpui::px(60.));
+    assert_eq!(clicked(shade, cx), [Action::Pause], "the picture");
+    assert_eq!(clicked(shade, cx), [Action::Pause]);
+    // The pointer leaves it alone until it goes, then click where the slider still shows.
+    let middle = cx.debug_bounds("video-input").unwrap().center();
+    cx.simulate_mouse_move(middle, None, gpui::Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(3010));
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| shell.read(cx).bar_visible(window, cx)));
+    assert!(cx.debug_bounds("seek").is_some(), "still fading");
+    assert!(cx.debug_bounds("bar-gone").is_some());
+    assert_eq!(clicked(seek.center(), cx), [Action::Pause], "not a seek");
+}
+
+/// A list on a title page glides to the row the arrows chose, as a shelf
+/// does; with reduced motion it is there at once.
+#[gpui::test]
+fn an_episode_list_glides_to_the_chosen_row(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let all: Vec<_> = (1..=30)
+                .map(|n| episode(n, "Tide", Some("2020-01-01"), None))
+                .collect();
+            let id = r.save_catalog(&series("Coastline", "100"), &all)?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    let at = |cx: &mut VisualTestContext| shell.read_with(cx, |s, _| s.discover.title_scrolled());
+    let frame = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx)
+        });
+        cx.run_until_parked();
+    };
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    for _ in 0..14 {
+        cx.simulate_keystrokes("down");
+    }
+    let mut seen = vec![at(cx)];
+    for _ in 0..30 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        frame(cx);
+        seen.push(at(cx));
+    }
+    assert!(seen.windows(2).all(|w| w[1] <= w[0]), "one way: {seen:?}");
+    let mut stops = seen.clone();
+    stops.dedup();
+    assert!(stops.len() > 5, "in steps: {seen:?}");
+    assert_eq!(seen[seen.len() - 5], at(cx), "and it arrives: {seen:?}");
 }
 
 /// The bar eases out rather than vanishing, unless the system asks apps to

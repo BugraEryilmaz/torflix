@@ -84,8 +84,11 @@ struct History {
     /// The text after the last edit here. Text set from outside starts
     /// a new history.
     after: String,
-    /// The last edit typed a letter: the next one joins it.
+    /// The last edit typed a letter: the next one joins it, unless the
+    /// caret was moved between them.
     typing: bool,
+    /// Where that edit left the caret.
+    at: usize,
     /// An input method is composing: the text before it is noted, and its
     /// commit joins that note, so one Undo gives back what it replaced.
     composed: bool,
@@ -390,7 +393,9 @@ impl Field {
         if self.history.after != self.text {
             self.history = History::default();
         }
-        let joins = ((typing && joinable && self.history.typing) || self.history.composed)
+        let stayed = self.ends() == (self.history.at, None);
+        let joins = ((typing && joinable && stayed && self.history.typing)
+            || self.history.composed)
             && !self.history.undo.is_empty();
         self.history.composed = false;
         if !joins {
@@ -456,6 +461,7 @@ impl Field {
         self.remember(letter, range.is_empty());
         self.text.replace_range(range.clone(), &typed);
         self.settle(range.start + typed.len(), None);
+        self.history.at = range.start + typed.len();
         self.edited();
         true
     }
@@ -493,6 +499,8 @@ impl Field {
     fn go(&mut self, to: usize, extend: bool) -> Outcome {
         let (caret, anchor) = self.ends();
         let anchor = if extend { anchor.or(Some(caret)) } else { None };
+        // What is typed after a move is an edit of its own.
+        self.history.typing = false;
         self.settle(to, anchor);
         Outcome::Changed
     }

@@ -1440,7 +1440,7 @@ fn an_edit_outdates_the_search_in_flight(cx: &mut TestAppContext) {
 fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);
     let hit = |name: &str| torflix_providers::tmdb::Hit {
-        id: 1,
+        id: name.len() as u64,
         kind: torflix_providers::Kind::Movie,
         name: name.into(),
         year: None,
@@ -1469,6 +1469,37 @@ fn a_slow_search_answer_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
         assert_eq!(failure.detail, "timed out");
         s.titles_found(2, Ok(vec![hit("New")]), cx);
         assert_eq!(s.discover.hits[0].name, "New");
+        // The viewer moved to a result before a later answer came: it keeps
+        // the keys where it stands now, or the first one does.
+        s.titles_found(2, Ok(vec![hit("New"), hit("Newer")]), cx);
+        s.discover.selected = 1;
+        s.titles_found(2, Ok(vec![hit("Newest"), hit("New"), hit("Newer")]), cx);
+        assert_eq!(s.discover.selected, 2);
+        s.titles_found(2, Ok(vec![hit("Newest")]), cx);
+        assert_eq!(s.discover.selected, 0);
+    });
+    // Played from the results, a film opens on the player at once, and one
+    // Escape gives up.
+    shell.update_in(cx, |s, window, cx| {
+        s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.show_discover(window, cx);
+        s.discover.mute_sources = true;
+        let generation = s.discover.generation;
+        s.titles_found(generation, Ok(vec![hit("Newest")]), cx);
+        s.discover.focus.focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("p");
+    assert!(cx.debug_bounds("player-opening").is_some());
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.page, Page::Discover);
+        assert!(
+            !s.handoff && s.discover.status.is_empty(),
+            "{}",
+            s.discover.status
+        );
     });
 }
 
@@ -2863,6 +2894,17 @@ fn text_fields_take_accents_emoji_and_input_methods(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-y");
     assert_eq!(text(cx), "漢");
     cx.simulate_keystrokes("ctrl-z end");
+    // Moving the caret ends an edit: what is typed after it is undone on
+    // its own, even where the caret came back to the same place.
+    let before = text(cx);
+    cx.simulate_input("ab");
+    cx.simulate_keystrokes("left right");
+    cx.simulate_input("cd");
+    assert_eq!(text(cx), format!("{before}abcd"));
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(cx), format!("{before}ab"));
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(cx), before);
 
     // While composing, the field leaves typed keys to the input method:
     // the window hands them over and they replace the composition.
@@ -3354,17 +3396,43 @@ fn a_notification_plays_what_it_announces(cx: &mut TestAppContext) {
     // while the news of it is listed as new.
     assert!(!tree.contains("\"label\": \"Coastline"), "{tree}");
     assert!(!tree.contains("Play New episode"), "{tree}");
+    // What is gone does not play; its row leads to the downloads instead.
     assert!(!tree.contains("Play Downloaded: Gone"), "{tree}");
-    let plays: Vec<_> = (0..3)
-        .filter_map(|i| cx.debug_bounds(format!("notification-play-{i}").leak()))
-        .collect();
-    assert_eq!(
-        plays.len(),
-        1,
-        "one row for the episode, none for what is gone"
-    );
-    let play = plays[0];
-    cx.simulate_click(play.center(), gpui::Modifiers::default());
+    assert!(tree.contains("Open Downloads. Downloaded: Gone"), "{tree}");
+    let buttons = (0..3)
+        .filter(|i| {
+            cx.debug_bounds(format!("notification-play-{i}").leak())
+                .is_some()
+        })
+        .count();
+    assert_eq!(buttons, 2, "one row for the episode, one for the download");
+    // Newer news pushes the row down while its Play has the keys: Enter
+    // still plays this episode.
+    let id = "Play Ready to play: Coastline S1 E2";
+    for _ in 0..30 {
+        if focused_label(cx) == id {
+            break;
+        }
+        cx.simulate_keystrokes("tab");
+    }
+    assert_eq!(focused_label(cx), id);
+    store
+        .run_blocking(|r| {
+            let ada = r.profiles()?[0].id;
+            r.notify(ada, "download:1000", "download", "Downloaded: Newer", "")?;
+            Ok(())
+        })
+        .unwrap();
+    shell.update(cx, |s, cx| s.reload_activity(false, cx));
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    assert!(a11y(cx).contains("Downloaded: Newer"), "{}", a11y(cx));
+    assert_eq!(focused_label(cx), id, "the keys stay with the episode");
+    let enter = gpui::Keystroke::parse("enter").unwrap();
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
     for _ in 0..3 {
         store.run_blocking(|_| Ok(())).unwrap();
         cx.run_until_parked();

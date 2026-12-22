@@ -387,7 +387,8 @@ pub struct DiscoverPage {
     /// answers come from, in place of the network.
     #[cfg(test)]
     pub(crate) fake_sources: Option<(Vec<String>, async_channel::Receiver<SearchEvent>)>,
-    /// Tests: a source asked to play never answers, with no network used.
+    /// Tests: a source asked to play, or a title looked up, never answers,
+    /// with no network used.
     #[cfg(test)]
     pub(crate) mute_sources: bool,
     /// The query of the search on its way, and of the results shown: the
@@ -398,32 +399,54 @@ pub struct DiscoverPage {
 
 /// A list row to bring into view once the list is laid out.
 #[derive(Clone, Default)]
-pub(crate) struct Rows(std::rc::Rc<std::cell::RefCell<Option<(usize, ScrollHandle)>>>);
+pub(crate) struct Rows {
+    asked: std::rc::Rc<std::cell::RefCell<Option<(usize, ScrollHandle)>>>,
+    /// On its way there.
+    going: std::rc::Rc<std::cell::RefCell<Option<ScrollHandle>>>,
+    glide: std::rc::Rc<motion::Glide>,
+}
 
 impl Rows {
-    /// Listens for the list's layout and scrolls just enough to show the
+    /// Listens for the list's layout and glides just enough to show the
     /// row asked for, if any.
     pub(crate) fn record(
         &self,
     ) -> impl Fn(Vec<gpui::Bounds<gpui::Pixels>>, &mut Window, &mut App) + 'static {
-        let pending = self.0.clone();
+        let Self {
+            asked,
+            going,
+            glide,
+        } = self.clone();
         move |rows, window, cx| {
-            let Some((index, scroll)) = pending.borrow_mut().take() else {
+            let asked = asked.borrow_mut().take();
+            if let Some((index, scroll)) = asked
+                && let Some(row) = rows.get(index).copied()
+            {
+                let view = scroll.bounds();
+                // Where the row will stand once a glide under way is over.
+                let mut to = glide.target(&scroll);
+                let ahead = to.y - scroll.offset().y;
+                let (top, bottom) = (row.top() + ahead, row.bottom() + ahead);
+                let mut by = gpui::px(0.);
+                if bottom > view.bottom() {
+                    by -= bottom - view.bottom();
+                }
+                if top + by < view.top() {
+                    by += view.top() - (top + by);
+                }
+                to.y += by;
+                glide.aim(&scroll, to);
+                *going.borrow_mut() = Some(scroll);
+            }
+            let Some(scroll) = going.borrow().clone() else {
                 return;
             };
-            let Some(row) = rows.get(index).copied() else {
-                return;
-            };
-            let view = scroll.bounds();
-            let mut offset = scroll.offset();
-            if row.bottom() > view.bottom() {
-                offset.y -= row.bottom() - view.bottom();
+            let before = scroll.offset();
+            glide.advance(&scroll, window, cx);
+            if scroll.offset() == glide.target(&scroll) {
+                *going.borrow_mut() = None;
             }
-            if row.top() < view.top() {
-                offset.y += view.top() - row.top();
-            }
-            if offset != scroll.offset() {
-                scroll.set_offset(offset);
+            if scroll.offset() != before {
                 // A refresh asked for while painting is ignored: ask after.
                 let handle = window.window_handle();
                 cx.defer(move |cx| {
@@ -440,7 +463,7 @@ impl Rows {
 
     /// As `reveal`, where no window is at hand.
     pub(crate) fn show(&self, scroll: &ScrollHandle, index: usize) {
-        *self.0.borrow_mut() = Some((index, scroll.clone()));
+        *self.asked.borrow_mut() = Some((index, scroll.clone()));
     }
 }
 
@@ -449,6 +472,12 @@ impl DiscoverPage {
     #[cfg(test)]
     pub(crate) fn title_scroll_to_top(&self) {
         self.title_scroll.set_offset(gpui::Point::default());
+    }
+
+    /// How far down the title page is scrolled.
+    #[cfg(test)]
+    pub(crate) fn title_scrolled(&self) -> f32 {
+        f32::from(self.title_scroll.offset().y)
     }
 
     /// Back on a title page opened from another: that one again, scrolled
@@ -588,6 +617,39 @@ pub(crate) fn source_label(candidate: &Candidate) -> String {
 
 fn megabytes(bytes: u64) -> String {
     style::size(bytes)
+}
+
+/// How many share a release, as the sites report it.
+fn seeders(candidate: &Candidate) -> String {
+    if candidate.web_seeded {
+        return "served by a web server".to_owned();
+    }
+    match candidate.seeders() {
+        Some(1) => "1 seeder".to_owned(),
+        Some(n) => format!("{n} seeders"),
+        None => "seeders unknown".to_owned(),
+    }
+}
+
+/// How much a release weighs. A pack's size is all of its episodes': it
+/// says so, as only this episode's file is fetched.
+fn weight(candidate: &Candidate) -> String {
+    match (candidate.size.map(megabytes), candidate.pack) {
+        (Some(size), true) => format!("{size} pack"),
+        (Some(size), false) => size,
+        (None, _) => "Size unknown".into(),
+    }
+}
+
+/// What a viewer tells sources apart by, in the order the rows show it.
+pub(crate) fn source_facts(candidate: &Candidate) -> String {
+    format!(
+        "{}, {}, {}, from {}",
+        candidate.quality(),
+        weight(candidate),
+        seeders(candidate),
+        candidate.providers()
+    )
 }
 
 /// The one release date a film's page says: the day it can be watched at
@@ -917,8 +979,16 @@ impl Shell {
             Ok(hits) => {
                 // Finding nothing is said where the results would be.
                 self.discover.status = SharedString::default();
+                // A result the viewer moved to keeps the keys while it is
+                // still found.
+                let held = (self.discover.selected != 0)
+                    .then(|| self.result_identity(self.discover.selected))
+                    .flatten();
                 self.discover.all_hits = hits;
                 self.filter_results();
+                let kept = held.and_then(|id| {
+                    (0..self.discover.hits.len()).find(|i| self.result_identity(*i) == Some(id))
+                });
                 self.discover.searched = std::mem::take(&mut self.discover.asking);
                 // A menu for a result that is gone closes with it.
                 if self.menu.as_ref().is_some_and(|m| {
@@ -933,10 +1003,12 @@ impl Shell {
                 }) {
                     self.menu = None;
                 }
-                self.discover.selected = 0;
-                self.discover
-                    .results_scroll
-                    .set_offset(gpui::Point::default());
+                self.discover.selected = kept.unwrap_or(0);
+                if kept.is_none() {
+                    self.discover
+                        .results_scroll
+                        .set_offset(gpui::Point::default());
+                }
             }
             Err(e) => {
                 self.discover.status = SharedString::default();
@@ -993,6 +1065,10 @@ impl Shell {
             torflix_providers::Kind::Movie => TitleKind::Movie,
             torflix_providers::Kind::Series => TitleKind::Series,
         };
+        // A film asked to play opens as one from Home does.
+        if play && kind == TitleKind::Movie {
+            self.hold_opening(hit.name.clone(), window, cx);
+        }
         self.discover.generation += 1;
         self.discover.searching = false;
         let generation = self.discover.generation;
@@ -1000,9 +1076,16 @@ impl Shell {
         let from = self.page;
         let epoch = self.discover.open_epoch;
         self.discover.status = format!("Opening “{}” · Esc to stop", hit.name).into();
+        #[cfg(test)]
+        if self.discover.mute_sources {
+            cx.notify();
+            return;
+        }
         let (http, store) = (self.http.clone(), self.store.clone());
         let artwork = self.paths.cache.join("artwork");
         let (send, receive) = async_channel::bounded(1);
+        // Its page does not wait for its poster.
+        let (send_art, art) = async_channel::bounded(1);
         let again = hit.clone();
         std::thread::spawn(move || {
             let tmdb_id = hit.id.to_string();
@@ -1036,17 +1119,21 @@ impl Shell {
                     }
                 }
             };
-            let poster = saved
+            let path = saved.as_ref().ok().and_then(|s| s.title.poster.clone());
+            let cached = path
                 .as_ref()
-                .ok()
-                .and_then(|s| s.title.poster.clone())
-                .and_then(|path| poster(&http, &artwork, &path));
-            let _ = send.send_blocking((saved, warning, poster));
+                .and_then(|path| crate::ui::suggestions::cached_artwork(&artwork, path));
+            let missing = path.filter(|_| cached.is_none());
+            let _ = send.send_blocking((saved, warning, cached));
+            if let Some(found) = missing.and_then(|path| poster(&http, &artwork, &path)) {
+                let _ = send_art.send_blocking(found);
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok((saved, warning, poster)) = receive.recv().await else {
                 return;
             };
+            let opened = saved.as_ref().ok().map(|s| s.id);
             let _ = this.update_in(cx, |shell, window, cx| {
                 if shell.discover.generation != generation {
                     return;
@@ -1093,6 +1180,20 @@ impl Shell {
                         };
                         shell.fail(said, retry, e, cx);
                     }
+                }
+            });
+            let Ok(found) = art.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(view) = shell
+                    .discover
+                    .title
+                    .as_mut()
+                    .filter(|view| Some(view.catalog.id) == opened && view.poster.is_none())
+                {
+                    view.poster = Some(found);
+                    cx.notify();
                 }
             });
         })
@@ -1556,8 +1657,8 @@ impl Shell {
         } else if !searching {
             let none = search.candidates.is_empty();
             self.play_failed(if none {
-                "No indexer lists a source for it yet. Try again later, or add your own \
-                 source at the end of this page."
+                "No site lists a source for it yet. Try again later, or add a link of your own \
+                 at the end of this page."
             } else {
                 "No source is a confident match, so nothing started on its own. Choose one \
                  below: each says why it is uncertain."
@@ -1572,7 +1673,10 @@ impl Shell {
         if let Some(view) = self.discover.title.as_mut() {
             view.autoplay = false;
             if let Some(search) = view.search.as_mut() {
-                search.status = "Stopped. Choose a source below.".into();
+                search.status = match search.candidates.is_empty() {
+                    true => "Stopped.".into(),
+                    false => "Stopped. Choose a source below.".into(),
+                };
             }
         }
         self.reveal_sources();
@@ -1826,11 +1930,8 @@ impl Shell {
             starting: Vec::new(),
             passed: Vec::new(),
             adding: None,
-            status: if none && !stopped {
-                "No source providers are turned on.".into()
-            } else {
-                SharedString::default()
-            },
+            // With nowhere to look, the empty list says so.
+            status: SharedString::default(),
             cursor: None,
             started: early.as_ref().map_or_else(Instant::now, |e| e.started),
             trusted: sources::trusted(&saved),
@@ -1838,7 +1939,10 @@ impl Shell {
         });
         self.discover.search_generation += 1;
         if none {
-            self.reveal_sources();
+            // What stopped Play is told at the top.
+            if !stopped {
+                self.reveal_sources();
+            }
             cx.notify();
             return;
         }
@@ -1982,9 +2086,6 @@ impl Shell {
                                 SEARCH_DEADLINE.as_secs()
                             ));
                         }
-                    }
-                    if search.candidates.is_empty() {
-                        search.status = "No sources found. Add a magnet link or .torrent URL below, or add a Torznab endpoint or feed in Settings.".into();
                     }
                     log::info!(
                         "Source search finished in {:.1} s with {} releases",
@@ -2549,6 +2650,11 @@ impl Shell {
         let worker = cancel.clone();
         let checked = metainfo.clone();
         let background = self.background.clone();
+        #[cfg(test)]
+        if self.discover.mute_sources {
+            cx.notify();
+            return;
+        }
         std::thread::spawn(move || {
             let verified = if play {
                 // The engine that reads its start plays it, as for a source
@@ -2973,7 +3079,12 @@ impl Shell {
 
     /// Up, Down and Enter while the viewer is asked which file of a
     /// torrent holds the title. False when no file is being chosen.
-    fn file_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn file_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
             return false;
         };
@@ -2993,6 +3104,17 @@ impl Shell {
                 }
             }
             _ => return false,
+        }
+        // Asked over the player, the list scrolls on its own.
+        if self.handoff
+            && let Some((_, _, Adding::ChoosingFile { at, .. }, _)) = self
+                .discover
+                .title
+                .as_ref()
+                .and_then(|t| t.search.as_ref())
+                .and_then(|s| s.adding.as_ref())
+        {
+            self.chrome.panel_rows.show(&self.chrome.panel_scroll, *at);
         }
         true
     }
@@ -4687,6 +4809,10 @@ impl Shell {
             let why = view.trouble.clone()?;
             // With no provider on, the one way on is Settings' Sources.
             let unsourced = view.search.as_ref().is_some_and(|s| s.providers.is_empty());
+            let nothing = view
+                .search
+                .as_ref()
+                .is_some_and(|s| s.done && s.candidates.is_empty());
             let ways = if unsourced {
                 div().child(
                     style::button("trouble-settings", "Open Sources settings", true)
@@ -4704,13 +4830,16 @@ impl Shell {
                             .text_sm()
                             .on_click(cx.listener(|this, _, w, cx| this.retry_play(w, cx))),
                     )
-                    .child(
-                        style::button("trouble-sources", "Choose a source", false)
-                            .text_sm()
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.choose_title_source(w, cx)),
-                            ),
-                    )
+                    // Only where there is one to choose.
+                    .when(!nothing, |row| {
+                        row.child(
+                            style::button("trouble-sources", "Choose a source", false)
+                                .text_sm()
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.choose_title_source(w, cx)),
+                                ),
+                        )
+                    })
             };
             return Some(
                 motion::appear(
@@ -4921,7 +5050,11 @@ impl Shell {
             .overflow_hidden()
             .shadow_lg()
             .child(match view.poster.clone() {
-                Some(path) => img(path).size_full().into_any_element(),
+                Some(path) => motion::fade(
+                    SharedString::from(format!("title-poster-{}", view.catalog.id)),
+                    img(path).size_full(),
+                )
+                .into_any_element(),
                 // As its cards show it.
                 None => crate::ui::card::placeholder(&t.name.clone().into(), "").into_any_element(),
             });
@@ -5561,7 +5694,11 @@ impl Shell {
         // says so; it does not lead a page that already has its Play. Nor
         // does it after a failure, where Try again leads.
         let leads = in_library.is_none() && view.trouble.is_none();
-        let saved_note = in_library.filter(|_| !trying).map(|title| {
+        let starred = view
+            .search
+            .as_ref()
+            .is_some_and(|s| automatic(&s.ranked).is_some());
+        let saved_note = in_library.filter(|_| !trying && starred).map(|title| {
             div().text_sm().text_color(rgb(MUTED)).child(format!(
                 "“{title}” is in your library, and Play uses its saved source. Play best match \
                  starts the starred source instead."
@@ -5791,17 +5928,66 @@ impl Shell {
                         .child(search.status.clone()),
                 )
             })
-            // Said once: a Play that stopped for want of providers has the
-            // way to Settings in its banner.
+            // An empty list says so where the rows would be, with both ways
+            // on. A Play that stopped for want of sites has the way to
+            // Settings in its banner.
             .when(
-                search.providers.is_empty() && !starting && view.trouble.is_none(),
+                search.done && search.candidates.is_empty() && !starting,
                 |group| {
+                    let unsourced = search.providers.is_empty();
+                    let said = if unsourced {
+                        "Torflix has no site to search yet. Add one in Settings, or paste a \
+                         link you have."
+                    } else if troubled == search.providers.len() {
+                        "None of your sites answered. Refresh in a moment, or paste a link you \
+                         have."
+                    } else {
+                        "None of the sites that answered lists it. New releases can take a day \
+                         to show up. A link you have works too."
+                    };
                     group.child(
-                        style::button("sources-settings", "Open Sources settings", true)
-                            .text_sm()
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.show_settings_at(crate::ui::settings::Category::Sources, w, cx)
-                            })),
+                        div()
+                            .id("sources-empty")
+                            .debug_selector(|| "sources-empty".into())
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(rgb(style::ROW))
+                            .child(note("sources-empty-why", said))
+                            .child(
+                                choices()
+                                    .child(
+                                        style::button("sources-add-link", "Add a link", false)
+                                            .debug_selector(|| "sources-add-link".into())
+                                            .text_sm()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.discover.manual.focus.focus(window, cx);
+                                                this.discover.title_scroll.scroll_to_bottom();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(!unsourced || view.trouble.is_none(), |row| {
+                                        row.child(
+                                            style::button(
+                                                "sources-settings",
+                                                "Open Sources settings",
+                                                unsourced && view.trouble.is_none(),
+                                            )
+                                            .text_sm()
+                                            .on_click(
+                                                cx.listener(|this, _, w, cx| {
+                                                    this.show_settings_at(
+                                                        crate::ui::settings::Category::Sources,
+                                                        w,
+                                                        cx,
+                                                    )
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            ),
                     )
                 },
             );
@@ -6499,28 +6685,13 @@ fn source_row(
         }
         _ => (badge, None),
     };
-    let quality = candidate.quality();
     // The heading is what a viewer chooses by: how sharp, HDR, which cut.
     // How it was made (WEB-DL, H.264) is for whoever knows those words.
     let (headline, made) = plain_quality(candidate);
-    // A pack's size is all of its episodes': the row says so, as only
-    // this episode's file is fetched.
-    let size = match (candidate.size.map(megabytes), candidate.pack) {
-        (Some(size), true) => format!("{size} pack"),
-        (Some(size), false) => size,
-        (None, _) => "Size unknown".into(),
-    };
-    // How many share it, as the sites report it: the count for a screen
-    // reader and for details, one word of health in the row.
-    let seeders = if candidate.web_seeded {
-        "served by a web server".to_owned()
-    } else {
-        match candidate.seeders() {
-            Some(1) => "1 seeder".to_owned(),
-            Some(n) => format!("{n} seeders"),
-            None => "seeders unknown".to_owned(),
-        }
-    };
+    let size = weight(candidate);
+    // The count of who shares it for a screen reader and for details, one
+    // word of health in the row.
+    let seeders = seeders(candidate);
     let health = health_word(candidate).to_owned();
     let from = candidate.providers();
     // A reason that quotes a file's own name keeps it for the details.
@@ -6566,10 +6737,15 @@ fn source_row(
     }
     .join(" · ");
     let reasons = reasons.join(" · ");
+    let which = source_facts(candidate);
+    // The release's own name only where the row shows it.
     let label = format!(
-        "{}. {badge}{}. {quality}, {size}, {seeders}, from {from}. {reasons}",
-        candidate.name,
-        plays.as_ref().map(|p| format!(". {p}")).unwrap_or_default()
+        "{which}. {badge}{}. {reasons}{}",
+        plays.as_ref().map(|p| format!(". {p}")).unwrap_or_default(),
+        match titled {
+            true => format!(". Release {}", candidate.name),
+            false => String::new(),
+        }
     );
     let column = |width: f32, text: String| div().w(px(width)).flex_none().truncate().child(text);
 
@@ -6608,10 +6784,7 @@ fn source_row(
                 // The star marks the best match. The list's one leading
                 // button is Play best match, above it.
                 style::button(("source-play", index), "▶ Play", false)
-                    .aria_label(SharedString::from(format!(
-                        "Check and play {}",
-                        candidate.name
-                    )))
+                    .aria_label(SharedString::from(format!("Play {which}")))
                     .aria_keyshortcuts("Enter")
                     .text_sm()
                     .py_1()
@@ -6629,8 +6802,7 @@ fn source_row(
                 actions.child(
                     style::quiet(("source-add", index), "Add to library")
                         .aria_label(SharedString::from(format!(
-                            "Check {} and save it to your library without playing",
-                            candidate.name
+                            "Save to your library without playing: {which}"
                         )))
                         .aria_keyshortcuts("A")
                         .text_sm()
@@ -6742,7 +6914,6 @@ fn source_row(
         .border_color(rgb(match cursor {
             Cursor::Focused => style::FOCUS,
             Cursor::Chosen => 0x8a88a6,
-            Cursor::None if best || progress == Progress::Starting => ACCENT,
             Cursor::None => style::ROW,
         }))
         .when(rejected, |row| row.opacity(0.6))
