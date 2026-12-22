@@ -58,7 +58,10 @@ pub(crate) fn describe(status: &Status) -> String {
     }
 }
 
-actions!(update_offer, [InstallOffer, SkipOffer, LeaveOffer]);
+actions!(
+    update_offer,
+    [InstallOffer, SkipOffer, NextInOffer, PreviousInOffer]
+);
 
 /// The update offer's keys, while it has focus.
 pub fn bind_keys(cx: &mut App) {
@@ -66,7 +69,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", InstallOffer, context),
         KeyBinding::new("escape", SkipOffer, context),
-        KeyBinding::new("tab", LeaveOffer, context),
+        KeyBinding::new("tab", NextInOffer, context),
+        KeyBinding::new("shift-tab", PreviousInOffer, context),
     ]);
 }
 
@@ -76,8 +80,31 @@ impl Shell {
         self.quit(cx);
     }
 
+    /// Which part of the offer has the keys: itself, or one of its buttons.
+    fn offer_part(&self, window: &Window) -> Option<usize> {
+        let [install, skip] = &self.update_offer_buttons;
+        [&self.update_offer_focus, install, skip]
+            .iter()
+            .position(|part| part.is_focused(window))
+    }
+
+    /// Tab goes through the offer's buttons, then on to the shelves; back
+    /// from them it leads to the offer, and on to the bar above.
+    fn step_offer(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let [install, skip] = &self.update_offer_buttons;
+        match (self.offer_part(window), back) {
+            (Some(0), false) => install.focus(window, cx),
+            (Some(1), false) => skip.focus(window, cx),
+            (Some(2), true) => install.focus(window, cx),
+            (Some(1), true) => self.update_offer_focus.focus(window, cx),
+            (_, false) => self.focus_shelf(window, cx),
+            (_, true) => cx.propagate(),
+        }
+        cx.notify();
+    }
+
     fn skip_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.update_offer_focus.is_focused(window);
+        let focused = self.offer_part(window).is_some();
         self.update_offer = None;
         if focused {
             self.focus_shelf(window, cx);
@@ -103,9 +130,20 @@ impl Shell {
                 .aria_label(SharedString::from(format!(
                     "{line}. Installing restarts Torflix. Enter installs, Escape skips."
                 )))
-                .on_action(cx.listener(|this, _: &InstallOffer, _, cx| this.install_offer(cx)))
+                .on_action(cx.listener(|this, _: &InstallOffer, w, cx| {
+                    // A button with the keys takes Enter itself.
+                    match this.update_offer_focus.is_focused(w) {
+                        true => this.install_offer(cx),
+                        false => cx.propagate(),
+                    }
+                }))
                 .on_action(cx.listener(|this, _: &SkipOffer, w, cx| this.skip_offer(w, cx)))
-                .on_action(cx.listener(|this, _: &LeaveOffer, w, cx| this.focus_shelf(w, cx)))
+                .on_action(
+                    cx.listener(|this, _: &NextInOffer, w, cx| this.step_offer(false, w, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &PreviousInOffer, w, cx| this.step_offer(true, w, cx)),
+                )
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -132,6 +170,7 @@ impl Shell {
                 .child(
                     button_style(true)
                         .id("update-offer-install")
+                        .track_focus(&self.update_offer_buttons[0])
                         .debug_selector(|| "update-offer-install".into())
                         .role(Role::Button)
                         .aria_label("Install and restart")
@@ -141,6 +180,7 @@ impl Shell {
                 .child(
                     button_style(false)
                         .id("update-offer-skip")
+                        .track_focus(&self.update_offer_buttons[1])
                         .debug_selector(|| "update-offer-skip".into())
                         .role(Role::Button)
                         .aria_label("Skip this update for now")

@@ -5538,6 +5538,7 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
     assert_eq!(sent.try_iter().count(), 0);
 }
 
+mod ends;
 mod exact;
 mod held;
 mod journey;
@@ -5674,10 +5675,11 @@ fn the_update_offer_works_from_the_keyboard(cx: &mut TestAppContext) {
     };
     assert_eq!(focused(&shell, cx), Some(0));
 
-    // Back from the first shelf reaches the offer; Tab returns to the shelf.
+    // Back from the first shelf reaches the offer; Tab goes through its two
+    // buttons and returns to the shelf.
     cx.simulate_keystrokes("shift-tab");
     assert!(offer_focused(&shell, cx));
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab tab tab");
     assert_eq!(focused(&shell, cx), Some(0));
 
     // Escape skips and gives focus back to the shelves.
@@ -5713,7 +5715,7 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
     assert!(!on_offer(&shell, cx), "the welcome keeps focus");
     cx.simulate_keystrokes("shift-tab");
     assert!(on_offer(&shell, cx));
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab tab tab");
     assert_eq!(focused(&shell, cx), Some(0));
     // It says where playing comes from, and leads to Sources.
     cx.simulate_accessibility_activation();

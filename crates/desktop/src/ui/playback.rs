@@ -929,9 +929,9 @@ impl Shell {
                     self.change_profile(move |s| s.volume = volume, window, cx);
                 }
                 // Played on activation and never showed a frame: the title
-                // page tries the best release instead.
-                // The player reports a duration once the file is open.
-                let unplayed = session.state.duration.is_none();
+                // page tries the best release instead. A length alone is
+                // only an open file, not a picture.
+                let unplayed = !session.opened;
                 // The next episode is found from this one's history.
                 let stopped_saving = session.saving.is_some();
                 // Settings or the profile picker stay open if the viewer is there.
@@ -962,14 +962,14 @@ impl Shell {
                     self.page = self.previous();
                 }
                 // An episode finished from a page with no place for the next
-                // one's offer (Activity, Downloads, search) returns Home,
-                // where it is offered.
+                // one's offer (Settings, say) returns Home, where it is
+                // offered.
                 if was_playing
                     && !asks
                     && after == AfterStop::Return
                     && matches!(result, Ok(End::Natural))
                     && session.next.is_some()
-                    && !matches!(self.page, Page::Home | Page::Title)
+                    && !self.page.takes_offer()
                 {
                     self.navigate(Page::Home);
                 }
@@ -1073,14 +1073,16 @@ impl Shell {
                             shell.play_other(window, cx);
                         }
                         AfterStop::Return => {
-                            shell.refresh(Some(card), window, cx);
+                            // Unless something else was asked for since.
+                            let still = shell.openings == opening;
+                            shell.refresh(still.then_some(card), window, cx);
                             // A title page shows the episodes just watched.
                             if shell.page == Page::Title {
                                 shell.load_following(cx);
                             }
                             if let Some(work) = finished {
                                 if !asks {
-                                    shell.offer_next(work, stayed, window, cx);
+                                    shell.offer_next(work, stayed, opening, window, cx);
                                 }
                                 // A finished title seeds suggestions.
                                 shell.refresh_suggestions(window, cx);

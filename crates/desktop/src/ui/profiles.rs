@@ -28,6 +28,41 @@ pub struct Picker {
     tiles: crate::ui::discover::Rows,
 }
 
+/// A tile's side, and the room between two and around them all, in rems.
+const TILE: f32 = 9.375;
+const GAP: f32 = 1.;
+const AROUND: f32 = 1.5;
+
+/// How many tiles stand side by side in the window.
+fn columns(window: &Window) -> usize {
+    let room = window.viewport_size().width / window.rem_size() - 2. * AROUND;
+    (((room + GAP) / (TILE + GAP)).floor() as usize).max(1)
+}
+
+/// How many rows `count` tiles take.
+fn rows(count: usize, window: &Window) -> usize {
+    count.div_ceil(columns(window))
+}
+
+/// The tile above or under tile `at` of `count`, in rows of `columns`: the
+/// last row stands in the middle. `at` itself where there is none.
+fn beside(at: usize, count: usize, columns: usize, down: bool) -> usize {
+    let row = at / columns;
+    let to = match down {
+        true => row + 1,
+        false if row == 0 => return at,
+        false => row - 1,
+    };
+    if to * columns >= count {
+        return at;
+    }
+    let length = |row: usize| (count - row * columns).min(columns);
+    // Twice the distance from the middle, so half a tile counts.
+    let middle = (2 * (at % columns) + 1) as isize - length(row) as isize;
+    let place = (middle + length(to) as isize - 1) / 2;
+    to * columns + place.clamp(0, length(to) as isize - 1) as usize
+}
+
 impl Picker {
     pub fn new(cx: &mut App) -> Self {
         Self {
@@ -162,6 +197,10 @@ impl Shell {
         match event.keystroke.key.as_str() {
             "left" => self.picker.selected = self.picker.selected.saturating_sub(1),
             "right" => self.picker.selected = (self.picker.selected + 1).min(count - 1),
+            "up" | "down" if rows(count, window) > 1 => {
+                let down = event.keystroke.key == "down";
+                self.picker.selected = beside(self.picker.selected, count, columns(window), down);
+            }
             "home" => self.picker.selected = 0,
             "end" => self.picker.selected = count - 1,
             // A focused button presses itself.
@@ -221,7 +260,7 @@ impl Shell {
                 .aria_position_in_set(id + 1)
                 .aria_size_of_set(count)
                 // In rems: larger text keeps the name in view.
-                .size(gpui::rems(9.375))
+                .size(gpui::rems(TILE))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -241,7 +280,7 @@ impl Shell {
                 }))
                 .hover(|s| s.bg(rgb(0x2a2940)))
         };
-        let room = window.rem_size() * 9.375 - px(28.);
+        let room = window.rem_size() * TILE - px(28.);
         let mut tiles = Vec::with_capacity(count);
         for (i, profile) in self.profiles.iter().enumerate() {
             let selected = self.picker.selected == i;
@@ -417,10 +456,16 @@ impl Shell {
                     }))
                 })
         });
+        let in_rows = rows(count, window) > 1;
         let hint = if self.profiles.is_empty() {
             "Profiles keep separate history and playback settings. Name the first one."
         } else if self.profile.is_some() {
-            "← → choose · Enter open · Esc back to Home"
+            match in_rows {
+                true => "Arrows choose · Enter open · Esc back to Home",
+                false => "← → choose · Enter open · Esc back to Home",
+            }
+        } else if in_rows {
+            "Arrows choose · Enter open"
         } else {
             "← → choose · Enter open"
         };

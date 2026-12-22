@@ -366,6 +366,17 @@ struct Bench {
     renders: Vec<f32>,
 }
 
+impl Page {
+    /// The next episode's offer has a place here, when an episode started
+    /// from this page ends.
+    pub(crate) fn takes_offer(self) -> bool {
+        matches!(
+            self,
+            Self::Home | Self::Title | Self::Discover | Self::Activity | Self::Downloads
+        )
+    }
+}
+
 /// What to do once the running session has saved its last checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AfterStop {
@@ -462,8 +473,8 @@ pub struct Shell {
     pub(crate) menu_gone: Option<(crate::ui::menu::MenuFace, gpui::Task<()>)>,
     /// The line of notice as it was last drawn, on which page, and once
     /// cleared, while it leaves.
-    pub(crate) notice_was: Option<(SharedString, Page)>,
-    pub(crate) notice_gone: Option<(SharedString, gpui::Task<()>)>,
+    pub(crate) notice_was: Option<(SharedString, Page, bool)>,
+    pub(crate) notice_gone: Option<(SharedString, bool, gpui::Task<()>)>,
     /// The finished download whose own file was asked for, where its title
     /// plays from another source by now.
     pub(crate) copy_played: Option<i64>,
@@ -554,6 +565,8 @@ pub struct Shell {
     pub(crate) update_offer: Option<String>,
     /// The offer's place in Tab order, before the welcome and the shelves.
     pub(crate) update_offer_focus: FocusHandle,
+    /// Its Install and Skip.
+    pub(crate) update_offer_buttons: [FocusHandle; 2],
     pub(crate) activity: crate::ui::activity::ActivityPage,
     /// The tray icon, whose menu shows whether background work is paused.
     pub tray: Option<Rc<crate::platform::tray::Tray>>,
@@ -712,6 +725,7 @@ impl Shell {
             restart_after_quit: false,
             update_offer: None,
             update_offer_focus: cx.focus_handle().tab_stop(true).tab_index(-2),
+            update_offer_buttons: [cx.focus_handle(), cx.focus_handle()],
             activity: crate::ui::activity::ActivityPage::new(cx),
             tray: None,
             media: None,
@@ -1295,10 +1309,10 @@ impl Shell {
     }
 
     /// Where a shelf is among the children of Home's scroller: after the
-    /// welcome, the next episode's offer and the lead. A shelf the lead
-    /// stands in for is at the lead's place.
+    /// welcome and the lead. A shelf the lead stands in for is at the
+    /// lead's place.
     fn shelf_place(&self, shelf: usize) -> usize {
-        let before = usize::from(self.welcome.is_some()) + usize::from(self.autoplay.is_some());
+        let before = usize::from(self.welcome.is_some());
         match self.lead() {
             Some((solo, true)) if solo == shelf => before,
             Some((solo, true)) if solo < shelf => before + shelf,
@@ -1857,7 +1871,7 @@ impl Shell {
         self.page_glide.advance(&self.page_scroll, window, cx);
         let header = self.nav_bar(window, cx);
         let welcome = self.welcome_view(window, cx);
-        let countdown = self.autoplay_view(cx);
+        let next = self.offer_line(cx);
         let offer = self.update_offer_view(window, cx);
         let lead = self.lead_view(window, cx);
         // A shelf the lead stands in for has no row of its own.
@@ -2028,6 +2042,7 @@ impl Shell {
             .child(header)
             // Outside the scroller, whose children line up with the shelves.
             .children(offer.map(|offer| div().px_6().pb_6().child(offer)))
+            .children(next.map(|next| next.pt_5()))
             .child(
                 div()
                     .id("shelves")
@@ -2041,7 +2056,6 @@ impl Shell {
                     .flex_col()
                     .gap_6()
                     .children(welcome)
-                    .children(countdown)
                     .children(lead)
                     .children(shelves),
             )

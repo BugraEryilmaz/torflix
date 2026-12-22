@@ -78,6 +78,15 @@ fn not_switched(why: &str) -> String {
     )
 }
 
+/// Where reading the title's saved sources stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Read {
+    #[default]
+    Asked,
+    Done,
+    Failed,
+}
+
 /// A session's sources and switch state.
 pub struct Switcher {
     pub sender: mpsc::Sender<Request>,
@@ -85,6 +94,7 @@ pub struct Switcher {
     /// What plays now. Known once the session has opened it.
     pub origin: Option<Origin>,
     pub sources: Vec<SavedSource>,
+    pub read: Read,
     /// A source waiting for the viewer to confirm a different cut.
     pub confirm: Option<(usize, String)>,
     pub pending: Option<Pending>,
@@ -108,6 +118,7 @@ impl Switcher {
             keep: Keep::default(),
             origin: None,
             sources: Vec::new(),
+            read: Read::default(),
             confirm: None,
             pending: None,
             generation: 0,
@@ -321,6 +332,11 @@ impl Shell {
         else {
             return;
         };
+        if let Some(session) = self.session.as_mut()
+            && session.switcher.read == Read::Failed
+        {
+            session.switcher.read = Read::Asked;
+        }
         let reply = self.store.run(move |r| r.sources(work));
         cx.spawn_in(window, async move |this, cx| {
             let found = reply.await;
@@ -331,6 +347,7 @@ impl Shell {
                 match found {
                     Ok(sources) => {
                         session.switcher.sources = sources;
+                        session.switcher.read = Read::Done;
                         // A source found for it from its page: switch now.
                         let wanted = session.switcher.want.take().and_then(|(hash, file)| {
                             session.switcher.sources.iter().position(|s| {
@@ -343,8 +360,7 @@ impl Shell {
                     }
                     Err(e) => {
                         log::warn!("Cannot read the saved sources: {e:#}");
-                        session.switcher.status =
-                            "Its saved sources could not be read. Close this and try again.".into()
+                        session.switcher.read = Read::Failed;
                     }
                 }
                 cx.notify();
@@ -760,12 +776,56 @@ impl Shell {
                     ),
             );
         }
-        if switcher.sources.is_empty() {
-            list = list.child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child("This title has one source so far."),
-            );
+        match switcher.read {
+            Read::Done if switcher.sources.is_empty() => {
+                list = list.child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child("This title has one source so far."),
+                );
+            }
+            Read::Asked if switcher.sources.is_empty() => {
+                list = list.child(
+                    crate::ui::motion::waiting(
+                        "sources-reading-ring",
+                        "Reading its saved sources…",
+                        0xffffff,
+                    )
+                    .id("sources-reading")
+                    .debug_selector(|| "sources-reading".into())
+                    .role(Role::Status)
+                    .aria_label("Reading its saved sources")
+                    .text_color(rgb(MUTED)),
+                );
+            }
+            Read::Failed => {
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("sources-unread")
+                                .role(Role::Alert)
+                                .aria_label("Its saved sources could not be read.")
+                                .text_color(rgb(style::CAUTION))
+                                .child("Its saved sources could not be read."),
+                        )
+                        .child(
+                            style::tab_button("sources-again", "Try again", false)
+                                .debug_selector(|| "sources-again".into())
+                                .aria_label("Read its saved sources again")
+                                .text_sm()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.load_sources(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            Read::Asked | Read::Done => {}
         }
         // More are looked for here, over the picture, while this one plays
         // on; one chosen takes over at the same moment.

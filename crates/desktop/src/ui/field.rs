@@ -126,6 +126,15 @@ fn from16(text: &str, unit: usize) -> usize {
     text.len()
 }
 
+/// `at`, or the end of the character it fell inside of: what is typed or
+/// taken out can join its neighbours into one, as a joiner does two emoji.
+fn whole(text: &str, at: usize) -> usize {
+    text.grapheme_indices(true)
+        .map(|(start, _)| start)
+        .find(|start| *start >= at)
+        .unwrap_or(text.len())
+}
+
 /// Where a word starts, before `at`: words as Unicode bounds them, so an
 /// accent typed as its own code point stays with its letter.
 fn word_start(text: &str, at: usize) -> usize {
@@ -492,8 +501,9 @@ impl Field {
         let letter = typed.chars().all(|c| c.is_alphanumeric());
         self.remember(letter, range.is_empty());
         self.text.replace_range(range.clone(), &typed);
-        self.settle(range.start + typed.len(), None);
-        self.history.at = range.start + typed.len();
+        let at = whole(&self.text, range.start + typed.len());
+        self.settle(at, None);
+        self.history.at = at;
         self.edited();
         true
     }
@@ -504,7 +514,7 @@ impl Field {
         }
         self.remember(false, false);
         self.text.replace_range(range.clone(), "");
-        self.settle(range.start, None);
+        self.settle(whole(&self.text, range.start), None);
         self.edited();
         true
     }
@@ -911,5 +921,26 @@ mod tests {
         assert_eq!(word(text.len()), "night");
         assert_eq!(word_at("a  - b", 3), (1, 5), "the gap between two");
         assert_eq!(word_at("", 0), (0, 0));
+    }
+
+    /// A joiner typed or left between two emoji makes them one: the caret is
+    /// after it, never inside.
+    #[gpui::test]
+    fn the_caret_never_stands_inside_a_character(cx: &mut gpui::TestAppContext) {
+        let mut field = cx.update(|cx| Field::new(cx.focus_handle(), 50, false));
+        let (man, joiner, girl) = ("\u{1F468}", "\u{200D}", "\u{1F467}");
+        field.text = format!("{man}{girl}");
+        field.settle(man.len(), None);
+        assert!(field.insert(joiner));
+        assert_eq!(field.text.graphemes(true).count(), 1);
+        assert_eq!(field.ends().0, field.text.len());
+        // What stood between them is taken out.
+        field.text = format!("{man}{joiner}x{girl}");
+        let x = man.len() + joiner.len();
+        assert!(field.remove(x..x + 1));
+        assert_eq!(field.text.graphemes(true).count(), 1);
+        assert_eq!(field.ends().0, field.text.len());
+        assert_eq!(whole("ab", 1), 1);
+        assert_eq!(whole("", 0), 0);
     }
 }

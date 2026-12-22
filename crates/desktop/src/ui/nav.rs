@@ -156,14 +156,16 @@ impl Shell {
     /// Below this width, in rems, the bar drops its wordmark and labels.
     /// The line of notice that was just cleared: it folds up as it fades,
     /// out of reach of the keys and the pointer.
-    fn notice_leaving(&mut self, shown: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    ///
+    /// `line` is whether it has a line of its own, and not a place in the bar.
+    fn notice_leaving(&mut self, line: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.notice.is_empty() {
-            self.notice_was = shown.then(|| (self.notice.clone(), self.page));
+            self.notice_was = Some((self.notice.clone(), self.page, line));
             self.notice_gone = None;
             return None;
         }
         // Another page has its own arrival.
-        if let Some((was, page)) = self.notice_was.take()
+        if let Some((was, page, line)) = self.notice_was.take()
             && page == self.page
             && !cx.reduce_motion()
         {
@@ -176,9 +178,13 @@ impl Shell {
                     cx.notify();
                 });
             });
-            self.notice_gone = Some((was, gone));
+            self.notice_gone = Some((was, line, gone));
         }
-        let (was, _) = self.notice_gone.as_ref()?;
+        let (was, line, _) = self.notice_gone.as_ref()?;
+        if !line {
+            // It fades where it stood, in the bar.
+            return None;
+        }
         let height = self.notice_height.get();
         Some(
             div()
@@ -314,6 +320,10 @@ impl Shell {
         let long = self.notice.chars().count() > NOTICE_INLINE || compact || failure.is_some();
         let notice = self.notice.clone();
         let leaving = self.notice_leaving(long, cx);
+        let fading = self
+            .notice_gone
+            .as_ref()
+            .and_then(|(was, line, _)| (!line).then(|| was.clone()));
         let notice_height = self.notice_height.clone();
         let bar = div()
             .id("top-bar")
@@ -404,9 +414,24 @@ impl Shell {
             .child(
                 div()
                     .id("notice")
-                    .role(Role::Status)
-                    .aria_label(self.notice.clone())
+                    // One with a line of its own is said there.
+                    .when(!long && !self.notice.is_empty(), |slot| {
+                        slot.role(Role::Status).aria_label(self.notice.clone())
+                    })
                     .flex_1()
+                    .when_some(fading, |slot, was| {
+                        slot.min_w(px(40.)).px_3().child(
+                            div()
+                                .debug_selector(|| "notice-short-leaving".into())
+                                .truncate()
+                                .child(was)
+                                .with_animation(
+                                    "notice-short-out",
+                                    gpui::Animation::new(crate::ui::motion::LEAVE),
+                                    |words, gone| words.opacity((1. - gone).clamp(0., 1.)),
+                                ),
+                        )
+                    })
                     // No room is kept for what is not said here.
                     .when(!long && !self.notice.is_empty(), |slot| {
                         slot.min_w(px(40.)).px_3()

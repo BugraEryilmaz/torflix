@@ -335,6 +335,11 @@ fn news_of_a_lost_download_leads_to_downloads(cx: &mut TestAppContext) {
     let tree = gone(State::Complete, cx);
     assert!(tree.contains("Play Downloaded: Coastline"), "{tree}");
     let tree = gone(State::Missing, cx);
+    assert!(
+        tree.contains("Its file is not where it was saved"),
+        "{tree}"
+    );
+    assert!(tree.contains("File missing"), "{tree}");
     assert!(!tree.contains("Play Downloaded: Coastline"), "{tree}");
     super::click(cx, "notification-play-0");
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));

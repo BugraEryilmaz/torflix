@@ -123,7 +123,27 @@ pub struct Browse {
     pub lacks: Option<Kind>,
 }
 
+/// A genre as one of its filters left it.
+struct GenreRead {
+    genre: String,
+    kind: Option<TitleKind>,
+    hits: Vec<Hit>,
+    browse: Browse,
+    missing: Vec<Kind>,
+    selected: usize,
+    scrolled: gpui::Point<gpui::Pixels>,
+}
+
 impl Browse {
+    /// Left for another filter: what was being read is asked for again.
+    fn left(mut self) -> Self {
+        if self.asking {
+            self.asking = false;
+            self.failed = self.page == 0 || self.again;
+        }
+        self
+    }
+
     /// A first page part of which did not come: it is asked for again
     /// before the next.
     fn partial() -> Self {
@@ -379,6 +399,8 @@ pub struct DiscoverPage {
     /// The same for the filters the viewer left, for this search: movies,
     /// series and all are read apart.
     aside: Vec<(Option<TitleKind>, Browse)>,
+    /// The same for the genre browsed, whose kinds are lists of their own.
+    genre_aside: Vec<GenreRead>,
     /// The kinds whose first titles did not come yet.
     missing: Vec<torflix_providers::Kind>,
     /// Every genre is offered, not only the common ones.
@@ -558,6 +580,7 @@ impl DiscoverPage {
             browsing: None,
             browse: Browse::default(),
             aside: Vec::new(),
+            genre_aside: Vec::new(),
             missing: Vec::new(),
             more_genres: false,
             selected: 0,
@@ -902,6 +925,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Its other filters keep what they read; another genre's go.
+        let kind = self.discover.kind;
+        self.discover
+            .genre_aside
+            .retain(|read| Some(&read.genre) == genre.as_ref() && read.kind != kind);
         self.discover.genre = genre.clone();
         self.discover.selected = 0;
         self.discover.generation += 1;
@@ -1015,8 +1043,9 @@ impl Shell {
         }
     }
 
-    /// Show movies, series or both. A genre being browsed is read again for
-    /// the kind chosen, so its first page is full of them.
+    /// Show movies, series or both. A genre being browsed is read for the
+    /// kind chosen, so its first page is full of them, and is as it was left
+    /// when that kind was chosen before.
     pub(crate) fn choose_kind(
         &mut self,
         kind: Option<TitleKind>,
@@ -1027,9 +1056,37 @@ impl Shell {
             return;
         }
         let left = std::mem::replace(&mut self.discover.kind, kind);
-        self.discover.selected = 0;
+        let selected = std::mem::take(&mut self.discover.selected);
         let genre = self.discover.genre.clone();
         if genre.is_some() && self.discover.query.text.trim().is_empty() {
+            if let Some(genre) = self.discover.browsing.clone() {
+                self.discover.genre_aside.push(GenreRead {
+                    genre,
+                    kind: left,
+                    hits: std::mem::take(&mut self.discover.all_hits),
+                    browse: std::mem::take(&mut self.discover.browse).left(),
+                    missing: std::mem::take(&mut self.discover.missing),
+                    selected,
+                    scrolled: self.discover.results_scroll.offset(),
+                });
+            }
+            let reads = &self.discover.genre_aside;
+            if let Some(at) = reads.iter().position(|read| read.kind == kind) {
+                let read = self.discover.genre_aside.remove(at);
+                // An answer on its way is for the filter just left.
+                self.discover.generation += 1;
+                self.discover.searching = false;
+                self.discover.status = SharedString::default();
+                self.discover.browsing = Some(read.genre);
+                self.discover.all_hits = read.hits;
+                self.discover.browse = read.browse;
+                self.discover.missing = read.missing;
+                self.discover.selected = read.selected;
+                self.discover.results_scroll.set_offset(read.scrolled);
+                self.filter_results();
+                cx.notify();
+                return;
+            }
             self.choose_genre(genre, window, cx);
             return;
         }
@@ -1037,13 +1094,11 @@ impl Shell {
         if !self.discover.searched.is_empty() {
             // Each filter is read on from where it was left: what one of
             // them brought says nothing of what another still lacks.
-            let mut before = std::mem::take(&mut self.discover.browse);
+            let before = std::mem::take(&mut self.discover.browse);
             if before.asking {
                 self.discover.generation += 1;
-                before.asking = false;
-                before.failed = before.page == 0 || before.again;
             }
-            self.discover.aside.push((left, before));
+            self.discover.aside.push((left, before.left()));
             let place = self.discover.aside.iter().position(|(k, _)| *k == kind);
             let kept = place.map(|at| self.discover.aside.remove(at).1);
             self.discover.browse = kept
@@ -3196,7 +3251,7 @@ impl Shell {
             return;
         }
         let key = event.keystroke.key.as_str();
-        if self.page == Page::Title && self.autoplay.is_some() {
+        if self.autoplay.is_some() {
             match key {
                 "escape" => {
                     self.cancel_autoplay(cx);
@@ -3204,7 +3259,7 @@ impl Shell {
                     return;
                 }
                 // A focused button, its own Cancel too, takes Enter itself.
-                "enter" if self.discover.focus.is_focused(window) => {
+                "enter" if self.page == Page::Title && self.discover.focus.is_focused(window) => {
                     self.autoplay_now(window, cx);
                     return;
                 }
@@ -5471,8 +5526,6 @@ impl Shell {
     fn title_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let region = self.settings.region.clone();
         let banner = self.play_banner(cx);
-        // The next episode, after one finished from this page.
-        let countdown = self.autoplay_view(cx).map(|c| c.into_any_element());
         let to_play = self.episode_to_play();
         // The poster out of focus, behind the title's own words.
         let backdrop = {
@@ -5794,13 +5847,7 @@ impl Shell {
             );
         // One child of the page whatever it holds, so the sections after it
         // keep their places.
-        let lead = div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .children(countdown)
-            .children(banner)
-            .child(top);
+        let lead = div().flex().flex_col().gap_5().children(banner).child(top);
         let mut parts = vec![lead.into_any_element()];
         if series {
             parts.push(self.episodes_view(window, cx).into_any_element());
@@ -6755,6 +6802,7 @@ impl Shell {
             self.discover.status.clone(),
             cx,
         );
+        let offer = self.offer_line(cx);
         let short = window.viewport_size().height / window.rem_size() < SHORT_REMS;
         let headed = title || !short || !self.discover.status.is_empty();
         let scroll = if title {
@@ -6795,6 +6843,7 @@ impl Shell {
             // A short window gives the results the room of the page's
             // heading, which the bar already names; a status still shows.
             .when(headed, |page| page.child(header))
+            .children(offer.map(|offer| offer.when(!headed, |offer| offer.pt_5())))
             .child(
                 div()
                     .id(if title {

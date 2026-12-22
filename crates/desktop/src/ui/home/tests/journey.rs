@@ -1648,16 +1648,16 @@ fn a_three_hour_session_keeps_its_place(cx: &mut TestAppContext) {
     assert_eq!(saved.duration_ms, Some(14_400_000));
 }
 
-/// An episode finished from Activity, a page with no room for the next
+/// An episode finished from Settings, a page with no room for the next
 /// one's offer, returns Home and offers it there.
 #[gpui::test]
-fn an_episode_finished_from_activity_offers_the_next_at_home(cx: &mut TestAppContext) {
+fn an_episode_finished_from_settings_offers_the_next_at_home(cx: &mut TestAppContext) {
     let (store, first, _second) = two_episodes();
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     let _sent = fake_player(&shell, cx);
     let mut clock = 0.;
-    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
     cx.run_until_parked();
     play_to_the_end_after_the_credits(&shell, cx, &mut clock, first);
     cx.run_until_parked();

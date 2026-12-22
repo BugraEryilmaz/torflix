@@ -111,10 +111,14 @@ fn indexer_said(failure: &torflix_providers::Failure) -> &'static str {
 impl SourceFields {
     /// The indexer that did not answer, while the form still holds it.
     fn silent_here(&self) -> Option<SavedEndpoint> {
-        let one = self.silent.as_ref()?;
-        let same = self.torznab_url.text.trim() == one.url
-            && self.torznab_key.text.trim() == one.key.as_deref().unwrap_or_default();
-        same.then(|| one.clone())
+        self.silent.clone().filter(|one| self.holds(one))
+    }
+
+    /// Whether the indexer form reads as it did when `one` was asked for.
+    fn holds(&self, one: &SavedEndpoint) -> bool {
+        self.torznab_label.text.trim() == one.label
+            && self.torznab_url.text.trim() == one.url
+            && self.torznab_key.text.trim() == one.key.as_deref().unwrap_or_default()
     }
 
     pub fn new(cx: &mut App) -> Self {
@@ -482,7 +486,7 @@ impl Shell {
         }
         self.say_added(&endpoint.label, answers);
         let fields = &mut self.settings_page.sources;
-        if fields.torznab_url.text.trim() == endpoint.url {
+        if fields.holds(&endpoint) {
             fields.torznab_label.text.clear();
             fields.torznab_url.text.clear();
             fields.torznab_key.text.clear();

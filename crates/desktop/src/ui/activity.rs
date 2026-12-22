@@ -524,13 +524,32 @@ impl Shell {
 
     /// The download a notice told of is not on the list any more.
     fn download_removed(&self, n: &Notification) -> bool {
-        let id = n
-            .key
-            .strip_prefix("download:")
-            .and_then(|id| id.split(':').next()?.parse().ok());
-        id.is_some_and(|id: i64| {
+        told_download(n).is_some_and(|id| {
             self.downloads.loaded && !self.downloads.list.iter().any(|d| d.id == id)
         })
+    }
+
+    /// The files of the download a notice told of are not where they were.
+    fn download_missing(&self, n: &Notification) -> bool {
+        told_download(n).is_some_and(|id| {
+            self.downloads
+                .list
+                .iter()
+                .any(|d| d.id == id && d.state == torflix_core::policy::download::State::Missing)
+        })
+    }
+
+    /// What a notice says under its title: what it said then, unless that
+    /// is not so any more.
+    fn notice_body(&self, n: &Notification) -> SharedString {
+        if self.download_removed(n) {
+            // "Removed since" beside it says it.
+            SharedString::default()
+        } else if self.download_missing(n) {
+            "Its file is not where it was saved. Downloads can find it again.".into()
+        } else {
+            n.body.clone().into()
+        }
     }
 
     /// Where the episode a notice told of stands now, when the notice no
@@ -538,6 +557,9 @@ impl Shell {
     fn notice_now(&self, n: &Notification) -> Option<(String, style::Tone)> {
         if self.download_removed(n) {
             return Some(("Removed since".into(), style::Tone::Quiet));
+        }
+        if self.download_missing(n) {
+            return Some(("File missing".into(), style::Tone::Caution));
         }
         let mut parts = n.key.split(':');
         let told_ready = match parts.next()? {
@@ -586,6 +608,14 @@ impl Shell {
                 self.activity.confirm_clear = false;
                 self.activity.focus.focus(window, cx);
                 cx.notify();
+            }
+            "escape" if self.autoplay.is_some() => {
+                self.cancel_autoplay(cx);
+                self.restore_focus(window, cx);
+            }
+            // A focused button takes Enter itself.
+            "enter" if self.autoplay.is_some() && self.activity.focus.is_focused(window) => {
+                self.autoplay_now(window, cx)
             }
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
@@ -1107,16 +1137,20 @@ impl Shell {
             let before = (!before.is_empty()).then(|| format!("Earlier: {before}"));
             let act = self.notification_act(n);
             let now = self.notice_now(n);
+            let body = self.notice_body(n);
             // The rest of the row leads to the episode's page.
             let page = self.news_page(n);
             // By what it is about, not its place: newer news moves it down.
             let which = about(&n.key).unwrap_or_else(|| n.key.clone());
             let new = if read { "" } else { "New · " };
             let text = format!(
-                "{new}{} · {} · {}{}{}",
+                "{new}{} · {}{}{}{}",
                 when(n.created_ms, false),
                 n.title,
-                n.body,
+                match body.is_empty() {
+                    true => String::new(),
+                    false => format!(" · {body}"),
+                },
                 now.as_ref()
                     .map(|(now, _)| format!(". Now: {now}"))
                     .unwrap_or_default(),
@@ -1169,7 +1203,9 @@ impl Shell {
                                     .when(!read, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .child(n.title.clone()),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(n.body.clone()))
+                            .when(!body.is_empty(), |words| {
+                                words.child(div().text_xs().text_color(rgb(MUTED)).child(body))
+                            })
                             .when_some(before, |words, before| {
                                 words.child(
                                     div().text_xs().text_color(rgb(style::FAINT)).child(before),
@@ -1460,6 +1496,7 @@ impl Shell {
             )
             .child(tasks);
 
+        let offer = self.offer_line(cx);
         let header = self.page_header("activity", "Activity".into(), SharedString::default(), cx);
         div()
             .id("activity")
@@ -1488,6 +1525,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_background(w, cx))),
                 ),
             )
+            .children(offer)
             .child(
                 div()
                     .id("activity-scroll")
@@ -1528,6 +1566,12 @@ impl Shell {
             )
             .into_any_element()
     }
+}
+
+/// The download a notice told of.
+fn told_download(n: &Notification) -> Option<i64> {
+    let id = n.key.strip_prefix("download:")?;
+    id.split(':').next()?.parse().ok()
 }
 
 /// The poster cache's ID space for the Activity page's thumbnails.

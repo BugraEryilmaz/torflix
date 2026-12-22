@@ -1,10 +1,10 @@
 //! The next episode. Over an episode's end credits the player offers it in
 //! a card, which with autoplay on counts down to the episode's end and then
 //! plays it in place, in the same window or fullscreen: nothing of this one
-//! is cut short unless the viewer chooses Play now. A viewer who chose to watch the credits, or
-//! has autoplay off, is offered it again where playback returns: Home, or
-//! the series' page, where Enter opens its page to find a source when it
-//! has none. Stopping early never offers anything.
+//! is cut short unless the viewer chooses Play now. A viewer who chose to
+//! watch the credits, or has autoplay off, is offered it again on the page
+//! it was played from, where it opens the episode's page to find a source
+//! when it has none. Stopping early never offers anything.
 
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,8 @@ pub struct Countdown {
     pub line: String,
     /// When it plays on its own. None when it only waits to be chosen.
     pub until: Option<Instant>,
+    /// The page it is offered on.
+    page: Page,
     _ticks: Option<Task<()>>,
 }
 
@@ -355,16 +357,27 @@ impl Shell {
                     .and_then(|o| o.catalog);
                 shown.is_some() && shown == offered
             }
+            page if page.takes_offer() => self.autoplay.as_ref().is_some_and(|c| c.page == page),
             _ => false,
         }
     }
 
-    /// Offer the episode after `finished`, counting down when it can play,
-    /// unless the viewer chose to watch the credits (`stayed`).
+    /// The offer, a line under the page's bar: in sight wherever the page
+    /// is scrolled to when it comes.
+    pub(crate) fn offer_line(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let offer = self.autoplay_view(cx)?;
+        Some(div().flex_none().px_6().pt_2().pb_4().child(offer))
+    }
+
+    /// Offer the episode after `finished` on the page playback returned to,
+    /// counting down when it can play, unless the viewer chose to watch the
+    /// credits (`stayed`). Nothing is offered over what was asked for since
+    /// `opening`.
     pub(crate) fn offer_next(
         &mut self,
         finished: WorkId,
         stayed: bool,
+        opening: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -379,10 +392,10 @@ impl Shell {
             let next = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match next {
                 Ok(Some((card, line))) => {
-                    // Offered where playback returned: Home, or the
-                    // series' page it was started from.
                     if shell.session.is_some()
-                        || !matches!(shell.page, Page::Home | Page::Title)
+                        || shell.openings != opening
+                        || shell.handoff
+                        || !shell.page.takes_offer()
                         || shell.profile.as_ref().map(|p| p.id) != Some(profile)
                     {
                         return;
@@ -435,15 +448,13 @@ impl Shell {
                 }
             })
         });
-        self.notice = if counts {
-            format!("Up next: {line}").into()
-        } else {
-            format!("Up next: {line}. Enter opens it.").into()
-        };
+        // The offer says it, in sight on every page that has it.
+        self.notice = SharedString::default();
         self.autoplay = Some(Countdown {
             card,
             line,
             until,
+            page: self.page,
             _ticks: ticks,
         });
         cx.notify();
@@ -703,14 +714,19 @@ impl Shell {
             (None, false) => ("Next episode · no source yet".to_owned(), "Find sources"),
         };
         let line = countdown.line.clone();
+        // On Discover Enter opens the result chosen there.
+        let enter = self.page != Page::Discover;
         Some(crate::ui::motion::appear(
             "autoplay-in",
             div()
                 .id("autoplay")
                 .role(Role::Alert)
                 .aria_label(SharedString::from(format!(
-                    "{status}: {line}. Enter: {}. Escape cancels.",
-                    action.trim_start_matches("▶ ")
+                    "{status}: {line}. {}Escape cancels.",
+                    match enter {
+                        true => format!("Enter: {}. ", action.trim_start_matches("▶ ")),
+                        false => String::new(),
+                    }
                 )))
                 .flex()
                 .flex_wrap()
@@ -740,7 +756,7 @@ impl Shell {
                         .id("autoplay-now")
                         .role(Role::Button)
                         .aria_label(action.trim_start_matches("▶ "))
-                        .aria_keyshortcuts("Enter")
+                        .when(enter, |b| b.aria_keyshortcuts("Enter"))
                         .debug_selector(|| "autoplay-now".into())
                         .on_click(cx.listener(|this, _, w, cx| this.autoplay_now(w, cx)))
                         .child(action),

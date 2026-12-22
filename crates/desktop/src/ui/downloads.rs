@@ -766,6 +766,14 @@ impl Shell {
                 self.downloads.focus.focus(window, cx);
                 cx.notify();
             }
+            "escape" if self.autoplay.is_some() => {
+                self.cancel_autoplay(cx);
+                self.restore_focus(window, cx);
+            }
+            // A focused button takes Enter itself.
+            "enter" if self.autoplay.is_some() && self.downloads.focus.is_focused(window) => {
+                self.autoplay_now(window, cx)
+            }
             "escape" | "backspace" => self.go_back(window, cx),
             "h" => self.show_home_fresh(window, cx),
             _ => {}
@@ -1376,6 +1384,7 @@ impl Shell {
             style::size(taken),
             size(self.config.limit.unwrap_or(self.device.cache_limit_mib))
         );
+        let offer = self.offer_line(cx);
         let header = self.page_header("downloads", "Downloads".into(), SharedString::default(), cx);
         div()
             .id("downloads")
@@ -1399,6 +1408,7 @@ impl Shell {
             .flex_col()
             .child(self.nav_bar(window, cx))
             .child(header)
+            .children(offer)
             .child(
                 div()
                     .id("downloads-scroll")
