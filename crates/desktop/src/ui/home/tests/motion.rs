@@ -568,6 +568,123 @@ fn a_slow_preparation_offers_a_way_on_too(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| assert!(!s.now_playing().unwrap().opening));
 }
 
+/// The player can know how long a file is, and where it starts, long before
+/// it has a picture to show: until then it is still opening, on one count,
+/// with its way on, and the media keys wait for it.
+#[gpui::test]
+fn an_opening_lasts_until_a_picture(cx: &mut TestAppContext) {
+    let (store, first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let sent = fake_player(&shell, cx);
+    cx.simulate_accessibility_activation();
+    play_work(&shell, cx, first);
+    let before = cx.debug_bounds("handoff-stop");
+    for second in 1..=13 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        waits(&shell, cx, true, f64::from(second));
+        assert!(cx.debug_bounds("player-opening").is_some(), "{second}");
+        assert!(cx.debug_bounds("player-buffering").is_none(), "{second}");
+    }
+    assert!(before.is_none_or(|b| Some(b) == cx.debug_bounds("handoff-stop")));
+    assert!(cx.debug_bounds("stall-source").is_some(), "a way on");
+    let _ = sent.try_iter().count();
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.now_playing().unwrap().opening);
+        s.media_button(crate::platform::media::Button::Next, window, cx);
+        s.media_button(crate::platform::media::Button::Pause, window, cx);
+    });
+    assert_eq!(sent.try_iter().count(), 0, "nothing to act on yet");
+    waits(&shell, cx, false, 14.);
+    assert!(cx.debug_bounds("player-opening").is_none());
+    // Data stops again: now it is a wait within the film.
+    waits(&shell, cx, true, 15.);
+    assert!(cx.debug_bounds("player-opening").is_none());
+    assert!(cx.debug_bounds("player-buffering").is_some());
+}
+
+/// A closed menu fades where it stood, and what it covered has the pointer
+/// and the keys at once.
+#[gpui::test]
+fn a_closed_menu_fades_out_of_the_way(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    press(cx, "shift-f10");
+    shell.read_with(cx, |s, _| assert!(s.menu.is_some()));
+    press(cx, "escape");
+    assert!(cx.debug_bounds("menu-leaving").is_some(), "fading");
+    press(cx, "d");
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Discover));
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("menu-leaving").is_none());
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    press(cx, "h");
+    press(cx, "shift-f10");
+    press(cx, "escape");
+    assert!(cx.debug_bounds("menu-leaving").is_none());
+}
+
+/// What could not be saved is told in a sentence, with another try beside
+/// it and the store's own words behind Details.
+#[gpui::test]
+fn a_title_that_could_not_be_saved_offers_another_try(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_import(window, cx);
+        s.import.target = crate::ui::import::Target::Correct {
+            work: torflix_core::WorkId(999),
+            card: 999,
+            title: "Gone".into(),
+            torrent: true,
+        };
+        s.import.title.text = "New name".into();
+        s.save_title(window, cx);
+    });
+    for _ in 0..3 {
+        shell.read_with(cx, |s, _| s.store.run_blocking(|_| Ok(())).unwrap());
+        cx.run_until_parked();
+    }
+    shell.read_with(cx, |s, _| {
+        let failure = s.failure.as_ref().expect("a failure");
+        assert!(matches!(failure.retry, crate::ui::home::Retry::SaveTitle));
+        assert!(!s.notice.contains(&failure.detail), "{}", s.notice);
+    });
+    assert!(cx.debug_bounds("failure-retry").is_some());
+    assert!(cx.debug_bounds("failure-details").is_some());
+}
+
+/// Ten seasons on a small window stay on one line, still named in full to
+/// a screen reader.
+#[gpui::test]
+fn many_seasons_stay_on_one_line(cx: &mut TestAppContext) {
+    let (store, _ada) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let episodes: Vec<_> = (0..10)
+                .map(|season| torflix_core::catalog::CatalogEpisode {
+                    season,
+                    ..episode(1, "Pilot", Some("2020-01-01"), None)
+                })
+                .collect();
+            let id = r.save_catalog(&series("Coastline", "100"), &episodes)?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(640.)));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    let first = cx.debug_bounds("season-1").expect("the first");
+    let last = cx.debug_bounds("season-0").expect("the specials");
+    assert_eq!(first.top(), last.top());
+    assert!(a11y(cx).contains("\"label\": \"Season 7\""));
+}
+
 /// Trying one source after another can take a while too: the list of them
 /// is offered from the card, on the title's page.
 #[gpui::test]
@@ -672,11 +789,10 @@ fn a_closed_panel_fades_and_never_takes_a_click(cx: &mut TestAppContext) {
     assert_eq!(cx.debug_bounds("panel-leaving"), Some(was), "in its place");
     let _ = sent.try_iter().count();
     cx.simulate_click(was.center(), gpui::Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(250));
     cx.run_until_parked();
     let actions: Vec<Action> = sent.try_iter().collect();
     assert_eq!(actions, [Action::Pause], "the picture took it");
-    cx.executor().advance_clock(Duration::from_millis(200));
-    cx.run_until_parked();
     assert!(cx.debug_bounds("panel-leaving").is_none());
     cx.update(|_, cx| cx.set_reduce_motion(true));
     press(cx, "v");

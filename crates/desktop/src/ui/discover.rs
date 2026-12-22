@@ -29,7 +29,7 @@ use torflix_torrent::{Cancel, Metainfo};
 use crate::sources;
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::field::{Field, Outcome as FieldOutcome};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{Page, Retry, Shell, button_style};
 use crate::ui::menu::{Command, MenuItem};
 use crate::ui::motion;
 use crate::ui::settings::{TMDB, choices, note, plain_chip as chip, section, setting};
@@ -81,6 +81,25 @@ pub enum ProviderState {
     Failed(String),
     /// In its cooldown after earlier failures.
     Skipped(String),
+}
+
+/// What kept TMDB from answering, as far as the viewer can act on it.
+enum Trouble {
+    Token,
+    Connection,
+    Other,
+}
+
+fn tmdb_trouble(error: &str) -> Trouble {
+    let lower = error.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if says(&["401", "unauthori", "invalid api key"]) {
+        Trouble::Token
+    } else if says(&["dns", "connect", "timed out", "network"]) {
+        Trouble::Connection
+    } else {
+        Trouble::Other
+    }
 }
 
 /// How far a genre's popular titles have been read.
@@ -341,6 +360,8 @@ pub struct DiscoverPage {
     episode_rows: Rows,
     source_rows: Rows,
     related_rows: Rows,
+    /// The titles like the one open: one Tab stop, with arrows inside.
+    pub(crate) related_focus: FocusHandle,
     /// The title being opened was asked for to choose its source.
     pub choosing: bool,
     /// The library title playing, while other sources for it are looked
@@ -469,6 +490,7 @@ impl DiscoverPage {
             episode_rows: Rows::default(),
             source_rows: Rows::default(),
             related_rows: Rows::default(),
+            related_focus: cx.focus_handle().tab_stop(true),
             choosing: false,
             in_player: None,
             play_epoch: 0,
@@ -795,6 +817,19 @@ impl Shell {
 
     /// The next page of the genre browsed, after the titles shown.
     pub(crate) fn browse_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let from = (window.focused(cx), self.discover.selected);
+        self.browse_from(from, window, cx);
+    }
+
+    /// `from` is where the keys and the selection were when more was asked
+    /// for: they go on at the new titles only if the viewer has not moved
+    /// them since.
+    fn browse_from(
+        &mut self,
+        from: (Option<FocusHandle>, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(genre) = self.discover.browsing.clone() else {
             return;
         };
@@ -821,6 +856,7 @@ impl Shell {
                 match found {
                     Ok(hits) => {
                         state.page = page;
+                        let ended = hits.is_empty();
                         // A title may have moved to a later page since.
                         let new: Vec<Hit> = hits
                             .into_iter()
@@ -832,7 +868,14 @@ impl Shell {
                                     .any(|h| h.id == hit.id && h.kind == hit.kind)
                             })
                             .collect();
-                        shell.discover.browse.more = !new.is_empty();
+                        // Only a page with nothing on it is past the last.
+                        shell.discover.browse.more = !ended;
+                        if new.is_empty() && !ended {
+                            // All of it was on earlier pages: the press
+                            // still has to bring something.
+                            shell.browse_from(from, window, cx);
+                            return;
+                        }
                         let before = shell.discover.hits.len();
                         shell.discover.all_hits.extend(new);
                         shell.filter_results();
@@ -840,7 +883,7 @@ impl Shell {
                         // of the new ones.
                         if shell.discover.hits.len() > before
                             && shell.page == Page::Discover
-                            && !shell.discover.query.focus.is_focused(window)
+                            && (window.focused(cx), shell.discover.selected) == from
                         {
                             shell.discover.selected = before;
                             shell.discover.focus.focus(window, cx);
@@ -872,11 +915,8 @@ impl Shell {
         self.discover.searching = false;
         match found {
             Ok(hits) => {
-                self.discover.status = if hits.is_empty() {
-                    "Nothing found. Try the original title or fewer words.".into()
-                } else {
-                    SharedString::default()
-                };
+                // Finding nothing is said where the results would be.
+                self.discover.status = SharedString::default();
                 self.discover.all_hits = hits;
                 self.filter_results();
                 self.discover.searched = std::mem::take(&mut self.discover.asking);
@@ -899,34 +939,23 @@ impl Shell {
                     .set_offset(gpui::Point::default());
             }
             Err(e) => {
-                use crate::ui::home::Retry;
                 self.discover.status = SharedString::default();
-                let lower = e.to_lowercase();
-                let (said, retry) = if lower.contains("401")
-                    || lower.contains("unauthori")
-                    || lower.contains("invalid api key")
-                {
-                    (
+                let (said, retry) = match tmdb_trouble(&e) {
+                    Trouble::Token => (
                         "TMDB did not accept the token, so search cannot run. Saved titles \
                          still open from Home.",
                         Retry::Accounts,
-                    )
-                } else if lower.contains("dns")
-                    || lower.contains("connect")
-                    || lower.contains("timed out")
-                    || lower.contains("network")
-                {
-                    (
+                    ),
+                    Trouble::Connection => (
                         "Search could not reach TMDB. Check the connection and try again; \
                          saved titles still open from Home.",
                         Retry::Search,
-                    )
-                } else {
-                    (
+                    ),
+                    Trouble::Other => (
                         "TMDB did not answer the search. Try again in a moment; saved titles \
                          still open from Home.",
                         Retry::Search,
-                    )
+                    ),
                 };
                 self.fail(said.into(), retry, e, cx);
             }
@@ -974,6 +1003,7 @@ impl Shell {
         let (http, store) = (self.http.clone(), self.store.clone());
         let artwork = self.paths.cache.join("artwork");
         let (send, receive) = async_channel::bounded(1);
+        let again = hit.clone();
         std::thread::spawn(move || {
             let tmdb_id = hit.id.to_string();
             let looked_up = torflix_providers::meta::lookup(&http, &key, kind, hit.id);
@@ -997,15 +1027,11 @@ impl Shell {
                     });
                     match saved {
                         Ok(Some(saved)) => {
-                            (Ok(saved), Some(format!("Showing saved details: {error}")))
+                            log::warn!("Showing saved details: {error}");
+                            let said = "TMDB did not answer: showing the details saved here.";
+                            (Ok(saved), Some(said))
                         }
-                        Ok(None) => (
-                            Err(format!(
-                                "{error}. It is not saved on this computer yet, so it needs \
-                                 TMDB: try again once connected"
-                            )),
-                            None,
-                        ),
+                        Ok(None) => (Err(error), None),
                         Err(e) => (Err(format!("{e:#}")), None),
                     }
                 }
@@ -1041,14 +1067,31 @@ impl Shell {
                     }
                     Err(e) => {
                         shell.discover.choosing = false;
-                        shell.discover.status = format!("Cannot open it: {e}").into();
+                        shell.discover.status = SharedString::default();
                         // Held on the player: back where Play was pressed,
                         // told why.
                         if shell.handoff && shell.session.is_none() {
                             shell.end_handoff(window, cx);
-                            shell.notice = format!("Cannot open it: {e}").into();
                         }
-                        cx.notify();
+                        let name = &again.name;
+                        let (said, retry) = match tmdb_trouble(&e) {
+                            Trouble::Token => (
+                                format!("TMDB did not accept the token, so “{name}” cannot open."),
+                                Retry::Accounts,
+                            ),
+                            Trouble::Connection => (
+                                format!(
+                                    "“{name}” is not saved on this computer, and TMDB could not \
+                                     be reached. Check the connection and try again."
+                                ),
+                                Retry::OpenHit(Box::new(again), play),
+                            ),
+                            Trouble::Other => (
+                                format!("“{name}” could not be opened. Try again in a moment."),
+                                Retry::OpenHit(Box::new(again), play),
+                            ),
+                        };
+                        shell.fail(said, retry, e, cx);
                     }
                 }
             });
@@ -1247,7 +1290,12 @@ impl Shell {
         let shown = if all { total } else { per_row };
         let cards: Vec<_> = view.related.iter().take(shown).cloned().collect();
         let count = cards.len();
-        let at = view.related_at.map(|at| at.min(count.saturating_sub(1)));
+        // The card the keys are on, while they are in the row.
+        let at = self
+            .discover
+            .related_focus
+            .is_focused(window)
+            .then(|| view.related_at.unwrap_or(0).min(count.saturating_sub(1)));
         if let Some(view) = self.discover.title.as_mut() {
             view.related_shown = count;
             view.related_columns = per_row.max(1);
@@ -1255,6 +1303,7 @@ impl Shell {
         let mut row = div()
             .on_children_prepainted(self.discover.related_rows.record())
             .id("related")
+            .track_focus(&self.discover.related_focus)
             .role(Role::ListBox)
             .aria_label(heading)
             .flex()
@@ -2804,7 +2853,7 @@ impl Shell {
                 cx.notify();
                 return;
             }
-            if key == "escape" && self.page == Page::Title && self.leave_related() {
+            if key == "escape" && self.page == Page::Title && self.leave_related(window, cx) {
                 cx.notify();
                 return;
             }
@@ -2954,7 +3003,6 @@ impl Shell {
         if self.page != Page::Title {
             return;
         }
-        let _ = self.leave_related();
         if let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) {
             search.cursor = None;
         }
@@ -2962,30 +3010,41 @@ impl Shell {
 
     /// Give the keys back to the page. False if they were not on the titles
     /// like this one.
-    fn leave_related(&mut self) -> bool {
-        self.discover
-            .title
-            .as_mut()
-            .is_some_and(|view| view.related_at.take().is_some())
+    fn leave_related(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let inside = self.discover.related_focus.is_focused(window);
+        if inside {
+            self.discover.focus.focus(window, cx);
+        }
+        inside
     }
 
-    /// The keys of the row of titles like this one. R moves into it, at the
-    /// end of the page; there Left and Right move, Enter opens the title, and
-    /// Up, Tab or R give the keys back. False for a key that is not its own.
+    /// Tab came to the titles like this one: they are at the page's end.
+    fn reveal_related(&mut self, window: &mut Window) {
+        if self.page == Page::Title && self.discover.related_focus.is_focused(window) {
+            self.discover.title_scroll.scroll_to_bottom();
+        }
+    }
+
+    /// The keys of the row of titles like this one. Tab or R moves into it,
+    /// at the end of the page; there Left and Right move, Enter opens the
+    /// title, and Up or R give the keys back. False for a key that is not its
+    /// own.
     fn related_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(view) = self.discover.title.as_mut() else {
             return false;
         };
         let shown = view.related_shown.min(view.related.len());
-        let Some(at) = view.related_at else {
+        if !self.discover.related_focus.is_focused(window) {
             if key != "r" || shown == 0 {
                 return false;
             }
             view.related_at = Some(0);
+            self.discover.related_focus.focus(window, cx);
             self.discover.title_scroll.scroll_to_bottom();
             return true;
-        };
+        }
         let last = shown.saturating_sub(1);
+        let at = view.related_at.unwrap_or(0).min(last);
         let columns = view.related_columns.max(1);
         match key {
             // All of them: rows above and below as in any grid.
@@ -2995,7 +3054,7 @@ impl Shell {
             "left" => view.related_at = Some(at.saturating_sub(1)),
             "home" => view.related_at = Some(0),
             "end" => view.related_at = Some(last),
-            "up" | "tab" | "r" => view.related_at = None,
+            "up" | "r" => self.discover.focus.focus(window, cx),
             "enter" | "space" => {
                 if let Some(open) = view.related.get(at.min(last)).and_then(|c| c.open.clone()) {
                     self.open_card(open, false, window, cx);
@@ -3519,10 +3578,10 @@ impl Shell {
 
     /// The cards Discover lists: search results, or before a search the
     /// profile's suggestions.
-    /// Search results are up, rather than suggestions, even if the filter
-    /// keeps none of them.
+    /// Search results are up, rather than suggestions, even if there are
+    /// none or the filter keeps none of them.
     pub(crate) fn showing_hits(&self) -> bool {
-        !self.discover.all_hits.is_empty()
+        !self.discover.all_hits.is_empty() || !self.discover.searched.is_empty()
     }
 
     /// Show the results and suggestions the filter keeps.
@@ -3712,10 +3771,11 @@ impl Shell {
                 "" => self.discover.query.text.trim(),
                 searched => searched,
             };
-            format!(
-                "{count} result{} for “{searched}”",
-                if count == 1 { "" } else { "s" },
-            )
+            match count {
+                0 => format!("No results for “{searched}”"),
+                1 => format!("1 result for “{searched}”"),
+                n => format!("{n} results for “{searched}”"),
+            }
         };
         let selected = self.discover.selected.min(count.saturating_sub(1));
         let mut grid = div()
@@ -3917,11 +3977,35 @@ impl Shell {
                             ),
                             _ => format!("TMDB lists no popular {kind} in {genre}."),
                         }
-                    } else {
+                    } else if self.discover.all_hits.is_empty() {
                         "Nothing found. Try the original title or fewer words.".to_owned()
+                    } else {
+                        // Some were found: the filter hides them.
+                        match self.discover.kind {
+                            Some(TitleKind::Movie) => "Only series were found. All shows them.",
+                            _ => "Only movies were found. All shows them.",
+                        }
+                        .to_owned()
                     })
                     .into_any_element(),
             );
+            if !suggesting && self.discover.browsing.is_none() {
+                parts.push(
+                    div()
+                        .flex()
+                        .child(
+                            style::tab_button("results-clear", "Back to suggestions", false)
+                                .debug_selector(|| "results-clear".into())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.discover.query.text.clear();
+                                    this.search_soon(window, cx);
+                                    this.discover.focus.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
         }
         parts.push(grid.into_any_element());
         if let Some(genre) = self.discover.browsing.clone() {
@@ -3962,7 +4046,10 @@ impl Shell {
                             false,
                         ))
                         .debug_selector(|| "browse-more".into())
-                        .aria_label(SharedString::from(format!("Show more {genre} titles")))
+                        .aria_label(SharedString::from(match browse.failed {
+                            true => format!("Try again to show more {genre} titles"),
+                            false => format!("Show more {genre} titles"),
+                        }))
                         .on_click(cx.listener(|this, _, window, cx| this.browse_more(window, cx))),
                     )
                     .into_any_element(),
@@ -4958,6 +5045,8 @@ impl Shell {
             true => (next, None),
             false => (None, next),
         };
+        // The catalog's own text has stray double spaces.
+        let overview = t.overview.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut about = div()
             .flex()
             .flex_col()
@@ -4981,22 +5070,22 @@ impl Shell {
                 div()
                     .id("title-overview")
                     .role(Role::Paragraph)
-                    .aria_label(SharedString::from(t.overview.clone()))
+                    .aria_label(SharedString::from(overview.clone()))
                     .when(!tight, |words| words.mt_1().line_height(gpui::rems(1.6)))
                     .when(tight, |words| {
                         words.text_sm().line_height(gpui::rems(1.35)).line_clamp(4)
                     })
                     .text_color(rgb(0xe6e5f5))
-                    .child(if t.overview.is_empty() {
+                    .child(if overview.is_empty() {
                         "No synopsis.".to_owned()
                     } else {
-                        t.overview.clone()
+                        overview.clone()
                     }),
             );
         let mut credits = div().flex().flex_col().gap_3();
         // Cut short above, it is whole here.
-        if tight && t.overview.chars().count() > 300 {
-            credits = credits.child(div().text_sm().child(t.overview.clone()));
+        if tight && overview.chars().count() > 300 {
+            credits = credits.child(div().text_sm().child(overview.clone()));
         }
         let releases = t.releases_in(region.as_deref());
         if let Some(line) = release_said(&releases, region.as_deref(), jiff::Zoned::now().date()) {
@@ -5167,12 +5256,22 @@ impl Shell {
         let mut seasons: Vec<u32> = view.catalog.episodes.iter().map(|e| e.season).collect();
         seasons.sort_by_key(|s| (*s == 0, *s));
         seasons.dedup();
+        // Where they would wrap, the word is said once and the numbers stay
+        // on one line, so the episodes begin as high as they can.
+        let room = f32::from(_window.viewport_size().width) - 2. * PAGE_PAD;
+        let rem = f32::from(_window.rem_size());
+        let brief = seasons.len() as f32 * 5.75 * rem + 2.5 * rem > room;
         let mut chips = choices();
+        if brief {
+            chips = chips
+                .items_center()
+                .child(div().text_sm().text_color(rgb(MUTED)).child("Season"));
+        }
         for season in seasons {
-            let text = if season == 0 {
-                "Specials".to_owned()
-            } else {
-                format!("Season {season}")
+            let text = match season {
+                0 => "Specials".to_owned(),
+                _ if brief => season.to_string(),
+                _ => format!("Season {season}"),
             };
             chips = chips.child(
                 chip(
@@ -5181,6 +5280,9 @@ impl Shell {
                     Role::RadioButton,
                     view.season == Some(season),
                 )
+                .when(brief && season != 0, |chip| {
+                    chip.aria_label(SharedString::from(format!("Season {season}")))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.select_season(season, cx))),
             );
         }
@@ -5984,6 +6086,7 @@ impl Shell {
                 cx.listener(|this, _: &crate::ui::home::TabNext, window, cx| {
                     this.leave_lists();
                     window.focus_next(cx);
+                    this.reveal_related(window);
                     cx.notify();
                 }),
             )
@@ -5991,6 +6094,7 @@ impl Shell {
                 cx.listener(|this, _: &crate::ui::home::TabPrevious, window, cx| {
                     this.leave_lists();
                     window.focus_prev(cx);
+                    this.reveal_related(window);
                     cx.notify();
                 }),
             )

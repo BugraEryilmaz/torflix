@@ -122,6 +122,14 @@ pub struct Asked {
 /// only slowed down comes back sooner.
 pub const STUCK: f64 = 12.;
 
+/// A picture is up: the file plays at a position. While it waits for data
+/// it has none yet, whatever the file already told of its length.
+///
+/// A file that never says how long it is shows one once it plays.
+pub(crate) fn pictured(state: &Snapshot) -> bool {
+    state.time.is_some() && !state.starving && (state.duration.is_some() || state.loaded)
+}
+
 impl Session {
     /// Playback has waited so long that it may never go on by itself.
     pub fn stuck(&self) -> bool {
@@ -764,16 +772,16 @@ impl Shell {
                         paused: state.paused,
                     })
                 });
-                session.starved_at = if state.starving && !state.paused && state.time.is_some() {
-                    session.starved_at.or(Some(state.clock))
-                } else {
-                    None
-                };
+                session.opened |= pictured(&state);
+                session.starved_at =
+                    if session.opened && state.starving && !state.paused && state.time.is_some() {
+                        session.starved_at.or(Some(state.clock))
+                    } else {
+                        None
+                    };
                 // Its other sources, for the way out of a source that has
                 // stopped sending. Before the first frame the press counts.
                 let before = session.stuck();
-                session.opened |= state.time.is_some()
-                    && (state.duration.is_some() || (state.loaded && !state.starving));
                 session.state = state;
                 if session.stuck() && !before {
                     self.load_sources(window, cx);

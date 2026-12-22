@@ -235,6 +235,19 @@ impl Shell {
                 )
         };
         let picked = welcome.chosen.len();
+        // What Done leaves for later, said before it is pressed.
+        let later: SharedString = match (tmdb, indexers) {
+            (true, 1..) => "All set.".into(),
+            (true, 0) => "Not set up yet: sources beyond the free films. They wait in Settings, \
+                          under Sources."
+                .into(),
+            (false, 1..) => "Not set up yet: search, which needs TMDB. It waits in Settings, \
+                             under Accounts and keys."
+                .into(),
+            (false, 0) => "Not set up yet: search, which needs TMDB, and sources beyond the \
+                           free films. Both wait in Settings."
+                .into(),
+        };
         // After the genres and before the shelves in Tab order.
         let tabbed =
             |button: gpui::Stateful<gpui::Div>| crate::ui::style::tabbable(button).tab_index(-1);
@@ -326,6 +339,7 @@ impl Shell {
                     div()
                         .flex()
                         .flex_wrap()
+                        .items_center()
                         .gap_2()
                         .child(
                             tabbed(crate::ui::style::button("welcome-done", "Done", true))
@@ -341,6 +355,19 @@ impl Shell {
                                 .on_click(
                                     cx.listener(|this, _, w, cx| this.finish_welcome(true, w, cx)),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .id("welcome-later")
+                                .debug_selector(|| "welcome-later".into())
+                                .role(Role::Status)
+                                .aria_label(later.clone())
+                                .flex_1()
+                                .min_w(gpui::rems(16.))
+                                .pl_2()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(later),
                         ),
                 ),
         )

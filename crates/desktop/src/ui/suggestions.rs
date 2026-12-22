@@ -479,6 +479,25 @@ impl Shell {
         .detach();
     }
 
+    /// Play from anywhere but its page: the player's opening card answers
+    /// at once and holds the screen while the page finds a source under it.
+    pub(crate) fn hold_opening(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::home::Page;
+        if self.session.is_some() || matches!(self.page, Page::Title | Page::Player) {
+            return;
+        }
+        self.navigate(Page::Player);
+        self.handoff = true;
+        self.ask(window, cx);
+        self.holding = Some(name.into());
+        self.player_focus.focus(window, cx);
+    }
+
     /// Open the title page a card stands for. A saved title opens from the
     /// database, so it works offline; one only suggested is looked up. With
     /// `play`, a movie then plays its best source.
@@ -489,22 +508,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Play from anywhere but its page: the player's opening card
-        // answers at once and holds the screen while the page finds a
-        // source under it.
-        if play
-            && self.session.is_none()
-            && !matches!(
-                self.page,
-                crate::ui::home::Page::Title | crate::ui::home::Page::Player
-            )
-        {
-            self.navigate(crate::ui::home::Page::Player);
-            self.handoff = true;
-            self.ask(window, cx);
-            self.holding = Some(open.title.name.clone().into());
-            self.player_focus.focus(window, cx);
+        if play {
+            self.hold_opening(open.title.name.clone(), window, cx);
         }
+        let again = open.clone();
         let title = open.title.clone();
         let wanted = open.catalog;
         let reply = self.store.run(move |r| {
@@ -578,11 +585,15 @@ impl Shell {
                     shell.open_suggested(&open.title, play, window, cx)
                 }
                 Err(e) => {
-                    let message = format!("Cannot open it: {e:#}");
                     shell.end_handoff(window, cx);
                     shell.discover.choosing = false;
-                    shell.discover.status = message.clone().into();
-                    shell.report(message, cx)
+                    shell.discover.status = SharedString::default();
+                    shell.fail(
+                        format!("“{}” could not be opened. Try again.", again.title.name),
+                        crate::ui::home::Retry::OpenCard(Box::new(again), play),
+                        format!("{e:#}"),
+                        cx,
+                    )
                 }
             });
         })

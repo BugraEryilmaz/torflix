@@ -77,7 +77,7 @@ impl Session {
         for (command, button, _) in &self.commands {
             let enabled = match button {
                 Button::Stop => true,
-                Button::Next => now.next,
+                Button::Next => now.next && !now.opening,
                 // Nothing plays yet: only Stop acts.
                 _ => !now.opening,
             };

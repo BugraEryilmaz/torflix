@@ -616,8 +616,25 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let at = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
-        shell.read_with(cx, |s, _| s.discover.title.as_ref().unwrap().related_at)
+        shell.update_in(cx, |s, window, _| {
+            let view = s.discover.title.as_ref().unwrap();
+            let inside = s.discover.related_focus.is_focused(window);
+            inside.then(|| view.related_at.unwrap_or(0))
+        })
     };
+    // One Tab stop among the page's controls, named by the card it is on.
+    for _ in 0..60 {
+        cx.simulate_keystrokes("tab");
+        if at(&shell, cx).is_some() {
+            break;
+        }
+    }
+    assert_eq!(at(&shell, cx), Some(0), "Tab reaches the row");
+    cx.simulate_keystrokes("right");
+    assert_eq!(at(&shell, cx), Some(1), "arrows move inside it");
+    cx.simulate_keystrokes("shift-tab tab");
+    assert_eq!(at(&shell, cx), Some(1), "back where it was");
+    cx.simulate_keystrokes("escape");
     cx.simulate_keystrokes("r right");
     cx.run_until_parked();
     assert_eq!(at(&shell, cx), Some(1));
@@ -2604,8 +2621,20 @@ fn discover_searches_as_the_viewer_types(cx: &mut TestAppContext) {
             ASKED.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         };
+        s.all_suggested = vec![crate::ui::library::Work::opening(
+            3,
+            "Laughs",
+            "Movie".into(),
+            crate::ui::library::Open {
+                title: suggested(TitleKind::Movie, 3, "Laughs", &["Comedy"]),
+                catalog: None,
+                episode: None,
+            },
+        )];
+        s.filter_results();
         s.show_discover(window, cx);
     });
+    cx.simulate_accessibility_activation();
     cx.simulate_keystrokes("c o a");
     cx.executor().advance_clock(Duration::from_millis(200));
     cx.simulate_keystrokes("s t");
@@ -2615,12 +2644,22 @@ fn discover_searches_as_the_viewer_types(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(400));
     cx.run_until_parked();
     assert_eq!(ASKED.load(Ordering::SeqCst), 1, "one search for the word");
-    shell.read_with(cx, |s, _| {
-        assert!(
-            s.discover.status.contains("Nothing found"),
-            "{}",
-            s.discover.status
-        )
+    // Finding nothing is a result: said once, where the results would be,
+    // with nothing that was never asked for under it.
+    let tree = a11y(cx);
+    assert!(tree.contains("No results for “coast”"), "{tree}");
+    assert!(cx.debug_bounds("results-empty").is_some());
+    assert!(
+        !tree.contains("Laughs"),
+        "no suggestions as results: {tree}"
+    );
+    let back = cx.debug_bounds("results-clear").expect("a way back");
+    cx.simulate_click(back.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(a11y(cx).contains("Laughs"), "the suggestions again");
+    shell.update_in(cx, |s, window, cx| {
+        s.discover.query.focus.focus(window, cx);
+        s.discover.query.text = "coast".into();
     });
     // Emptied, the box shows the suggestions again.
     cx.simulate_keystrokes("ctrl-backspace");
@@ -2667,8 +2706,14 @@ fn the_framing_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
         if label == "Crop Left edge" {
             break;
         }
+        // The finer controls are folded away until asked for.
+        if label == "Crop, zoom and move" {
+            assert!(cx.debug_bounds("Crop(Left, 4)").is_none());
+            press("enter", cx);
+        }
         seen.push(label);
     }
+    assert!(seen.iter().any(|l| l == "Fit picture"), "{seen:?}");
     assert_eq!(
         focused_label(cx),
         "Crop Left edge",
@@ -2684,8 +2729,8 @@ fn the_framing_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Player));
 }
 
-/// Add's torrent page is reached with Tab from its link field: Find
-/// files, then the .torrent file chooser.
+/// Add's torrent page is reached with Tab from its link field: Open
+/// link, then the .torrent file chooser.
 #[gpui::test]
 fn adding_a_torrent_works_from_the_keyboard(cx: &mut TestAppContext) {
     let (store, _first, _second) = two_episodes();
@@ -2700,7 +2745,7 @@ fn adding_a_torrent_works_from_the_keyboard(cx: &mut TestAppContext) {
     }
     assert!(
         seen.iter()
-            .any(|l| l == "Find the files of this magnet link")
+            .any(|l| l == "Open this link and list its videos")
             && seen.iter().any(|l| l == "Choose a .torrent file"),
         "{seen:?}"
     );
@@ -2727,6 +2772,10 @@ fn text_fields_take_accents_emoji_and_input_methods(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
     commit("Ame\u{301}lie 👍🏽", cx);
+    assert_eq!(text(cx), "Ame\u{301}lie 👍🏽");
+    // Pasting what holds no text takes nothing out of the field.
+    cx.write_to_clipboard(gpui::ClipboardItem { entries: vec![] });
+    cx.simulate_keystrokes("ctrl-a ctrl-v end");
     assert_eq!(text(cx), "Ame\u{301}lie 👍🏽");
     // Backspace takes the thumb and its skin tone together.
     cx.simulate_keystrokes("backspace backspace");
@@ -3227,9 +3276,32 @@ fn the_player_works_from_the_keyboard_and_a_click(cx: &mut TestAppContext) {
         modifiers: Modifiers::default(),
         click_count: 1,
     });
+    cx.executor().advance_clock(Duration::from_millis(250));
     cx.run_until_parked();
     let actions: Vec<Action> = sent.try_iter().collect();
     assert_eq!(actions, [Action::Pause]);
+    // A double click is fullscreen and leaves playback alone.
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: video.center(),
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: video.center(),
+            modifiers: Modifiers::default(),
+            click_count,
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(sent.try_iter().count(), 0, "neither paused nor resumed");
+    assert!(cx.update(|window, _| window.is_fullscreen()));
 }
 
 /// A notification about an episode plays it: it is not a dead end that
@@ -3538,6 +3610,9 @@ fn a_genre_browses_the_whole_catalog(cx: &mut TestAppContext) {
                     hit(11, "Sitcom Street", torflix_providers::Kind::Series),
                     hit(12, "Small Laughs", torflix_providers::Kind::Movie),
                 ],
+                // Nothing new on this one: the next is read as well.
+                3 => vec![hit(10, "Big Laughs", torflix_providers::Kind::Movie)],
+                4 => vec![hit(13, "Last Laughs", torflix_providers::Kind::Movie)],
                 _ => Vec::new(),
             })
         };
@@ -3577,15 +3652,27 @@ fn a_genre_browses_the_whole_catalog(cx: &mut TestAppContext) {
             (names.join(", "), s.discover.selected)
         })
     };
-    for _ in 0..2 {
+    let more = |cx: &mut VisualTestContext| {
         let more = cx.debug_bounds("browse-more").expect("more to show");
         cx.simulate_click(more.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        assert_eq!(
-            names(&shell, cx),
-            ("Big Laughs, Sitcom Street, Small Laughs".to_owned(), 2)
-        );
-    }
+    };
+    more(cx);
+    cx.run_until_parked();
+    let three = "Big Laughs, Sitcom Street, Small Laughs";
+    assert_eq!(names(&shell, cx), (three.to_owned(), 2));
+    // The viewer who moved on while it was asked keeps their place.
+    shell.update_in(cx, |s, window, cx| {
+        s.browse_more(window, cx);
+        s.discover.query.focus.focus(window, cx);
+        s.discover.selected = 1;
+    });
+    cx.run_until_parked();
+    let four = format!("{three}, Last Laughs");
+    assert_eq!(names(&shell, cx), (four.clone(), 1));
+    assert!(shell.update_in(cx, |s, window, _| s.discover.query.focus.is_focused(window)));
+    more(cx);
+    cx.run_until_parked();
+    assert_eq!(names(&shell, cx), (four, 1));
     assert!(cx.debug_bounds("browse-more").is_none(), "that was all");
     // Pressed again: the suggestions, all of them.
     let at = cx

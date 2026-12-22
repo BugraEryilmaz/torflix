@@ -233,7 +233,7 @@ impl Shell {
                     shell.pump_downloads(cx);
                     cx.notify();
                 }
-                Err(e) => shell.report(format!("Cannot read downloads: {e:#}"), cx),
+                Err(e) => shell.unread("Downloads could not be read.", &e, cx),
             });
         })
         .detach();

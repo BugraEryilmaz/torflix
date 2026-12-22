@@ -230,7 +230,9 @@ mod windows_media {
             controls.SetIsPauseEnabled(plays).map_err(error)?;
             controls.SetIsStopEnabled(true).map_err(error)?;
             controls.SetIsPreviousEnabled(plays).map_err(error)?;
-            controls.SetIsNextEnabled(now.next).map_err(error)?;
+            controls
+                .SetIsNextEnabled(now.next && plays)
+                .map_err(error)?;
             controls.SetIsFastForwardEnabled(plays).map_err(error)?;
             controls.SetIsRewindEnabled(plays).map_err(error)?;
             updater.SetType(MediaPlaybackType::Video).map_err(error)?;
@@ -409,6 +411,33 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(hidden, "no Next on the last episode");
+        // While the next one opens there is no going past it either.
+        session
+            .show(Some(&playing(10.).with_title(&title)))
+            .expect("playing");
+        for _ in 0..50 {
+            if next_enabled() == Some(true) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(next_enabled(), Some(true), "offered again");
+        session
+            .show(Some(
+                &NowPlaying {
+                    opening: true,
+                    ..playing(10.)
+                }
+                .with_title(&title),
+            ))
+            .expect("opening");
+        for _ in 0..50 {
+            if next_enabled() == Some(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(next_enabled(), Some(false), "no Next while it opens");
         // Playback over: the system lists the title no more.
         session.show(None).expect("closed");
         let mut gone = false;

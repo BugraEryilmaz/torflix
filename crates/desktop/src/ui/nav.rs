@@ -347,16 +347,23 @@ impl Shell {
                     .truncate()
                     .text_sm()
                     .text_color(rgb(style::WARNING))
-                    .when(!long, |slot| {
-                        slot.child(match under_way(&self.notice) {
-                            true => crate::ui::motion::waiting(
-                                "notice-ring",
-                                div().truncate().child(self.notice.clone()),
-                                0xffffff,
-                            )
-                            .into_any_element(),
-                            false => self.notice.clone().into_any_element(),
-                        })
+                    .when(!long && !self.notice.is_empty(), |slot| {
+                        // Each new one eases in, as the full line does.
+                        slot.child(crate::ui::motion::fade(
+                            SharedString::from(format!("notice-in-{}", self.notice)),
+                            div()
+                                .debug_selector(|| "notice-short".into())
+                                .truncate()
+                                .child(match under_way(&self.notice) {
+                                    true => crate::ui::motion::waiting(
+                                        "notice-ring",
+                                        div().truncate().child(self.notice.clone()),
+                                        0xffffff,
+                                    )
+                                    .into_any_element(),
+                                    false => self.notice.clone().into_any_element(),
+                                }),
+                        ))
                     }),
             )
             .when_some(playing, |bar, playing| {
@@ -521,6 +528,17 @@ impl Shell {
                                 Retry::Play(_) => Some(("Try again", "Try playing it again")),
                                 Retry::Search => Some(("Try again", "Search again")),
                                 Retry::Import(_) => Some(("Try again", "Open the torrent again")),
+                                Retry::OpenHit(_, play) | Retry::OpenCard(_, play) => Some((
+                                    "Try again",
+                                    if *play {
+                                        "Try playing it again"
+                                    } else {
+                                        "Try opening it again"
+                                    },
+                                )),
+                                Retry::SaveImport => Some(("Try again", "Try adding it again")),
+                                Retry::SaveTitle => Some(("Try again", "Save the title again")),
+                                Retry::Reload => Some(("Try again", "Read it again")),
                                 Retry::Accounts => {
                                     Some(("Open Settings", "Open the TMDB token in Settings"))
                                 }
@@ -636,6 +654,23 @@ impl Shell {
             },
             Retry::Search => self.search_titles(window, cx),
             Retry::Import(input) => self.resolve_input(input, window, cx),
+            Retry::OpenHit(hit, play) => {
+                if play {
+                    self.hold_opening(hit.name.clone(), window, cx);
+                }
+                self.look_up(*hit, play, window, cx)
+            }
+            Retry::OpenCard(open, play) => self.open_card(*open, play, window, cx),
+            Retry::SaveImport => self.confirm_import(window, cx),
+            Retry::SaveTitle => self.save_title(window, cx),
+            Retry::Reload => {
+                self.refresh(None, window, cx);
+                match self.page {
+                    Page::Activity => self.reload_activity(false, cx),
+                    Page::Downloads => self.reload_downloads(cx),
+                    _ => {}
+                }
+            }
             Retry::Accounts => self.connect_catalog(window, cx),
             Retry::Downloads => self.show_downloads(window, cx),
             Retry::Nothing => {}

@@ -53,10 +53,17 @@ pub enum Panel {
 /// The pointer and the seek bar on the player page.
 #[derive(Default)]
 pub struct Chrome {
+    /// The Details panel's parts that were asked for: the finer framing
+    /// controls, and what the renderer says of itself.
+    pub adjusting: bool,
+    pub technical: bool,
     /// The pointer is in the bottom zone.
     pub pointer_in_bar: bool,
     /// The last click on the picture closed a panel rather than pausing.
     pub click_closed_panel: bool,
+    /// A click on the picture is about to pause or play, unless it turns
+    /// out to be the first of a double click.
+    pub click_pause: Option<Task<()>>,
     /// Where the seek bar was laid out.
     pub seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The fraction of the file under the pointer over the seek bar.
@@ -95,6 +102,28 @@ enum PanelOption {
     Source(usize),
     /// A source just found for the title playing, by candidate.
     Found(usize),
+}
+
+/// How long a click on the picture waits for a second one.
+const DOUBLE_CLICK: Duration = Duration::from_millis(220);
+
+/// A line that shows or hides a part of a panel.
+fn fold(
+    id: &'static str,
+    text: &str,
+    open: bool,
+    pressed: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    div().flex().child(
+        style::quiet(id, &format!("{text} {}", if open { "▴" } else { "▾" }))
+            .debug_selector(move || id.to_owned())
+            .aria_label(SharedString::from(text.to_owned()))
+            .aria_expanded(open)
+            .px_0()
+            .py_1()
+            .text_sm()
+            .on_click(pressed),
+    )
 }
 
 fn row() -> gpui::Div {
@@ -265,29 +294,33 @@ impl Shell {
     ) -> impl IntoElement + use<> {
         // Fit and Fill are a choice of two: the chosen one says so.
         let choice = matches!(action, Action::Fit | Action::Fill);
-        button_style(active)
-            .id(SharedString::from(format!("{action:?}")))
-            .debug_selector(move || format!("{action:?}"))
-            .role(if choice {
-                Role::RadioButton
+        // The chosen one looks as a chosen value does anywhere.
+        match choice {
+            true => style::tabbable(style::chip_style(active)),
+            false => button_style(active),
+        }
+        .id(SharedString::from(format!("{action:?}")))
+        .debug_selector(move || format!("{action:?}"))
+        .role(if choice {
+            Role::RadioButton
+        } else {
+            Role::Button
+        })
+        .when(choice, |b| {
+            b.aria_toggled(if active {
+                Toggled::True
             } else {
-                Role::Button
+                Toggled::False
             })
-            .when(choice, |b| {
-                b.aria_toggled(if active {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-            })
-            .aria_label(SharedString::from(description.to_owned()))
-            // What a sign does, and its key, for the pointer resting on it.
-            .tooltip(tip(match framing_key(action) {
-                Some(key) => format!("{description} ({key})"),
-                None => description.to_owned(),
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
-            .child(name.to_owned())
+        })
+        .aria_label(SharedString::from(description.to_owned()))
+        // What a sign does, and its key, for the pointer resting on it.
+        .tooltip(tip(match framing_key(action) {
+            Some(key) => format!("{description} ({key})"),
+            None => description.to_owned(),
+        }))
+        .on_click(cx.listener(move |this, _, window, cx| this.perform(action, window, cx)))
+        .child(name.to_owned())
     }
 
     fn bar_action(
@@ -348,21 +381,15 @@ impl Shell {
         self.activity(window, cx);
     }
 
-    /// Playback has not reported a length and a playing position yet: the
-    /// stream is still opening, so Stop stays in reach and the page says
-    /// what is happening.
-    ///
-    /// A file that never says how long it is has opened once it plays.
+    /// Playback has not shown a picture yet: the stream is still opening,
+    /// so Stop stays in reach and the page says what is happening.
     ///
     /// Once it has played, a source taking over from another is a switch,
     /// never an opening again.
     pub(crate) fn opening(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| {
-            let state = &s.state;
-            !s.opened
-                && (state.time.is_none()
-                    || (state.duration.is_none() && (!state.loaded || state.starving)))
-        })
+        self.session
+            .as_ref()
+            .is_some_and(|s| !s.opened && !crate::ui::playback::pictured(&s.state))
     }
 
     /// Another source is taking over from the one that played: what the
@@ -1417,6 +1444,7 @@ impl Shell {
     fn details_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let s = self.session.as_ref().expect("a session").state.clone();
         let f = s.framing;
+        let (adjusting, technical) = (self.chrome.adjusting, self.chrome.technical);
         // Each value stands between its two buttons, two to a line where
         // the panel has room.
         let mut edges = div().flex().flex_wrap().gap_x_4().gap_y_2();
@@ -1486,26 +1514,38 @@ impl Shell {
             row()
                 .justify_between()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Framing"))
-                .child(label("Crop in source pixels").text_xs()),
+                .when(adjusting, |row| {
+                    row.child(label("Crop in source pixels").text_xs())
+                }),
         )
         .child(whole)
-        .child(edges)
-        .child(pan)
+        // What few titles need stays out of the picture's way until it is
+        // asked for.
+        .child(fold(
+            "details-adjust",
+            "Crop, zoom and move",
+            adjusting,
+            cx.listener(|this, _, _, cx| {
+                this.chrome.adjusting = !this.chrome.adjusting;
+                cx.notify();
+            }),
+        ))
+        .when(adjusting, |panel| panel.child(edges).child(pan))
         .child(div().h_px().bg(rgb(0x333142)))
         .child(div().font_weight(FontWeight::SEMIBOLD).child("Output"))
         .child(
             div().flex().flex_col().gap_1().text_xs().children(
                 [
-                    ("Transfer", s.transfer.as_str()),
-                    ("Source", &s.source),
-                    ("Renderer", &s.renderer),
-                    ("Timing", &s.timing),
-                    ("Color", s.mapping),
-                    ("Display", &s.display),
+                    (true, "Transfer", s.transfer.as_str()),
+                    (true, "Source", &s.source),
+                    (technical, "Renderer", &s.renderer),
+                    (technical, "Timing", &s.timing),
+                    (technical, "Color", s.mapping),
+                    (technical, "Display", &s.display),
                 ]
                 .into_iter()
-                .filter(|(_, value)| !value.is_empty())
-                .map(|(name, value)| {
+                .filter(|(shown, _, value)| *shown && !value.is_empty())
+                .map(|(_, name, value)| {
                     div()
                         .flex()
                         .gap_2()
@@ -1514,6 +1554,15 @@ impl Shell {
                 }),
             ),
         )
+        .child(fold(
+            "details-technical",
+            "Technical details",
+            technical,
+            cx.listener(|this, _, _, cx| {
+                this.chrome.technical = !this.chrome.technical;
+                cx.notify();
+            }),
+        ))
         .when(!s.notice.is_empty(), |panel| {
             panel.child(div().text_color(rgb(0xff956b)).child(s.notice.clone()))
         })
@@ -1772,6 +1821,21 @@ impl Shell {
 
     /// The panel just closed, while it fades. With reduced motion it is gone
     /// at once.
+    /// Pause or play in a moment, unless a second click makes it a double
+    /// one. The bar answers the click at once.
+    fn pause_unless_double(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activity(window, cx);
+        self.chrome.click_pause = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(DOUBLE_CLICK).await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.chrome.click_pause = None;
+                if shell.session.is_some() {
+                    shell.perform(Action::Pause, window, cx);
+                }
+            });
+        }));
+    }
+
     fn leaving_panel(&mut self, cx: &mut Context<Self>) -> Option<Panel> {
         if let Some(open) = self.panel {
             self.chrome.panel_was = Some(open);
@@ -2060,21 +2124,23 @@ impl Shell {
                             .inset_0()
                             .occlude()
                             // A click pauses or plays, or closes an open
-                            // panel; a double click is fullscreen, and
-                            // undoes its first click's pause, as in browser
-                            // video.
+                            // panel; a double click is fullscreen and
+                            // leaves playback alone. The first of a slow
+                            // one has paused by then, which the second
+                            // undoes.
                             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                                 match event.click_count() {
                                     1 => {
                                         let closing = this.panel.take().is_some();
                                         this.chrome.click_closed_panel = closing;
                                         if !closing {
-                                            this.perform(Action::Pause, window, cx);
+                                            this.pause_unless_double(window, cx);
                                         }
                                         cx.notify();
                                     }
                                     2 => {
-                                        if !this.chrome.click_closed_panel {
+                                        let waiting = this.chrome.click_pause.take().is_some();
+                                        if !waiting && !this.chrome.click_closed_panel {
                                             this.perform(Action::Pause, window, cx);
                                         }
                                         this.perform(Action::Fullscreen, window, cx);

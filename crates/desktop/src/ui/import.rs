@@ -18,7 +18,7 @@ use torflix_torrent::{Cancel, Metainfo};
 use crate::torrents;
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
-use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::home::{Page, Retry, Shell, button_style};
 use crate::ui::settings::{choices, note, plain_chip as chip, section, setting};
 
 /// What the page is for.
@@ -219,7 +219,7 @@ impl Shell {
                 let found = videos(&metainfo.files);
                 let Some(&chosen) = found.first() else {
                     self.import.stage = Stage::Idle;
-                    self.import.status = "This torrent has no .mkv or .mp4 file".into();
+                    self.import.status = "This torrent has no video Torflix can play.".into();
                     cx.notify();
                     return;
                 };
@@ -254,12 +254,7 @@ impl Shell {
                     "The torrent could not be opened. Try again, or choose a .torrent file."
                 };
                 let asked = self.import.asked.clone();
-                self.fail(
-                    said.into(),
-                    crate::ui::home::Retry::Import(asked),
-                    error,
-                    cx,
-                );
+                self.fail(said.into(), Retry::Import(asked), error, cx);
             }
         }
         cx.notify();
@@ -319,8 +314,13 @@ impl Shell {
                             shell.refresh(Some(card), window, cx);
                         }
                         Err(e) => {
-                            shell.import.status = format!("Not added: {e:#}").into();
-                            cx.notify();
+                            shell.import.status = SharedString::default();
+                            shell.fail(
+                                "It could not be added to the library. Try again.".into(),
+                                Retry::SaveImport,
+                                format!("{e:#}"),
+                                cx,
+                            );
                         }
                     });
                 })
@@ -347,8 +347,15 @@ impl Shell {
                             shell.refresh(Some(card), window, cx);
                         }
                         Err(e) => {
-                            shell.import.status = format!("Not replaced: {e:#}").into();
-                            cx.notify();
+                            shell.import.status = SharedString::default();
+                            shell.fail(
+                                "The new source could not be saved, so the title keeps the one \
+                                 it has. Try again."
+                                    .into(),
+                                Retry::SaveImport,
+                                format!("{e:#}"),
+                                cx,
+                            );
                         }
                     });
                 })
@@ -381,8 +388,13 @@ impl Shell {
                     shell.refresh(Some(card), window, cx);
                 }
                 Err(e) => {
-                    shell.import.status = format!("Not renamed: {e:#}").into();
-                    cx.notify();
+                    shell.import.status = SharedString::default();
+                    shell.fail(
+                        "The new title could not be saved. Try again.".into(),
+                        Retry::SaveTitle,
+                        format!("{e:#}"),
+                        cx,
+                    );
                 }
             });
         })
@@ -600,12 +612,12 @@ impl Shell {
                     button_style(false)
                         .id("resolve")
                         .role(Role::Button)
-                        .aria_label("Find the files of this magnet link")
+                        .aria_label("Open this link and list its videos")
                         .on_click(cx.listener(|this, _, w, cx| {
                             let input = this.import.link.text.clone();
                             this.resolve_input(input, w, cx)
                         }))
-                        .child("Find files"),
+                        .child("Open link"),
                 )
                 .child(
                     button_style(false)

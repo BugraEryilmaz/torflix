@@ -832,6 +832,8 @@ fn first_launch_names_a_profile(cx: &mut TestAppContext) {
             .is_some_and(|w| w.focus.is_focused(window))
     });
     assert!(welcomed, "the genre choice has focus");
+    // What finishing now leaves for later is said beside Done.
+    assert!(cx.debug_bounds("welcome-later").is_some());
     cx.simulate_accessibility_activation();
     assert!(a11y(cx).contains("Welcome, Ada"));
     // Space chooses, Enter finishes and keeps the choice.

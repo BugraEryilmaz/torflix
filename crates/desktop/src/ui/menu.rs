@@ -4,8 +4,8 @@
 //! click elsewhere closes it.
 
 use gpui::{
-    AnyElement, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString,
-    Window, anchored, deferred, div, prelude::*, px, rgb,
+    AnimationExt, AnyElement, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, Role,
+    SharedString, Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 
 use crate::ui::card::MUTED;
@@ -72,6 +72,41 @@ pub struct Menu {
     /// page, whose selection is the item the menu was opened on.
     pub return_to: Option<(FocusHandle, Page)>,
 }
+
+/// The surface a menu's items lie on.
+fn menu_frame() -> gpui::Div {
+    div()
+        .min_w(px(220.))
+        .max_w(px(360.))
+        .flex()
+        .flex_col()
+        .p_1()
+        .rounded_lg()
+        .bg(rgb(style::OVERLAY))
+        .border_1()
+        .border_color(rgb(style::HOVER))
+        .shadow_lg()
+        .text_sm()
+}
+
+/// How one item looks.
+fn menu_row(item: &MenuItem, selected: bool) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_4()
+        .px_3()
+        .py(px(7.))
+        .rounded_md()
+        .when(selected, |row| row.bg(rgb(style::HOVER)))
+        .child(div().flex_1().child(item.label.clone()))
+        .when_some(item.hint, |row, hint| {
+            row.child(div().text_xs().text_color(rgb(MUTED)).child(hint))
+        })
+}
+
+/// A closed menu as it stood: where, its items, and the highlighted one.
+pub type MenuFace = (Point<Pixels>, Vec<MenuItem>, usize);
 
 /// What a card offers. Items that cannot apply are left out.
 pub fn card_items(work: &Work, favorite: bool) -> Vec<MenuItem> {
@@ -354,67 +389,94 @@ impl Shell {
         cx.notify();
     }
 
-    /// The open menu, drawn above the page.
+    /// The menu that has just closed, while it fades: a picture of it, out
+    /// of the way of the keys and the pointer.
+    fn menu_leaving(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(menu) = &self.menu {
+            self.menu_was = Some((menu.position, menu.items.clone(), menu.selected));
+            self.menu_gone = None;
+            return None;
+        }
+        if let Some(was) = self.menu_was.take()
+            && !cx.reduce_motion()
+        {
+            let gone = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::ui::motion::LEAVE)
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.menu_gone = None;
+                    cx.notify();
+                });
+            });
+            self.menu_gone = Some((was, gone));
+        }
+        let ((position, items, selected), _) = self.menu_gone.as_ref()?;
+        let list = menu_frame()
+            .debug_selector(|| "menu-leaving".into())
+            .children(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| menu_row(item, i == *selected)),
+            );
+        Some(
+            deferred(
+                anchored()
+                    .position(*position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(list.with_animation(
+                        "menu-out",
+                        gpui::Animation::new(crate::ui::motion::LEAVE),
+                        |list, gone| list.opacity((1. - gone).clamp(0., 1.)),
+                    )),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// The open menu, drawn above the page, or the one just closed.
     pub(crate) fn menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(leaving) = self.menu_leaving(cx) {
+            return Some(leaving);
+        }
         let menu = self.menu.as_ref()?;
-        let mut list = div()
+        let mut list = menu_frame()
             .id("menu")
             .role(Role::Menu)
             .aria_label("Actions")
             .track_focus(&menu.focus)
             .on_key_down(cx.listener(Self::menu_key))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .min_w(px(220.))
-            .max_w(px(360.))
-            .flex()
-            .flex_col()
-            .p_1()
-            .rounded_lg()
-            .bg(rgb(style::OVERLAY))
-            .border_1()
-            .border_color(rgb(style::HOVER))
-            .shadow_lg()
-            .text_sm();
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         for (i, item) in menu.items.iter().enumerate() {
             let selected = i == menu.selected;
             let command = item.command;
-            list =
-                list.child(
-                    div()
-                        .id(("menu-item", i))
-                        .role(Role::MenuItem)
-                        .aria_label(item.label.clone())
-                        .aria_selected(selected)
-                        // Assistive technology follows the highlight.
-                        .when(selected, |row| row.aria_active_descendant())
-                        .when_some(item.hint, |row, hint| row.aria_keyshortcuts(hint))
-                        .flex()
-                        .items_center()
-                        .gap_4()
-                        .px_3()
-                        .py(px(7.))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(selected, |row| row.bg(rgb(style::HOVER)))
-                        .hover(|s| s.bg(rgb(style::HOVER)))
-                        .active(|s| s.bg(rgb(style::PRESSED)))
-                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                            if let Some(menu) = this.menu.as_mut()
-                                && menu.selected != i
-                            {
-                                menu.selected = i;
-                                cx.notify();
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.run_command(command, window, cx)
-                        }))
-                        .child(div().flex_1().child(item.label.clone()))
-                        .when_some(item.hint, |row, hint| {
-                            row.child(div().text_xs().text_color(rgb(MUTED)).child(hint))
-                        }),
-                );
+            list = list.child(
+                menu_row(item, selected)
+                    .id(("menu-item", i))
+                    .role(Role::MenuItem)
+                    .aria_label(item.label.clone())
+                    .aria_selected(selected)
+                    // Assistive technology follows the highlight.
+                    .when(selected, |row| row.aria_active_descendant())
+                    .when_some(item.hint, |row, hint| row.aria_keyshortcuts(hint))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(style::HOVER)))
+                    .active(|s| s.bg(rgb(style::PRESSED)))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if let Some(menu) = this.menu.as_mut()
+                            && menu.selected != i
+                        {
+                            menu.selected = i;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_command(command, window, cx)
+                    })),
+            );
         }
         let position = menu.position;
         Some(

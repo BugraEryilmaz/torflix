@@ -581,7 +581,10 @@ impl Field {
                     .chars()
                     .filter(|c| !matches!(c, '\r' | '\n'))
                     .collect();
-                if self.insert(&line) {
+                // Nothing to put in (an image, say) takes nothing out.
+                if line.is_empty() {
+                    Outcome::Ignored
+                } else if self.insert(&line) {
                     Outcome::Changed
                 } else {
                     Outcome::Ignored

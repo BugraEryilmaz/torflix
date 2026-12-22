@@ -50,6 +50,10 @@ impl Shell {
             }
             return;
         }
+        // Until a picture is up only Stop acts, as the overlay shows.
+        if self.opening() && button != Button::Stop {
+            return;
+        }
         match button {
             // Said outright, not toggled: two presses before the player's
             // next sample still leave it paused, or playing.

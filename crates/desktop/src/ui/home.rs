@@ -359,6 +359,16 @@ pub(crate) enum Retry {
     Search,
     /// Open this magnet link or torrent file again.
     Import(String),
+    /// Open this search result again, playing it if Play was pressed.
+    OpenHit(Box<torflix_providers::tmdb::Hit>, bool),
+    /// Open the title page of this card again, or play it.
+    OpenCard(Box<crate::ui::library::Open>, bool),
+    /// Save what the Add page has chosen again.
+    SaveImport,
+    /// Save the corrected title again.
+    SaveTitle,
+    /// Read the page and the library again.
+    Reload,
     /// The TMDB token, in Settings.
     Accounts,
     /// The Downloads page: what holds the download up is told there.
@@ -396,6 +406,9 @@ pub struct Shell {
     pub(crate) history: Vec<Page>,
     /// The open context menu.
     pub(crate) menu: Option<crate::ui::menu::Menu>,
+    /// The menu as it was last drawn, and once closed, while it fades.
+    pub(crate) menu_was: Option<crate::ui::menu::MenuFace>,
+    pub(crate) menu_gone: Option<(crate::ui::menu::MenuFace, gpui::Task<()>)>,
     /// Where cards, results and episodes were last laid out, so a menu
     /// opened from the keyboard appears beside the selected one.
     pub(crate) card_bounds: crate::ui::style::Laid,
@@ -571,6 +584,8 @@ impl Shell {
             chrome: Default::default(),
             history: Vec::new(),
             menu: None,
+            menu_was: None,
+            menu_gone: None,
             card_bounds: Default::default(),
             page_scroll: ScrollHandle::new(),
             page_glide: Default::default(),
@@ -1079,10 +1094,21 @@ impl Shell {
                     shell.apply_saved(&saved, card, window, cx);
                 }
                 Ok(_) => {}
-                Err(e) => shell.report(format!("Cannot load the library: {e:#}"), cx),
+                Err(e) => shell.unread("The library could not be read.", &e, cx),
             });
         })
         .detach();
+    }
+
+    /// Something saved on this computer could not be read: said plainly,
+    /// with another try beside it.
+    pub(crate) fn unread(&mut self, said: &'static str, e: &anyhow::Error, cx: &mut Context<Self>) {
+        self.fail(
+            format!("{said} Try again; if it stays, restart Torflix."),
+            Retry::Reload,
+            format!("{e:#}"),
+            cx,
+        );
     }
 
     pub(crate) fn report(&mut self, message: String, cx: &mut Context<Self>) {

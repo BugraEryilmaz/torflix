@@ -53,6 +53,8 @@ pub struct Usage {
     pub prepared: u64,
     /// Downloads, kept apart from the cache.
     pub downloads: u64,
+    /// The cache was measured: on a slow disk that takes a while.
+    pub measured: bool,
 }
 
 /// The episode a notification is about, "12:1:3", when it is about one.
@@ -314,11 +316,8 @@ impl Shell {
             .background_executor()
             .spawn(async move { Cache::usage_at(&folder) });
         cx.spawn(async move |this, cx| {
+            // The news first: how full the disk is comes when it is counted.
             let read = reply.await;
-            let (idle, active) = measured.await.unwrap_or_else(|e| {
-                log::warn!("Cannot measure the media cache: {e}");
-                (0, 0)
-            });
             let _ = this.update(cx, |shell, cx| match read {
                 Ok(read) if shell.profile.as_ref().map(|p| p.id) == Some(profile) => {
                     // Left before the rows came: nothing was read, and the
@@ -369,17 +368,22 @@ impl Shell {
                     notifications.extend(kept);
                     notifications.sort_by_key(|n| std::cmp::Reverse((n.created_ms, n.id)));
                     page.notifications = notifications;
-                    page.usage = Usage {
-                        idle,
-                        active,
-                        prepared: read.prepared,
-                        downloads: read.downloads,
-                    };
+                    page.usage.prepared = read.prepared;
+                    page.usage.downloads = read.downloads;
                     page.loaded = true;
                     cx.notify();
                 }
                 Ok(_) => {}
-                Err(e) => shell.report(format!("Cannot read activity: {e:#}"), cx),
+                Err(e) => shell.unread("Activity could not be read.", &e, cx),
+            });
+            let (idle, active) = measured.await.unwrap_or_else(|e| {
+                log::warn!("Cannot measure the media cache: {e}");
+                (0, 0)
+            });
+            let _ = this.update(cx, |shell, cx| {
+                let usage = &mut shell.activity.usage;
+                (usage.idle, usage.active, usage.measured) = (idle, active, true);
+                cx.notify();
             });
         })
         .detach();
@@ -1086,12 +1090,15 @@ impl Shell {
             )))
             .child(muted(
                 "usage-cache".into(),
-                format!(
-                    "Media cache: {} of {}. Saved starts hold {} of it.",
-                    style::size(total),
-                    style::size(target),
-                    style::size(usage.prepared.min(total))
-                ),
+                match usage.measured {
+                    true => format!(
+                        "Media cache: {} of {}. Saved starts hold {} of it.",
+                        style::size(total),
+                        style::size(target),
+                        style::size(usage.prepared.min(total))
+                    ),
+                    false => format!("Media cache: counting, of {}.", style::size(target)),
+                },
             ));
         if usage.active > 0 && total > target {
             space = space.child(muted(
