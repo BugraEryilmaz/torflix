@@ -1,12 +1,14 @@
 //! Provider adapters. Each adapter calls one free provider directly and
 //! normalizes its answer: TMDB and TVmaze for metadata and schedules, the
 //! Internet Archive and PeerTube for torrent sources, OpenSubtitles and
-//! SubDL for subtitles, and a Torznab endpoint or RSS feed the user brings.
+//! SubDL for subtitles, IntroDB for where intros and credits are, and a
+//! Torznab endpoint or RSS feed the user brings.
 //! `meta` builds catalog records from TMDB and TVmaze, and `search` queries
 //! every enabled source provider at once. Keys are passed in by the caller
 //! and never logged.
 pub mod archive;
 pub mod catalog;
+pub mod introdb;
 pub mod matching;
 pub mod meta;
 pub mod metainfo;

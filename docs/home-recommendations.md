@@ -55,6 +55,20 @@ A profile that has never played anything and has not seen it yet gets a welcome 
 
 A search that answers after a newer search started, or after a title was opened, is dropped. A failed search says what failed, that Enter tries again and that saved titles still open from Home.
 
+## Intros and credits
+
+While an episode's intro plays, the player offers **Skip intro**, which **Enter** or a click takes to where the intro ends. The button stands for the first 10 seconds of the intro and then comes and goes with the bar. Nothing is skipped on its own, and a film's opening credits are left alone. Over the end credits the player offers the next episode.
+
+Where the intro and the credits are comes from, best first (`policy::marks`, `ui/marks.rs`):
+
+1. **The file's chapters**, when one is named for the intro (Intro, Opening, OP, Main titles) or for the credits.
+2. **[IntroDB](https://introdb.app)**, a free database that viewers fill in. It is asked once per episode played, without a key, by the series' IMDb ID, the season and the episode number, and nothing else is sent. A series that is not matched to the catalog has no IMDb ID and is not asked about, and nothing is asked when an episode plays from a download. **Settings › Home and reading › Intros and credits** turns it off.
+3. For the credits alone, **the last 40 seconds**, or a short episode's last quarter. An intro nothing is known about is not guessed at.
+
+Times that cannot be this file's are passed over for the next best: an intro must be 5 seconds to 4 minutes long and end in the first half, and credits must start in the second half with more than 5 seconds left. IntroDB's times belong to one cut of an episode, so in another cut they can be off by a little.
+
+The picture and sound are not analysed to find the credits: while a torrent plays, the end of the file is not on the disk yet, and decoding it would take bandwidth and time from what is being watched.
+
 ## The next episode
 
 When an episode plays to its end, the page it was played from (Home, a title page, Discover, Activity or Downloads) offers the next one in a line under the bar. If it is in the library and **Settings › Home and reading › Next episode** is on, it starts after a countdown of 10 seconds, or 5, 20 or 30. **Enter** starts it at once and **Escape** or **Cancel** stops the countdown, leaving the episode in Up Next. Without a source, the offer waits, and Enter opens the episode's page to find one. Stopping before the end offers nothing, and the offer lapses when the viewer leaves the page or asks for something else. On Discover, Enter opens the chosen result, so the offer is taken with its button.

@@ -866,6 +866,13 @@ impl Shell {
             "enter" if credits && !event.keystroke.modifiers.modified() => {
                 self.play_next(window, cx)
             }
+            "enter"
+                if self.panel.is_none()
+                    && !event.keystroke.modifiers.modified()
+                    && self.intro_offered(window, cx).is_some() =>
+            {
+                self.skip_intro(window, cx)
+            }
             "h" => self.show_home(window, cx),
             "backspace" => self.go_back(window, cx),
             "escape" if !window.is_fullscreen() => self.go_back(window, cx),
@@ -2620,8 +2627,16 @@ impl Shell {
                         )),
                 )
             })
-            // The next episode, over the end credits: at the left, clear of
-            // the panels, so it stays where it is when one opens.
+            // Skip intro and, over the end credits, the next episode: at the
+            // left, clear of the panels, so they stay where they are when
+            // one opens.
+            .children(self.intro_view(window, cx).into_iter().map(|button| {
+                div()
+                    .absolute()
+                    .bottom(zone + px(12.))
+                    .left(px(24.))
+                    .child(button)
+            }))
             .children(self.credits_view(window, cx).map(|card| {
                 div()
                     .absolute()

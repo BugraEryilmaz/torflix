@@ -15,6 +15,7 @@ pub mod icons;
 pub mod ime;
 pub mod import;
 pub mod library;
+pub mod marks;
 pub mod media_keys;
 pub mod menu;
 pub mod motion;

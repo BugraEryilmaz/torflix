@@ -102,6 +102,8 @@ pub struct Session {
     pub next: Option<String>,
     /// The next episode's card over the end credits.
     pub credits: crate::ui::autoplay::Credits,
+    /// Where this one's intro and end credits are.
+    pub marks: crate::ui::marks::EpisodeMarks,
     /// When playback began to wait for data, on the session's clock. None
     /// while it plays or is paused.
     pub starved_at: Option<f64>,
@@ -158,6 +160,7 @@ impl Session {
             captions,
             next: None,
             credits: Default::default(),
+            marks: Default::default(),
             starved_at: None,
             opened: false,
             held: Arc::default(),
@@ -609,6 +612,7 @@ impl Shell {
             captions: Captions::new(&self.settings),
             next: None,
             credits: Default::default(),
+            marks: Default::default(),
             starved_at: None,
             opened: false,
             held,
@@ -868,6 +872,8 @@ impl Shell {
                 {
                     task.detach();
                 }
+                self.look_up_marks(cx);
+                self.follow_intro();
                 self.follow_credits(cx);
                 self.sync_media();
             }

@@ -1513,6 +1513,17 @@ impl Shell {
                 this.change_profile(|s| s.autoplay = !s.autoplay, w, cx)
             })),
         );
+        let marks = choices().child(
+            chip(
+                "online-marks".into(),
+                "Look online for where they are".into(),
+                Role::CheckBox,
+                s.online_marks,
+            )
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.change_profile(|s| s.online_marks = !s.online_marks, w, cx)
+            })),
+        );
         let mut text = choices();
         for size in TEXT_SIZES {
             text = text.child(
@@ -1538,9 +1549,19 @@ impl Shell {
             .child(setting("Next episode", autoplay))
             .child(note(
                 "autoplay-note",
-                "Over an episode's last 40 seconds (a short one's last quarter) the player offers the next one. With this on, \
-                 it plays as soon as this one ends; Play now skips the rest, and Watch credits \
+                "Over an episode's end credits, or its last 40 seconds when nothing says where \
+                 they start (a short one's last quarter), the player offers the next one. With \
+                 this on, it plays as soon as this one ends; Play now skips the rest, and Watch credits \
                  plays them to the end and stops there. With it off, the next one waits for you.",
+            ))
+            .child(setting("Intros and credits", marks))
+            .child(note(
+                "marks-note",
+                "An episode's intro can be skipped with Enter while it plays. The file's own \
+                 chapters say where the intro and the credits are; most files have none, and \
+                 with this on the player asks IntroDB (introdb.app), which viewers fill in. It \
+                 is sent the series' IMDb ID and the episode's number, and nothing about you. \
+                 Nothing is asked when an episode plays from a download.",
             ))
             .child(setting("Text size", text))
             .child(note(

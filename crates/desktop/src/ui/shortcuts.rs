@@ -66,7 +66,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("M", "Sound off or on"),
             ("N", "Next episode"),
             ("Shift+Up, Shift+Down", "Raise or lower subtitles"),
-            ("Enter", "Choose the option moved to in a panel"),
+            (
+                "Enter",
+                "Skip the intro, or play the next episode, while the player offers it; with a panel open, choose the option moved to",
+            ),
             ("Z, X", "Subtitles 100 ms earlier or later"),
             ("L", "Audio tracks"),
             ("V", "Subtitle tracks"),
