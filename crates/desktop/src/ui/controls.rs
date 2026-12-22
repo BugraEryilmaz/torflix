@@ -71,9 +71,6 @@ pub struct Chrome {
     pub pointer_in_bar: bool,
     /// The last click on the picture closed a panel rather than pausing.
     pub click_closed_panel: bool,
-    /// A click on the picture is about to pause or play, unless it turns
-    /// out to be the first of a double click.
-    pub click_pause: Option<Task<()>>,
     /// Where the seek bar was laid out.
     pub seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The fraction of the file under the pointer over the seek bar.
@@ -126,9 +123,6 @@ enum PanelOption {
     /// A source just found for the title playing, by candidate.
     Found(usize),
 }
-
-/// How long a click on the picture waits for a second one.
-const DOUBLE_CLICK: Duration = Duration::from_millis(220);
 
 /// A line that shows or hides a part of a panel.
 fn fold(
@@ -2182,37 +2176,22 @@ impl Shell {
         Some(picture.into_any_element())
     }
 
-    /// Pause or play in a moment, unless a second click makes it a double
-    /// one. The bar answers the click at once.
-    fn pause_unless_double(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.activity(window, cx);
-        self.chrome.click_pause = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(DOUBLE_CLICK).await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                shell.chrome.click_pause = None;
-                if shell.session.is_some() {
-                    shell.perform(Action::Pause, window, cx);
-                }
-            });
-        }));
-    }
-
-    /// A click on the picture: pauses or plays, or closes an open panel. A
-    /// double click is fullscreen and leaves playback alone; the first of a
-    /// slow one has paused by then, which the second undoes.
+    /// A click on the picture: pauses or plays at once, as Space does, or
+    /// closes an open panel. A double click is fullscreen: its second click
+    /// undoes what the first one did. Waiting to see whether a second comes
+    /// would spare a double click that blip, and make every single one late.
     fn picture_clicked(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.click_count() {
             1 => {
                 let closing = self.panel.take().is_some();
                 self.chrome.click_closed_panel = closing;
                 if !closing {
-                    self.pause_unless_double(window, cx);
+                    self.perform(Action::Pause, window, cx);
                 }
                 cx.notify();
             }
             2 => {
-                let waiting = self.chrome.click_pause.take().is_some();
-                if !waiting && !self.chrome.click_closed_panel {
+                if !self.chrome.click_closed_panel {
                     self.perform(Action::Pause, window, cx);
                 }
                 self.perform(Action::Fullscreen, window, cx);

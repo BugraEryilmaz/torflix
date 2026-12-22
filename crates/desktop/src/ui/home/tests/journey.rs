@@ -3407,11 +3407,10 @@ fn the_player_works_from_the_keyboard_and_a_click(cx: &mut TestAppContext) {
         modifiers: Modifiers::default(),
         click_count: 1,
     });
-    cx.executor().advance_clock(Duration::from_millis(250));
-    cx.run_until_parked();
+    // At once, not after waiting for a second click.
     let actions: Vec<Action> = sent.try_iter().collect();
     assert_eq!(actions, [Action::Pause]);
-    // A double click is fullscreen and leaves playback alone.
+    // A double click is fullscreen and leaves playback as it was.
     for click_count in [1, 2] {
         cx.simulate_event(MouseDownEvent {
             button: MouseButton::Left,
@@ -3431,7 +3430,8 @@ fn the_player_works_from_the_keyboard_and_a_click(cx: &mut TestAppContext) {
     }
     cx.executor().advance_clock(Duration::from_millis(400));
     cx.run_until_parked();
-    assert_eq!(sent.try_iter().count(), 0, "neither paused nor resumed");
+    let actions: Vec<Action> = sent.try_iter().collect();
+    assert_eq!(actions, [Action::Pause; 2], "the second undoes the first");
     assert!(cx.update(|window, _| window.is_fullscreen()));
 }
 

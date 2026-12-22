@@ -610,7 +610,6 @@ fn a_leaving_bar_takes_no_click(cx: &mut TestAppContext) {
     let seek = cx.debug_bounds("seek").expect("the bar");
     let clicked = |at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
         cx.simulate_click(at, gpui::Modifiers::default());
-        cx.executor().advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
         sent.try_iter().collect::<Vec<_>>()
     };
