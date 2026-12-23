@@ -13,7 +13,7 @@ Shelves appear in this order, and only when they have cards. Library is always s
 - **Newly Available**: episodes of followed series that aired in the last 14 days and have a source found, apart from the next one and those already watched. The card names the quality found.
 - **Watchlist**: titles kept for later with **V**, the ones added last first. A film leaves it once it is watched, and a series once an episode of it is, when Up Next takes over. One put back after that stays until it is watched again.
 - **Coming Soon**: next episodes that have not aired yet, soonest first, with their air time.
-- **Recommended**, **New for You** and **Lesser Known**: suggestions, each with its reason.
+- **Recommended**, **New for You**, up to two shelves for single interests, **Lesser Known** and **Something Different**: suggestions, each with its reason.
 - **Favorites**: titles marked with **F**.
 - **Library**: every saved title, a series once. Episodes added from files share a card once one of them is [matched to its series](torrent-playback.md#correcting-a-title).
 
@@ -26,20 +26,20 @@ Keys on Home:
 - **F** adds the card's title to Favorites or removes it.
 - **V** puts the card's title on the watchlist or takes it off.
 - **Y** opens the rating menu: a rating from 1 to 10 with **1** to **9** and **0** for 10, or that the title was seen elsewhere or stopped.
-- **X** dismisses a suggestion. **U** brings back the last one dismissed in this session.
+- **X** turns a suggestion down: not now, already seen, hide or dislike. **U** brings back the last one in this session.
 - **F1** or **?** lists every shortcut.
 
 ## Recommendations
 
-Suggestions are made on this computer from the profile's whole history: every movie and series it watched here or elsewhere, how it rated them, and what it gave up on. [Recommendations](recommendations.md) describes what counts, the model that can be chosen for them, and what they are made from without one.
+Suggestions are made on this computer from the profile's whole history: every movie and series it watched here or elsewhere, how it rated them, and what it gave up on. [Recommendations](recommendations.md) describes what counts, how the shelves are filled from the [series catalog](catalog.md) and the model that can be chosen, and what they are made from without either.
 
-There are up to three shelves. **Recommended** is always there. With a model there are also **New for You**, for what came out lately, and **Lesser Known**, for what goes with the history and few people have seen. No title is on two of them. Each card says which titles of the history speak for it, such as **Like Dark, Severance and 12 more**, and the title's own page says so too.
+There are up to six shelves. **Recommended** is always there, and the others where there is a catalog or a model and enough to put on them. No title is on two of them. Each card says which titles of the history speak for it, such as **Like Dark, Severance and 12 more**, and the title's own page says so too.
 
-They are saved when they are made, so Home shows the same ones offline. Favorites, titles on the watchlist, dismissed titles and everything watched are left out. Favorites, the watchlist and dismissals are kept per profile in `title_feedback` by TMDB identity, so they apply whether or not the title is saved. Discover's results page shows the same suggestions under **Suggested for you** before anything is searched.
+They are saved when they are made, so Home shows the same ones offline. Favorites, titles on the watchlist, titles turned down and everything watched are left out. Favorites, the watchlist and dismissals are kept per profile in `title_feedback` by TMDB identity, so they apply whether or not the title is saved. Discover's results page shows the same suggestions under **Suggested for you** before anything is searched.
 
 ## A new profile
 
-A profile that has never played anything and has not seen it yet gets a welcome panel at the top of Home. It lists 18 genres to choose from with the arrows and **Space**. **Done** saves them, and **Skip** or **Escape** continues without. Either way it is not shown again. Until the profile has a history, Recommended shows popular titles in the chosen genres. **Settings › Home and reading › Genres I like** changes the choice later.
+A profile that has never played anything and has not seen it yet gets a welcome panel at the top of Home. It lists 18 genres to choose from with the arrows and **Space**. **Done** saves them, and **Skip** or **Escape** continues without. Two buttons beside them bring in a history from another service or [ask about some series](recommendations.md#the-first-five-minutes). Either way it is not shown again. Until the profile has a history, Recommended shows popular titles in the chosen genres. **Settings › Home and reading › Genres I like** changes the choice later.
 
 ## Title pages
 

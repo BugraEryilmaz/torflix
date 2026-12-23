@@ -222,6 +222,8 @@ impl Work {
 
 pub struct ShelfData {
     pub title: &'static str,
+    /// What it is called, where that changes: "More Like Dark".
+    pub called: Option<SharedString>,
     pub works: Vec<Work>,
     /// Cards the shelf stands for without showing: the episodes a series'
     /// card holds. They still play from Activity, Downloads and title pages.
@@ -246,6 +248,11 @@ pub struct Saved {
     pub new: Vec<Work>,
     /// Suggestions few people have watched.
     pub lesser: Vec<Work>,
+    /// Series like each of the strongest interests, with what the shelf is
+    /// called.
+    pub interests: Vec<(SharedString, Vec<Work>)>,
+    /// Suggestions unlike what is usually watched.
+    pub different: Vec<Work>,
     pub watchlist: Vec<Work>,
     pub favorites: Vec<Work>,
     /// Titles the viewer stopped, and has not watched again since.
@@ -376,6 +383,12 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
     let (library, folded) = one_per_series(saved.library.iter().map(card).collect());
     let mut shelves = Vec::new();
     if samples == 0 {
+        let mut interests = saved.interests.iter();
+        let mut interest = || match interests.next() {
+            Some((called, works)) => (Some(called.clone()), works.clone()),
+            None => (None, Vec::new()),
+        };
+        let (first, second) = (interest(), interest());
         for (title, works) in [
             ("Continue Watching", continuing),
             ("Up Next", saved.up_next.clone()),
@@ -384,12 +397,21 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
             ("Coming Soon", saved.coming.clone()),
             ("Recommended", saved.recommended.clone()),
             ("New for You", saved.new.clone()),
+            ("Interest", first.1),
+            ("Another Interest", second.1),
             ("Lesser Known", saved.lesser.clone()),
+            ("Something Different", saved.different.clone()),
             ("Favorites", saved.favorites.clone()),
         ] {
             if !works.is_empty() {
+                let called = match title {
+                    "Interest" => first.0.clone(),
+                    "Another Interest" => second.0.clone(),
+                    _ => None,
+                };
                 shelves.push(ShelfData {
                     title,
+                    called,
                     works,
                     folded: Vec::new(),
                 });
@@ -397,6 +419,7 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
         }
         shelves.push(ShelfData {
             title: "Library",
+            called: None,
             works: library,
             folded,
         });
@@ -441,27 +464,32 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
         .collect();
     shelves.push(ShelfData {
         title: "Continue Watching",
+        called: None,
         works: continuing,
         folded: Vec::new(),
     });
     shelves.push(ShelfData {
         title: "Up Next",
+        called: None,
         works: up_next,
         folded: Vec::new(),
     });
     shelves.push(ShelfData {
         title: "Newly Available",
+        called: None,
         works: newly,
         folded: Vec::new(),
     });
     shelves.push(ShelfData {
         title: "Coming Soon",
+        called: None,
         works: coming,
         folded: Vec::new(),
     });
     if !library.is_empty() {
         shelves.push(ShelfData {
             title: "Library",
+            called: None,
             works: library,
             folded: Vec::new(),
         });
@@ -469,6 +497,7 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
     // The bench and tests scroll the last, largest shelf.
     shelves.push(ShelfData {
         title: "Recommended",
+        called: None,
         works: recommended,
         folded: Vec::new(),
     });

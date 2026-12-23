@@ -10,7 +10,7 @@ use torflix_core::policy::release::Confidence;
 use torflix_core::policy::watch::End;
 use torflix_player::{Action, Snapshot};
 use torflix_providers::search::Event as SearchEvent;
-use torflix_store::{CatalogLink, Find, POPULAR, Store, TitleRef, seed_name};
+use torflix_store::{CatalogLink, Find, Mark, POPULAR, Store, TitleRef, What, seed_name};
 
 use super::{
     a11y, candidate, film, memory_store, open, open_store, pack, play_through, session_on,
@@ -511,6 +511,16 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
                 &[episode(1, "Pilot", Some("2020-01-01"), None)],
             )?;
             r.mark_episodes(ada, coastline, &[(1, 1)], true)?;
+            let hidden = Mark {
+                key: (TitleKind::Movie, 9),
+                episode: None,
+                what: What::Hidden,
+                value: 1,
+                at_ms: torflix_store::now_ms(),
+                name: None,
+                year: None,
+            };
+            r.set_mark(ada, &hidden)?;
             // Saved, so it opens offline.
             r.save_catalog(&movie("Wing It", 1), &[])?;
             r.save_suggestions(
@@ -518,6 +528,7 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
                 &[
                     suggested(TitleKind::Movie, 1, "Wing It", &["Comedy"]),
                     suggested(TitleKind::Movie, 2, "Charge", &["Action"]),
+                    suggested(TitleKind::Movie, 9, "Unwanted", &["Action"]),
                     // What the viewer finished is never suggested back.
                     suggested(TitleKind::Series, 100, "Coastline", &["Drama"]),
                 ],
@@ -592,6 +603,7 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
         tree.contains("Charge, Movie · 2021, opens its page"),
         "{tree}"
     );
+    assert!(!tree.contains("Unwanted"), "it is hidden: {tree}");
     assert!(
         !tree.contains("Coastline, Series · 2021"),
         "not itself: {tree}"
@@ -681,13 +693,18 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
     cx.run_until_parked();
 
-    // X dismisses, U brings it back.
+    // X asks why, H hides it, and U brings it back.
     choose(&shell, cx, "Recommended", "Spring");
     cx.simulate_keystrokes("x");
+    assert!(
+        card(&shell, cx, "Recommended", "Spring").is_some(),
+        "not yet"
+    );
+    cx.simulate_keystrokes("h");
     cx.run_until_parked();
     assert!(card(&shell, cx, "Recommended", "Spring").is_none());
     shell.read_with(cx, |s, _| {
-        assert_eq!(s.notice.as_ref(), "Dismissed “Spring”. U brings it back.")
+        assert_eq!(s.notice.as_ref(), "Hid “Spring”. U takes it back.")
     });
     cx.simulate_keystrokes("u");
     cx.run_until_parked();

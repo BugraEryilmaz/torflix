@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_watchlist.sql"),
     include_str!("../migrations/0010_wanted_downloads.sql"),
     include_str!("../migrations/0011_title_marks.sql"),
+    include_str!("../migrations/0012_taste.sql"),
 ];
 
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
@@ -213,6 +214,41 @@ mod tests {
         // Original audio was the absence of a language: the default list.
         assert_eq!(json(2), "{}");
         assert_eq!(json(3), "not json", "unreadable settings are left to load");
+    }
+
+    /// Ratings and what was turned down stay as they were, and marks that an
+    /// older version could not read are asked for once more.
+    #[test]
+    fn the_taste_migration_keeps_what_was_said() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        apply(&mut conn, None, &MIGRATIONS[..11]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO profiles (id, name, created_ms) VALUES (1, 'Ada', 0);
+             INSERT INTO title_marks VALUES
+                 (1, 'series', 70523, -1, -1, 'rating', 9, 5, 6, 1, 'Dark', 2017),
+                 (1, 'series', 70523, 1, 2, 'rating', 7, 5, 6, 0, NULL, NULL);",
+        )
+        .unwrap();
+        run(&mut conn, None).unwrap();
+        let kept: (i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT count(*), max(value), sum(sent), max(name) FROM title_marks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (2, 9, 1, "Dark".into()));
+        conn.execute_batch(
+            "INSERT INTO title_marks VALUES
+                 (1, 'series', 1, -1, -1, 'opinion', 4, 5, 6, 0, NULL, NULL);
+             DELETE FROM profiles;",
+        )
+        .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM title_marks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "they go with their profile");
     }
 
     #[test]

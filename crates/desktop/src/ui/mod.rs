@@ -14,6 +14,7 @@ pub mod home;
 pub mod icons;
 pub mod ime;
 pub mod import;
+pub mod knowing;
 pub mod library;
 pub mod marks;
 pub mod matching;

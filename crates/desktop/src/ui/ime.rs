@@ -31,6 +31,7 @@ pub(crate) enum Site {
     Title,
     Match,
     MatchNumber,
+    Known,
     Name,
     Key(KeyField),
     Source(Input),
@@ -38,13 +39,14 @@ pub(crate) enum Site {
     Custom,
 }
 
-const SITES: [Site; 21] = [
+const SITES: [Site; 22] = [
     Site::Query,
     Site::Manual,
     Site::Link,
     Site::Title,
     Site::Match,
     Site::MatchNumber,
+    Site::Known,
     Site::Name,
     Site::Key(KeyField::Tmdb),
     Site::Key(KeyField::Subdl),
@@ -71,6 +73,7 @@ impl Shell {
             Site::Title => &mut self.import.title,
             Site::Match => &mut self.import.matching.query,
             Site::MatchNumber => &mut self.import.matching.number,
+            Site::Known => &mut self.knowing.query,
             Site::Name => self.picker.name.as_mut()?,
             Site::Key(which) => self.settings_page.field(which),
             Site::Source(input) => self.settings_page.sources.field(input),
@@ -108,6 +111,7 @@ impl Shell {
             Site::Link => self.link_key(event, window, cx),
             Site::Title => self.title_key(event, window, cx),
             Site::Match => self.match_query_key(event, window, cx),
+            Site::Known => self.favorite_key(event, window, cx),
             Site::MatchNumber => self.match_number_key(event, window, cx),
             Site::Name => self.name_key(event, window, cx),
             Site::Key(which) => self.typed(which, event, window, cx),

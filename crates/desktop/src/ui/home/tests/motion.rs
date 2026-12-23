@@ -1657,7 +1657,7 @@ fn tab_goes_through_the_welcome_in_its_order(cx: &mut TestAppContext) {
             .to_owned()
     };
     let mut seen = vec![on(cx)];
-    for _ in 0..4 {
+    for _ in 0..6 {
         press(cx, "tab");
         seen.push(on(cx));
     }
@@ -1665,6 +1665,8 @@ fn tab_goes_through_the_welcome_in_its_order(cx: &mut TestAppContext) {
     assert_eq!(
         seen[1..],
         [
+            "Bring in a history…",
+            "Rate some series…",
             "Connect TMDB for search and suggestions",
             "Set up sources in Settings",
             "Done",
@@ -1678,6 +1680,37 @@ fn tab_goes_through_the_welcome_in_its_order(cx: &mut TestAppContext) {
     press(cx, "shift-tab");
     press(cx, "enter");
     shell.read_with(cx, |s, _| assert!(s.welcome.is_none(), "Done was pressed"));
+}
+
+/// Suggestions that arrive while the viewer reads the welcome neither take
+/// the keys nor scroll it away.
+#[gpui::test]
+fn news_from_the_background_leaves_the_welcome_in_view(cx: &mut TestAppContext) {
+    let (store, _first, _second) = two_episodes();
+    store
+        .run_blocking(|r| {
+            let ada = r.profiles()?[0].id;
+            let mut settings = r.profile_settings(ada)?;
+            settings.started = false;
+            r.save_profile_settings(ada, &settings)
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(500.)));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| s.focus_welcome(window, cx));
+    shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+    for _ in 0..3 {
+        store.run_blocking(|_| Ok(())).unwrap();
+        cx.run_until_parked();
+    }
+    shell.update_in(cx, |s, window, _| {
+        assert!(!s.shelves.is_empty());
+        let welcome = s.welcome.as_ref().expect("a first run");
+        assert!(welcome.focus.is_focused(window));
+        assert_eq!(s.page_glide.target(&s.page_scroll).y, gpui::px(0.));
+        assert_eq!(s.page_scroll.offset().y, gpui::px(0.));
+    });
 }
 
 /// An episode told of still plays from its notification once its series is

@@ -41,6 +41,36 @@ python export.py WORK recommender.safetensors
 
 `fixture.py` writes the small made-up model that the app's tests use, with the scores the Rust code must give for it. Run it again after changing `model.py` or `export.py`.
 
+## Measuring what Home shows
+
+The steps above score the model alone. `torflix-evaluate` runs the code that fills Home, with or without a model and the [series catalog](../../docs/catalog.md), on the same people kept for testing. Movies and series are scored apart.
+
+```text
+python histories.py WORK                 the people kept out, their titles, and stand-in lists
+
+cargo build --release --locked -p torflix-recommend --bin torflix-evaluate
+target/release/torflix-evaluate WORK --model HELDOUT --index CATALOG.index --split test
+    --methods lists,listed,model,content,hybrid --out report.json
+
+python tune.py WORK --index CATALOG.index --model HELDOUT --method hybrid
+```
+
+`HELDOUT` is a model trained without `--everyone`: `python train.py WORK linear`, `net 1` to `net 3`, then `python export.py WORK heldout.safetensors --measured`. One trained on everyone has seen the answers. `CATALOG.index` is in the catalog's `versions` folder; keep a copy, as the monthly run removes old ones. Work out weights and compare ideas on `--split val`, which is the default and all `tune.py` looks at. Look at `test` once, at the end.
+
+| Method | What it is |
+| --- | --- |
+| `lists` | Torflix with neither model nor catalog |
+| `listed` | The same with the catalog |
+| `model` | The model alone |
+| `content` | The catalog alone, without lists |
+| `hybrid` | The model with the catalog |
+
+`hybrid-about`, `-model`, `-lately`, `-facts`, `-liked`, `-fame` and `-against` leave one part out, to see what it adds. `hybrid-own` fits the weights to each person. `content@FILE` and `model@FILE` compare another index or model. The same `--seed`, files and people give the same numbers; the report names them all.
+
+Each person is asked about in three ways. *Dated* replays the history up to a day and looks for what was begun and liked in the 120 days after. *Short* keeps 0 to 30 titles, which only imitates a new viewer. *Hidden* takes out some favorites and looks for them. All three can only reward what somebody watched already, so a good series nobody knows counts as a miss. `fair` corrects for a part of that: how often a wanted series is put above others that about as many people watched. 0.5 is chance.
+
+`starter.py CATALOG.index` writes the series a new viewer is asked about first.
+
 ## Sources and their terms
 
 | Source | Used for | Terms |

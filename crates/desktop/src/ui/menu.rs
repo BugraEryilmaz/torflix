@@ -14,7 +14,7 @@ use crate::ui::card::MUTED;
 use crate::ui::home::{Page, Shell};
 use crate::ui::library::{Source, Work};
 use crate::ui::style;
-use crate::ui::taste::rate_item;
+use crate::ui::taste::{TurnDown, rate_item};
 
 /// What a menu item does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +36,11 @@ pub enum Command {
     Rating(u8),
     Seen(bool),
     Stopped(bool),
+    /// Take back that a title is not to be suggested.
+    Unhide,
     Dismiss(u64),
+    /// Why a suggestion is turned down.
+    TurnDown(TurnDown),
     Download(u64),
     Correct(u64),
     /// Say which film or episode of the catalog it is.
@@ -217,7 +221,7 @@ pub fn card_items(work: &Work, favorite: bool, later: bool, rating: Option<u8>) 
     }
     if work.suggestion {
         items.push(MenuItem::new(
-            "Not interested",
+            "Not for me…",
             Some("X"),
             Command::Dismiss(card),
         ));
@@ -382,6 +386,7 @@ impl Shell {
             Command::Rating(rating) => self.mark_rated(What::Rating, u32::from(rating), window, cx),
             Command::Seen(on) => self.mark_rated(What::Seen, u32::from(on), window, cx),
             Command::Stopped(on) => self.mark_rated(What::Stopped, u32::from(on), window, cx),
+            Command::Unhide => self.mark_rated(What::Hidden, 0, window, cx),
             Command::AddFiles => self.open_file(window, cx),
             Command::AddTorrent => self.show_import(window, cx),
             Command::Play(card) => {
@@ -412,6 +417,7 @@ impl Shell {
                 }
             }
             Command::Dismiss(card) => self.on_card(card, window, cx, Self::dismiss_selected),
+            Command::TurnDown(why) => self.turn_down(why, window, cx),
             Command::Download(card) => {
                 self.on_card(card, window, cx, |this, _, cx| this.download_selected(cx))
             }

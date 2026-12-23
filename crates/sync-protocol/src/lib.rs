@@ -229,6 +229,13 @@ pub const RATING: &str = "rating";
 pub const SEEN: &str = "seen";
 /// A title the viewer stopped watching.
 pub const STOPPED: &str = "stopped";
+/// What the viewer thinks of a title, in a word: 1 disliked, 2 neutral,
+/// 3 liked, 4 loved.
+pub const OPINION: &str = "opinion";
+/// A title not to be suggested again, whatever was thought of it.
+pub const HIDDEN: &str = "hidden";
+/// A title not to be suggested for so many days.
+pub const LATER: &str = "later";
 
 /// What a mark is on: a movie, a series, or one of its episodes. A series
 /// is `tmdb:tv:1399`, the others are written as work keys are.
@@ -282,8 +289,9 @@ const LATEST_MS: i64 = 253_402_300_799_999;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mark {
     pub key: String,
-    /// [`RATING`], [`SEEN`], [`STOPPED`], or a kind added later, which a
-    /// device that does not know it leaves alone.
+    /// [`RATING`], [`SEEN`], [`STOPPED`], [`OPINION`], [`HIDDEN`],
+    /// [`LATER`], or a kind added later, which a device that does not know
+    /// it leaves alone.
     pub what: String,
     /// 0 takes the mark back.
     pub value: u32,

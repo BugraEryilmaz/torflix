@@ -101,6 +101,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", TabPrevious, Some("Profiles")),
         KeyBinding::new("tab", TabNext, Some("Import")),
         KeyBinding::new("shift-tab", TabPrevious, Some("Import")),
+        KeyBinding::new("tab", TabNext, Some("Knowing")),
+        KeyBinding::new("shift-tab", TabPrevious, Some("Knowing")),
         KeyBinding::new("tab", TabNext, Some("Player")),
         KeyBinding::new("shift-tab", TabPrevious, Some("Player")),
         KeyBinding::new("c", ShowControls, home),
@@ -135,6 +137,7 @@ const CONTINUING: usize = 40;
 
 pub struct Shelf {
     pub(crate) title: &'static str,
+    called: Option<SharedString>,
     pub(crate) works: Vec<Work>,
     /// What the shelf holds without showing: see `ShelfData::folded`.
     pub(crate) folded: Vec<Work>,
@@ -144,6 +147,13 @@ pub struct Shelf {
     pub(crate) focus: FocusHandle,
     /// How wide its cards are at the current text size.
     card: std::cell::Cell<f32>,
+}
+
+impl Shelf {
+    /// What the viewer sees it called.
+    pub(crate) fn name(&self) -> SharedString {
+        self.called.clone().unwrap_or(self.title.into())
+    }
 }
 
 impl Shelf {
@@ -258,6 +268,8 @@ pub enum Page {
     Activity,
     /// Every keyboard shortcut.
     Shortcuts,
+    /// What is known of the viewer's taste.
+    Knowing,
 }
 
 /// Long-lived services the window uses.
@@ -488,6 +500,7 @@ pub struct Shell {
     /// Where cards, results and episodes were last laid out, so a menu
     /// opened from the keyboard appears beside the selected one.
     pub(crate) card_bounds: crate::ui::style::Laid,
+    pub(crate) window_size: gpui::Size<gpui::Pixels>,
     page_scroll: ScrollHandle,
     page_glide: crate::ui::motion::Glide,
     /// The page shown last, the title it was of, and how many times either
@@ -511,6 +524,7 @@ pub struct Shell {
     pub(crate) picker: Picker,
     pub(crate) settings_page: SettingsPage,
     pub(crate) import: ImportPage,
+    pub(crate) knowing: crate::ui::knowing::KnowingPage,
     pub(crate) downloads: DownloadsPage,
     pub(crate) after_stop: AfterStop,
     pub(crate) quitting: bool,
@@ -610,8 +624,10 @@ pub struct Shell {
     pub(crate) favorites: std::collections::HashSet<torflix_core::policy::suggest::Key>,
     /// The titles it keeps for later.
     pub(crate) watchlist: std::collections::HashSet<torflix_core::policy::suggest::Key>,
-    /// Suggestions dismissed this session, last first out, for U.
-    pub(crate) dismissed: Vec<torflix_store::TitleRef>,
+    /// The suggestion the open menu turns down.
+    pub(crate) turning_down: Option<torflix_store::TitleRef>,
+    /// Suggestions turned down this session and why, last first out, for U.
+    pub(crate) turned_down: Vec<(torflix_store::TitleRef, crate::ui::taste::TurnDown)>,
     /// Home's suggestions, which Discover lists before a search.
     /// The suggestions Discover shows: all, or those its filter keeps.
     pub(crate) suggested: Vec<Work>,
@@ -698,6 +714,7 @@ impl Shell {
             copy_asked: None,
             notice_height: Default::default(),
             card_bounds: Default::default(),
+            window_size: Default::default(),
             page_scroll: ScrollHandle::new(),
             page_glide: Default::default(),
             page_shown: (Page::Home, None, 0),
@@ -721,6 +738,7 @@ impl Shell {
             picker: Picker::new(cx),
             settings_page,
             import: ImportPage::new(cx),
+            knowing: crate::ui::knowing::KnowingPage::new(cx),
             downloads: DownloadsPage::new(cx),
             after_stop: AfterStop::Return,
             quitting: false,
@@ -769,7 +787,8 @@ impl Shell {
             rating_asked: None,
             favorites: Default::default(),
             watchlist: Default::default(),
-            dismissed: Vec::new(),
+            turning_down: None,
+            turned_down: Vec::new(),
             suggested: Vec::new(),
             all_suggested: Vec::new(),
             welcome: None,
@@ -1024,7 +1043,8 @@ impl Shell {
             let shelf = self.shelves.get(self.current)?;
             shelf.works.get(shelf.selected).map(|w| w.id)
         });
-        // A refresh while the viewer chooses genres leaves focus there.
+        // A refresh while the viewer chooses genres leaves the keys there, and
+        // the page where it is.
         let welcoming = self
             .welcome
             .as_ref()
@@ -1052,6 +1072,7 @@ impl Shell {
                 let (scroll, glide) = old.map(|s| (s.scroll, s.glide)).unwrap_or_default();
                 Shelf {
                     title: data.title,
+                    called: data.called,
                     works: data.works,
                     folded: data.folded,
                     selected,
@@ -1064,7 +1085,7 @@ impl Shell {
             .collect();
         self.current = 0;
         let found = select.and_then(|id| self.find(id));
-        if self.page == Page::Home && !elsewhere {
+        if self.page == Page::Home && !elsewhere && !welcoming {
             match found {
                 Some((shelf, item)) => self.select(shelf, item, window, cx),
                 None => self.focus_shelf(window, cx),
@@ -1073,9 +1094,6 @@ impl Shell {
             // Keep the selection without taking focus from another page.
             self.current = shelf;
             self.shelves[shelf].selected = item;
-        }
-        if welcoming {
-            self.focus_welcome(window, cx);
         }
         cx.notify();
     }
@@ -1161,7 +1179,8 @@ impl Shell {
         self.history.clear();
         self.page = Page::Home;
         if switched {
-            self.dismissed.clear();
+            self.turned_down.clear();
+            self.knowing.reset();
             self.autoplay = None;
             // Another profile's genre choice and title page are not this one's.
             self.welcome = None;
@@ -1685,6 +1704,7 @@ impl Shell {
             Page::Downloads => self.downloads.focus.focus(window, cx),
             Page::Activity => self.activity.focus.focus(window, cx),
             Page::Shortcuts => self.help_focus.focus(window, cx),
+            Page::Knowing => self.knowing.focus.focus(window, cx),
         }
         cx.notify();
     }
@@ -1692,6 +1712,9 @@ impl Shell {
     /// Quit once playback has stopped and its progress is saved.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = true;
+        if self.page == Page::Home {
+            self.note_shown();
+        }
         // A resolution in progress stops with its engine.
         if let Some(cancel) = self.import.cancel.take() {
             cancel.cancel();
@@ -1818,7 +1841,7 @@ impl Shell {
             div()
                 .id((id, index))
                 .role(Role::Button)
-                .aria_label(SharedString::from(format!("{label} {}", shelf.title)))
+                .aria_label(SharedString::from(format!("{label} {}", shelf.name())))
                 .when(!live, |b| b.aria_description("Nothing more this way"))
                 .size(px(32.))
                 .flex()
@@ -1863,10 +1886,10 @@ impl Shell {
                             .id(("heading", index))
                             .role(Role::Heading)
                             .aria_level(2)
-                            .aria_label(shelf.title)
+                            .aria_label(shelf.name())
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(shelf.title),
+                            .child(shelf.name()),
                     )
                     .child(div().flex_1())
                     // Only a shelf with more cards than fit scrolls.
@@ -1885,7 +1908,7 @@ impl Shell {
                     .id(("shelf", index))
                     .track_focus(&shelf.focus)
                     .role(Role::ListBox)
-                    .aria_label(shelf.title)
+                    .aria_label(shelf.name())
                     .aria_orientation(Orientation::Horizontal)
                     .relative()
                     .w_full()
@@ -2221,10 +2244,14 @@ impl Render for Shell {
         if finding_next && !self.player_focus.contains_focused(window, cx) {
             self.player_focus.focus(window, cx);
         }
+        self.window_size = window.viewport_size();
         // Before the page is built, which measures by it.
         let rem = rem_size(self.settings.text_size, window.viewport_size());
         if window.rem_size() != rem {
             window.set_rem_size(rem);
+        }
+        if self.page != Page::Knowing && self.knowing.left_changed() {
+            cx.defer_in(window, |this, window, cx| this.leave_knowing(window, cx));
         }
         let page = match self.page {
             Page::Title if finding_next => self.handoff_view(window, cx),
@@ -2237,6 +2264,7 @@ impl Render for Shell {
             Page::Downloads => self.downloads_view(window, cx),
             Page::Activity => self.activity_view(window, cx),
             Page::Shortcuts => self.shortcuts_view(window, cx),
+            Page::Knowing => self.knowing_view(window, cx),
         };
         if (self.page != Page::Player || self.session.is_none())
             && let Ok(host) = &self.video

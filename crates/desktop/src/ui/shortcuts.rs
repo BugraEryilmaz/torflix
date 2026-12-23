@@ -33,8 +33,11 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Y",
                 "Rate the title, or say you have seen or stopped it; then 1 to 9, or 0 for 10",
             ),
-            ("X", "Dismiss a suggestion"),
-            ("U", "Bring back the last dismissed suggestion"),
+            (
+                "X",
+                "Turn a suggestion down: not now, seen, hide or dislike",
+            ),
+            ("U", "Bring back the last suggestion turned down"),
             ("M", "Mark watched or unwatched"),
             ("W", "Download for offline viewing"),
             (
@@ -127,6 +130,21 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Stop a source that is starting; else out of the source list, then back",
             ),
             ("Backspace", "Back"),
+        ],
+    ),
+    (
+        "Your taste",
+        &[
+            (
+                "4, 3, 2, 1",
+                "Loved, liked, neutral, disliked: what you say of the series asked about",
+            ),
+            ("0 or Space", "Haven't seen it"),
+            ("Backspace or U", "Take the last answer back"),
+            ("/", "Find a series to answer about"),
+            ("1 to 5", "Vote, while two lists are compared"),
+            ("N", "The next two lists"),
+            ("Escape", "Finish"),
         ],
     ),
     (

@@ -16,7 +16,7 @@ use crate::platform::paths::Paths;
 use crate::recommend;
 use crate::ui::home::{Page, Shell};
 use crate::ui::settings::Category;
-use crate::ui::taste::Import;
+use crate::ui::taste::{Import, Rated, TurnDown};
 
 /// A made-up model of 40 movies and 20 series, with random numbers.
 const TINY: &[u8] = include_bytes!("../../../../../recommend/tests/tiny/model.safetensors");
@@ -157,6 +157,32 @@ fn a_rating_from_a_card_changes_what_is_suggested(cx: &mut TestAppContext) {
         "{now:?}"
     );
     assert_eq!(now.len(), 3, "it is not suggested itself: {now:?}");
+}
+
+/// A hidden title can be had back long after: the menu that rates it says so.
+#[gpui::test]
+fn a_hidden_title_is_brought_back_from_its_menu(cx: &mut TestAppContext) {
+    let (store, _) = popular_store();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    let title = suggested(TitleKind::Movie, 1, "Wing It");
+    let has = |cx: &mut VisualTestContext| {
+        shelf(&shell, cx, "Recommended").contains(&"Wing It".to_owned())
+    };
+    assert!(has(cx));
+    shell.update_in(cx, |s, window, cx| {
+        s.say(title.clone(), TurnDown::Hide, true, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!has(cx));
+    shell.update_in(cx, |s, window, cx| {
+        let of = Rated {
+            title,
+            episode: None,
+        };
+        s.rate(of, gpui::Point::default(), window, cx)
+    });
+    pick(&shell, cx, "Suggest it again");
+    assert!(has(cx));
 }
 
 /// The menu of a card leads to the ratings, in the same place, and says the
@@ -328,7 +354,7 @@ fn a_chosen_model_makes_the_suggestions(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let tree = a11y(cx);
-    assert!(tree.contains("None. Suggestions come from"), "{tree}");
+    assert!(tree.contains("TMDB's lists of related titles"), "{tree}");
     assert!(tree.contains("0 titles in all"), "{tree}");
 
     let take = |cx: &mut VisualTestContext, name: &str, bytes: &[u8]| {
@@ -422,6 +448,7 @@ fn new_releases_have_a_shelf_and_say_why(cx: &mut TestAppContext) {
             names: vec!["Harbour".into(), "Night Train".into()],
             speak: 7,
             note: None,
+            ..Default::default()
         },
     };
     let coastline = store
@@ -520,7 +547,7 @@ fn a_long_history_is_asked_about_to_its_end() {
             r.import_marks(ada, &marks)?;
             let mut asked = std::collections::HashSet::new();
             loop {
-                let batch = recommend::due(r, ada, false, &[], &asked, now_ms())?;
+                let batch = recommend::due(r, ada, &recommend::With::default(), &asked, now_ms())?;
                 if batch.is_empty() {
                     return Ok(asked);
                 }

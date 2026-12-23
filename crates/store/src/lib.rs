@@ -27,7 +27,7 @@ pub use migrate::SCHEMA_VERSION;
 pub use offline::{
     Download, DownloadFile, PARTIAL, Released, SubtitleMatch, WantedDownload, WorkContext,
 };
-pub use picks::{Because, Card, MarkCount, Picked};
+pub use picks::{Because, Card, Comparison, MarkCount, Picked, Shown, Side, Vote};
 pub use repo::{Applied, Imported, NewTorrent, Repo, now_ms};
 pub use sync::{Conflict, Pending, Preview, SyncLink};
 

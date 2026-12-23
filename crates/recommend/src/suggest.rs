@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use torflix_core::catalog::TitleKind;
 use torflix_core::policy::suggest::Key;
 use torflix_core::policy::taste::{Part, Verdict, Watched};
+use torflix_core::settings::Format;
 
 use crate::model::{Described, Entry, Model, Person, unit};
 
@@ -64,6 +65,8 @@ pub struct Reading<'a> {
     entries: Vec<Entry>,
     person: Person,
     scores: Vec<f32>,
+    /// The kinds that are wanted.
+    format: Format,
     /// What the movies have in common, and the series.
     usual: [Vec<f32>; 2],
     /// What sets each entry apart from that.
@@ -150,14 +153,25 @@ impl Model {
             entries,
             person,
             scores,
+            format: Format::Mixed,
         }
     }
 }
 
 impl Reading<'_> {
+    /// Suggest only what is wanted from here on.
+    pub fn only(mut self, format: Format) -> Self {
+        self.format = format;
+        self
+    }
+
     /// How many titles of the history were read.
     pub fn titles(&self) -> usize {
         self.history.len()
+    }
+
+    pub(crate) fn score(&self, title: usize) -> f32 {
+        self.scores[title]
     }
 
     /// The best suggestions of both kinds in turn, the kind watched more
@@ -197,6 +211,9 @@ impl Reading<'_> {
     ) -> Vec<Pick> {
         let watched: HashSet<usize> = self.entries.iter().filter_map(|e| e.known).collect();
         let of = |kind: TitleKind| {
+            if !self.format.allows(kind) {
+                return Vec::new();
+            }
             let mut best: Vec<(usize, f32)> = self
                 .model
                 .places_of(kind)
@@ -215,32 +232,9 @@ impl Reading<'_> {
         turns.into_iter().map(|i| self.pick(i)).collect()
     }
 
-    /// Two lists as one, by how much of the history is of each kind. Neither
-    /// falls below three in ten, so there is always something else to try.
     fn turns<T>(&self, films: Vec<T>, series: Vec<T>, count: usize) -> Vec<T> {
-        let shows = self
-            .history
-            .iter()
-            .filter(|t| t.key.0 == TitleKind::Series)
-            .count();
-        let share = (shows as f32 + 2.) / (self.history.len() as f32 + 4.);
-        let share = share.clamp(0.3, 0.7);
-        let (mut films, mut series) = (films.into_iter(), series.into_iter());
-        let (mut out, mut shown) = (Vec::new(), 0);
-        while out.len() < count {
-            let turn = (shown as f32) < share * (out.len() + 1) as f32 - 0.5;
-            let next = match turn {
-                true => series.next().map(|t| (t, true)),
-                false => films.next().map(|t| (t, false)),
-            };
-            let next = next
-                .or_else(|| series.next().map(|t| (t, true)))
-                .or_else(|| films.next().map(|t| (t, false)));
-            let Some((title, show)) = next else { break };
-            shown += usize::from(show);
-            out.push(title);
-        }
-        out
+        let shows = self.history.iter().filter(|t| t.key.0 == TitleKind::Series);
+        turns(films, series, count, shows.count(), self.history.len())
     }
 
     fn pick(&self, title: usize) -> Pick {
@@ -328,6 +322,9 @@ impl Reading<'_> {
         let watched: HashSet<Key> = self.history.iter().map(|t| t.key).collect();
         let mut found: HashMap<usize, (f32, Vec<f32>)> = HashMap::new();
         let mut of = |kind: TitleKind| {
+            if !self.format.allows(kind) {
+                return Vec::new();
+            }
             let mut best: Vec<(usize, f32, Vec<f32>)> = releases
                 .iter()
                 .enumerate()
@@ -378,6 +375,35 @@ impl Reading<'_> {
             })
             .collect()
     }
+}
+
+/// Two lists as one, by how much of the history is of each kind. Neither
+/// falls below three in ten, so there is always something else to try.
+pub(crate) fn turns<T>(
+    films: Vec<T>,
+    series: Vec<T>,
+    count: usize,
+    shows: usize,
+    all: usize,
+) -> Vec<T> {
+    let share = (shows as f32 + 2.) / (all as f32 + 4.);
+    let share = share.clamp(0.3, 0.7);
+    let (mut films, mut series) = (films.into_iter(), series.into_iter());
+    let (mut out, mut shown) = (Vec::new(), 0);
+    while out.len() < count {
+        let turn = (shown as f32) < share * (out.len() + 1) as f32 - 0.5;
+        let next = match turn {
+            true => series.next().map(|t| (t, true)),
+            false => films.next().map(|t| (t, false)),
+        };
+        let next = next
+            .or_else(|| series.next().map(|t| (t, true)))
+            .or_else(|| films.next().map(|t| (t, false)));
+        let Some((title, show)) = next else { break };
+        shown += usize::from(show);
+        out.push(title);
+    }
+    out
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {

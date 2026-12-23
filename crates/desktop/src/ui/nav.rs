@@ -39,6 +39,9 @@ impl Shell {
             self.discover.picking = None;
             self.hold_here = false;
         }
+        if self.page == Page::Home {
+            self.note_shown();
+        }
         // A title still opening belongs to the page it was asked on.
         self.discover.open_epoch += 1;
         if self.page == Page::Title && page != Page::Player {
@@ -111,6 +114,7 @@ impl Shell {
             Page::Downloads => "Downloads".into(),
             Page::Activity => "Activity".into(),
             Page::Shortcuts => "Shortcuts".into(),
+            Page::Knowing => "Your taste".into(),
             Page::Profiles => "Profiles".into(),
         }
     }
