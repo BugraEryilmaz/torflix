@@ -88,13 +88,17 @@ torflix/
     sync-protocol/src/         versioned watch-state messages shared by client and server
     sync-client/src/           pairing, queued changes, retries and reconciliation
     sync-server/               optional VPS binary, API, device access and migrations
-    recommend/                 reads the recommendation model file, runs it, and reads
-                               histories exported by other services
+    recommend/                 chooses suggestions from the series index, the model file
+                               and TMDB's lists, measures them, and reads histories
+                               exported by other services
+    catalog/                   makes and keeps the series index: sources, identities,
+                               researched descriptions, text encoder, maintenance
     updater/                   release discovery, verification, staging and install helpers
   deploy/sync/                 service, reverse proxy and backup examples
   tests/fixtures/              small licensed media, torrent manifests, API responses
   crates/desktop/tests/        end-to-end scenarios using fake providers and peers
   tools/recommender/           trains the model file, which is not in the repository
+  tools/catalog/               the monthly run, its schedule and the agent's prompt
   packaging/                   windows/, macos/, third-party notices
   .github/workflows/           CI checks and tagged desktop release pipeline
 ```
