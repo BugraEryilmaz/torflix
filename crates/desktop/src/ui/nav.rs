@@ -57,6 +57,9 @@ impl Shell {
         if matches!(page, Page::Home | Page::Profiles) {
             self.history.clear();
         }
+        // Home puts its cards in order as it comes up. While a title plays
+        // it is not read again, and stays as it is.
+        self.arranged = page == Page::Home && self.session.is_some();
         self.page = page;
     }
 

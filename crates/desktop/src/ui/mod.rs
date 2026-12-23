@@ -10,6 +10,7 @@ pub mod downloads;
 pub mod field;
 pub mod following;
 pub mod hero;
+pub(crate) mod hold;
 pub mod home;
 pub mod icons;
 pub mod ime;

@@ -145,6 +145,19 @@ impl Glide {
         self.leg.get().map_or_else(|| scroll.offset(), |leg| leg.to)
     }
 
+    /// What it glides over moved by `by`, and the scroller with it: go on to
+    /// the same place in it.
+    pub fn shift(&self, by: Point<Pixels>) {
+        if let Some(leg) = self.leg.get() {
+            self.leg.set(Some(Leg {
+                from: leg.from + by,
+                to: leg.to + by,
+                last: leg.last + by,
+                ..leg
+            }));
+        }
+    }
+
     /// Stay where it is.
     pub fn stop(&self) {
         self.leg.set(None);

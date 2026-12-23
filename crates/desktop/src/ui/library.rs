@@ -82,7 +82,24 @@ pub struct Work {
     pub copy: Option<i64>,
 }
 
+/// What a card stands for on its shelf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Subject {
+    Episode(CatalogId, Number),
+    Card(u64),
+}
+
 impl Work {
+    /// An episode is the same one once it is saved, when its card gets the
+    /// ID of its work.
+    pub(crate) fn subject(&self) -> Subject {
+        let episode = self
+            .open
+            .as_ref()
+            .and_then(|open| Some(Subject::Episode(open.catalog?, open.episode?)));
+        episode.unwrap_or(Subject::Card(self.id))
+    }
+
     pub fn progress(&self) -> Option<f32> {
         let total = self.duration.filter(|d| *d > 0.)?;
         Some((self.played / total).clamp(0., 1.) as f32)
