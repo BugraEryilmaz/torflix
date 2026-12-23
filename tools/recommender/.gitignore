@@ -9,4 +9,5 @@ __pycache__/
 *.parquet
 *.pt
 *.safetensors
+*.safetensors.previous
 torflix-taste*.json

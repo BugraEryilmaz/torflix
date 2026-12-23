@@ -307,7 +307,7 @@ fn a_few_answers_are_kept_and_count(cx: &mut TestAppContext) {
     assert_eq!(asked(cx), third, "asked again");
     // Another answer about the first one, taken back, leaves what was said.
     shell.update(cx, |s, cx| {
-        let again = s.knowing.said[0].0.clone();
+        let again = s.knowing.said[0].asked.clone();
         s.knowing.ask_again(again);
         cx.notify();
     });
@@ -318,6 +318,9 @@ fn a_few_answers_are_kept_and_count(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("backspace");
         cx.run_until_parked();
         assert_eq!(said(&store, ada), [loved]);
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.knowing.said.last().unwrap().asked.key.1, first)
+        });
     }
 
     // A series of the catalog, found by name and rated before.

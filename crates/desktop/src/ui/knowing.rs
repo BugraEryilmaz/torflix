@@ -64,8 +64,15 @@ impl Asked {
     }
 }
 
-/// An answer, or that it is not seen, and what was said before it.
-type Answer = (Asked, Option<Opinion>, Option<Opinion>);
+pub(crate) struct Answer {
+    pub asked: Asked,
+    /// None is that it is not seen.
+    opinion: Option<Opinion>,
+    /// What was said of it before, and the answer of this visit that this
+    /// one took the place of. Undoing it brings both back.
+    before: Option<Opinion>,
+    replaced: Option<Box<Answer>>,
+}
 
 pub(crate) struct KnowingPage {
     pub focus: FocusHandle,
@@ -142,12 +149,12 @@ impl KnowingPage {
     /// Every judgment there is, the latest one of each title.
     fn answered(&self) -> Vec<(Key, Opinion)> {
         let now: HashMap<Key, Option<Opinion>> =
-            self.said.iter().map(|(a, o, _)| (a.key, *o)).collect();
+            self.said.iter().map(|a| (a.asked.key, a.opinion)).collect();
         let before = self.before.iter().filter(|(k, _)| !now.contains_key(k));
         let said = self
             .said
             .iter()
-            .filter_map(|(a, o, _)| Some((a.key, (*o)?)));
+            .filter_map(|a| Some((a.asked.key, a.opinion?)));
         before.copied().chain(said).collect()
     }
 
@@ -161,8 +168,8 @@ impl KnowingPage {
         if let Some(chosen) = &self.chosen {
             return Some(chosen.clone());
         }
-        let unseen = self.said.iter().filter(|(_, o, _)| o.is_none());
-        let apart: HashSet<Key> = unseen.map(|(a, ..)| a.key).collect();
+        let unseen = self.said.iter().filter(|a| a.opinion.is_none());
+        let apart: HashSet<Key> = unseen.map(|a| a.asked.key).collect();
         let at = quiz::next(quiz::starters(), &self.answered(), &apart)?;
         Some(of_starter(&quiz::starters()[at]))
     }
@@ -362,10 +369,17 @@ impl Shell {
         self.knowing.chosen = None;
         self.knowing.status = SharedString::default();
         // Said again, it counts as said last.
-        self.knowing.said.retain(|(a, ..)| a.key != asked.key);
+        let said = &mut self.knowing.said;
+        let earlier = said.iter().position(|a| a.asked.key == asked.key);
+        let replaced = earlier.map(|at| Box::new(said.remove(at)));
         let before = self.marks.opinions.get(&asked.key).copied();
         self.save_opinion(&asked, opinion, cx);
-        self.knowing.said.push((asked, opinion, before));
+        self.knowing.said.push(Answer {
+            asked,
+            opinion,
+            before,
+            replaced,
+        });
         cx.notify();
     }
 
@@ -405,13 +419,14 @@ impl Shell {
 
     /// Take the last answer back and ask again.
     pub(crate) fn unanswer(&mut self, cx: &mut Context<Self>) {
-        let Some((asked, opinion, before)) = self.knowing.said.pop() else {
+        let Some(last) = self.knowing.said.pop() else {
             return;
         };
-        if opinion != before {
-            self.save_opinion(&asked, before, cx);
+        if last.opinion != last.before {
+            self.save_opinion(&last.asked, last.before, cx);
         }
-        self.knowing.chosen = Some(asked);
+        self.knowing.said.extend(last.replaced.map(|a| *a));
+        self.knowing.chosen = Some(last.asked);
         cx.notify();
     }
 
@@ -915,13 +930,13 @@ impl Shell {
         body = body.child(search.child(hits));
         if !page.said.is_empty() {
             let mut said = choices();
-            for (i, (asked, opinion, _)) in page.said.iter().enumerate().rev().take(40) {
-                let word = opinion.map_or("not seen", Opinion::name);
-                let again = asked.clone();
+            for (i, answer) in page.said.iter().enumerate().rev().take(40) {
+                let word = answer.opinion.map_or("not seen", Opinion::name);
+                let again = answer.asked.clone();
                 said = said.child(
                     chip(
                         format!("said-{i}"),
-                        format!("{} · {word}", asked.name),
+                        format!("{} · {word}", answer.asked.name),
                         Role::Button,
                         false,
                     )

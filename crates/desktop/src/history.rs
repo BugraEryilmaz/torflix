@@ -175,6 +175,19 @@ enum Told {
     Unknown,
 }
 
+/// The series known here, unless there are films it may be as well.
+fn or_films(key: Key, series: &Named, films: Told) -> Told {
+    let Told::Unsure(films) = films else {
+        return Told::Known(key);
+    };
+    let series = Choice {
+        key,
+        name: series.name.clone(),
+        year: series.year,
+    };
+    Told::Unsure([series].into_iter().chain(films).take(OPTIONS).collect())
+}
+
 impl Found {
     /// Look up on TMDB what is missing. `progress` hears how many were
     /// asked, of how many. A title it does not know stays missing.
@@ -200,8 +213,9 @@ impl Found {
                 match (told, self.guesses.get(&title)) {
                     (Told::Known(key), _) => Ok(Told::Known(key)),
                     (told, None) => Ok(told),
-                    (_, Some(_)) if self.likely.contains_key(&title) => {
-                        Ok(Told::Known(self.likely[&title]))
+                    (told, Some(guess)) if self.likely.contains_key(&title) => {
+                        let key = self.likely[&title];
+                        Ok(or_films(key, guess, told))
                     }
                     (told, Some(guess)) => Ok(match (look_up(http, key, guess)?, told) {
                         (Told::Unknown, told) => told,
@@ -555,6 +569,13 @@ mod tests {
         };
         let ids: Vec<u64> = options.iter().map(|o| o.key.1).collect();
         assert_eq!(ids, [2, 3, 1]);
+        // A series that it may be an episode of comes before them.
+        let series = (TitleKind::Series, 7);
+        let Told::Unsure(both) = or_films(series, &title(None), Told::Unsure(options)) else {
+            panic!("it is not clear");
+        };
+        assert_eq!((both[0].key, both[1].key.1), (series, 2));
+        assert_eq!(id(or_films(series, &title(None), Told::Unknown)), Some(7));
     }
 
     #[test]

@@ -75,12 +75,15 @@ impl Folder {
         if old.active == Some(version) {
             return Ok(());
         }
+        // The way back is to one that can be read.
+        let readable = |v: &u64| Index::open(&self.index(*v)).is_ok();
+        let previous = old.active.filter(readable).or(old.previous);
         self.set_active(&Active {
             active: Some(version),
-            previous: old.active,
+            previous,
         })?;
         // Older ones are of no more use.
-        let keep = [Some(version), old.active].map(|v| v.map(|v| self.index(v)));
+        let keep = [Some(version), previous].map(|v| v.map(|v| self.index(v)));
         for file in fs::read_dir(self.0.join("versions"))?.flatten() {
             if !keep.contains(&Some(file.path())) {
                 let _ = fs::remove_file(file.path());

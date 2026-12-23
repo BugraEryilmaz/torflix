@@ -1232,6 +1232,13 @@ mod tests {
         catalog.build(&limits(), &mut report, &mut |_| {}).unwrap();
         assert_eq!(report.active, Some(2));
         assert_eq!(index(&catalog).shows().len(), 2);
+        // Nor is one a way back, where there is another.
+        catalog.store.put_record(&record(), "2026-12-01").unwrap();
+        catalog.build(&limits(), &mut report, &mut |_| {}).unwrap();
+        fs::write(catalog.folder.index(3), b"cut short").unwrap();
+        catalog.build(&limits(), &mut report, &mut |_| {}).unwrap();
+        assert_eq!(report.active, Some(4));
+        assert_eq!(catalog.folder.roll_back().unwrap(), 2);
     }
 
     #[test]

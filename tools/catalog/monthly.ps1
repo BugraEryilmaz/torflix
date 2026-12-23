@@ -75,12 +75,17 @@ try {
     # command: what it reads on the web may try to have one run.
     if (-not $NoResearch -and $most -gt 0) {
         & $exe guide | Set-Content (Join-Path $work 'guide.json')
+        $broken = $LASTEXITCODE
         $queue = @(& $exe queue --take $most)
+        $broken = $broken -or $LASTEXITCODE
         $queue | Set-Content (Join-Path $work 'queue.jsonl')
     }
     $agent = Get-Command claude -ErrorAction SilentlyContinue
     if ($NoResearch -or $most -le 0) {
         Say 'No research: it is turned off.'
+    } elseif ($broken) {
+        $failed = $true
+        Say 'No research: the queue cannot be read.'
     } elseif (-not $queue) {
         Say 'No research: no series waits for it.'
     } elseif (-not $agent) {
@@ -95,9 +100,7 @@ try {
             '--allowedTools', 'Read(./**)', 'Edit(./**)', 'WebSearch', 'WebFetch'
         )
         $paid = [double] $status.config.paid
-        if ($paid -gt 0) {
-            $given += @('--max-budget-usd', "$paid")
-        } else {
+        if ($paid -le 0) {
             foreach ($name in 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK',
                 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY') {
                 Remove-Item "env:$name" -ErrorAction SilentlyContinue
@@ -111,7 +114,10 @@ try {
         # A second time for the records with something wrong, if there are any.
         foreach ($turn in 1, 2) {
             $said = Join-Path $folder "reports/$stamp-research$(if ($turn -gt 1) { '-corrections' }).md"
-            $run = Start-Process -FilePath $agent.Source -ArgumentList ($given | ForEach-Object { "`"$_`"" }) `
+            # Both turns together stay within the budget.
+            $all = $given
+            if ($paid -gt 0) { $all += @('--max-budget-usd', "$($paid * (0.8, 0.2)[$turn - 1])") }
+            $run = Start-Process -FilePath $agent.Source -ArgumentList ($all | ForEach-Object { "`"$_`"" }) `
                 -WorkingDirectory $work -RedirectStandardInput $prompt -RedirectStandardOutput $said `
                 -RedirectStandardError "$log.agent$turn" -WindowStyle Hidden -PassThru
             $null = $run.Handle
@@ -129,6 +135,7 @@ try {
             }
             Say "The agent's report: $said"
             $refused = @(& $exe ingest --dry-run $records | Where-Object { $_ -like 'refused: *' })
+            if ($LASTEXITCODE) { $failed = $true; Say 'The records could not be checked.'; break }
             if (-not $refused) { break }
             $refused | Set-Content (Join-Path $work 'refused.txt')
         }
@@ -141,6 +148,7 @@ try {
                     if ($one.Name -notmatch '^\d+$') { continue }
                     $why = "Put off: $($one.Value)" -replace '\s+', ' '
                     & $exe defer $one.Name $why.Substring(0, [Math]::Min(200, $why.Length)) *>> $log
+                    if ($LASTEXITCODE) { $failed = $true; Say "Series $($one.Name) could not be put off." }
                 }
             } catch { $failed = $true; Say "deferred.json cannot be read: $_" }
         }
