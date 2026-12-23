@@ -152,6 +152,8 @@ enum Report {
 pub struct DownloadsPage {
     pub focus: FocusHandle,
     scroll: ScrollHandle,
+    /// Keeps the rows in view in place as others change around them.
+    hold: crate::ui::hold::Hold,
     pub list: Vec<Download>,
     /// Seasons with episodes the profile wants that have no source yet.
     pub(crate) wanted: Vec<WantedSeason>,
@@ -185,6 +187,7 @@ impl DownloadsPage {
         Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            hold: Default::default(),
             list: Vec::new(),
             wanted: Vec::new(),
             live: None,
@@ -1301,6 +1304,7 @@ impl Shell {
             .flex_col()
             .gap_3();
         let scale = window.scale_factor();
+        let hold = self.downloads.hold.clone();
         let mut rows = div()
             .on_children_prepainted(self.downloads.rows.record())
             .flex()
@@ -1330,7 +1334,8 @@ impl Shell {
                     false => copy_said(d),
                 }
             });
-            rows = rows.child(self.download_row(d, art, copy, cx));
+            let row = self.download_row(d, art, copy, cx);
+            rows = rows.child(hold.part(format!("download-{}", d.id), row));
         }
         if !shown.is_empty() {
             list = list.child(rows);
@@ -1351,7 +1356,9 @@ impl Shell {
                 (THUMB_HEIGHT * scale).round() as u32,
                 cx,
             );
-            list = list.child(self.wanted_row(season, art, (THUMB_WIDTH, THUMB_HEIGHT), cx));
+            let row = self.wanted_row(season, art, (THUMB_WIDTH, THUMB_HEIGHT), cx);
+            let which = format!("wanted-{}-{}", season.catalog, season.season);
+            list = list.child(hold.part(which, row));
         }
         if shown.is_empty() && waiting.is_empty() && self.downloads.loaded {
             let library = self.shelves.iter().any(|shelf| {
@@ -1452,33 +1459,37 @@ impl Shell {
             .child(header)
             .children(offer)
             .child(
-                div()
-                    .id("downloads-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.downloads.scroll)
-                    .px_6()
-                    .pb_6()
-                    .child(
-                        // As wide as Home and Discover, and starting where
-                        // they start.
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .id("downloads-usage")
-                                    .debug_selector(|| "downloads-usage".into())
-                                    .role(Role::Status)
-                                    .aria_label(SharedString::from(usage.clone()))
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child(usage),
-                            )
-                            .child(list),
-                    ),
+                hold.over(
+                    &self.downloads.scroll,
+                    vec![self.downloads.rows.glide()],
+                    div()
+                        .id("downloads-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.downloads.scroll)
+                        .px_6()
+                        .pb_6()
+                        .child(
+                            // As wide as Home and Discover, and starting where
+                            // they start.
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .id("downloads-usage")
+                                        .debug_selector(|| "downloads-usage".into())
+                                        .role(Role::Status)
+                                        .aria_label(SharedString::from(usage.clone()))
+                                        .text_sm()
+                                        .text_color(rgb(MUTED))
+                                        .child(usage),
+                                )
+                                .child(list),
+                        ),
+                ),
             )
             .into_any_element()
     }

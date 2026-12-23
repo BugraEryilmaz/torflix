@@ -376,6 +376,8 @@ pub struct DiscoverPage {
     /// results where they were left.
     pub(crate) results_scroll: ScrollHandle,
     pub(crate) title_scroll: ScrollHandle,
+    /// Keeps the section in view in place as the ones above it fill in.
+    title_hold: crate::ui::hold::Hold,
     /// Title pages left for a related title, newest last, with where each
     /// was scrolled: Back returns to them as they were.
     pub(crate) title_back: Vec<(TitleView, gpui::Point<gpui::Pixels>)>,
@@ -530,6 +532,11 @@ impl Rows {
         }
     }
 
+    /// What moves the scroller to a row.
+    pub(crate) fn glide(&self) -> std::rc::Rc<motion::Glide> {
+        self.glide.clone()
+    }
+
     /// Show row `index` after the next layout, which may list other rows.
     pub(crate) fn reveal(&self, scroll: &ScrollHandle, index: usize, _window: &mut Window) {
         self.show(scroll, index);
@@ -572,6 +579,7 @@ impl DiscoverPage {
             more_focus: cx.focus_handle().tab_stop(true),
             results_scroll: ScrollHandle::new(),
             title_scroll: ScrollHandle::new(),
+            title_hold: Default::default(),
             title_back: Vec::new(),
             query: Field::new(cx.focus_handle(), 200, false),
             manual: Field::new(cx.focus_handle(), 8192, false),
@@ -6971,7 +6979,14 @@ impl Shell {
                 Some(y) => format!("{} ({y})", t.name),
                 None => t.name.clone(),
             };
-            (heading.into(), self.title_view(window, cx))
+            let id = view.catalog.id;
+            let hold = self.discover.title_hold.clone();
+            let parts = self.title_view(window, cx).into_iter().enumerate();
+            let parts = parts.map(|(at, part)| {
+                hold.part(format!("section-{id}-{at}"), part)
+                    .into_any_element()
+            });
+            (heading.into(), parts.collect())
         } else {
             ("Discover".into(), self.results_view(window, cx))
         };
@@ -6989,6 +7004,33 @@ impl Shell {
             &self.discover.title_scroll
         } else {
             &self.discover.results_scroll
+        };
+        let scroller = div()
+            .id(if title {
+                "title-scroll"
+            } else {
+                "results-scroll"
+            })
+            .flex_1()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .px_6()
+            .pt(px(if headed { 8. } else { 20. }))
+            .pb_6()
+            .flex()
+            .flex_col()
+            .gap(px(if !title && short { 12. } else { 20. }))
+            .children(parts);
+        let scroller = match title {
+            true => {
+                let page = &self.discover;
+                let rows = [&page.episode_rows, &page.source_rows, &page.related_rows];
+                let glides = rows.into_iter().map(Rows::glide).collect();
+                page.title_hold
+                    .over(scroll, glides, scroller)
+                    .into_any_element()
+            }
+            false => scroller.into_any_element(),
         };
         div()
             .id("discover")
@@ -7024,24 +7066,7 @@ impl Shell {
             // heading, which the bar already names; a status still shows.
             .when(headed, |page| page.child(header))
             .children(offer.map(|offer| offer.when(!headed, |offer| offer.pt_5())))
-            .child(
-                div()
-                    .id(if title {
-                        "title-scroll"
-                    } else {
-                        "results-scroll"
-                    })
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(scroll)
-                    .px_6()
-                    .pt(px(if headed { 8. } else { 20. }))
-                    .pb_6()
-                    .flex()
-                    .flex_col()
-                    .gap(px(if !title && short { 12. } else { 20. }))
-                    .children(parts),
-            )
+            .child(scroller)
             .into_any_element()
     }
 }

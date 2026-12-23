@@ -93,6 +93,8 @@ enum Act {
 pub struct ActivityPage {
     pub focus: FocusHandle,
     pub(crate) scroll: ScrollHandle,
+    /// Keeps the rows in view in place as others change around them.
+    pub(crate) hold: crate::ui::hold::Hold,
     pub shows: Vec<Show>,
     pub plans: Vec<PlanRow>,
     pub queue: Vec<QueueRow>,
@@ -121,6 +123,7 @@ impl ActivityPage {
         Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            hold: Default::default(),
             shows: Vec::new(),
             plans: Vec::new(),
             queue: Vec::new(),
@@ -869,6 +872,7 @@ impl Shell {
         // Followed series, by what the viewer can do with each: watch it
         // now, wait for a source, wait for it to air.
         let shows = self.activity.shows.clone();
+        let hold = self.activity.hold.clone();
         let named = |show: &Show| {
             let twice = shows
                 .iter()
@@ -982,7 +986,9 @@ impl Shell {
                 }),
             };
             in_a_row |= fetched;
-            followed = followed.child(self.show_row(i, show, named(show), live, window, cx));
+            let row = self.show_row(i, show, named(show), live, window, cx);
+            let which = format!("show-{}", show.follow.catalog);
+            followed = followed.child(hold.part(which, row));
         }
         if !done.is_empty() {
             // Nothing waits there, and each is still a press from its page.
@@ -1143,6 +1149,7 @@ impl Shell {
             let page = self.news_page(n);
             // By what it is about, not its place: newer news moves it down.
             let which = about(&n.key).unwrap_or_else(|| n.key.clone());
+            let what = format!("notification-{which}");
             let new = if read { "" } else { "New · " };
             let text = format!(
                 "{new}{} · {}{}{}{}",
@@ -1249,8 +1256,8 @@ impl Shell {
                     }),
             );
             match row {
-                (true, row) => older = older.child(row),
-                (false, row) => notifications = notifications.child(row),
+                (true, row) => older = older.child(hold.part(what, row)),
+                (false, row) => notifications = notifications.child(hold.part(what, row)),
             }
         }
         if page.notifications.is_empty() && page.loaded {
@@ -1528,42 +1535,49 @@ impl Shell {
             )
             .children(offer)
             .child(
-                div()
-                    .id("activity-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.activity.scroll)
-                    .px_6()
-                    .pb_6()
-                    .child(
-                        // As wide as Home and Discover, and starting where
-                        // they start.
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            // Unread notifications, which the badge
-                            // counted, come first.
-                            .when(fresh, |list| {
-                                list.child(section("activity-notifications-heading", "New for you"))
+                hold.over(
+                    &self.activity.scroll,
+                    Vec::new(),
+                    div()
+                        .id("activity-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.activity.scroll)
+                        .px_6()
+                        .pb_6()
+                        .child(
+                            // As wide as Home and Discover, and starting where
+                            // they start.
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                // Unread notifications, which the badge
+                                // counted, come first.
+                                .when(fresh, |list| {
+                                    list.child(section(
+                                        "activity-notifications-heading",
+                                        "New for you",
+                                    ))
                                     .child(notifications_first)
-                            })
-                            .children(now)
-                            .child(followed)
-                            .children(notifications_later.map(|n| {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .child(section("activity-earlier-heading", later_heading))
-                                    .child(n)
-                            }))
-                            .child(section("activity-space", "Storage"))
-                            .child(space)
-                            .child(clear)
-                            .child(tasks),
-                    ),
+                                })
+                                .children(now)
+                                .child(followed)
+                                .children(notifications_later.map(|n| {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3()
+                                        .child(section("activity-earlier-heading", later_heading))
+                                        .child(n)
+                                }))
+                                .child(hold.part("storage", section("activity-space", "Storage")))
+                                .child(space)
+                                .child(clear)
+                                .child(hold.part("tasks", tasks)),
+                        ),
+                ),
             )
             .into_any_element()
     }

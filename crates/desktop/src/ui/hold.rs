@@ -1,0 +1,262 @@
+//! Keeps what the viewer looks at where it is while the page around it
+//! changes: rows come, go, grow and change places as news arrives, and none
+//! of that is a reason to scroll.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
+    LayoutId, Pixels, ScrollHandle, SharedString, Window, point, px,
+};
+
+use crate::ui::motion::Glide;
+
+/// A part of a scrolled page: what it is, where it starts and where it ends,
+/// from the start of the content.
+pub(crate) type Placed<K> = (K, f32, f32);
+
+/// How far what was in view has moved along the content, from where it was
+/// `before` to where it is `now`. `from` and `room` are the start and the
+/// length of the view. None when nothing that was in view kept its place.
+///
+/// The first part in view stays put. One that changed places with the others
+/// is passed over: it does not take the view with it.
+pub(crate) fn moved<K: Eq + Hash>(
+    before: &[Placed<K>],
+    now: &[Placed<K>],
+    from: f32,
+    room: f32,
+) -> Option<f32> {
+    let now: HashMap<&K, f32> = now.iter().map(|(what, start, _)| (what, *start)).collect();
+    let mut left: Vec<(f32, f32, f32)> = before
+        .iter()
+        .filter_map(|(what, start, end)| Some((*start, *end, *now.get(what)?)))
+        .collect();
+    left.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let starts: Vec<f32> = left.iter().map(|part| part.2).collect();
+    in_order(&starts)
+        .into_iter()
+        .map(|i| left[i])
+        .find(|(start, end, _)| *end > from && *start < from + room)
+        .map(|(start, _, now)| now - start)
+}
+
+/// The most of `starts` that follow each other in order, by place: what is
+/// not among them moved past the others.
+fn in_order(starts: &[f32]) -> Vec<usize> {
+    // The last of the best run of each length, and what comes before each.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut before: Vec<Option<usize>> = Vec::with_capacity(starts.len());
+    for (i, start) in starts.iter().enumerate() {
+        let length = ends.partition_point(|&end| starts[end] < *start);
+        before.push(length.checked_sub(1).map(|last| ends[last]));
+        match ends.get_mut(length) {
+            Some(end) => *end = i,
+            None => ends.push(i),
+        }
+    }
+    let mut run: Vec<usize> =
+        std::iter::successors(ends.last().copied(), |&at| before[at]).collect();
+    run.reverse();
+    run
+}
+
+#[derive(Default)]
+struct State {
+    /// The parts of the frame being laid out.
+    asked: Vec<(SharedString, LayoutId)>,
+    /// Where they were in the frame before.
+    drawn: Vec<Placed<SharedString>>,
+    /// Where the scroller was in the window then.
+    top: Option<Pixels>,
+}
+
+/// Holds a vertical scroller still. Its rows are marked with [`Hold::part`]
+/// and the scroller itself is wrapped with [`Hold::over`].
+#[derive(Clone, Default)]
+pub(crate) struct Hold(Rc<RefCell<State>>);
+
+impl Hold {
+    /// `element`, known by `what` it is from one frame to the next.
+    pub(crate) fn part(&self, what: impl Into<SharedString>, element: impl IntoElement) -> Held {
+        Held {
+            child: element.into_any_element(),
+            hold: self.clone(),
+            role: Part::Row(what.into()),
+        }
+    }
+
+    /// The scroller of `scroll`, holding its parts. A glide under way goes on
+    /// to where it was going. At its very top it stays at the top, where
+    /// what is new shows.
+    pub(crate) fn over(
+        &self,
+        scroll: &ScrollHandle,
+        glides: Vec<Rc<Glide>>,
+        scroller: impl IntoElement,
+    ) -> Held {
+        Held {
+            child: scroller.into_any_element(),
+            hold: self.clone(),
+            role: Part::Scroller(scroll.clone(), glides),
+        }
+    }
+
+    /// Where the part `what` starts in the scroller, before it is scrolled.
+    #[cfg(test)]
+    pub(crate) fn start(&self, what: &str) -> Option<f32> {
+        let state = self.0.borrow();
+        let part = state.drawn.iter().find(|(part, ..)| part == what)?;
+        Some(part.1)
+    }
+
+    /// The page is laid out and not drawn yet: move the scroller by as much
+    /// as what is in view moved.
+    fn settle(
+        &self,
+        view: Bounds<Pixels>,
+        scroll: &ScrollHandle,
+        glides: &[Rc<Glide>],
+        window: &mut Window,
+    ) {
+        let mut state = self.0.borrow_mut();
+        let now: Vec<Placed<SharedString>> = std::mem::take(&mut state.asked)
+            .into_iter()
+            .map(|(what, id)| {
+                let at = window.layout_bounds(id);
+                let start = at.top() - view.top();
+                (what, start.into(), (start + at.size.height).into())
+            })
+            .collect();
+        let before = std::mem::replace(&mut state.drawn, now);
+        let top = state.top.replace(view.top());
+        let offset = scroll.offset();
+        let Some(top) = top.filter(|_| offset.y < px(0.)) else {
+            return;
+        };
+        let room = f32::from(view.size.height);
+        let Some(moved) = moved(&before, &state.drawn, -f32::from(offset.y), room) else {
+            return;
+        };
+        // A notice above the scroller pushes it down: what is in it stays.
+        let to = (offset.y - px(moved) - (view.top() - top)).min(px(0.));
+        let by = point(px(0.), to - offset.y);
+        if by.y.abs() < px(0.5) {
+            return;
+        }
+        scroll.set_offset(offset + by);
+        for glide in glides {
+            glide.shift(by);
+        }
+    }
+}
+
+enum Part {
+    Row(SharedString),
+    Scroller(ScrollHandle, Vec<Rc<Glide>>),
+}
+
+/// An element laid out and drawn as it is, whose place is noted.
+pub(crate) struct Held {
+    child: AnyElement,
+    hold: Hold,
+    role: Part,
+}
+
+impl Element for Held {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        if matches!(self.role, Part::Scroller(..)) {
+            self.hold.0.borrow_mut().asked.clear();
+        }
+        let id = self.child.request_layout(window, cx);
+        if let Part::Row(what) = &self.role {
+            self.hold.0.borrow_mut().asked.push((what.clone(), id));
+        }
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Part::Scroller(scroll, glides) = &self.role {
+            self.hold.settle(bounds, scroll, glides, window);
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Placed, moved};
+
+    /// Rows of 100, in this order.
+    fn rows(names: &str) -> Vec<Placed<char>> {
+        let at = |i: usize| i as f32 * 100.;
+        names
+            .chars()
+            .enumerate()
+            .map(|(i, name)| (name, at(i), at(i + 1)))
+            .collect()
+    }
+
+    #[test]
+    fn what_is_in_view_stays_where_it_is() {
+        let before = rows("abcdefgh");
+        // The view is on d, e and f, with the end of c.
+        let moved = |now: &str| moved(&before, &rows(now), 250., 340.);
+        assert_eq!(moved("abcdefgh"), Some(0.));
+        // One less, and one more, above them.
+        assert_eq!(moved("acdefgh"), Some(-100.));
+        assert_eq!(moved("xabcdefgh"), Some(100.));
+        // Below them, or among them, is no reason to move.
+        assert_eq!(moved("abcdefg"), Some(0.));
+        assert_eq!(moved("abcdxefgh"), Some(0.));
+        // The first of them went: the next one stays.
+        assert_eq!(moved("abdefgh"), Some(-100.));
+        // One went to the top or came from it: the view does not follow.
+        assert_eq!(moved("fabcdegh"), Some(100.));
+        assert_eq!(moved("cabdefgh"), Some(0.));
+        assert_eq!(moved("eabcdfgh"), Some(100.));
+        // Nothing in view is left.
+        assert_eq!(moved("abxyz"), None);
+    }
+}

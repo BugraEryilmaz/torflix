@@ -216,6 +216,29 @@ impl Shelf {
         self.glide.aim(&self.scroll, self.offset_for(left));
     }
 
+    /// The shelf held the cards of `before`: those in view stay where they
+    /// are on screen. At its start it stays there, where what is new shows.
+    fn hold(&self, before: &[Work]) {
+        let (left, room) = self.viewport();
+        if left <= 0.5 || room <= 0. {
+            return;
+        }
+        let stride = self.stride();
+        let placed = |works: &[Work]| -> Vec<_> {
+            let at = |i: usize| i as f32 * stride;
+            works
+                .iter()
+                .enumerate()
+                .map(|(i, work)| (work.id, at(i), at(i) + self.card.get()))
+                .collect()
+        };
+        let moved = crate::ui::hold::moved(&placed(before), &placed(&self.works), left, room);
+        let to = self.offset_for(left + moved.unwrap_or(0.));
+        let by = to - self.scroll.offset();
+        self.scroll.set_offset(to);
+        self.glide.shift(by);
+    }
+
     /// At once, without gliding there.
     fn jump_to(&self, left: f32) {
         self.glide.stop();
@@ -240,6 +263,31 @@ impl Shelf {
             self.scroll_to(shown);
         }
     }
+}
+
+/// What stands in for place `at` of `count`: itself if `find` still knows it,
+/// or else the next one it does, or the one before.
+fn nearest(count: usize, at: usize, find: impl FnMut(usize) -> Option<usize>) -> Option<usize> {
+    let at = at.min(count);
+    (at..count).chain((0..at).rev()).find_map(find)
+}
+
+/// The cards of `now` in the order the viewer sees them in, `shown`. What is
+/// new comes after the card it follows in its own order.
+fn in_place(shown: &[Work], now: Vec<Work>) -> Vec<Work> {
+    let order: Vec<u64> = now.iter().map(|w| w.id).collect();
+    let mut cards: std::collections::HashMap<u64, Work> =
+        now.into_iter().map(|w| (w.id, w)).collect();
+    let mut placed: Vec<Work> = shown.iter().filter_map(|w| cards.remove(&w.id)).collect();
+    let mut after = None;
+    for id in order {
+        if let Some(card) = cards.remove(&id) {
+            let before = after.and_then(|after| placed.iter().position(|w| w.id == after));
+            placed.insert(before.map_or(0, |at| at + 1), card);
+        }
+        after = Some(id);
+    }
+    placed
 }
 
 /// Left edge of a shelf's viewport and its width, in content pixels.
@@ -502,7 +550,11 @@ pub struct Shell {
     pub(crate) card_bounds: crate::ui::style::Laid,
     pub(crate) window_size: gpui::Size<gpui::Pixels>,
     page_scroll: ScrollHandle,
-    page_glide: crate::ui::motion::Glide,
+    page_glide: Rc<crate::ui::motion::Glide>,
+    page_hold: crate::ui::hold::Hold,
+    /// Home came up with its cards in their own order, and the viewer is
+    /// looking at them: what changes since leaves them where they are.
+    pub(crate) arranged: bool,
     /// The page shown last, the title it was of, and how many times either
     /// changed: each change eases the new page in.
     page_shown: (Page, Option<torflix_store::CatalogId>, usize),
@@ -717,6 +769,8 @@ impl Shell {
             window_size: Default::default(),
             page_scroll: ScrollHandle::new(),
             page_glide: Default::default(),
+            page_hold: Default::default(),
+            arranged: false,
             page_shown: (Page::Home, None, 0),
             header_bottom: Default::default(),
             store,
@@ -1028,7 +1082,9 @@ impl Shell {
         }
     }
 
-    /// Replace the shelves, keeping the selected card where it still exists.
+    /// Replace the shelves. News leaves the viewer where they are: the
+    /// selection stays on its card, or on the one that takes its place when
+    /// it leaves the shelf, and nothing scrolls. Only `select` goes to a card.
     pub(crate) fn set_shelves(
         &mut self,
         data: Vec<ShelfData>,
@@ -1039,10 +1095,12 @@ impl Shell {
         // News from the background, with the keys on a tab or a button: they
         // stay there, and the shelves only take their new places.
         let elsewhere = select.is_none() && self.off_shelves(window, cx);
-        let select = select.or_else(|| {
-            let shelf = self.shelves.get(self.current)?;
-            shelf.works.get(shelf.selected).map(|w| w.id)
-        });
+        // Cards do not change places under the viewer. They take their own
+        // order when Home comes up, or while another window is in front.
+        let looking = self.page == Page::Home && self.arranged && window.is_window_active();
+        let keep = select.is_none() && looking;
+        self.arranged = self.page == Page::Home;
+        let titles: Vec<&'static str> = self.shelves.iter().map(|s| s.title).collect();
         // A refresh while the viewer chooses genres leaves the keys there, and
         // the page where it is.
         let welcoming = self
@@ -1060,30 +1118,45 @@ impl Shell {
                     .iter()
                     .position(|s| s.title == data.title)
                     .map(|at| before.swap_remove(at));
+                let was = old.as_ref().map_or(&[][..], |s| &s.works);
+                let works = match keep {
+                    true => in_place(was, data.works),
+                    false => data.works,
+                };
                 let selected = old
                     .as_ref()
-                    .and_then(|s| s.works.get(s.selected))
-                    .and_then(|chosen| data.works.iter().position(|w| w.id == chosen.id))
+                    .and_then(|s| {
+                        nearest(was.len(), s.selected, |at| {
+                            works.iter().position(|w| w.id == was[at].id)
+                        })
+                    })
                     .unwrap_or(0);
                 let card = match &old {
                     Some(shelf) => shelf.card.get(),
                     None => crate::ui::card::card_width(window.rem_size()),
                 };
-                let (scroll, glide) = old.map(|s| (s.scroll, s.glide)).unwrap_or_default();
-                Shelf {
+                let (scroll, glide, was) = old
+                    .map(|s| (s.scroll, s.glide, s.works))
+                    .unwrap_or_default();
+                let shelf = Shelf {
                     title: data.title,
                     called: data.called,
-                    works: data.works,
+                    works,
                     folded: data.folded,
                     selected,
                     scroll,
                     glide,
                     focus: cx.focus_handle().tab_stop(true).tab_index(i as isize),
                     card: std::cell::Cell::new(card),
-                }
+                };
+                shelf.hold(&was);
+                shelf
             })
             .collect();
-        self.current = 0;
+        self.current = nearest(titles.len(), self.current, |at| {
+            self.shelves.iter().position(|s| s.title == titles[at])
+        })
+        .unwrap_or(0);
         let found = select.and_then(|id| self.find(id));
         if self.page == Page::Home && !elsewhere && !welcoming {
             match found {
@@ -1178,7 +1251,13 @@ impl Shell {
         self.profile = Some(active.profile);
         self.history.clear();
         self.page = Page::Home;
+        self.arranged = false;
         if switched {
+            // Another profile's Home is a new visit.
+            self.shelves.clear();
+            self.current = 0;
+            self.page_glide.stop();
+            self.page_scroll.set_offset(gpui::Point::default());
             self.turned_down.clear();
             self.knowing.reset();
             self.autoplay = None;
@@ -1516,7 +1595,7 @@ impl Shell {
                 Ok(_) => {
                     shell.background(BackgroundCommand::Reconcile);
                     shell.sync_command(crate::sync::Command::Nudge);
-                    shell.refresh(Some(card), window, cx);
+                    shell.refresh(None, window, cx);
                     // A finished title seeds suggestions.
                     shell.refresh_suggestions(window, cx);
                 }
@@ -1678,13 +1757,17 @@ impl Shell {
             self.show_profiles(window, cx);
             return;
         }
+        let back = self.page != Page::Home;
         self.navigate(Page::Home);
         self.refresh_suggestions(window, cx);
         let selected = self.shelves.get(self.current).map(|s| s.selected);
         match selected {
+            // Scrolled as it was left, also away from the chosen card.
+            Some(_) if back => self.focus_shelf(window, cx),
             Some(item) => self.select(self.current, item, window, cx),
-            None => cx.notify(),
+            None => {}
         }
+        cx.notify();
         // Episodes may have aired or been found while Home was hidden. While
         // a title plays, its card shows live progress instead.
         if self.session.is_none() {
@@ -1955,9 +2038,10 @@ impl Shell {
         let lead = self.lead_view(window, cx);
         // A shelf the lead stands in for has no row of its own.
         let stood_in = self.lead().filter(|(_, solo)| *solo).map(|(i, _)| i);
+        let hold = self.page_hold.clone();
         let shelves: Vec<_> = (0..self.shelves.len())
             .filter(|i| Some(*i) != stood_in)
-            .map(|i| self.shelf(i, window, cx))
+            .map(|i| hold.part(self.shelves[i].title, self.shelf(i, window, cx)))
             .collect();
         div()
             .id("home")
@@ -2127,20 +2211,24 @@ impl Shell {
             .children(offer.map(|offer| div().px_6().pb_6().child(offer)))
             .children(next.map(|next| next.pt_5()))
             .child(
-                div()
-                    .id("shelves")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.page_scroll)
-                    .px_6()
-                    .pt_5()
-                    .pb_6()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .children(welcome)
-                    .children(lead)
-                    .children(shelves),
+                hold.over(
+                    &self.page_scroll,
+                    vec![self.page_glide.clone()],
+                    div()
+                        .id("shelves")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.page_scroll)
+                        .px_6()
+                        .pt_5()
+                        .pb_6()
+                        .flex()
+                        .flex_col()
+                        .gap_6()
+                        .children(welcome.map(|welcome| hold.part("welcome", welcome)))
+                        .children(lead.map(|lead| hold.part("lead", lead)))
+                        .children(shelves),
+                ),
             )
     }
 
