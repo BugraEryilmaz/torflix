@@ -94,7 +94,6 @@ fn a_card_that_leaves_its_shelf_does_not_take_the_page_with_it(cx: &mut TestAppC
     let (store, ada) = ada_store(false);
     for film in films(&store, 14) {
         started(&store, ada, film);
-        std::thread::sleep(Duration::from_millis(2));
     }
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_resize(size(px(1000.), px(560.)));
@@ -177,6 +176,110 @@ fn up_next_stays_put_while_it_is_looked_through(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
     settle(&store, cx);
     shell.read_with(cx, |s, _| assert_eq!(order(s)[0], before[7]));
+}
+
+/// Saving the start of an episode puts it in the library, and its card gets
+/// the ID of its work: it is the same card in the same place, still chosen.
+#[gpui::test]
+fn an_episode_saved_ahead_keeps_its_card(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    followed(&store, ada, 14);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let names = |s: &Shell| -> Vec<SharedString> {
+        let shelf = &s.shelves[place(s, "Up Next")];
+        let title = |w: &crate::ui::library::Work| w.open.as_ref().unwrap().title.name.clone();
+        shelf.works.iter().map(|w| title(w).into()).collect()
+    };
+    let (before, catalog) = shell.update_in(cx, |s, window, cx| {
+        let at = place(s, "Up Next");
+        s.select(at, 7, window, cx);
+        let shelf = &s.shelves[at];
+        let catalog = shelf.works[7].open.as_ref().unwrap().catalog.unwrap();
+        (names(s), catalog)
+    });
+    cx.run_until_parked();
+    let left = shell.read_with(cx, |s, _| s.shelves[place(s, "Up Next")].scroll.offset());
+    assert!(left.x < px(0.));
+    let work = store
+        .run_blocking(move |r| {
+            let release = "Series.S01E02.1080p.WEB";
+            let high = torflix_core::policy::release::Confidence::High;
+            let found = candidate(release, 'a', "torznab", 10, high);
+            let source = crate::sources::new_source(&found, &pack('a'), 1).unwrap();
+            let link = torflix_store::CatalogLink {
+                id: catalog,
+                episode: Some((1, 2)),
+            };
+            let saved = r.add_catalog_torrent(&link, release, &source)?;
+            Ok(saved.work().id)
+        })
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+    settle(&store, cx);
+    shell.read_with(cx, |s, _| {
+        let shelf = &s.shelves[place(s, "Up Next")];
+        assert_eq!(shelf.works[7].id, work.0 as u64, "from the library now");
+        assert_eq!(names(s), before);
+        assert_eq!(shelf.selected, 7);
+        assert_eq!(shelf.scroll.offset(), left);
+    });
+}
+
+/// From its tab, Home starts at the first card of every shelf, also when the
+/// shelf is in another order by now.
+#[gpui::test]
+fn home_from_its_tab_starts_at_the_first_cards(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    let series = followed(&store, ada, 5);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| s.show_settings(window, cx));
+    let last = shell.read_with(cx, |s, _| {
+        let shelf = &s.shelves[place(s, "Up Next")];
+        shelf.works[4].open.as_ref().unwrap().catalog.unwrap()
+    });
+    assert!(series.contains(&last));
+    found(&store, last);
+    shell.update_in(cx, |s, window, cx| s.show_home_fresh(window, cx));
+    settle(&store, cx);
+    shell.read_with(cx, |s, _| {
+        let shelf = &s.shelves[place(s, "Up Next")];
+        let first = shelf.works[0].open.as_ref().unwrap().catalog;
+        assert_eq!(first, Some(last), "in its new order");
+        assert_eq!((s.current, shelf.selected), (0, 0));
+    });
+}
+
+/// A title that ends while Home is looked through leaves it as it is.
+#[gpui::test]
+fn a_title_that_ends_behind_home_does_not_move_it(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    films(&store, 14);
+    followed(&store, ada, 14);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    let library = shell.read_with(cx, |s, _| place(s, "Library"));
+    let _sent = session_on(&shell, cx, library, 3);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_home(window, cx);
+        s.select(place(s, "Up Next"), 9, window, cx);
+    });
+    cx.run_until_parked();
+    let at = |s: &Shell| (s.current, s.page_scroll.offset(), selected(s));
+    fn selected(s: &Shell) -> u64 {
+        s.selected_work().unwrap().id
+    }
+    let before = shell.read_with(cx, |s, _| at(s));
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
+    });
+    settle(&store, cx);
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.is_none());
+        assert_eq!(at(s), before);
+    });
 }
 
 /// A shelf that comes or goes above the ones in view does not move them.
@@ -286,4 +389,116 @@ fn activity_stays_put_as_a_series_becomes_available(cx: &mut TestAppContext) {
     assert!(start(cx, rows[6]) < start(cx, rows[0]), "it moved up");
     let after = on_screen(cx, rows[7]);
     assert!((after - before).abs() < 1., "{before} {after}");
+}
+
+/// A download that goes from above the rows in view leaves them in place.
+#[gpui::test]
+fn downloads_stay_put_as_one_above_goes(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    let downloads: Vec<i64> = store
+        .run_blocking(move |r| {
+            (0..12)
+                .map(|i| {
+                    let torrent = torflix_store::NewTorrent {
+                        info_hash: format!("{i:040}"),
+                        name: format!("Film {i}"),
+                        metainfo: vec![1; 64],
+                        file: 0,
+                        path: format!("Film {i}.mkv"),
+                        size: 4 << 20,
+                    };
+                    let work = r.add_torrent(&torrent, &torrent.name, false)?.work().id;
+                    let root = std::env::temp_dir().join("torflix-no-such-root");
+                    let id = r.start_download(ada, work, &root)?.0.id;
+                    let paused = torflix_core::policy::download::State::Paused;
+                    r.set_download_state(id, paused, None)?;
+                    Ok(id)
+                })
+                .collect()
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| s.show_downloads(window, cx));
+    shell.update(cx, |s, cx| s.reload_downloads(cx));
+    settle(&store, cx);
+    let row = format!("download-{}", downloads[6]);
+    let start = |s: &Shell| s.downloads.hold.start(&row).expect("a row");
+    let top = shell.update(cx, |s, cx| {
+        let top = start(s);
+        s.downloads.scroll.set_offset(point(px(0.), px(-top)));
+        cx.notify();
+        top
+    });
+    cx.run_until_parked();
+    let first = downloads[0];
+    store
+        .run_blocking(move |r| r.release_download(first, ada, true).map(drop))
+        .unwrap();
+    shell.update(cx, |s, cx| s.reload_downloads(cx));
+    settle(&store, cx);
+    shell.read_with(cx, |s, _| {
+        assert!(start(s) < top - 20., "one row less above it");
+        let on_screen = start(s) + f32::from(s.downloads.scroll.offset().y);
+        assert!(on_screen.abs() < 1., "{on_screen}");
+    });
+}
+
+/// What a title page comes to say at its top, or about earlier episodes,
+/// leaves the ones in view in place.
+#[gpui::test]
+fn a_title_page_stays_put_as_its_top_grows(cx: &mut TestAppContext) {
+    let (store, _) = ada_store(false);
+    let saved = store
+        .run_blocking(|r| {
+            let episodes: Vec<_> = (1..=30)
+                .map(|n| episode(n, "Lies", Some("2020-01-01"), None))
+                .collect();
+            let id = r.save_catalog(&series("Coastline", "100"), &episodes)?;
+            Ok(r.catalog(id)?.expect("saved"))
+        })
+        .unwrap();
+    let row = "episode-1-20";
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    settle(&store, cx);
+    let start = |s: &Shell| s.discover.title_hold.start(row).expect("a row");
+    let top = shell.update(cx, |s, cx| {
+        let top = start(s);
+        s.discover.title_scroll.set_offset(point(px(0.), px(-top)));
+        cx.notify();
+        top
+    });
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        s.discover.title.as_mut().unwrap().trouble = Some("No source was found.".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let on_screen = |s: &Shell| start(s) + s.discover.title_scrolled();
+    let grown = shell.read_with(cx, |s, _| {
+        assert!(start(s) > top + 20., "the top grew");
+        assert!(on_screen(s).abs() < 1., "{}", on_screen(s));
+        start(s)
+    });
+    shell.update(cx, |s, cx| {
+        let about = |number| torflix_providers::tmdb::EpisodeNote {
+            season: 1,
+            number,
+            overview: "What it is about.".into(),
+            runtime: None,
+        };
+        s.discover
+            .notes
+            .insert((100, 1), (1..=30).map(about).collect());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(start(s) > grown + 20., "the rows above grew");
+        assert!(on_screen(s).abs() < 1., "{}", on_screen(s));
+    });
 }

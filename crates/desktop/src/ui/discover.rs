@@ -377,7 +377,7 @@ pub struct DiscoverPage {
     pub(crate) results_scroll: ScrollHandle,
     pub(crate) title_scroll: ScrollHandle,
     /// Keeps the section in view in place as the ones above it fill in.
-    title_hold: crate::ui::hold::Hold,
+    pub(crate) title_hold: crate::ui::hold::Hold,
     /// Title pages left for a related title, newest last, with where each
     /// was scrolled: Back returns to them as they were.
     pub(crate) title_back: Vec<(TitleView, gpui::Point<gpui::Pixels>)>,
@@ -6077,6 +6077,7 @@ impl Shell {
             .cloned()
             .unwrap_or_default();
         let rows = self.discover.episode_rows.record();
+        let hold = self.discover.title_hold.clone();
         let laid = self.card_bounds.clone();
         let view = self.discover.title.as_ref().expect("a title");
         // The keys are on the episodes unless the source list has them.
@@ -6215,160 +6216,161 @@ impl Shell {
             );
             let selected = view.episode == Some(i);
             let group = SharedString::from(format!("episode-{i}"));
-            list = list.child(
-                div()
-                    .id(("episode", i))
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(label))
-                    .aria_selected(selected)
-                    .when(selected && focused, |row| row.aria_active_descendant())
-                    .group(group.clone())
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(rgb(if selected { 0x2f2d4a } else { style::ROW }))
-                    .border_1()
-                    .border_color(rgb(match (selected, focused) {
-                        (true, true) => style::FOCUS,
-                        (true, false) => 0x8a88a6,
-                        _ => style::ROW,
-                    }))
-                    .hover(|s| s.bg(rgb(style::ROW_HOVER)))
-                    .active(|s| s.bg(rgb(style::PRESSED)))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.discover.focus.focus(w, cx);
-                        this.play_episode(i, w, cx)
-                    }))
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, w, cx| {
-                            cx.stop_propagation();
-                            this.episode_menu(i, event.position, w, cx)
-                        }),
-                    )
-                    .child(
-                        // Play, as on every list of episodes.
-                        div()
-                            .flex_none()
-                            .size(px(30.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .pl(px(2.))
-                            .text_xs()
-                            .bg(rgb(if next { ACCENT } else { style::TRACK }))
-                            .text_color(rgb(if next { 0x1a1a22 } else { 0xcfcde6 }))
-                            .group_hover(group.clone(), |s| {
-                                s.bg(rgb(ACCENT)).text_color(rgb(0x1a1a22))
-                            })
-                            .child("▶"),
-                    )
-                    .child(
-                        div()
-                            .w(px(34.))
-                            .flex_none()
-                            .text_sm()
-                            .text_color(rgb(if seen { 0x6d6b85 } else { MUTED }))
-                            .child(code),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            // The whole name: it wraps at a large text size.
-                            .child(
-                                div()
-                                    .text_color(rgb(if seen { 0x9a98b4 } else { 0xf6f5ff }))
-                                    .when(next, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x8a88a6))
-                                    .truncate()
-                                    .child(detail.join(" · ")),
-                            )
-                            // The chosen one says it all; the rest two lines.
-                            .when_some(overview, |words, overview| {
-                                words.child(
-                                    div()
-                                        .mt_1()
-                                        .text_xs()
-                                        .text_color(rgb(0xb4b2cc))
-                                        .when(!selected, |d| d.line_clamp(2))
-                                        .child(overview),
-                                )
-                            }),
-                    )
-                    .children(status.map(|status| {
-                        // The followed next episode in the colour its state
-                        // has everywhere else.
-                        let said = number.and_then(|n| view.following.tone(n));
-                        let tone = match said {
-                            _ if starting => style::Tone::Accent,
-                            _ if failed => style::Tone::Caution,
-                            _ if seen => style::Tone::Good,
-                            Some(tone) => tone,
-                            None if next => style::Tone::Accent,
-                            None => style::Tone::Quiet,
-                        };
-                        style::pill(
-                            if seen && !starting {
-                                "✓ Watched".to_owned()
-                            } else {
-                                status
-                            },
-                            tone,
+            let row = div()
+                .id(("episode", i))
+                .role(Role::Button)
+                .aria_label(SharedString::from(label))
+                .aria_selected(selected)
+                .when(selected && focused, |row| row.aria_active_descendant())
+                .group(group.clone())
+                .relative()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgb(if selected { 0x2f2d4a } else { style::ROW }))
+                .border_1()
+                .border_color(rgb(match (selected, focused) {
+                    (true, true) => style::FOCUS,
+                    (true, false) => 0x8a88a6,
+                    _ => style::ROW,
+                }))
+                .hover(|s| s.bg(rgb(style::ROW_HOVER)))
+                .active(|s| s.bg(rgb(style::PRESSED)))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.discover.focus.focus(w, cx);
+                    this.play_episode(i, w, cx)
+                }))
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        this.episode_menu(i, event.position, w, cx)
+                    }),
+                )
+                .child(
+                    // Play, as on every list of episodes.
+                    div()
+                        .flex_none()
+                        .size(px(30.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .pl(px(2.))
+                        .text_xs()
+                        .bg(rgb(if next { ACCENT } else { style::TRACK }))
+                        .text_color(rgb(if next { 0x1a1a22 } else { 0xcfcde6 }))
+                        .group_hover(group.clone(), |s| {
+                            s.bg(rgb(ACCENT)).text_color(rgb(0x1a1a22))
+                        })
+                        .child("▶"),
+                )
+                .child(
+                    div()
+                        .w(px(34.))
+                        .flex_none()
+                        .text_sm()
+                        .text_color(rgb(if seen { 0x6d6b85 } else { MUTED }))
+                        .child(code),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        // The whole name: it wraps at a large text size.
+                        .child(
+                            div()
+                                .text_color(rgb(if seen { 0x9a98b4 } else { 0xf6f5ff }))
+                                .when(next, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .child(name),
                         )
-                    }))
-                    .child(
-                        // What else can be done with it: the menu a right
-                        // click opens too.
-                        div()
-                            .id(("episode-more", i))
-                            .debug_selector(move || format!("episode-more-{i}"))
-                            // One Tab stop for the list, as the list itself
-                            // is: the chosen episode's.
-                            .when(selected, |more| {
-                                more.track_focus(&self.discover.more_focus)
-                                    .tab_index(0)
-                                    .focus_visible(|s| s.border_color(rgb(style::FOCUS)))
-                            })
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .role(Role::Button)
-                            .aria_label(SharedString::from(format!(
-                                "More for {code_said}: mark it watched or choose its source"
-                            )))
-                            .flex_none()
-                            .size(px(30.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(MUTED))
-                            .hover(|s| s.bg(rgb(style::HOVER)).text_color(rgb(0xf4f3ff)))
-                            // The row under it plays: not from here.
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
-                            })
-                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
-                                cx.stop_propagation();
-                                this.episode_menu(i, event.position(), w, cx)
-                            }))
-                            .child("⋯"),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x8a88a6))
+                                .truncate()
+                                .child(detail.join(" · ")),
+                        )
+                        // The chosen one says it all; the rest two lines.
+                        .when_some(overview, |words, overview| {
+                            words.child(
+                                div()
+                                    .mt_1()
+                                    .text_xs()
+                                    .text_color(rgb(0xb4b2cc))
+                                    .when(!selected, |d| d.line_clamp(2))
+                                    .child(overview),
+                            )
+                        }),
+                )
+                .children(status.map(|status| {
+                    // The followed next episode in the colour its state
+                    // has everywhere else.
+                    let said = number.and_then(|n| view.following.tone(n));
+                    let tone = match said {
+                        _ if starting => style::Tone::Accent,
+                        _ if failed => style::Tone::Caution,
+                        _ if seen => style::Tone::Good,
+                        Some(tone) => tone,
+                        None if next => style::Tone::Accent,
+                        None => style::Tone::Quiet,
+                    };
+                    style::pill(
+                        if seen && !starting {
+                            "✓ Watched".to_owned()
+                        } else {
+                            status
+                        },
+                        tone,
                     )
-                    .child(style::record(&laid, crate::ui::menu::episode_key(i))),
-            );
+                }))
+                .child(
+                    // What else can be done with it: the menu a right
+                    // click opens too.
+                    div()
+                        .id(("episode-more", i))
+                        .debug_selector(move || format!("episode-more-{i}"))
+                        // One Tab stop for the list, as the list itself
+                        // is: the chosen episode's.
+                        .when(selected, |more| {
+                            more.track_focus(&self.discover.more_focus)
+                                .tab_index(0)
+                                .focus_visible(|s| s.border_color(rgb(style::FOCUS)))
+                        })
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "More for {code_said}: mark it watched or choose its source"
+                        )))
+                        .flex_none()
+                        .size(px(30.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(MUTED))
+                        .hover(|s| s.bg(rgb(style::HOVER)).text_color(rgb(0xf4f3ff)))
+                        // The row under it plays: not from here.
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
+                            cx.stop_propagation();
+                            this.episode_menu(i, event.position(), w, cx)
+                        }))
+                        .child("⋯"),
+                )
+                .child(style::record(&laid, crate::ui::menu::episode_key(i)));
+            let which = match e.number {
+                Some(n) => format!("episode-{}-{n}", e.season),
+                None => format!("episode-{i}"),
+            };
+            list = list.child(hold.part(which, row));
         }
         // The rows play on a click, as their play marks say, and each has
         // its menu: nothing is left to explain.

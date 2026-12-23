@@ -151,9 +151,9 @@ enum Report {
 
 pub struct DownloadsPage {
     pub focus: FocusHandle,
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
     /// Keeps the rows in view in place as others change around them.
-    hold: crate::ui::hold::Hold,
+    pub(crate) hold: crate::ui::hold::Hold,
     pub list: Vec<Download>,
     /// Seasons with episodes the profile wants that have no source yet.
     pub(crate) wanted: Vec<WantedSeason>,

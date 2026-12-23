@@ -22,8 +22,9 @@ pub(crate) type Placed<K> = (K, f32, f32);
 /// `before` to where it is `now`. `from` and `room` are the start and the
 /// length of the view. None when nothing that was in view kept its place.
 ///
-/// The first part in view stays put. One that changed places with the others
-/// is passed over: it does not take the view with it.
+/// The first part in view stays put, and of one that holds others, the first
+/// of those. One that changed places with the others is passed over: it does
+/// not take the view with it.
 pub(crate) fn moved<K: Eq + Hash>(
     before: &[Placed<K>],
     now: &[Placed<K>],
@@ -37,11 +38,17 @@ pub(crate) fn moved<K: Eq + Hash>(
         .collect();
     left.sort_by(|a, b| a.0.total_cmp(&b.0));
     let starts: Vec<f32> = left.iter().map(|part| part.2).collect();
-    in_order(&starts)
+    let mut seen = in_order(&starts)
         .into_iter()
         .map(|i| left[i])
-        .find(|(start, end, _)| *end > from && *start < from + room)
-        .map(|(start, _, now)| now - start)
+        .filter(|(start, end, _)| *end > from && *start < from + room);
+    let mut first = seen.next()?;
+    for part in seen {
+        if part.1 <= first.1 {
+            first = part;
+        }
+    }
+    Some(first.2 - first.0)
 }
 
 /// The most of `starts` that follow each other in order, by place: what is
@@ -256,6 +263,10 @@ mod tests {
         assert_eq!(moved("fabcdegh"), Some(100.));
         assert_eq!(moved("cabdefgh"), Some(0.));
         assert_eq!(moved("eabcdfgh"), Some(100.));
+        // Within a part that holds others, the first of those in view stays.
+        let inside = |second: f32| [('s', 0., 900.), ('a', 50., 150.), ('b', second, 850.)];
+        let held = |now: f32| super::moved(&inside(150.), &inside(now), 250., 340.);
+        assert_eq!(held(190.), Some(40.));
         // Nothing in view is left.
         assert_eq!(moved("abxyz"), None);
     }

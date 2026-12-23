@@ -1115,7 +1115,9 @@ impl Shell {
                         AfterStop::Return => {
                             // Unless something else was asked for since.
                             let still = shell.openings == opening;
-                            shell.refresh(still.then_some(card), window, cx);
+                            // Home was in front already: it stays as it is.
+                            let card = (still && was_playing).then_some(card);
+                            shell.refresh(card, window, cx);
                             // A title page shows the episodes just watched.
                             if shell.page == Page::Title {
                                 shell.load_following(cx);

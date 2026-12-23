@@ -229,7 +229,7 @@ impl Shelf {
             works
                 .iter()
                 .enumerate()
-                .map(|(i, work)| (work.id, at(i), at(i) + self.card.get()))
+                .map(|(i, work)| (work.subject(), at(i), at(i) + self.card.get()))
                 .collect()
         };
         let moved = crate::ui::hold::moved(&placed(before), &placed(&self.works), left, room);
@@ -275,17 +275,20 @@ fn nearest(count: usize, at: usize, find: impl FnMut(usize) -> Option<usize>) ->
 /// The cards of `now` in the order the viewer sees them in, `shown`. What is
 /// new comes after the card it follows in its own order.
 fn in_place(shown: &[Work], now: Vec<Work>) -> Vec<Work> {
-    let order: Vec<u64> = now.iter().map(|w| w.id).collect();
-    let mut cards: std::collections::HashMap<u64, Work> =
-        now.into_iter().map(|w| (w.id, w)).collect();
-    let mut placed: Vec<Work> = shown.iter().filter_map(|w| cards.remove(&w.id)).collect();
+    let order: Vec<_> = now.iter().map(Work::subject).collect();
+    let mut cards: std::collections::HashMap<_, Work> =
+        now.into_iter().map(|w| (w.subject(), w)).collect();
+    let mut placed: Vec<Work> = shown
+        .iter()
+        .filter_map(|w| cards.remove(&w.subject()))
+        .collect();
     let mut after = None;
-    for id in order {
-        if let Some(card) = cards.remove(&id) {
-            let before = after.and_then(|after| placed.iter().position(|w| w.id == after));
+    for subject in order {
+        if let Some(card) = cards.remove(&subject) {
+            let before = after.and_then(|after| placed.iter().position(|w| w.subject() == after));
             placed.insert(before.map_or(0, |at| at + 1), card);
         }
-        after = Some(id);
+        after = Some(subject);
     }
     placed
 }
@@ -555,6 +558,9 @@ pub struct Shell {
     /// Home came up with its cards in their own order, and the viewer is
     /// looking at them: what changes since leaves them where they are.
     pub(crate) arranged: bool,
+    /// Home was opened from its tab and nothing was chosen on it since: once
+    /// its cards are in order, the first of each shelf is the chosen one.
+    fresh_visit: bool,
     /// The page shown last, the title it was of, and how many times either
     /// changed: each change eases the new page in.
     page_shown: (Page, Option<torflix_store::CatalogId>, usize),
@@ -771,6 +777,7 @@ impl Shell {
             page_glide: Default::default(),
             page_hold: Default::default(),
             arranged: false,
+            fresh_visit: false,
             page_shown: (Page::Home, None, 0),
             header_bottom: Default::default(),
             store,
@@ -1100,6 +1107,7 @@ impl Shell {
         let looking = self.page == Page::Home && self.arranged && window.is_window_active();
         let keep = select.is_none() && looking;
         self.arranged = self.page == Page::Home;
+        let fresh = std::mem::take(&mut self.fresh_visit);
         let titles: Vec<&'static str> = self.shelves.iter().map(|s| s.title).collect();
         // A refresh while the viewer chooses genres leaves the keys there, and
         // the page where it is.
@@ -1125,9 +1133,10 @@ impl Shell {
                 };
                 let selected = old
                     .as_ref()
+                    .filter(|_| !fresh)
                     .and_then(|s| {
                         nearest(was.len(), s.selected, |at| {
-                            works.iter().position(|w| w.id == was[at].id)
+                            works.iter().position(|w| w.subject() == was[at].subject())
                         })
                     })
                     .unwrap_or(0);
@@ -1153,10 +1162,10 @@ impl Shell {
                 shelf
             })
             .collect();
-        self.current = nearest(titles.len(), self.current, |at| {
+        let current = nearest(titles.len(), self.current, |at| {
             self.shelves.iter().position(|s| s.title == titles[at])
-        })
-        .unwrap_or(0);
+        });
+        self.current = current.filter(|_| !fresh).unwrap_or(0);
         let found = select.and_then(|id| self.find(id));
         if self.page == Page::Home && !elsewhere && !welcoming {
             match found {
@@ -1442,6 +1451,7 @@ impl Shell {
         }
         let item = item.min(target.works.len() - 1);
         let moved = self.current != shelf || target.selected != item;
+        self.fresh_visit = false;
         target.selected = item;
         target.reveal();
         target.focus.focus(window, cx);
@@ -1748,6 +1758,9 @@ impl Shell {
             }
             self.page_glide.stop();
             self.page_scroll.set_offset(gpui::Point::default());
+            self.show_home(window, cx);
+            self.fresh_visit = self.page == Page::Home;
+            return;
         }
         self.show_home(window, cx);
     }
