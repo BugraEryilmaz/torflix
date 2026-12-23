@@ -14,7 +14,8 @@ use gpui::{
 use torflix_core::catalog::{TitleKind, ids};
 use torflix_core::policy::follow::Number;
 use torflix_core::policy::suggest::Key;
-use torflix_core::policy::taste::{RATINGS, SERIES_TRIED, rating_name};
+use torflix_core::policy::taste::{Opinion, RATINGS, SERIES_TRIED, rating_name};
+use torflix_core::settings::{Explore, Format};
 use torflix_core::{ProfileId, WorkId};
 use torflix_recommend::About;
 use torflix_store::{Mark, MarkCount, TitleRef, What};
@@ -22,8 +23,9 @@ use torflix_store::{Mark, MarkCount, TitleRef, What};
 use crate::history;
 use crate::recommend;
 use crate::ui::home::{Page, Shell};
+use crate::ui::knowing::View;
 use crate::ui::menu::{Command, MenuItem};
-use crate::ui::settings::{TMDB, choices, fact, note, section, setting};
+use crate::ui::settings::{TMDB, choices, fact, note, plain_chip as chip, section, setting};
 use crate::ui::style;
 
 /// Digits choose a rating in the menu, 0 a 10.
@@ -47,10 +49,59 @@ impl Rated {
     }
 }
 
+/// Why a suggestion is turned down. Only a dislike counts against titles
+/// like it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TurnDown {
+    NotNow,
+    Seen,
+    Hide,
+    Dislike,
+}
+
+/// Days a title is not suggested for after "Not now".
+const NOT_NOW_DAYS: u32 = 30;
+
+impl TurnDown {
+    pub(crate) fn items() -> Vec<MenuItem> {
+        let item = |label, key, why| MenuItem::new(label, Some(key), Command::TurnDown(why));
+        vec![
+            item("Not now: ask again in a month", "N", Self::NotNow),
+            item("I have seen it", "S", Self::Seen),
+            item("Hide this title", "H", Self::Hide),
+            item("I dislike it: fewer like this", "D", Self::Dislike),
+        ]
+    }
+
+    /// The mark it leaves.
+    fn mark(self, kind: TitleKind) -> (What, u32) {
+        match (self, kind) {
+            (Self::NotNow, _) => (What::Later, NOT_NOW_DAYS),
+            // Nobody counted the episodes: enough not to be a first try.
+            (Self::Seen, TitleKind::Series) => (What::Seen, SERIES_TRIED),
+            (Self::Seen, TitleKind::Movie) => (What::Seen, 1),
+            (Self::Hide, _) => (What::Hidden, 1),
+            (Self::Dislike, _) => (What::Opinion, Opinion::Disliked.value()),
+        }
+    }
+
+    fn done(self, name: &str) -> String {
+        let done = match self {
+            Self::NotNow => format!("“{name}” will not be suggested for {NOT_NOW_DAYS} days"),
+            Self::Seen => format!("Marked “{name}” as seen"),
+            Self::Hide => format!("Hid “{name}”"),
+            Self::Dislike => format!("Fewer suggestions like “{name}”"),
+        };
+        format!("{done}. U takes it back.")
+    }
+}
+
 /// The active profile's marks, for the pages to show.
 #[derive(Default)]
 pub(crate) struct Marks {
     pub ratings: HashMap<(Key, Option<Number>), u8>,
+    /// What was said in a word of titles, rated or not.
+    pub opinions: HashMap<Key, Opinion>,
     pub seen: HashSet<Key>,
     /// Stopped, and not watched again since.
     pub stopped: HashSet<Key>,
@@ -71,7 +122,12 @@ impl Marks {
                 What::Seen => {
                     all.seen.insert(mark.key);
                 }
-                What::Stopped => {}
+                What::Opinion => {
+                    if let Some(opinion) = Opinion::of(mark.value) {
+                        all.opinions.insert(mark.key, opinion);
+                    }
+                }
+                What::Stopped | What::Hidden | What::Later => {}
             }
         }
         all
@@ -144,6 +200,19 @@ pub(crate) struct TastePanel {
     /// How many titles speak in all, and by which marks.
     pub titles: usize,
     pub counts: MarkCount,
+    pub catalog: CatalogWork,
+    /// Asked whether to forget everything, and not answered yet.
+    pub forgetting: bool,
+}
+
+/// How bringing the catalog of series up to date stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum CatalogWork {
+    #[default]
+    None,
+    /// What it is at.
+    Running(SharedString),
+    Done(SharedString),
 }
 
 impl TastePanel {
@@ -157,11 +226,34 @@ impl TastePanel {
         if !self.importing() {
             self.import = Import::None;
         }
-        (self.titles, self.counts) = Default::default();
+        (self.titles, self.counts, self.forgetting) = Default::default();
     }
 }
 
-fn count(n: usize, one: &str, many: &str) -> String {
+/// What came of bringing the catalog up to date, in a few sentences.
+fn catalog_said(report: &torflix_catalog::Report) -> String {
+    let listed = &report.listed;
+    let mut said = format!(
+        "{} new and {} changed.",
+        count(listed.new, "series", "series"),
+        count(listed.changed, "series", "series")
+    );
+    if let Some(checked) = &report.checked {
+        said += &format!(
+            " {} can be suggested now.",
+            count(checked.shows, "series", "series")
+        );
+    }
+    if !report.complete {
+        said += " Not everything was read yet: do it again to go on.";
+    }
+    for trouble in report.troubles.iter().take(2) {
+        said += &format!(" {trouble}");
+    }
+    said
+}
+
+fn digits(n: usize) -> String {
     let digits = n.to_string();
     let mut text = String::new();
     for (i, digit) in digits.chars().enumerate() {
@@ -170,7 +262,11 @@ fn count(n: usize, one: &str, many: &str) -> String {
         }
         text.push(digit);
     }
-    format!("{text} {}", if n == 1 { one } else { many })
+    text
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{} {}", digits(n), if n == 1 { one } else { many })
 }
 
 impl Shell {
@@ -324,6 +420,8 @@ impl Shell {
                 self.marks.stopped.remove(&key);
                 self.notice = format!("“{name}” is back among what you watch").into();
             }
+            // These are said elsewhere.
+            (What::Opinion | What::Hidden | What::Later, _) => {}
             (What::Stopped, _) => {
                 self.marks.stopped.insert(key);
                 let leaves = match key.0 {
@@ -372,9 +470,65 @@ impl Shell {
         cx.notify();
     }
 
+    /// What the menu of a suggestion chose.
+    pub(crate) fn turn_down(&mut self, why: TurnDown, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.turning_down.take() else {
+            return;
+        };
+        self.notice = why.done(&title.name).into();
+        self.turned_down.push((title.clone(), why));
+        self.say(title, why, true, window, cx);
+    }
+
+    /// Save why a suggestion was turned down, or take it back.
+    pub(crate) fn say(
+        &mut self,
+        title: TitleRef,
+        why: TurnDown,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (what, value) = why.mark(title.kind);
+        self.set_mark(&title, what, if on { value } else { 0 }, window, cx);
+    }
+
+    /// Save a mark on a title, and make suggestions from it.
+    pub(crate) fn set_mark(
+        &mut self,
+        title: &TitleRef,
+        what: What,
+        value: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let mark = Mark {
+            key: title.key(),
+            episode: None,
+            what,
+            value,
+            at_ms: torflix_store::now_ms(),
+            name: Some(title.name.clone()),
+            year: title.year,
+        };
+        let reply = self.store.run(move |r| r.set_mark(profile, &mark));
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| match saved {
+                Ok(()) => shell.history_changed(window, cx),
+                Err(e) => shell.report(format!("Not saved: {e:#}"), cx),
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// The history says something new: send it on, show it, and make
     /// suggestions from it.
-    fn history_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn history_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_command(crate::sync::Command::Nudge);
         self.load_marks(cx);
         self.refresh(None, window, cx);
@@ -559,6 +713,7 @@ impl Shell {
             return;
         };
         self.settings_page.taste.import = Import::Reading;
+        self.knowing.found = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let done = Self::import(&this, profile, paths, cx).await;
@@ -585,17 +740,18 @@ impl Shell {
         paths: Vec<PathBuf>,
         cx: &mut gpui::AsyncWindowContext,
     ) -> anyhow::Result<history::Outcome> {
-        let (store, http, key, model) = this.update(cx, |shell, _| {
+        let (store, http, key, model, index) = this.update(cx, |shell, _| {
             (
                 shell.store.clone(),
                 shell.http.clone(),
                 shell.credentials.get(TMDB).filter(|k| !k.trim().is_empty()),
                 recommend::model_file(&shell.paths.data),
+                recommend::catalog_folder(&shell.paths.data).in_use(),
             )
         })?;
         let read = cx
             .background_executor()
-            .spawn(async move { history::read(&paths, &model) });
+            .spawn(async move { history::read(&paths, &model, index.as_deref()) });
         let mut found = read.await?;
         if let (Some(key), false) = (key, found.missing.is_empty()) {
             let (send, receive) = async_channel::unbounded();
@@ -625,10 +781,188 @@ impl Shell {
         }
         let marks = found.marks();
         let changed = store.run(move |r| r.import_marks(profile, &marks)).await?;
-        Ok(found.outcome(changed))
+        let outcome = found.outcome(changed);
+        this.update(cx, |shell, _| {
+            let here = shell.profile.as_ref().is_some_and(|p| p.id == profile);
+            if here && !found.unsure.is_empty() {
+                shell.knowing.found = Some((profile, found));
+            }
+        })?;
+        Ok(outcome)
+    }
+
+    /// Bring the catalog of series up to date on a thread of its own.
+    pub(crate) fn refresh_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.settings_page.taste.catalog, CatalogWork::Running(_)) {
+            return;
+        }
+        self.settings_page.taste.catalog = CatalogWork::Running("Starting…".into());
+        let data = self.paths.data.clone();
+        let (send, receive) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            let made = recommend::refresh_catalog(&data, |said| {
+                let _ = send.send_blocking(Err(said.to_owned()));
+            });
+            let _ = send.send_blocking(Ok(made));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(news) = receive.recv().await {
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    let work = match news {
+                        Err(said) => CatalogWork::Running(said.into()),
+                        Ok(Ok(report)) => {
+                            shell.refresh_suggestions(window, cx);
+                            CatalogWork::Done(catalog_said(&report).into())
+                        }
+                        Ok(Err(e)) => CatalogWork::Done(format!("Not refreshed: {e:#}.").into()),
+                    };
+                    shell.settings_page.taste.catalog = work;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Write everything kept of the viewer's taste to a file of their choice.
+    fn export_taste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let chosen = cx.prompt_for_new_path(&self.paths.data, Some("torflix-taste.json"));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, _, cx| shell.export_taste_to(profile, path, cx));
+        })
+        .detach();
+    }
+
+    pub(crate) fn export_taste_to(
+        &mut self,
+        profile: ProfileId,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let reply = self.store.run(move |r| r.export_taste(profile));
+        cx.spawn(async move |this, cx| {
+            let saved = match reply.await {
+                Ok(all) => serde_json::to_vec_pretty(&all)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|text| Ok(std::fs::write(&path, text)?)),
+                Err(e) => Err(e),
+            };
+            let _ = this.update(cx, |shell, cx| {
+                match saved {
+                    Ok(()) => shell.notice = format!("Saved to {}", path.display()).into(),
+                    Err(e) => shell.report(format!("Not saved: {e:#}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn forget_taste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page.taste.forgetting = false;
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let reply = self.store.run(move |r| r.forget_taste(profile));
+        cx.spawn_in(window, async move |this, cx| {
+            let done = reply.await;
+            let _ = this.update_in(cx, |shell, window, cx| match done {
+                Ok(_) => {
+                    shell.knowing.reset();
+                    shell.turned_down.clear();
+                    shell.notice = "Forgot what you said of titles. What you watched here \
+                                    stays."
+                        .into();
+                    shell.history_changed(window, cx);
+                }
+                Err(e) => shell.report(format!("Not forgotten: {e:#}"), cx),
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// What is wanted of suggestions.
+    fn wishes(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let settings = self.settings.clone();
+        let mut formats = choices();
+        for (name, format) in [
+            ("Movies and series", Format::Mixed),
+            ("Series only", Format::Series),
+            ("Movies only", Format::Movies),
+        ] {
+            formats = formats.child(
+                chip(
+                    format!("format-{format:?}"),
+                    name.into(),
+                    Role::RadioButton,
+                    settings.format == format,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_profile(|s| s.format = format, w, cx);
+                    this.refresh_suggestions(w, cx);
+                })),
+            );
+        }
+        let mut explore = choices();
+        for (name, value) in [
+            ("Never", Explore::Never),
+            ("Now and then", Explore::Sometimes),
+            ("Often", Explore::Often),
+        ] {
+            explore = explore.child(
+                chip(
+                    format!("explore-{value:?}"),
+                    name.into(),
+                    Role::RadioButton,
+                    settings.explore == value,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.change_profile(|s| s.explore = value, w, cx);
+                    this.refresh_suggestions(w, cx);
+                })),
+            );
+        }
+        let told = choices()
+            .child(
+                style::button("rate-some", "Rate some series…", false)
+                    .on_click(cx.listener(|this, _, w, cx| this.show_knowing(View::Ask, w, cx))),
+            )
+            .child(
+                style::button("compare-lists", "Compare two lists…", false).on_click(
+                    cx.listener(|this, _, w, cx| this.show_knowing(View::Compare, w, cx)),
+                ),
+            )
+            .child(
+                style::button("look-inside", "Why these…", false)
+                    .on_click(cx.listener(|this, _, w, cx| this.show_knowing(View::Inside, w, cx))),
+            );
+        section("What you want")
+            .child(setting("Suggest", formats))
+            .child(setting("Something different", explore))
+            .child(note(
+                "explore-note",
+                "How many suggestions stray from what you usually watch. They say so.",
+            ))
+            .child(setting("Your taste", told))
+            .child(note(
+                "taste-note",
+                "A few answers about series you know do a lot for a new profile. Comparing \
+                 shows two lists without saying how each was made, to find out which way \
+                 suggests better for you.",
+            ))
+            .into_any_element()
     }
 
     pub(crate) fn taste_section(&mut self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let wishes = self.wishes(cx);
         let panel = &self.settings_page.taste;
         // The model.
         let (said, has_model) = match (&panel.model, &self.taste.failed) {
@@ -643,10 +977,43 @@ impl Shell {
             ),
             (Some(Err(why)), _) => (format!("Not used: {why}"), true),
             (None, Some(why)) => (format!("Not used: {why}"), false),
-            (None, None) => (
-                "None. Suggestions come from the titles TMDB lists as related.".into(),
-                false,
+            (None, None) => ("None".into(), false),
+        };
+        // What Home's shelves were made with last.
+        let with = &self.taste.with;
+        let way = match self.taste.stamp {
+            Some(_) => recommend::way(with.model, with.index),
+            None => "Not made yet",
+        };
+        let listed = match &self.taste.index {
+            Some(about) => format!(
+                "{}, as of {}, {} of them described at length",
+                count(about.shows, "series", "series"),
+                about.fresh,
+                digits(about.researched),
             ),
+            None => "None. Only what the model or TMDB's lists know is suggested.".to_owned(),
+        };
+        let catalog = choices().child(match &panel.catalog {
+            CatalogWork::Running(_) => style::busy(
+                "refresh-catalog",
+                "Bringing it up to date…",
+                "The catalog is being read",
+            )
+            .into_any_element(),
+            _ => {
+                let text = match self.taste.index {
+                    Some(_) => "Bring it up to date…",
+                    None => "Get the series catalog…",
+                };
+                style::button("refresh-catalog", text, false)
+                    .on_click(cx.listener(|this, _, w, cx| this.refresh_catalog(w, cx)))
+                    .into_any_element()
+            }
+        });
+        let catalog_said = match &panel.catalog {
+            CatalogWork::None => None,
+            CatalogWork::Running(said) | CatalogWork::Done(said) => Some(said.clone()),
         };
         let mut buttons = choices().child(if panel.choosing {
             style::busy(
@@ -673,6 +1040,39 @@ impl Shell {
         }
         let engine = section("How titles are suggested")
             .child(fact(
+                "Made with",
+                div()
+                    .id("way-said")
+                    .role(Role::Paragraph)
+                    .aria_label(way)
+                    .child(way),
+            ))
+            .child(fact(
+                "Series catalog",
+                div()
+                    .id("catalog-said")
+                    .role(Role::Paragraph)
+                    .aria_label(SharedString::from(listed.clone()))
+                    .child(listed),
+            ))
+            .child(setting("Catalog", catalog))
+            .when_some(catalog_said, |section, said| {
+                section.child(
+                    note("catalog-status", said)
+                        .role(Role::Status)
+                        .debug_selector(|| "catalog-status".into()),
+                )
+            })
+            .child(note(
+                "catalog-note",
+                "The catalog lists tens of thousands of series, old, new and little known, with \
+                 what they are about, so that any of them can be suggested. Getting it takes \
+                 about a quarter of an hour and 450 MB; later ones are quicker. It is read from \
+                 TVmaze (tvmaze.com, CC BY-SA 4.0) and Wikidata (CC0). A small language model \
+                 that compares descriptions comes from Hugging Face, once. None of them hears \
+                 anything about you.",
+            ))
+            .child(fact(
                 "Model",
                 div()
                     .id("model-said")
@@ -692,7 +1092,17 @@ impl Shell {
 
         // The history.
         let counts = panel.counts;
+        let mut bring_more = None;
         let mut parts = vec![count(panel.titles, "title in all", "titles in all")];
+        if self.knowing.found.is_some() {
+            bring_more = Some(
+                style::button("check-unclear", "Say which titles these are…", true)
+                    .debug_selector(|| "check-unclear".into())
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.show_knowing(View::Unclear, w, cx)),
+                    ),
+            );
+        }
         for (n, one, many) in [
             (counts.rated, "rated", "rated"),
             (counts.seen, "seen elsewhere", "seen elsewhere"),
@@ -747,14 +1157,56 @@ impl Shell {
                     .debug_selector(|| "import-said".into()),
             );
         }
+        if let Some(more) = bring_more {
+            history = history.child(choices().child(more));
+        }
         history = history.child(note(
             "import-note",
             "Trakt, Letterboxd and IMDb let you download your history and ratings from their \
-             account settings: choose the ZIP file, or the CSV and JSON files in it. TMDB is \
-             asked for the titles the model does not know, by number or name. Bringing in the \
-             same file again changes nothing.",
+             account settings: choose the ZIP file, or the CSV and JSON files in it. For \
+             Netflix, open Account, your profile, Viewing activity, and Download all. TMDB is \
+             asked for the titles nothing here knows, by number or name. Bringing in the same \
+             file again changes nothing, and what you are watching and following stays as it \
+             is.",
         ));
-        vec![engine.into_any_element(), history.into_any_element()]
+        let mut own = choices().child(
+            style::button("export-taste", "Save it to a file…", false)
+                .on_click(cx.listener(|this, _, w, cx| this.export_taste(w, cx))),
+        );
+        own =
+            match panel.forgetting {
+                false => own.child(style::quiet("forget-taste", "Forget it…").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.settings_page.taste.forgetting = true;
+                        cx.notify();
+                    }),
+                )),
+                true => own
+                    .child(
+                        style::button("forget-taste-yes", "Yes, forget it", true)
+                            .on_click(cx.listener(|this, _, w, cx| this.forget_taste(w, cx))),
+                    )
+                    .child(
+                        style::quiet("forget-taste-no", "Keep it").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.settings_page.taste.forgetting = false;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            };
+        history = history.child(setting("What you said", own)).child(note(
+            "own-note",
+            "Your ratings, answers, favorites and what you hid, with how you compared lists. \
+             All of it is kept on this computer, and on your other devices if this profile \
+             syncs. Forgetting it leaves what you watched here, your watchlist and what you \
+             follow, and cannot be undone.",
+        ));
+        vec![
+            wishes,
+            engine.into_any_element(),
+            history.into_any_element(),
+        ]
     }
 }
 

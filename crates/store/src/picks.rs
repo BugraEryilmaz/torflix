@@ -2,7 +2,7 @@
 //! that are not saved: the cards of suggestions, and descriptions of titles
 //! the recommendation model does not know.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, params};
@@ -37,6 +37,12 @@ pub struct Because {
     pub speak: usize,
     /// Why, for a title that none of them speaks for: "Popular in Crime".
     pub note: Option<String>,
+    /// What it shares with them: "The time travel of Dark".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    /// How it came to be chosen, as JSON, for whoever wants to know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// One title chosen for a shelf.
@@ -208,11 +214,141 @@ impl Repo<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// What a shelf is called, or that its place says it.
+    pub fn name_shelf(&self, profile: ProfileId, shelf: &str, title: Option<&str>) -> Result<bool> {
+        let old = self.shelf_name(profile, shelf)?;
+        if old.as_deref() == title {
+            return Ok(false);
+        }
+        match title {
+            Some(title) => self.tx.execute(
+                "INSERT OR REPLACE INTO pick_shelves VALUES (?1, ?2, ?3)",
+                params![profile.0, shelf, title],
+            )?,
+            None => self.tx.execute(
+                "DELETE FROM pick_shelves WHERE profile_id = ?1 AND shelf = ?2",
+                params![profile.0, shelf],
+            )?,
+        };
+        Ok(true)
+    }
+
+    pub fn shelf_name(&self, profile: ProfileId, shelf: &str) -> Result<Option<String>> {
+        let query = "SELECT title FROM pick_shelves WHERE profile_id = ?1 AND shelf = ?2";
+        Ok(self
+            .tx
+            .query_row(query, params![profile.0, shelf], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// These stood on Home today. Days long past are forgotten.
+    pub fn expose(&self, profile: ProfileId, titles: &[Key], now: i64) -> Result<()> {
+        let day = now.div_euclid(86_400_000);
+        let mut put = self
+            .tx
+            .prepare_cached("INSERT OR IGNORE INTO exposures VALUES (?1, ?2, ?3, ?4)")?;
+        for key in titles {
+            put.execute(params![profile.0, key.0.as_str(), key.1 as i64, day])?;
+        }
+        self.tx.execute(
+            "DELETE FROM exposures WHERE profile_id = ?1 AND day < ?2",
+            params![profile.0, day - EXPOSED_DAYS],
+        )?;
+        Ok(())
+    }
+
+    /// The viewer opened a title: it was not passed over.
+    pub fn opened(&self, profile: ProfileId, key: Key) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM exposures WHERE profile_id = ?1 AND kind = ?2 AND tmdb_id = ?3",
+            params![profile.0, key.0.as_str(), key.1 as i64],
+        )?;
+        Ok(())
+    }
+
+    /// On how many days before today each title stood on Home unopened.
+    pub fn exposures(&self, profile: ProfileId, now: i64) -> Result<HashMap<Key, u32>> {
+        let day = now.div_euclid(86_400_000);
+        let mut query = self.tx.prepare_cached(
+            "SELECT kind, tmdb_id, count(*) FROM exposures
+             WHERE profile_id = ?1 AND day < ?2 GROUP BY kind, tmdb_id",
+        )?;
+        let rows = query.query_map(params![profile.0, day], |r| {
+            let kind = home::kind(&r.get::<_, String>(0)?)?;
+            Ok(((kind, r.get::<_, i64>(1)? as u64), r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_comparison(&self, profile: ProfileId, c: &Comparison) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO comparisons (profile_id, at_ms, left_method, right_method, left_titles,
+                                      right_titles, vote)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                profile.0,
+                c.at_ms,
+                c.left.method,
+                c.right.method,
+                serde_json::to_string(&c.left.titles)?,
+                serde_json::to_string(&c.right.titles)?,
+                c.vote.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The comparisons a profile made, oldest first.
+    pub fn comparisons(&self, profile: ProfileId) -> Result<Vec<Comparison>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT at_ms, left_method, right_method, left_titles, right_titles, vote
+             FROM comparisons WHERE profile_id = ?1 ORDER BY at_ms, id",
+        )?;
+        let rows = query.query_map([profile.0], |r| {
+            let side = |method: usize, titles: usize| -> rusqlite::Result<Side> {
+                Ok(Side {
+                    method: r.get(method)?,
+                    titles: serde_json::from_str(&r.get::<_, String>(titles)?).unwrap_or_default(),
+                })
+            };
+            Ok(Comparison {
+                at_ms: r.get(0)?,
+                left: side(1, 3)?,
+                right: side(2, 4)?,
+                vote: Vote::parse(&r.get::<_, String>(5)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// TMDB's numbers for IMDb's, 0 where it has none, as far as asked.
+    pub fn imdb_links(&self) -> Result<HashMap<u32, u64>> {
+        let mut query = self
+            .tx
+            .prepare_cached("SELECT imdb, tmdb_id FROM imdb_links")?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_imdb_link(&self, imdb: u32, tmdb: Option<u64>) -> Result<()> {
+        self.tx.execute(
+            "INSERT OR REPLACE INTO imdb_links VALUES (?1, ?2, ?3)",
+            params![imdb, tmdb.unwrap_or(0) as i64, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Like the cards, these are kept for six months at most.
+    pub fn forget_imdb_links(&self, before_ms: i64) -> Result<usize> {
+        let forget = "DELETE FROM imdb_links WHERE fetched_ms < ?1";
+        Ok(self.tx.execute(forget, [before_ms])?)
+    }
+
     /// How many titles the profile has rated, brought in from elsewhere and
     /// stopped, for Settings to say.
     pub fn count_marks(&self, profile: ProfileId) -> Result<MarkCount> {
         Ok(self.tx.query_row(
-            "SELECT count(DISTINCT CASE WHEN what = 'rating' THEN kind || tmdb_id END),
+            "SELECT count(DISTINCT CASE WHEN what IN ('rating', 'opinion') THEN kind || tmdb_id END),
                     count(DISTINCT CASE WHEN what = 'seen' THEN kind || tmdb_id END),
                     count(DISTINCT CASE WHEN what = 'stopped' THEN kind || tmdb_id END)
              FROM title_marks WHERE profile_id = ?1 AND value > 0",
@@ -226,6 +362,61 @@ impl Repo<'_> {
             },
         )?)
     }
+}
+
+/// Days an exposure is remembered.
+const EXPOSED_DAYS: i64 = 45;
+
+/// A title of a comparison.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub kind: String,
+    pub id: u64,
+    pub name: String,
+}
+
+/// What one way to suggest put forward.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Side {
+    pub method: String,
+    pub titles: Vec<Shown>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Vote {
+    Left,
+    Right,
+    Both,
+    Neither,
+    Skip,
+}
+
+impl Vote {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Both => "both",
+            Self::Neither => "neither",
+            Self::Skip => "skip",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        let all = [Self::Left, Self::Right, Self::Both, Self::Neither];
+        all.into_iter()
+            .find(|v| v.as_str() == text)
+            .unwrap_or(Self::Skip)
+    }
+}
+
+/// A blind comparison and its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comparison {
+    pub at_ms: i64,
+    pub left: Side,
+    pub right: Side,
+    pub vote: Vote,
 }
 
 /// Titles with each kind of mark.
@@ -298,6 +489,7 @@ mod tests {
                     names: vec!["Arrival".into(), "Dark".into()],
                     speak: 12,
                     note: None,
+                    ..Because::default()
                 },
             };
             let picks = [pick(3), pick(1), pick(2)];

@@ -29,6 +29,8 @@ pub struct Watched {
     /// From 1 to 10. A series without a rating of its own has the mean of
     /// its episodes'.
     pub rating: Option<f32>,
+    /// What the viewer thinks of it in a word, where they gave no number.
+    pub opinion: Option<Opinion>,
     pub favorite: bool,
     /// Suggested once, and turned down.
     pub dismissed: bool,
@@ -43,6 +45,12 @@ pub struct Watched {
     pub caught_up: bool,
     /// The viewer said that they stopped.
     pub stopped: bool,
+    /// Episodes there were to watch, where that is known.
+    pub aired: Option<u32>,
+    /// A later day than the first on which it was watched, and one on which
+    /// it was watched once more after it had been seen.
+    pub returned: bool,
+    pub again: bool,
     /// When it was last watched, rated or marked.
     pub last_ms: Option<i64>,
 }
@@ -57,6 +65,47 @@ pub enum Verdict {
     Against,
 }
 
+/// What someone thinks of a title in a word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Opinion {
+    Disliked,
+    Neutral,
+    Liked,
+    Loved,
+}
+
+impl Opinion {
+    pub const ALL: [Self; 4] = [Self::Loved, Self::Liked, Self::Neutral, Self::Disliked];
+
+    /// The rating it counts as, which is never shown or saved as one.
+    pub fn rating(self) -> f32 {
+        match self {
+            Self::Disliked => 3.,
+            Self::Neutral => 6.,
+            Self::Liked => 8.,
+            Self::Loved => 9.5,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Disliked => "Disliked",
+            Self::Neutral => "Neutral",
+            Self::Liked => "Liked",
+            Self::Loved => "Loved",
+        }
+    }
+
+    /// As it is saved, from 1 up.
+    pub fn value(self) -> u32 {
+        self as u32 + 1
+    }
+
+    pub fn of(value: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|o| o.value() == value)
+    }
+}
+
 impl Watched {
     pub fn new(key: Key, name: &str, year: Option<i32>) -> Self {
         Self {
@@ -64,6 +113,7 @@ impl Watched {
             name: name.to_owned(),
             year,
             rating: None,
+            opinion: None,
             favorite: false,
             dismissed: false,
             following: false,
@@ -72,6 +122,9 @@ impl Watched {
             part: 0.,
             caught_up: false,
             stopped: false,
+            aired: None,
+            returned: false,
+            again: false,
             last_ms: None,
         }
     }
@@ -99,12 +152,25 @@ impl Watched {
         }
     }
 
+    /// Whether the viewer said anything of it themselves. Leaving after a
+    /// pilot can have many reasons; saying so has one.
+    pub fn told(&self) -> bool {
+        self.rating.is_some()
+            || self.opinion.is_some()
+            || self.favorite
+            || self.stopped
+            || self.dismissed
+    }
+
     /// How it counts, or `None` when it says nothing yet: a movie part way
     /// through is not judged before it is finished or left.
     pub fn verdict(&self, now_ms: i64) -> Option<Verdict> {
         // What the viewer says themselves comes before what they did.
         if let Some(rating) = self.rating {
             return Some(Verdict::Watched(Some(rating)));
+        }
+        if let Some(opinion) = self.opinion {
+            return Some(Verdict::Watched(Some(opinion.rating())));
         }
         if self.favorite {
             return Some(Verdict::Watched(Some(9.)));
@@ -113,6 +179,40 @@ impl Watched {
             return Some(Verdict::Against);
         }
         (self.finished || self.episodes > 0 || self.following).then_some(Verdict::Watched(None))
+    }
+
+    /// How much having watched it says, from a look at a pilot to a series
+    /// seen to its end. What the viewer says themselves says it all, and no
+    /// number of episodes says more than that.
+    pub fn depth(&self) -> f32 {
+        if self.rating.is_some()
+            || self.opinion.is_some()
+            || self.favorite
+            || self.key.0 == TitleKind::Movie
+        {
+            return 1.;
+        }
+        let begun: f32 = match self.episodes {
+            0 if self.finished => 1.,
+            0 | 1 => 0.35,
+            2 => 0.55,
+            _ => 0.75,
+        };
+        // A short series half seen says as much as many episodes of a long
+        // one. Someone who waits for the next episode has seen all there is.
+        let part = match self.aired {
+            Some(aired) if aired > 0 => self.episodes as f32 / aired as f32,
+            _ => 0.,
+        };
+        let far = if part >= 0.5 && self.episodes > 1 || self.caught_up {
+            0.15
+        } else {
+            0.
+        };
+        let back = if self.returned { 0.1 } else { 0. };
+        let again = if self.again { 0.2 } else { 0. };
+        let following = if self.following { 0.1 } else { 0. };
+        (begun + far + back + again + following).min(1.)
     }
 
     /// Days since it was last watched, for what the viewer is into lately.

@@ -7,7 +7,7 @@
 //! a title is suggested. `tools/recommender` trains both and writes the file,
 //! in the safetensors layout, with every table in 8 bits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
@@ -30,13 +30,17 @@ const LARGEST: u64 = 1 << 30;
 const GROUPS: usize = 6;
 
 /// A table in 8 bits, with a scale for each row.
-struct Table {
+pub(crate) struct Table {
     width: usize,
     scale: Vec<f32>,
     value: Vec<i8>,
 }
 
 impl Table {
+    pub(crate) fn scale(&self, row: usize) -> f32 {
+        self.scale[row]
+    }
+
     fn rows(&self) -> usize {
         self.scale.len()
     }
@@ -46,14 +50,14 @@ impl Table {
     }
 
     /// Add `weight` times a row to `out`.
-    fn add(&self, row: usize, weight: f32, out: &mut [f32]) {
+    pub(crate) fn add(&self, row: usize, weight: f32, out: &mut [f32]) {
         let weight = weight * self.scale[row];
         for (out, v) in out.iter_mut().zip(self.row(row)) {
             *out += weight * f32::from(*v);
         }
     }
 
-    fn dot(&self, row: usize, x: &[f32]) -> f32 {
+    pub(crate) fn dot(&self, row: usize, x: &[f32]) -> f32 {
         // Eight sums at once, which the compiler turns into one instruction.
         let mut sums = [0f32; 8];
         let row_values = self.row(row);
@@ -88,19 +92,19 @@ impl Table {
 }
 
 /// The file's tensors, read with their sizes checked.
-struct Reader<'a>(SafeTensors<'a>);
+pub(crate) struct Reader<'a>(pub(crate) SafeTensors<'a>);
 
 impl Reader<'_> {
-    fn bytes(&self, name: &str, kind: Dtype) -> Result<&[u8]> {
+    pub(crate) fn bytes(&self, name: &str, kind: Dtype) -> Result<&[u8]> {
         let tensor = self
             .0
             .tensor(name)
-            .with_context(|| format!("The model has no {name}"))?;
+            .with_context(|| format!("The file has no {name}"))?;
         ensure!(tensor.dtype() == kind, "{name} is of the wrong type");
         Ok(tensor.data())
     }
 
-    fn floats(&self, name: &str, count: usize) -> Result<Vec<f32>> {
+    pub(crate) fn floats(&self, name: &str, count: usize) -> Result<Vec<f32>> {
         let (words, _) = self.bytes(name, Dtype::F32)?.as_chunks::<4>();
         let values: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
         ensure!(values.len() == count, "{name} is of the wrong size");
@@ -116,7 +120,7 @@ impl Reader<'_> {
         Ok(words.iter().map(|b| u32::from_le_bytes(*b)).collect())
     }
 
-    fn table(&self, name: &str, rows: usize, width: usize) -> Result<Table> {
+    pub(crate) fn table(&self, name: &str, rows: usize, width: usize) -> Result<Table> {
         let value = self.bytes(name, Dtype::I8)?;
         ensure!(value.len() == rows * width, "{name} is of the wrong size");
         Ok(Table {
@@ -498,6 +502,13 @@ impl Model {
         }
     }
 
+    /// The titles of a kind that most people watched.
+    pub fn best_known(&self, kind: TitleKind, count: usize) -> HashSet<Key> {
+        let mut all: Vec<usize> = self.places_of(kind).collect();
+        all.sort_by(|a, b| self.people(*b).total_cmp(&self.people(*a)));
+        all.into_iter().take(count).map(|i| self.key(i)).collect()
+    }
+
     pub fn find(&self, key: Key) -> Option<usize> {
         self.by_key.get(&key).copied()
     }
@@ -519,6 +530,16 @@ impl Model {
             .copied()
             .min_by_key(away)
             .filter(|i| away(i) <= 1)
+    }
+
+    /// What a text is about as the average of its words, which is what the
+    /// model itself goes by. For measuring other ways against.
+    pub fn words_of(&self, text: &str) -> Vec<f32> {
+        let told = Described {
+            overview: text.to_owned(),
+            ..Described::default()
+        };
+        self.content(TitleKind::Series, &told).story
     }
 
     /// A description as features and words the model knows.

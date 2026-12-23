@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/catalog",
     "crates/core",
     "crates/desktop",
     "crates/player",

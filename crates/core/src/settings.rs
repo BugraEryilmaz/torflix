@@ -289,6 +289,47 @@ pub fn genre_names(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// What a profile wants to discover. Applied before anything is chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    #[default]
+    Mixed,
+    Series,
+    Movies,
+}
+
+impl Format {
+    pub fn allows(self, kind: crate::catalog::TitleKind) -> bool {
+        match self {
+            Self::Mixed => true,
+            Self::Series => kind == crate::catalog::TitleKind::Series,
+            Self::Movies => kind == crate::catalog::TitleKind::Movie,
+        }
+    }
+}
+
+/// How many suggestions stray from what a profile usually watches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Explore {
+    Never,
+    #[default]
+    Sometimes,
+    Often,
+}
+
+impl Explore {
+    /// One in how many.
+    pub fn every(self) -> Option<usize> {
+        match self {
+            Self::Never => None,
+            Self::Sometimes => Some(10),
+            Self::Often => Some(5),
+        }
+    }
+}
+
 /// Playback defaults owned by one profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -349,6 +390,10 @@ pub struct ProfileSettings {
     /// Interface text and spacing, percent, from [`TEXT_SIZES`]. The
     /// system's own display scaling applies as well.
     pub text_size: u8,
+    /// What to suggest: series, movies or both.
+    pub format: Format,
+    /// How often a suggestion strays from what is usually watched.
+    pub explore: Explore,
 }
 
 impl Default for ProfileSettings {
@@ -380,6 +425,8 @@ impl Default for ProfileSettings {
             online_marks: true,
             subtitle_size: 100,
             text_size: 100,
+            format: Format::Mixed,
+            explore: Explore::Sometimes,
         }
     }
 }

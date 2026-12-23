@@ -320,3 +320,103 @@ fn an_import_adds_to_what_is_there_and_twice_is_once() {
         Ok(())
     });
 }
+
+/// A word never overwrites a rating, and neither "not now" nor "hide" says
+/// anything against a title.
+#[test]
+fn what_is_put_off_or_hidden_is_not_disliked() {
+    in_db(|r| {
+        let ada = r.create_profile("Ada")?.id;
+        let now = now_ms();
+        let say = |key: Key, what, value| Mark {
+            what,
+            ..rating(key, None, value, now)
+        };
+        let of_tv = |id| (TitleKind::Series, id);
+        r.set_mark(ada, &rating(DARK, None, 7, now))?;
+        r.set_mark(ada, &say(DARK, What::Opinion, Opinion::Loved.value()))?;
+        r.set_mark(ada, &say(of_tv(1), What::Later, 30))?;
+        r.set_mark(ada, &say(of_tv(2), What::Hidden, 1))?;
+        r.set_mark(
+            ada,
+            &say(of_tv(3), What::Opinion, Opinion::Disliked.value()),
+        )?;
+        let history = r.history(ada, now)?;
+        assert_eq!(of(&history, DARK).rating, Some(7.));
+        assert_eq!(of(&history, of_tv(3)).opinion, Some(Opinion::Disliked));
+        assert!(history.iter().all(|t| ![1, 2].contains(&t.key.1)));
+        let away = |days: i64| r.suppressed(ada, now + days * DAY_MS);
+        assert_eq!(away(29)?, HashSet::from([of_tv(1), of_tv(2)]));
+        assert_eq!(away(31)?, HashSet::from([of_tv(2)]), "only for a while");
+        r.set_mark(ada, &say(of_tv(2), What::Hidden, 0))?;
+        assert!(away(31)?.is_empty(), "it can be brought back");
+        Ok(())
+    });
+}
+
+/// The newer kinds are shared as the others are, and what was forgotten here
+/// is forgotten on the other device too. What stays on the device does.
+#[test]
+fn all_that_was_said_can_be_saved_shared_and_forgotten() {
+    in_db(|r| {
+        let ada = linked(r)?;
+        r.finish_review(ada, &HashSet::new())?;
+        let bo = r.create_profile("Bo")?.id;
+        let now = now_ms();
+        for (what, value) in [
+            (What::Rating, 9),
+            (What::Opinion, 4),
+            (What::Hidden, 1),
+            (What::Later, 30),
+        ] {
+            for profile in [ada, bo] {
+                let mark = Mark {
+                    what,
+                    ..rating(DARK, None, value, now)
+                };
+                r.set_mark(profile, &mark)?;
+            }
+        }
+        let sent = r.unsent_marks(ada, 100)?;
+        assert_eq!(sent.len(), 4);
+        r.marks_sent(ada, &sent)?;
+        let side = |method: &str| crate::Side {
+            method: method.into(),
+            titles: Vec::new(),
+        };
+        r.save_comparison(
+            ada,
+            &crate::Comparison {
+                at_ms: now,
+                left: side("a"),
+                right: side("b"),
+                vote: crate::Vote::Both,
+            },
+        )?;
+        r.expose(ada, &[FILM], now - DAY_MS)?;
+        r.expose(ada, &[FILM], now)?;
+        assert_eq!(r.exposures(ada, now)?, HashMap::from([(FILM, 1)]));
+
+        let saved = r.export_taste(ada)?;
+        assert_eq!(saved["said"].as_array().unwrap().len(), 4);
+        assert_eq!(saved["comparisons"][0]["vote"], "both");
+        assert_eq!(saved["shown_unopened"][0]["title"]["tmdb"], 603);
+
+        r.forget_taste(ada)?;
+        assert!(r.history(ada, now)?.is_empty());
+        assert!(r.suppressed(ada, now)?.is_empty());
+        assert!(r.comparisons(ada)?.is_empty() && r.exposures(ada, now)?.is_empty());
+        let taken_back = r.unsent_marks(ada, 100)?;
+        assert_eq!(taken_back.len(), 4);
+        assert!(taken_back.iter().all(|m| m.value == 0));
+        assert_eq!(r.marks(bo)?.len(), 4, "another profile keeps its own");
+        // The other device, where they were still so.
+        let marks = protocol::Marks {
+            marks: taken_back,
+            revision: 9,
+        };
+        r.receive_marks(bo, &marks)?;
+        assert!(r.history(bo, now)?.is_empty());
+        Ok(())
+    });
+}

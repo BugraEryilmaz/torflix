@@ -13,10 +13,13 @@ use torflix_core::ProfileId;
 use torflix_core::catalog::{TitleKind, ids};
 use torflix_core::policy::follow::{Number, available_from, next_episode};
 use torflix_core::policy::suggest::Key;
-use torflix_core::policy::taste::{RATINGS, Watched};
+use torflix_core::policy::taste::{Opinion, RATINGS, Watched};
 use torflix_sync_protocol as protocol;
 
 use crate::repo::{Repo, now_ms};
+
+/// How much of a first episode is a try of its series.
+const TRIED: f32 = 0.25;
 
 /// What a mark says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -27,6 +30,12 @@ pub enum What {
     Seen,
     /// The viewer stopped watching it.
     Stopped,
+    /// What the viewer thinks of it in a word: see [`Opinion`].
+    Opinion,
+    /// Not to be suggested again.
+    Hidden,
+    /// Not to be suggested for so many days.
+    Later,
 }
 
 impl What {
@@ -35,13 +44,22 @@ impl What {
             Self::Rating => protocol::RATING,
             Self::Seen => protocol::SEEN,
             Self::Stopped => protocol::STOPPED,
+            Self::Opinion => protocol::OPINION,
+            Self::Hidden => protocol::HIDDEN,
+            Self::Later => protocol::LATER,
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::Rating, Self::Seen, Self::Stopped]
-            .into_iter()
-            .find(|w| w.as_str() == text)
+        let all = [
+            Self::Rating,
+            Self::Seen,
+            Self::Stopped,
+            Self::Opinion,
+            Self::Hidden,
+            Self::Later,
+        ];
+        all.into_iter().find(|w| w.as_str() == text)
     }
 }
 
@@ -391,6 +409,8 @@ impl Repo<'_> {
         let mut viewed: HashMap<Key, i64> = HashMap::new();
         let mut episodes: HashMap<Key, (Option<i64>, HashSet<Number>)> = HashMap::new();
         let mut films: Vec<(Key, bool, f32)> = Vec::new();
+        // How far the furthest episode begun was watched.
+        let mut tried: HashMap<Key, f32> = HashMap::new();
         for p in played {
             let Some(key) = p.key else { continue };
             of(key, Some(&p.name), p.year);
@@ -402,6 +422,9 @@ impl Repo<'_> {
                 Some(number) => {
                     let seen = episodes.entry(key).or_default();
                     seen.0 = seen.0.or(p.catalog);
+                    let far = if p.watched { 1. } else { p.part };
+                    let tried = tried.entry(key).or_default();
+                    *tried = tried.max(far);
                     if p.watched {
                         seen.1.insert(number);
                     }
@@ -411,7 +434,9 @@ impl Repo<'_> {
         }
 
         // Marks: ratings, titles seen elsewhere and titles stopped.
-        let marks = self.marks(profile)?;
+        // What is only hidden or put off says nothing of the title.
+        let mut marks = self.marks(profile)?;
+        marks.retain(|m| !matches!(m.what, What::Hidden | What::Later));
         for m in &marks {
             of(m.key, m.name.as_deref(), m.year);
             if m.what == What::Seen {
@@ -442,9 +467,17 @@ impl Repo<'_> {
         for (key, (catalog, seen)) in episodes {
             if let Some(title) = titles.get_mut(&key) {
                 title.episodes = seen.len() as u32;
-                // A first episode started counts as a try of the series.
-                title.part = 1.;
+                // A good part of a first episode counts as a try of the
+                // series. Less may be a stream that would not play.
+                if tried.get(&key).is_some_and(|far| *far >= TRIED) {
+                    title.part = 1.;
+                }
                 if let Some(saved) = catalog.map(|id| self.catalog(id)).transpose()?.flatten() {
+                    let aired = saved
+                        .episodes
+                        .iter()
+                        .filter(|e| e.season > 0 && available_from(e).is_some_and(|at| at <= now));
+                    title.aired = Some(aired.count() as u32).filter(|n| *n > 0);
                     title.caught_up = !seen.is_empty()
                         && next_episode(&saved.episodes, &seen).is_none_or(|next| {
                             torflix_core::policy::follow::find(&saved.episodes, next)
@@ -476,12 +509,19 @@ impl Repo<'_> {
                 (What::Seen, _) if m.key.0 == TitleKind::Movie => title.finished = true,
                 (What::Seen, _) => title.episodes = title.episodes.max(m.value),
                 // Watching it again takes the word back.
+                (What::Opinion, _) => title.opinion = Opinion::of(m.value),
+                (What::Hidden | What::Later, _) => {}
                 (What::Stopped, _) => title.stopped = last.is_none_or(|at| at <= m.at_ms),
             }
         }
         for (key, (sum, count)) in parts {
             if let Some(title) = titles.get_mut(&key).filter(|_| !rated.contains(&key)) {
                 title.rating = Some(sum as f32 / count as f32);
+            }
+        }
+        for (key, returned, again) in self.returns(profile)? {
+            if let Some(title) = titles.get_mut(&key) {
+                (title.returned, title.again) = (returned, again);
             }
         }
         for f in feedback {
@@ -513,6 +553,127 @@ impl Repo<'_> {
         let mut history: Vec<Watched> = titles.into_values().collect();
         history.sort_by_key(|t| (std::cmp::Reverse(t.last_ms), t.key.0.as_str(), t.key.1));
         Ok(history)
+    }
+}
+
+impl Repo<'_> {
+    /// For each title watched here: whether the viewer went back to it on
+    /// another day, and whether they watched any of it to its end twice, at
+    /// least a day apart.
+    fn returns(&self, profile: ProfileId) -> Result<Vec<(Key, bool, bool)>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT c.kind, i.value, max(e.last) - min(e.first) >= 1,
+                    max(e.completed) > 1
+             FROM (SELECT work_id, min(at_ms / 86400000) AS first, max(at_ms / 86400000) AS last,
+                          count(DISTINCT CASE WHEN kind = 'completed' THEN at_ms / 86400000 END)
+                              AS completed
+                   FROM watch_events WHERE profile_id = ?1 AND kind IN ('started', 'completed')
+                   GROUP BY work_id) e
+             JOIN works w ON w.id = e.work_id JOIN catalog_titles c ON c.id = w.catalog_id
+             JOIN catalog_ids i ON i.title_id = c.id
+                 AND i.provider = CASE c.kind WHEN 'movie' THEN 'tmdb-movie' ELSE 'tmdb-tv' END
+             GROUP BY c.id, i.value",
+        )?;
+        let rows = query.query_map([profile.0], |r| {
+            let (kind, id): (String, String) = (r.get(0)?, r.get(1)?);
+            Ok((
+                TitleKind::parse(&kind).zip(id.parse().ok()),
+                r.get(2)?,
+                r.get(3)?,
+            ))
+        })?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (key, returned, again) = row?;
+            found.extend(key.map(|key| (key, returned, again)));
+        }
+        Ok(found)
+    }
+
+    /// Titles not to be suggested now, which says nothing of what the
+    /// viewer thinks of them: hidden ones, and those put off for some days.
+    pub fn suppressed(&self, profile: ProfileId, now: i64) -> Result<HashSet<Key>> {
+        let marks = self.marks(profile)?.into_iter();
+        let still = marks.filter(|m| match m.what {
+            What::Hidden => true,
+            What::Later => m.at_ms + i64::from(m.value) * 86_400_000 > now,
+            _ => false,
+        });
+        Ok(still.map(|m| m.key).collect())
+    }
+
+    /// Everything kept of a profile's taste, for the viewer to look at or
+    /// keep.
+    pub fn export_taste(&self, profile: ProfileId) -> Result<serde_json::Value> {
+        let key = |k: Key| serde_json::json!({ "kind": k.0.as_str(), "tmdb": k.1 });
+        let mut marks = Vec::new();
+        for mark in self.marks(profile)? {
+            marks.push(serde_json::json!({
+                "title": key(mark.key), "name": mark.name, "year": mark.year,
+                "episode": mark.episode, "what": mark.what.as_str(), "value": mark.value,
+                "at_ms": mark.at_ms,
+            }));
+        }
+        let titles: Vec<_> = self
+            .history(profile, now_ms())?
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "title": key(t.key), "name": t.name, "year": t.year, "rating": t.rating,
+                    "opinion": t.opinion.map(|o| o.name()), "favorite": t.favorite,
+                    "dismissed": t.dismissed, "following": t.following, "finished": t.finished,
+                    "episodes": t.episodes, "stopped": t.stopped, "last_ms": t.last_ms,
+                })
+            })
+            .collect();
+        let shown: Vec<_> = self
+            .exposures(profile, now_ms())?
+            .into_iter()
+            .map(|(k, days)| serde_json::json!({ "title": key(k), "days": days }))
+            .collect();
+        let side = |s: &crate::Side| serde_json::json!({ "method": s.method, "titles": s.titles });
+        let compared: Vec<_> = self
+            .comparisons(profile)?
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "at_ms": c.at_ms, "vote": c.vote.as_str(),
+                    "left": side(&c.left), "right": side(&c.right),
+                })
+            })
+            .collect();
+        let settings = self.profile_settings(profile)?;
+        Ok(serde_json::json!({
+            "genres": settings.genres, "format": settings.format, "explore": settings.explore,
+            "said": marks, "titles": titles, "shown_unopened": shown, "comparisons": compared,
+        }))
+    }
+
+    /// Forget everything a profile said of titles, from ratings to what it
+    /// hid, along with what it was shown and how it compared. What was
+    /// played stays, and so do the watchlist and what is followed.
+    pub fn forget_taste(&self, profile: ProfileId) -> Result<usize> {
+        // Taken back, not deleted, so that other devices hear of it.
+        let marks = self.tx.execute(
+            "UPDATE title_marks SET value = 0, sent = 0, changed_ms = max(?2, changed_ms + 1)
+             WHERE profile_id = ?1 AND value > 0",
+            params![profile.0, now_ms()],
+        )?;
+        let liked = self.tx.execute(
+            "UPDATE title_feedback SET favorite = 0, dismissed = 0
+             WHERE profile_id = ?1 AND (favorite = 1 OR dismissed = 1)",
+            [profile.0],
+        )?;
+        self.tx.execute(
+            "DELETE FROM title_feedback WHERE profile_id = ?1 AND favorite = 0 AND dismissed = 0
+                 AND watchlist_ms IS NULL",
+            [profile.0],
+        )?;
+        for table in ["exposures", "comparisons"] {
+            let forget = format!("DELETE FROM {table} WHERE profile_id = ?1");
+            self.tx.execute(&forget, [profile.0])?;
+        }
+        Ok(marks + liked)
     }
 }
 

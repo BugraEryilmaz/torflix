@@ -20,16 +20,17 @@ use crate::ui::library::{Badge, Open, Saved, TRANSIENT, Work};
 use crate::ui::settings::TMDB;
 use crate::ui::status::{day, of};
 use crate::ui::style::Tone;
+use crate::ui::taste::TurnDown;
 
 /// What the shell knows of the suggestions it makes.
 #[derive(Default)]
 pub(crate) struct Tasting {
     /// What they were last made from.
     pub stamp: Option<u64>,
-    /// They were made with the recommendation model.
-    pub model: bool,
-    /// Titles of the history that TMDB has yet to describe to it.
-    pub unknown: Vec<Key>,
+    /// What they were made with, and what that still lacks.
+    pub with: recommend::With,
+    /// The index of series they were made from.
+    pub index: Option<torflix_recommend::IndexAbout>,
     /// Why the chosen model could not be used.
     pub failed: Option<SharedString>,
     /// What TMDB said it does not have, not asked for again until Torflix
@@ -274,11 +275,15 @@ pub(crate) fn load(
     // What was made in the background, without what has been watched, liked
     // or turned down since.
     let mut left_out = recommend::left_out(r, profile, &history)?;
-    for (number, shelf, shown) in [
-        (4, recommend::FOR_YOU, recommend::SHOWN),
-        (8, recommend::NEW, recommend::SHOWN_NEW),
-        (9, recommend::LESSER_KNOWN, recommend::SHOWN),
-    ] {
+    for (shelf, shown) in recommend::SHELVES {
+        let number = match shelf {
+            recommend::FOR_YOU => 4,
+            recommend::NEW => 8,
+            recommend::LESSER_KNOWN => 9,
+            recommend::DIFFERENT => 10,
+            first if first == recommend::INTERESTS[0] => 11,
+            _ => 12,
+        };
         let mut cards = Vec::new();
         for pick in r.picks(profile, shelf)? {
             // Nor on two shelves.
@@ -320,7 +325,14 @@ pub(crate) fn load(
         match number {
             4 => saved.recommended = cards,
             8 => saved.new = cards,
-            _ => saved.lesser = cards,
+            9 => saved.lesser = cards,
+            10 => saved.different = cards,
+            _ => {
+                let name = r.shelf_name(profile, shelf)?;
+                if let Some(name) = name.filter(|_| !cards.is_empty()) {
+                    saved.interests.push((name.into(), cards));
+                }
+            }
         }
     }
     saved.stopped = stopped;
@@ -398,10 +410,10 @@ impl Shell {
         let mut asked: HashSet<recommend::Fetch> = HashSet::new();
         let mut last_round = false;
         loop {
-            let (store, file, last, key, http, mut apart) = this.update(cx, |shell, _| {
+            let (store, data, last, key, http, mut apart) = this.update(cx, |shell, _| {
                 (
                     shell.store.clone(),
-                    recommend::model_file(&shell.paths.data),
+                    shell.paths.data.clone(),
                     shell.taste.stamp,
                     shell.credentials.get(TMDB).filter(|k| !k.trim().is_empty()),
                     shell.http.clone(),
@@ -409,12 +421,17 @@ impl Shell {
                 )
             })?;
             let executor = cx.background_executor().clone();
-            if let Some(made) = recommend::make(&store, &executor, file, profile, last).await? {
+            if let Some(made) = recommend::make(&store, &executor, data, profile, last).await? {
                 waiting |= made.changed;
                 this.update_in(cx, |shell, window, cx| {
                     shell.taste.stamp = Some(made.stamp);
-                    shell.taste.model = made.model;
-                    shell.taste.unknown = made.unknown;
+                    shell.taste.with = recommend::With {
+                        model: made.model,
+                        index: made.index.is_some(),
+                        unknown: made.unknown,
+                        numberless: made.numberless,
+                    };
+                    shell.taste.index = made.index;
                     if let Some(why) = &made.failed {
                         log::warn!("The recommendation model was not used: {why}");
                     }
@@ -426,16 +443,14 @@ impl Shell {
                     }
                 })?;
             }
-            let (model, unknown) = this.update(cx, |shell, _| {
-                (shell.taste.model, shell.taste.unknown.clone())
-            })?;
+            let with = this.update(cx, |shell, _| shell.taste.with.clone())?;
             let Some(key) = key.filter(|_| !last_round) else {
                 break;
             };
             apart.extend(&asked);
             let now = torflix_store::now_ms();
             let batch = store
-                .run(move |r| recommend::due(r, profile, model, &unknown, &apart, now))
+                .run(move |r| recommend::due(r, profile, &with, &apart, now))
                 .await?;
             if batch.is_empty() {
                 break;
@@ -593,6 +608,33 @@ impl Shell {
         .detach();
     }
 
+    /// Remember which suggestions stood in sight on Home, so that those passed
+    /// over day after day make room for others. One day counts once.
+    pub(crate) fn note_shown(&self) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let bounds = self.card_bounds.borrow();
+        let size = self.window_size;
+        let seen = |id: &u64| {
+            bounds.get(id).is_some_and(|b| {
+                let middle = b.center();
+                let zero = gpui::px(0.);
+                (zero..size.width).contains(&middle.x) && (zero..size.height).contains(&middle.y)
+            })
+        };
+        let works = self.shelves.iter().flat_map(|s| s.works.iter());
+        let shown: Vec<Key> = works
+            .filter(|w| w.suggestion && seen(&w.id))
+            .filter_map(|w| Some(w.open.as_ref()?.title.key()))
+            .collect();
+        if !shown.is_empty() {
+            let now = torflix_store::now_ms();
+            // Nobody waits for it, and nothing is lost if it fails.
+            drop(self.store.run(move |r| r.expose(profile, &shown, now)));
+        }
+    }
+
     /// Look up a title that is not saved yet, as a search result opens.
     fn open_suggested(
         &mut self,
@@ -646,12 +688,11 @@ impl Shell {
         }
     }
 
-    /// Save a favorite or dismissal, then reload Home.
+    /// Save a favorite, then reload Home.
     fn feedback(
         &mut self,
         title: TitleRef,
         favorite: Option<bool>,
-        dismissed: Option<bool>,
         done: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -661,7 +702,7 @@ impl Shell {
         };
         let reply = self
             .store
-            .run(move |r| r.set_feedback(profile, &title, favorite, dismissed));
+            .run(move |r| r.set_feedback(profile, &title, favorite, None));
         self.notice = done.into();
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
@@ -707,7 +748,7 @@ impl Shell {
         } else {
             self.favorites.remove(&title.key());
         }
-        self.feedback(title, Some(on), None, done, window, cx);
+        self.feedback(title, Some(on), done, window, cx);
     }
 
     /// V on Home: keep the selected card's title for later, or no longer.
@@ -756,27 +797,31 @@ impl Shell {
         cx.notify();
     }
 
-    /// X on Home: hide the selected suggestion. U brings it back.
+    /// X on Home: ask why the selected suggestion is turned down.
     pub(crate) fn dismiss_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((open, true)) = self.selected_open() else {
-            self.notice = "Only suggestions can be dismissed".into();
+            self.notice = "Only suggestions can be turned down".into();
             cx.notify();
             return;
         };
-        let done = format!("Dismissed “{}”. U brings it back.", open.title.name);
-        self.dismissed.push(open.title.clone());
-        self.feedback(open.title, None, Some(true), done, window, cx);
+        let card = self.selected_work().map(|w| w.id);
+        let bounds = card.and_then(|id| self.card_bounds.borrow().get(&id).copied());
+        let at = bounds.map_or(gpui::point(gpui::px(200.), gpui::px(200.)), |b| {
+            gpui::point(b.left() + gpui::px(24.), b.top() + gpui::px(24.))
+        });
+        self.turning_down = Some(open.title);
+        self.open_menu(at, TurnDown::items(), window, cx);
     }
 
-    /// U on Home: bring back the last dismissed suggestion.
+    /// U on Home: take the last such answer back.
     pub(crate) fn undo_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(title) = self.dismissed.pop() else {
+        let Some((title, why)) = self.turned_down.pop() else {
             self.notice = "Nothing to bring back".into();
             cx.notify();
             return;
         };
-        let done = format!("Brought back “{}”", title.name);
-        self.feedback(title, None, Some(false), done, window, cx);
+        self.notice = format!("Brought back “{}”", title.name).into();
+        self.say(title, why, false, window, cx);
     }
 
     /// Read what the active profile says of titles: which it likes, keeps

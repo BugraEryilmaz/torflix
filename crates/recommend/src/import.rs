@@ -1,5 +1,5 @@
-//! Histories from other services: the files Trakt, Letterboxd and IMDb let
-//! people export of their own watching and ratings, read as they come,
+//! Histories from other services: the files Trakt, Letterboxd, IMDb and
+//! Netflix let people export of their own watching and ratings, read as they come,
 //! zipped or not. What a file holds is told by its contents, not its name.
 
 use std::collections::HashMap;
@@ -11,6 +11,7 @@ use torflix_core::catalog::TitleKind;
 use torflix_core::policy::follow::{Number, date_ms};
 use torflix_core::policy::suggest::Key;
 
+use crate::netflix;
 pub use crate::words::plain_name;
 
 /// The largest file read, unpacked. A history of a lifetime is far smaller.
@@ -62,6 +63,9 @@ pub struct History {
     /// Rows about things that have no place here, such as single episodes
     /// rated on IMDb, which does not say of which series they are.
     pub skipped: usize,
+    /// What a title may be if there is no film called so: a series that
+    /// this is an episode of.
+    pub guesses: HashMap<Named, Named>,
 }
 
 impl History {
@@ -103,7 +107,7 @@ impl History {
             raw.file(bytes)?;
         }
         if !raw.known {
-            bail!("This is not a history from Trakt, Letterboxd or IMDb");
+            bail!("This is not a history from Trakt, Letterboxd, IMDb or Netflix");
         }
         Ok(raw.finish())
     }
@@ -118,6 +122,7 @@ struct Raw {
     films: HashMap<Named, i64>,
     /// By series: its episodes one by one, or how many, and when last.
     series: HashMap<Named, (std::collections::HashSet<Number>, i64)>,
+    netflix: Vec<netflix::Watching>,
 }
 
 impl Raw {
@@ -167,6 +172,12 @@ impl Raw {
         let letterboxd = column("Letterboxd URI").is_some();
         let imdb = column("Const").zip(column("Your Rating"));
         if !letterboxd && imdb.is_none() {
+            if let Some(columns) = netflix::Columns::of(&header) {
+                let rows = rows.records().collect::<csv::Result<Vec<_>>>();
+                let rows = rows.context("The file cannot be read")?;
+                self.known = true;
+                self.netflix.push(netflix::read(&columns, &rows)?);
+            }
             return Ok(());
         }
         self.known = true;
@@ -294,7 +305,7 @@ impl Raw {
         }
     }
 
-    fn finish(self) -> History {
+    fn finish(mut self) -> History {
         let entry = |title: Named, episode, said, at_ms: i64| Entry {
             title,
             episode,
@@ -313,6 +324,17 @@ impl Raw {
             let count = episodes.iter().filter(|(season, _)| *season > 0).count();
             entries.push(entry(title, None, Said::Watched(count.max(1) as u32), at));
         }
+        let mut guesses = HashMap::new();
+        for list in std::mem::take(&mut self.netflix) {
+            for (title, at) in list.films {
+                entries.push(entry(title, None, Said::Watched(1), at));
+            }
+            for (title, count, at) in list.series {
+                entries.push(entry(title, None, Said::Watched(count), at));
+            }
+            guesses.extend(list.guesses);
+            self.skipped += list.skipped;
+        }
         entries.sort_by(|a, b| {
             let order = |e: &Entry| (e.title.name.clone(), e.title.year, e.episode, e.at_ms);
             order(a).cmp(&order(b))
@@ -320,6 +342,7 @@ impl Raw {
         History {
             entries,
             skipped: self.skipped,
+            guesses,
         }
     }
 }
@@ -372,7 +395,7 @@ struct TraktWatched {
 }
 
 /// A day, "2024-01-31", or a moment, "2024-01-31T20:15:00.000Z", in UTC ms.
-fn moment(text: &str) -> Option<i64> {
+pub(crate) fn moment(text: &str) -> Option<i64> {
     let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
     let day = date_ms(text.get(..10)?)?;
     let time = match text.as_bytes().get(10) {

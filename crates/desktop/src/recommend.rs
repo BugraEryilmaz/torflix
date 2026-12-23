@@ -1,8 +1,9 @@
-//! Suggestions made from a profile's whole history, in the background: by
-//! the recommendation model, if the viewer chose one, or from what TMDB
-//! lists as related to each title. What is made is saved, and Home reads it
-//! from there, so it is the same offline.
+//! Suggestions made from a profile's whole history, in the background: from
+//! the catalog's index of series and the recommendation model, whichever of
+//! them there are, or from what TMDB lists as related to each title. What is
+//! made is saved, and Home reads it from there, so it is the same offline.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -12,23 +13,21 @@ use anyhow::{Context, Result};
 use gpui::BackgroundExecutor;
 use torflix_core::ProfileId;
 use torflix_core::catalog::{TitleKind, ids};
-use torflix_core::policy::suggest::{self, Candidate, Key, Past, Taste};
-use torflix_core::policy::taste::{Part, Says, Watched, weigh};
+use torflix_core::policy::suggest::{Candidate, Key, Past, Taste};
+use torflix_core::policy::taste::{Part, SERIES_TRIED, Says, Watched, weigh};
+use torflix_core::settings::{Explore, Format};
 use torflix_providers::{Failure, Http, Kind, meta, tmdb};
-use torflix_recommend::{Described, Model, Release};
-use torflix_store::{Because, Card, POPULAR, Picked, Repo, Store, TitleRef, seed_key, seed_name};
+use torflix_recommend::blend::Weights;
+use torflix_recommend::shelves::{Listed, Shelf};
+use torflix_recommend::{Described, Index, IndexAbout, Model, Release, Show, shelves};
+use torflix_store::{
+    Because, Card, Comparison, POPULAR, Picked, Repo, Shown, Side, Store, TitleRef, Vote, seed_key,
+    seed_name,
+};
 
-/// Home's shelves, by the names their picks are saved under.
-pub const FOR_YOU: &str = "for you";
-pub const NEW: &str = "new";
-pub const LESSER_KNOWN: &str = "lesser known";
-
-/// Picks shown of a shelf.
-pub const SHOWN: usize = 40;
-/// New releases shown. There are fewer to choose from.
-pub const SHOWN_NEW: usize = 20;
-/// More is saved than shown, so that one taken off leaves no gap.
-const KEPT: usize = 100;
+pub use torflix_recommend::shelves::{
+    DIFFERENT, FOR_YOU, INTERESTS, LESSER_KNOWN, NEW, SHOWN, SHOWN_NEW,
+};
 
 const DAY_MS: i64 = 86_400_000;
 /// Lists of what is popular and what came out are fetched again after this
@@ -55,6 +54,24 @@ const PAGES: u32 = 5;
 /// The chosen model, in the data folder.
 pub fn model_file(data: &Path) -> PathBuf {
     data.join("recommender.safetensors")
+}
+
+/// Home's shelves of suggestions, in the order they are filled: no title
+/// stands on two. With how many of each are shown.
+pub const SHELVES: [(&str, usize); 6] = [
+    (FOR_YOU, SHOWN),
+    (NEW, SHOWN_NEW),
+    (INTERESTS[0], SHOWN),
+    (INTERESTS[1], SHOWN),
+    (LESSER_KNOWN, SHOWN),
+    (DIFFERENT, SHOWN),
+];
+/// Series asked of TMDB by their IMDb number in one round.
+const LOOKED_UP: usize = 80;
+
+/// The catalog of series, in the data folder.
+pub fn catalog_folder(data: &Path) -> torflix_catalog::Folder {
+    torflix_catalog::Folder(data.join("catalog"))
 }
 
 fn tmdb_kind(kind: TitleKind) -> Kind {
@@ -116,10 +133,17 @@ struct Input {
     releases: Vec<Release>,
     /// How many titles of the history have a card to describe them.
     carded: usize,
+    format: Format,
+    explore: Explore,
+    /// On how many days each was shown and not opened.
+    shown: HashMap<Key, u32>,
+    /// TMDB's numbers for IMDb's: see [`Fetch::Number`].
+    numbers: HashMap<u32, u64>,
     now: i64,
 }
 
-/// What is never suggested: anything of the history, and the watchlist.
+/// What is not suggested now: anything of the history, the watchlist, and
+/// what the viewer hid or put off.
 pub fn left_out(r: &Repo, profile: ProfileId, history: &[Watched]) -> Result<HashSet<Key>> {
     let feedback = r.feedback(profile)?;
     let kept = feedback.iter().filter(|f| f.watchlist.is_some());
@@ -127,6 +151,7 @@ pub fn left_out(r: &Repo, profile: ProfileId, history: &[Watched]) -> Result<Has
         .iter()
         .map(|t| t.key)
         .chain(kept.map(|f| f.title.key()))
+        .chain(r.suppressed(profile, torflix_store::now_ms())?)
         .collect())
 }
 
@@ -146,10 +171,15 @@ impl Input {
             }
         }
         let carded = r.carded()?;
+        let settings = r.profile_settings(profile)?;
         Ok(Self {
+            format: settings.format,
+            explore: settings.explore,
+            shown: r.exposures(profile, now)?,
+            numbers: r.imdb_links()?,
             carded: history.iter().filter(|t| carded.contains(&t.key)).count(),
             exclude: left_out(r, profile, &history)?,
-            genres: r.profile_settings(profile)?.genres,
+            genres: settings.genres,
             history,
             releases,
             now,
@@ -158,7 +188,7 @@ impl Input {
 
     /// The same for the same input, so that nothing is made twice. Time
     /// changes it once a day.
-    fn stamp(&self, profile: ProfileId, model: Option<(u64, i64)>, lists: i64) -> u64 {
+    fn stamp(&self, profile: ProfileId, files: &[Option<(u64, i64)>], lists: i64) -> u64 {
         let mut hash = DefaultHasher::new();
         let mut exclude: Vec<(&str, u64)> = self
             .exclude
@@ -168,11 +198,14 @@ impl Input {
         exclude.sort_unstable();
         (
             profile.0,
-            model,
+            files,
             lists,
             self.carded,
             self.now / DAY_MS,
             exclude,
+            self.format,
+            self.explore,
+            self.numbers.len(),
         )
             .hash(&mut hash);
         format!("{:?} {:?}", self.history, self.genres).hash(&mut hash);
@@ -238,71 +271,37 @@ fn candidates(r: &Repo, input: &Input) -> Result<(Vec<Candidate>, Taste, HashMap
         history,
         genres: input.genres.clone(),
         exclude: input.exclude.clone(),
+        format: input.format,
     };
     Ok((found, taste, titles))
 }
 
-type Shelves = Vec<(&'static str, Vec<Picked>)>;
+/// A shelf as it is saved: its name, what it is called, and what is on it.
+type Kept = (&'static str, Option<String>, Vec<Picked>);
 
-fn without_model(found: &[Candidate], taste: &Taste, titles: &HashMap<Key, TitleRef>) -> Shelves {
-    let picks = suggest::recommend(found, taste, KEPT)
-        .into_iter()
-        .filter_map(|s| {
-            let title = titles.get(&s.key)?;
-            Some(Picked {
-                key: s.key,
-                name: title.name.clone(),
-                year: title.year,
-                because: Because {
-                    names: s.because,
-                    speak: s.speak,
-                    note: s.note,
-                },
-            })
-        })
-        .collect();
-    vec![
-        (FOR_YOU, picks),
-        (NEW, Vec::new()),
-        (LESSER_KNOWN, Vec::new()),
-    ]
-}
-
-fn with_model(model: &Model, input: &Input, told: &HashMap<Key, Described>) -> Shelves {
-    let reading = model.read_history(&input.history, &input.genres, input.now, |key| {
-        told.get(&key).cloned()
-    });
-    let note = match (reading.titles(), input.genres.is_empty()) {
-        (1.., _) => "Goes with everything you watched",
-        (0, false) => "Popular in the genres you chose",
-        (0, true) => "Popular now",
-    };
-    let saved = |pick: torflix_recommend::Pick| Picked {
-        key: pick.key,
-        name: pick.name,
-        year: pick.year,
+fn saved(shelves: Vec<Shelf>) -> Vec<Kept> {
+    let picked = |choice: shelves::Choice| Picked {
+        key: choice.key,
+        name: choice.name,
+        year: choice.year,
         because: Because {
-            note: pick.because.is_empty().then(|| note.to_owned()),
-            names: pick.because.into_iter().map(|r| r.name).collect(),
-            speak: pick.speak,
+            names: choice.why.names,
+            speak: choice.why.speak,
+            note: choice.why.note,
+            line: choice.why.line,
+            detail: choice
+                .why
+                .detail
+                .and_then(|d| serde_json::to_string(&d).ok()),
         },
     };
-    let mut taken = input.exclude.clone();
-    let mut shelves = Shelves::new();
-    // No title stands on two shelves.
-    for (shelf, shown) in [(NEW, SHOWN_NEW), (FOR_YOU, SHOWN), (LESSER_KNOWN, SHOWN)] {
-        let picks = match shelf {
-            NEW => reading.new_releases(&input.releases, &taken, 2 * SHOWN_NEW),
-            FOR_YOU => reading.recommended(&taken, KEPT),
-            // Of what nobody has told the model anything, it can only say
-            // that few people know it.
-            _ if reading.titles() == 0 => Vec::new(),
-            _ => reading.lesser_known(&taken, KEPT),
-        };
-        taken.extend(picks.iter().take(shown).map(|p| p.key));
-        shelves.push((shelf, picks.into_iter().map(saved).collect()));
-    }
     shelves
+        .into_iter()
+        .map(|shelf| {
+            let picks = shelf.choices.into_iter().map(picked).collect();
+            (shelf.id, shelf.title, picks)
+        })
+        .collect()
 }
 
 /// What one round came to.
@@ -313,10 +312,202 @@ pub struct Made {
     pub changed: bool,
     /// Titles of the history the model does not know, for TMDB to describe.
     pub unknown: Vec<Key>,
+    /// Series to be opened that only IMDb's numbers are known of.
+    pub numberless: Vec<u32>,
     /// It was made with the model.
     pub model: bool,
-    /// Why the chosen model could not be read.
+    /// The index of series it was made from.
+    pub index: Option<IndexAbout>,
+    /// Why the chosen model or the index could not be read.
     pub failed: Option<String>,
+}
+
+/// When a file was last changed, and its size.
+fn mark(file: &Path) -> Option<(u64, i64)> {
+    std::fs::metadata(file).ok().map(|m| {
+        let changed = m.modified().ok();
+        let changed = changed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        (m.len(), changed.map_or(0, |d| d.as_millis() as i64))
+    })
+}
+
+/// Everything read for one round, off the interface's thread.
+struct Tools {
+    input: Input,
+    model: Option<Model>,
+    index: Option<Index>,
+    told: HashMap<Key, Described>,
+    lists: (Vec<Candidate>, Taste, HashMap<Key, TitleRef>),
+}
+
+impl Tools {
+    fn listed_only(&self, format: Format) -> Vec<Shelf> {
+        let (found, taste, titles) = &self.lists;
+        let taste = Taste {
+            format,
+            ..taste.clone()
+        };
+        let name = |key| titles.get(&key).map(|t| (t.name.clone(), t.year));
+        shelves::from_lists(found, &taste, name)
+    }
+
+    /// The shelves, and IMDb's numbers of series that still lack TMDB's.
+    fn shelves(&self) -> (Vec<Shelf>, Vec<u32>) {
+        self.shelves_with(self.model.as_ref(), self.index.as_ref())
+    }
+
+    /// The same as if only some of what there is were there.
+    fn shelves_with(&self, model: Option<&Model>, index: Option<&Index>) -> (Vec<Shelf>, Vec<u32>) {
+        let input = &self.input;
+        let request = shelves::Request {
+            history: &input.history,
+            exclude: &input.exclude,
+            genres: &input.genres,
+            releases: &input.releases,
+            now_ms: input.now,
+            format: input.format,
+            explore: input.explore,
+            shown: &input.shown,
+        };
+        let Some(index) = index else {
+            let made = match model {
+                Some(model) => shelves::from_model(model, &request, &self.told),
+                None => self.listed_only(input.format),
+            };
+            return (made, Vec::new());
+        };
+        let mut listed = Listed::default();
+        if model.is_none() {
+            let of = |format| {
+                let first = self.listed_only(format).into_iter().next();
+                first.map_or(Vec::new(), |s| s.choices)
+            };
+            if input.format.allows(TitleKind::Movie) {
+                listed.for_you = of(Format::Movies);
+            }
+            if input.format.allows(TitleKind::Series) {
+                listed.series = of(Format::Series);
+            }
+        }
+        let numberless = RefCell::new(Vec::new());
+        let resolve = |show: &Show| -> Option<Key> {
+            let imdb = show.imdb?;
+            match input.numbers.get(&imdb) {
+                Some(0) => None,
+                Some(tmdb) => Some((TitleKind::Series, *tmdb)),
+                None => {
+                    let mut wanted = numberless.borrow_mut();
+                    if wanted.len() < LOOKED_UP && !wanted.contains(&imdb) {
+                        wanted.push(imdb);
+                    }
+                    None
+                }
+            }
+        };
+        let weights = Weights::default();
+        let made = shelves::from_index(
+            index, model, &request, &self.told, &weights, listed, &resolve,
+        );
+        (made, numberless.into_inner())
+    }
+}
+
+/// Everything a round is made from, and what came of reading it.
+struct Gathered {
+    tools: Tools,
+    stamp: u64,
+    unknown: Vec<Key>,
+    failed: Option<String>,
+}
+
+/// Read all of it, unless it is the very same as last time, as `last` says.
+/// `lists` asks for TMDB's lists even where a model does without them.
+async fn gather(
+    store: &Store,
+    executor: &BackgroundExecutor,
+    data: PathBuf,
+    profile: ProfileId,
+    last: Option<u64>,
+    lists: bool,
+) -> Result<Option<Gathered>> {
+    let wants_lists = lists;
+    let now = torflix_store::now_ms();
+    let (file, index) = (model_file(&data), catalog_folder(&data).in_use());
+    let marks = [mark(&file), index.as_deref().and_then(mark)];
+    let (input, lists) = store
+        .run(move |r| {
+            r.forget_cards(now - CARDS_KEPT_MS)?;
+            r.forget_imdb_links(now - CARDS_KEPT_MS)?;
+            Ok((Input::read(r, profile, now)?, r.suggestions_changed()?))
+        })
+        .await?;
+    // The lists matter with a model too: it may turn out to be damaged.
+    let stamp = input.stamp(profile, &marks, lists);
+    if last == Some(stamp) {
+        return Ok(None);
+    }
+    let had = marks[0].is_some();
+    let (model, index) = executor
+        .spawn(async move {
+            let model = had.then(|| Model::open(&file)).transpose();
+            (model, index.map(|path| Index::open(&path)).transpose())
+        })
+        .await;
+    let mut failed = Vec::new();
+    let mut usable = |e: anyhow::Error| failed.push(format!("{e:#}"));
+    let model = model.map_err(&mut usable).ok().flatten();
+    let index = index.map_err(&mut usable).ok().flatten();
+    // What a title is comes from the index where it can.
+    let mut told: HashMap<Key, Described> = HashMap::new();
+    let mut unknown: Vec<Key> = Vec::new();
+    for title in &input.history {
+        let known = model.as_ref().is_some_and(|m| m.find(title.key).is_some());
+        if known || title.verdict(now).is_none() {
+            continue;
+        }
+        match index
+            .as_ref()
+            .and_then(|i| Some(i.show(i.find(title.key)?)))
+        {
+            Some(show) => drop(told.insert(title.key, show.described())),
+            None => unknown.push(title.key),
+        }
+    }
+    let asked = unknown.clone();
+    let alone = model.is_none();
+    let (input, more, lists) = store
+        .run(move |r| {
+            let mut told = HashMap::new();
+            for key in asked {
+                if let Some(described) = describe(r, key)? {
+                    told.insert(key, described);
+                }
+            }
+            let lists = match alone || wants_lists {
+                true => candidates(r, &input)?,
+                false => Default::default(),
+            };
+            Ok((input, told, lists))
+        })
+        .await?;
+    unknown.retain(|key| !more.contains_key(key));
+    if alone && index.is_none() {
+        // The lists need no descriptions.
+        unknown.clear();
+    }
+    told.extend(more);
+    Ok(Some(Gathered {
+        tools: Tools {
+            input,
+            model,
+            index,
+            told,
+            lists,
+        },
+        stamp,
+        unknown,
+        failed: (!failed.is_empty()).then(|| failed.join("; ")),
+    }))
 }
 
 /// Make a profile's suggestions and save them, unless they were made from
@@ -324,75 +515,36 @@ pub struct Made {
 pub async fn make(
     store: &Store,
     executor: &BackgroundExecutor,
-    file: PathBuf,
+    data: PathBuf,
     profile: ProfileId,
     last: Option<u64>,
 ) -> Result<Option<Made>> {
-    let now = torflix_store::now_ms();
-    let mark = std::fs::metadata(&file).ok().map(|m| {
-        let changed = m.modified().ok();
-        let changed = changed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-        (m.len(), changed.map_or(0, |d| d.as_millis() as i64))
-    });
-    let (input, lists) = store
-        .run(move |r| {
-            r.forget_cards(now - CARDS_KEPT_MS)?;
-            Ok((Input::read(r, profile, now)?, r.suggestions_changed()?))
-        })
-        .await?;
-    // The lists matter with a model too: it may turn out to be damaged.
-    let stamp = input.stamp(profile, mark, lists);
-    if last == Some(stamp) {
+    let gathered = gather(store, executor, data, profile, last, false).await?;
+    let Some(Gathered {
+        tools,
+        stamp,
+        unknown,
+        failed,
+    }) = gathered
+    else {
         return Ok(None);
-    }
-    let model = match mark {
-        Some(_) => Some(executor.spawn(async move { Model::open(&file) }).await),
-        None => None,
     };
-    let (model, failed) = match model {
-        Some(Ok(model)) => (Some(model), None),
-        Some(Err(e)) => (None, Some(format!("{e:#}"))),
-        None => (None, None),
-    };
-    let mut unknown = Vec::new();
-    let made_with = model.is_some();
-    let shelves = match model {
-        Some(model) => {
-            unknown = input
-                .history
-                .iter()
-                .filter(|t| model.find(t.key).is_none() && t.verdict(now).is_some())
-                .map(|t| t.key)
-                .collect();
-            let asked = unknown.clone();
-            let told = store
-                .run(move |r| {
-                    let mut told = HashMap::new();
-                    for key in asked {
-                        if let Some(described) = describe(r, key)? {
-                            told.insert(key, described);
-                        }
-                    }
-                    Ok(told)
-                })
-                .await?;
-            unknown.retain(|key| !told.contains_key(key));
-            executor
-                .spawn(async move { with_model(&model, &input, &told) })
-                .await
-        }
-        None => {
-            let (found, taste, titles) = store.run(move |r| candidates(r, &input)).await?;
-            executor
-                .spawn(async move { without_model(&found, &taste, &titles) })
-                .await
-        }
-    };
+    let about = tools.index.as_ref().map(|i| i.about().clone());
+    let alone = tools.model.is_none();
+    let (shelves, numberless) = executor
+        .spawn(async move {
+            let (made, numberless) = tools.shelves();
+            (saved(made), numberless)
+        })
+        .await;
     let changed = store
         .run(move |r| {
             let mut changed = false;
-            for (shelf, picks) in shelves {
-                changed |= r.save_picks(profile, shelf, &picks)?;
+            for (shelf, _) in SHELVES {
+                let made = shelves.iter().find(|(id, ..)| *id == shelf);
+                let (title, picks) = made.map_or((None, &[][..]), |(_, t, p)| (t.as_deref(), p));
+                changed |= r.save_picks(profile, shelf, picks)?;
+                changed |= r.name_shelf(profile, shelf, title)?;
             }
             Ok(changed)
         })
@@ -401,9 +553,184 @@ pub async fn make(
         stamp,
         changed,
         unknown,
-        model: made_with,
+        numberless,
+        model: !alone,
+        index: about,
         failed,
     }))
+}
+
+/// Series whose makers and cast are read in one run from the app. The rest
+/// follow in the next ones: Wikidata lets nobody hurry.
+const FACTS: usize = 1000;
+
+/// Bring the catalog of series up to date and put it to use: what
+/// `torflix-catalog run` does, for whoever has only the app. It takes
+/// minutes, and what it did stays if it is cut short.
+pub fn refresh_catalog(data: &Path, mut said: impl FnMut(&str)) -> Result<torflix_catalog::Report> {
+    use torflix_catalog::run::Lock;
+    let folder = catalog_folder(data);
+    let _lock = Lock::take(&folder, None)?;
+    let config = torflix_catalog::Config::read(&folder)?;
+    let known = torflix_catalog::encode::KNOWN;
+    let at = folder.0.join("encoder").join(&config.encoder);
+    if let Some(known) = known.iter().find(|k| k.name == config.encoder)
+        && !at.join("model.safetensors").is_file()
+    {
+        said("Downloading what reads descriptions, about 90 MB");
+        // Without it series are still told apart by their facts.
+        if let Err(e) = known.fetch(&at, &config.agent) {
+            log::warn!("The encoder could not be fetched: {e:#}");
+        }
+    }
+    let mut catalog = torflix_catalog::Catalog::open(&folder.0)?;
+    let web = torflix_catalog::web::Online::new(&catalog.config.agent, catalog.config.requests)?;
+    let mut limits = torflix_catalog::Limits::of(&catalog.config);
+    limits.facts = FACTS;
+    // The computer is in use.
+    limits.threads = (limits.threads / 2).max(1);
+    catalog.refresh(&web, &limits, said)
+}
+
+/// A way to make suggestions, by what it draws on.
+pub fn way(model: bool, index: bool) -> &'static str {
+    match (model, index) {
+        (true, true) => "The recommendation model and the series catalog",
+        (true, false) => "The recommendation model",
+        (false, true) => "The series catalog and TMDB's lists",
+        (false, false) => "TMDB's lists of related titles",
+    }
+}
+
+/// Titles of each comparison, on each side.
+pub const COMPARED: usize = 6;
+
+/// Two lists for the viewer to compare without knowing which is which: one
+/// made as Home's is, the other in another way there is. Both are left
+/// without what stands on the other. `turn` picks the other way and which
+/// part of the lists is shown, `swap` the side each stands on.
+pub async fn pair(
+    store: &Store,
+    executor: &BackgroundExecutor,
+    data: PathBuf,
+    profile: ProfileId,
+    turn: usize,
+    swap: bool,
+) -> Result<Option<(Side, Side)>> {
+    let gathered = gather(store, executor, data, profile, None, true).await?;
+    let tools = gathered.context("Nothing to compare")?.tools;
+    let made = executor.spawn(async move {
+        let mut tools = tools;
+        // One way knows series far better than films: only like is set
+        // against like.
+        if tools.input.format == Format::Mixed {
+            tools.input.format = Format::Series;
+        }
+        let (model, index) = (tools.model.as_ref(), tools.index.as_ref());
+        // Each once, Home's own first.
+        let mut ways = vec![(model, index), (model, None), (None, index), (None, None)];
+        let mut seen = HashSet::new();
+        ways.retain(|(m, i)| seen.insert((m.is_some(), i.is_some())));
+        let first = |(model, index): (Option<&Model>, Option<&Index>)| -> Side {
+            let (made, _) = tools.shelves_with(model, index);
+            let shelf = made.into_iter().find(|s| s.id == FOR_YOU);
+            let choices = shelf.map_or(Vec::new(), |s| s.choices);
+            Side {
+                method: way(model.is_some(), index.is_some()).into(),
+                titles: choices
+                    .into_iter()
+                    .map(|c| Shown {
+                        kind: c.key.0.as_str().into(),
+                        id: c.key.1,
+                        name: match c.year {
+                            Some(year) => format!("{} ({year})", c.name),
+                            None => c.name,
+                        },
+                    })
+                    .collect(),
+            }
+        };
+        if ways.len() < 2 {
+            return None;
+        }
+        let (mut a, mut b) = (first(ways[0]), first(ways[1 + turn % (ways.len() - 1)]));
+        // What both suggest says nothing of which is better.
+        let of = |side: &Side| -> HashSet<(String, u64)> {
+            let some = side.titles.iter().take(40);
+            some.map(|t| (t.kind.clone(), t.id)).collect()
+        };
+        let (in_a, in_b) = (of(&a), of(&b));
+        a.titles.retain(|t| !in_b.contains(&(t.kind.clone(), t.id)));
+        b.titles.retain(|t| !in_a.contains(&(t.kind.clone(), t.id)));
+        let from = turn / (ways.len() - 1) * COMPARED;
+        for side in [&mut a, &mut b] {
+            side.titles = side.titles.drain(..).skip(from).take(COMPARED).collect();
+        }
+        let enough = a.titles.len() >= 3 && b.titles.len() >= 3;
+        enough.then_some(if swap { (b, a) } else { (a, b) })
+    });
+    Ok(made.await)
+}
+
+/// How the lists of one way did in the comparisons, and what became of the
+/// titles on them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub method: String,
+    pub lists: usize,
+    pub preferred: usize,
+    /// Liked along with the other, and neither liked.
+    pub both: usize,
+    pub neither: usize,
+    pub titles: usize,
+    pub tried: usize,
+    pub continued: usize,
+    pub enjoyed: usize,
+}
+
+pub fn tally(comparisons: &[Comparison], history: &[Watched]) -> Vec<Tally> {
+    let mut all: Vec<Tally> = Vec::new();
+    let watched: HashMap<(&str, u64), &Watched> = history
+        .iter()
+        .map(|t| ((t.key.0.as_str(), t.key.1), t))
+        .collect();
+    let mut counted = HashSet::new();
+    for c in comparisons.iter().filter(|c| c.vote != Vote::Skip) {
+        for (side, own) in [(&c.left, Vote::Left), (&c.right, Vote::Right)] {
+            let at = all.iter().position(|t| t.method == side.method);
+            let at = at.unwrap_or_else(|| {
+                all.push(Tally {
+                    method: side.method.clone(),
+                    ..Tally::default()
+                });
+                all.len() - 1
+            });
+            let tally = &mut all[at];
+            tally.lists += 1;
+            tally.preferred += usize::from(c.vote == own);
+            tally.both += usize::from(c.vote == Vote::Both);
+            tally.neither += usize::from(c.vote == Vote::Neither);
+            for title in &side.titles {
+                if !counted.insert((side.method.clone(), title.kind.clone(), title.id)) {
+                    continue;
+                }
+                tally.titles += 1;
+                let Some(t) = watched.get(&(title.kind.as_str(), title.id)) else {
+                    continue;
+                };
+                if !t.seen() || t.last_ms.is_none_or(|at| at < c.at_ms) {
+                    continue;
+                }
+                tally.tried += 1;
+                let on = t.finished || t.episodes >= SERIES_TRIED;
+                tally.continued += usize::from(on);
+                let said = t.rating.or(t.opinion.map(|o| o.rating()));
+                let good = said.map_or(t.favorite, |r| r >= 7.);
+                tally.enjoyed += usize::from(good);
+            }
+        }
+    }
+    all
 }
 
 /// Something to ask TMDB for.
@@ -414,6 +741,18 @@ pub enum Fetch {
     Released,
     Card(Key),
     Related(Key),
+    /// TMDB's number of a series, by IMDb's.
+    Number(u32),
+}
+
+/// What suggestions are made with, as far as it says what to ask for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct With {
+    pub model: bool,
+    pub index: bool,
+    /// Titles of the history that nothing here describes.
+    pub unknown: Vec<Key>,
+    pub numberless: Vec<u32>,
 }
 
 /// What is missing or old, the most useful first, at most a batch of it.
@@ -422,8 +761,7 @@ pub enum Fetch {
 pub fn due(
     r: &Repo,
     profile: ProfileId,
-    model: bool,
-    unknown: &[Key],
+    with: &With,
     apart: &HashSet<Fetch>,
     now: i64,
 ) -> Result<Vec<Fetch>> {
@@ -432,7 +770,9 @@ pub fn due(
             .is_none_or(|at| now - at > every))
     };
     let mut wanted = Vec::new();
-    for (shelf, shown) in [(NEW, SHOWN_NEW), (FOR_YOU, SHOWN), (LESSER_KNOWN, SHOWN)] {
+    // A series without a number is on no shelf yet, and may belong there.
+    wanted.extend(with.numberless.iter().map(|imdb| Fetch::Number(*imdb)));
+    for (shelf, shown) in SHELVES {
         for pick in r.picks(profile, shelf)?.into_iter().take(shown) {
             if r.suggested_title(pick.key)?.is_none() {
                 wanted.push(Fetch::Card(pick.key));
@@ -444,6 +784,7 @@ pub fn due(
         return Ok(wanted);
     }
     let history = r.history(profile, now)?;
+    let films = r.profile_settings(profile)?.format != Format::Series;
     let parts: Vec<Part> = history
         .iter()
         .map(|t| Part {
@@ -458,9 +799,11 @@ pub fn due(
         // What was disliked speaks too, against what is related to it.
         .map(|(says, t)| (says.watched + 2. * says.lately + says.away.abs(), t.key))
         .collect();
-    if model {
-        wanted.extend(unknown.iter().map(|key| Fetch::Card(*key)));
-        if old(RELEASED[0].0, LISTS_EVERY_MS)? {
+    if with.model || with.index {
+        wanted.extend(with.unknown.iter().map(|key| Fetch::Card(*key)));
+    }
+    if with.model {
+        if (films || !with.index) && old(RELEASED[0].0, LISTS_EVERY_MS)? {
             wanted.push(Fetch::Released);
         }
         let carded = r.carded()?;
@@ -477,6 +820,10 @@ pub fn due(
         });
         liked.truncate(LATEST);
     } else {
+        if with.index && !films {
+            // The index knows what a film is; its lists are full of films.
+            liked.retain(|(_, key)| key.0 == TitleKind::Series);
+        }
         if old(POPULAR, LISTS_EVERY_MS)? {
             wanted.push(Fetch::Popular);
         }
@@ -574,6 +921,11 @@ fn ask(http: &Http, key: &str, store: &Store, fetch: Fetch) -> Result<(), Troubl
             let card = card(meta::details(http, key, tmdb_kind(kind), id)?);
             store.run_blocking(move |r| r.save_card(&card))?;
         }
+        Fetch::Number(imdb) => {
+            let id = format!("tt{imdb:07}");
+            let found = meta::by_imdb(http, key, &id, Kind::Series)?;
+            store.run_blocking(move |r| r.save_imdb_link(imdb, found))?;
+        }
         Fetch::Released => {
             let now = torflix_store::now_ms();
             for ((seed, kind), days) in RELEASED.into_iter().zip(NEW_DAYS) {
@@ -663,11 +1015,14 @@ pub fn keep_model(chosen: &Path, data: &Path) -> Result<torflix_recommend::About
 
 /// Why a title is suggested, for its own page.
 pub fn why(r: &Repo, profile: ProfileId, key: Key) -> Result<Option<String>> {
-    for shelf in [FOR_YOU, NEW, LESSER_KNOWN] {
+    for (shelf, _) in SHELVES {
         let picks = r.picks(profile, shelf)?;
         let Some(pick) = picks.into_iter().find(|p| p.key == key) else {
             continue;
         };
+        if let Some(line) = &pick.because.line {
+            return Ok(Some(format!("Suggested for you: {}", first_small(line))));
+        }
         let names = pick.because.names.len();
         return Ok((names > 0).then(|| {
             let more = match pick.because.speak > names {
@@ -683,6 +1038,10 @@ pub fn why(r: &Repo, profile: ProfileId, key: Key) -> Result<Option<String>> {
     Ok(None)
 }
 
+fn first_small(text: &str) -> String {
+    text.replacen("The ", "the ", 1)
+}
+
 fn lower(text: &str) -> String {
     text.replacen("Like", "like", 1)
 }
@@ -690,6 +1049,9 @@ fn lower(text: &str) -> String {
 /// Why a title was suggested, in a sentence part: "Like Dark, Severance and
 /// 12 more". `most` limits the names.
 pub fn reason(because: &Because, most: usize) -> String {
+    if let Some(line) = because.line.as_ref().filter(|_| most > 1) {
+        return line.clone();
+    }
     let names = &because.names[..because.names.len().min(most)];
     let more = because.speak.saturating_sub(names.len());
     match (names, more) {

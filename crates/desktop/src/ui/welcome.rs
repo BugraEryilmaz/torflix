@@ -10,7 +10,8 @@ use torflix_core::settings::GENRES;
 
 use crate::ui::card::MUTED;
 use crate::ui::home::Shell;
-use crate::ui::settings::{TMDB, choices, plain_chip as chip};
+use crate::ui::knowing::View;
+use crate::ui::settings::{Category, TMDB, choices, plain_chip as chip};
 
 actions!(
     welcome,
@@ -289,11 +290,41 @@ impl Shell {
                     picked > 0,
                     "Genres you like",
                     "Recommended starts from them, then goes by everything you watch and rate. \
-                     A history from Trakt, Letterboxd or IMDb can be brought in under Settings, \
-                     Recommendations."
+                     A history from Netflix, Trakt, Letterboxd or IMDb says the most. A few \
+                     answers about series you know take five minutes, and you can stop at any."
                         .into(),
                 ))
                 .child(div().pl(gpui::rems(2.25)).child(genres))
+                .child(
+                    choices()
+                        .pl(gpui::rems(2.25))
+                        .child(
+                            tabbed(crate::ui::style::button(
+                                "welcome-import",
+                                "Bring in a history…",
+                                false,
+                            ))
+                            .on_click(cx.listener(
+                                |this, _, w, cx| {
+                                    this.finish_welcome(false, w, cx);
+                                    this.show_settings_at(Category::Recommendations, w, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            tabbed(crate::ui::style::button(
+                                "welcome-rate",
+                                "Rate some series…",
+                                false,
+                            ))
+                            .on_click(cx.listener(
+                                |this, _, w, cx| {
+                                    this.finish_welcome(false, w, cx);
+                                    this.show_knowing(View::Ask, w, cx);
+                                },
+                            )),
+                        ),
+                )
                 .child(
                     step(
                         2,

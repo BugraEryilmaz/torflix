@@ -681,13 +681,18 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
     cx.run_until_parked();
 
-    // X dismisses, U brings it back.
+    // X asks why, H hides it, and U brings it back.
     choose(&shell, cx, "Recommended", "Spring");
     cx.simulate_keystrokes("x");
+    assert!(
+        card(&shell, cx, "Recommended", "Spring").is_some(),
+        "not yet"
+    );
+    cx.simulate_keystrokes("h");
     cx.run_until_parked();
     assert!(card(&shell, cx, "Recommended", "Spring").is_none());
     shell.read_with(cx, |s, _| {
-        assert_eq!(s.notice.as_ref(), "Dismissed “Spring”. U brings it back.")
+        assert_eq!(s.notice.as_ref(), "Hid “Spring”. U takes it back.")
     });
     cx.simulate_keystrokes("u");
     cx.run_until_parked();

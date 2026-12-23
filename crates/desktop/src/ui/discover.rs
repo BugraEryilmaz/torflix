@@ -1507,6 +1507,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let play = play && catalog.title.kind == TitleKind::Movie;
+        let title = torflix_store::TitleRef::of_catalog(&catalog.title);
+        let opened = self.profile.as_ref().map(|p| p.id).zip(title);
         self.discover.cancel_adding();
         // A title opened from another's page: Back returns to that one, as
         // it was. Opened from anywhere else, the trail starts again.
@@ -1573,6 +1575,10 @@ impl Shell {
         // Looked up for the player's Sources: the picture stays.
         if !self.finding_in_player() {
             self.navigate(Page::Title);
+            if let Some((profile, title)) = opened {
+                // Opened, so not passed over. Home said before that it was shown.
+                drop(self.store.run(move |r| r.opened(profile, title.key())));
+            }
             self.discover.focus.focus(window, cx);
         }
         self.discover
@@ -3872,7 +3878,7 @@ impl Shell {
             }
             if card.suggestion {
                 items.push(MenuItem::new(
-                    "Not interested",
+                    "Not for me…",
                     Some("X"),
                     Command::Dismiss(card.id),
                 ));

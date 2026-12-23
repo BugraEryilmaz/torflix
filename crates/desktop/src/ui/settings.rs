@@ -102,7 +102,7 @@ impl Category {
         match self {
             Category::Playback => "Languages, subtitles, volume",
             Category::Home => "Genres, next episode, text size",
-            Category::Recommendations => "Model, your history, import",
+            Category::Recommendations => "Movies or series, catalog, history",
             Category::Sources => "Providers, quality, torrents",
             Category::Accounts => "TMDB, subtitle sites",
             Category::Following => "New episodes, saving ahead",

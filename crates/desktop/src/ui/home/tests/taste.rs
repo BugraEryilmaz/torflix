@@ -328,7 +328,7 @@ fn a_chosen_model_makes_the_suggestions(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let tree = a11y(cx);
-    assert!(tree.contains("None. Suggestions come from"), "{tree}");
+    assert!(tree.contains("TMDB's lists of related titles"), "{tree}");
     assert!(tree.contains("0 titles in all"), "{tree}");
 
     let take = |cx: &mut VisualTestContext, name: &str, bytes: &[u8]| {
@@ -422,6 +422,7 @@ fn new_releases_have_a_shelf_and_say_why(cx: &mut TestAppContext) {
             names: vec!["Harbour".into(), "Night Train".into()],
             speak: 7,
             note: None,
+            ..Default::default()
         },
     };
     let coastline = store
@@ -520,7 +521,7 @@ fn a_long_history_is_asked_about_to_its_end() {
             r.import_marks(ada, &marks)?;
             let mut asked = std::collections::HashSet::new();
             loop {
-                let batch = recommend::due(r, ada, false, &[], &asked, now_ms())?;
+                let batch = recommend::due(r, ada, &recommend::With::default(), &asked, now_ms())?;
                 if batch.is_empty() {
                     return Ok(asked);
                 }

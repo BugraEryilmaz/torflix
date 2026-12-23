@@ -5543,6 +5543,7 @@ mod exact;
 mod held;
 mod journey;
 mod kept;
+mod knowing;
 mod last;
 mod marks;
 mod matching;

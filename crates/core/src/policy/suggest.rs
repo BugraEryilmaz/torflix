@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::catalog::TitleKind;
 use crate::policy::taste::Says;
+use crate::settings::Format;
 
 /// A TMDB title: its kind and number.
 pub type Key = (TitleKind, u64);
@@ -60,6 +61,8 @@ pub struct Taste {
     pub genres: Vec<String>,
     /// Titles it has watched, turned down, likes already or keeps for later.
     pub exclude: HashSet<Key>,
+    /// The kinds that are wanted.
+    pub format: Format,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,7 +101,8 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
     let mut scored: Vec<(Suggestion, Option<Key>, Option<String>)> = Vec::new();
     let mut seen = HashSet::new();
     for candidate in candidates {
-        if taste.exclude.contains(&candidate.key)
+        if !taste.format.allows(candidate.key.0)
+            || taste.exclude.contains(&candidate.key)
             || past.contains_key(&candidate.key)
             || !seen.insert(candidate.key)
         {
