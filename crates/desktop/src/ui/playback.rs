@@ -1051,6 +1051,8 @@ impl Shell {
                     self.restore_focus(window, cx);
                 }
                 let card = session.card;
+                // Home was in front already: it stays as it is.
+                let shown = was_playing.then_some(card);
                 if let Some(id) = gone {
                     self.copy_gone(id, window, cx);
                 } else if let Err(error) = &result
@@ -1094,7 +1096,7 @@ impl Shell {
                         AfterStop::Quit => shell.shutdown(cx),
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
                         AfterStop::Next => {
-                            shell.refresh(Some(card), window, cx);
+                            shell.refresh(shown, window, cx);
                             if finished.is_some() {
                                 // A finished title seeds suggestions.
                                 shell.refresh_suggestions(window, cx);
@@ -1115,9 +1117,7 @@ impl Shell {
                         AfterStop::Return => {
                             // Unless something else was asked for since.
                             let still = shell.openings == opening;
-                            // Home was in front already: it stays as it is.
-                            let card = (still && was_playing).then_some(card);
-                            shell.refresh(card, window, cx);
+                            shell.refresh(shown.filter(|_| still), window, cx);
                             // A title page shows the episodes just watched.
                             if shell.page == Page::Title {
                                 shell.load_following(cx);

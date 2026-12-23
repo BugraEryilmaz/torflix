@@ -255,6 +255,16 @@ fn home_from_its_tab_starts_at_the_first_cards(cx: &mut TestAppContext) {
 /// A title that ends while Home is looked through leaves it as it is.
 #[gpui::test]
 fn a_title_that_ends_behind_home_does_not_move_it(cx: &mut TestAppContext) {
+    ends_behind_home(AfterStop::Return, cx);
+}
+
+/// Nor does one that would go on to its next episode.
+#[gpui::test]
+fn an_episode_that_goes_on_behind_home_does_not_move_it(cx: &mut TestAppContext) {
+    ends_behind_home(AfterStop::Next, cx);
+}
+
+fn ends_behind_home(after: AfterStop, cx: &mut TestAppContext) {
     let (store, ada) = ada_store(false);
     films(&store, 14);
     followed(&store, ada, 14);
@@ -273,6 +283,7 @@ fn a_title_that_ends_behind_home_does_not_move_it(cx: &mut TestAppContext) {
     }
     let before = shell.read_with(cx, |s, _| at(s));
     shell.update_in(cx, |s, window, cx| {
+        s.after_stop = after;
         s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
     });
     settle(&store, cx);
@@ -458,7 +469,7 @@ fn a_title_page_stays_put_as_its_top_grows(cx: &mut TestAppContext) {
             Ok(r.catalog(id)?.expect("saved"))
         })
         .unwrap();
-    let row = "episode-1-20";
+    let row = &format!("episode-{}-1-20", saved.id);
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_resize(size(px(1000.), px(560.)));
     shell.update_in(cx, |s, window, cx| {

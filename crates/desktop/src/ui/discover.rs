@@ -6366,9 +6366,10 @@ impl Shell {
                         .child("⋯"),
                 )
                 .child(style::record(&laid, crate::ui::menu::episode_key(i)));
+            let title = view.catalog.id;
             let which = match e.number {
-                Some(n) => format!("episode-{}-{n}", e.season),
-                None => format!("episode-{i}"),
+                Some(n) => format!("episode-{title}-{}-{n}", e.season),
+                None => format!("episode-{title}-{i}"),
             };
             list = list.child(hold.part(which, row));
         }

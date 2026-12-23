@@ -3258,21 +3258,28 @@ fn back_from_a_related_title_returns_to_the_page_as_it_was(cx: &mut TestAppConte
                 .map(|n| episode(n, &format!("Part {n}"), Some("2020-01-01"), None))
                 .collect();
             let a = r.save_catalog(&series("Coastline", "100"), &episodes)?;
-            let b = r.save_catalog(
-                &series("Harbour", "200"),
-                &[episode(1, "Tide", Some("2021-01-01"), None)],
-            )?;
+            let b = r.save_catalog(&series("Harbour", "200"), &episodes)?;
             Ok((r.catalog(a)?.unwrap(), r.catalog(b)?.unwrap()))
         })
         .unwrap();
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
     let (a, b) = (first.id, second.id);
     shell.update_in(cx, |s, window, cx| {
+        // The other title's rows are taller: the same episodes, elsewhere.
+        let about = |number| torflix_providers::tmdb::EpisodeNote {
+            season: 1,
+            number,
+            overview: "What it is about.".into(),
+            runtime: None,
+        };
+        s.discover
+            .notes
+            .insert((200, 1), (1..=30).map(about).collect());
         s.show_title(first, None, false, window, cx)
     });
     cx.run_until_parked();
     cx.simulate_keystrokes("down");
-    let scrolled = gpui::point(px(0.), px(-120.));
+    let scrolled = gpui::point(px(0.), px(-900.));
     shell.update_in(cx, |s, window, cx| {
         assert_eq!(s.discover.title.as_ref().unwrap().episode, Some(0));
         s.discover.title_scroll.set_offset(scrolled);
