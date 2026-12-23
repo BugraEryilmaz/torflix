@@ -630,7 +630,9 @@ pub async fn pair(
         // Each once, Home's own first.
         let mut ways = vec![(model, index), (model, None), (None, index), (None, None)];
         let mut seen = HashSet::new();
-        ways.retain(|(m, i)| seen.insert((m.is_some(), i.is_some())));
+        // The catalog has no films, and so makes no other list of them.
+        let films = tools.input.format == Format::Movies;
+        ways.retain(|(m, i)| seen.insert((m.is_some(), i.is_some() && !films)));
         let first = |(model, index): (Option<&Model>, Option<&Index>)| -> Side {
             let (made, _) = tools.shelves_with(model, index);
             let shelf = made.into_iter().find(|s| s.id == FOR_YOU);
@@ -663,9 +665,11 @@ pub async fn pair(
         a.titles.retain(|t| !in_b.contains(&(t.kind.clone(), t.id)));
         b.titles.retain(|t| !in_a.contains(&(t.kind.clone(), t.id)));
         let from = turn / (ways.len() - 1) * COMPARED;
-        for side in [&mut a, &mut b] {
-            side.titles = side.titles.drain(..).skip(from).take(COMPARED).collect();
-        }
+        a.titles = a.titles.drain(..).skip(from).take(COMPARED).collect();
+        let shown = of(&a);
+        b.titles
+            .retain(|t| !shown.contains(&(t.kind.clone(), t.id)));
+        b.titles = b.titles.drain(..).skip(from).take(COMPARED).collect();
         let enough = a.titles.len() >= 3 && b.titles.len() >= 3;
         enough.then_some(if swap { (b, a) } else { (a, b) })
     });

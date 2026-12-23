@@ -36,6 +36,8 @@ pub enum Command {
     Rating(u8),
     Seen(bool),
     Stopped(bool),
+    /// Take back that a title is not to be suggested.
+    Unhide,
     Dismiss(u64),
     /// Why a suggestion is turned down.
     TurnDown(TurnDown),
@@ -384,6 +386,7 @@ impl Shell {
             Command::Rating(rating) => self.mark_rated(What::Rating, u32::from(rating), window, cx),
             Command::Seen(on) => self.mark_rated(What::Seen, u32::from(on), window, cx),
             Command::Stopped(on) => self.mark_rated(What::Stopped, u32::from(on), window, cx),
+            Command::Unhide => self.mark_rated(What::Hidden, 0, window, cx),
             Command::AddFiles => self.open_file(window, cx),
             Command::AddTorrent => self.show_import(window, cx),
             Command::Play(card) => {

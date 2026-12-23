@@ -163,15 +163,17 @@ fn day(text: &str) -> bool {
     text.len() == 10 && text.parse::<jiff::civil::Date>().is_ok()
 }
 
-fn host(url: &str) -> Option<&str> {
+fn host(url: &str) -> Option<String> {
     let host = url
         .strip_prefix("https://")?
         .split(['/', '?', '#'])
-        .next()?;
+        .next()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let plain = host
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
-    (plain && host.contains('.')).then(|| host.strip_prefix("www.").unwrap_or(host))
+    (plain && host.contains('.')).then(|| host.strip_prefix("www.").unwrap_or(&host).to_owned())
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -462,6 +464,10 @@ pub(crate) mod tests {
         refused(&|r| r.sources[0].url = "http://example.org".into(), "https");
         refused(
             &|r| r.sources[0].url = "https://www.themoviedb.org/tv/1".into(),
+            "TMDB forbids",
+        );
+        refused(
+            &|r| r.sources[0].url = "https://www.TheMovieDB.org./tv/1".into(),
             "TMDB forbids",
         );
         refused(&|r| r.traits[0].term = "very-good".into(), "not a term");

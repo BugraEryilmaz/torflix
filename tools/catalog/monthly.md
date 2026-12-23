@@ -1,13 +1,23 @@
-<!-- Monthly upkeep of Torflix's series catalog. Prompt version 1, for record
+<!-- Monthly upkeep of Torflix's series catalog. Prompt version 2, for record
      schema 1 and vocabulary 1 (`torflix-catalog guide` says which are in use).
      tools/catalog/monthly.ps1 gives this file to the agent; docs/catalog.md
      is the guide for whoever runs it. -->
 
 **MODE=monthly**
 
-Maintain the Torflix series catalog and recommendation assets using the installed maintenance workflow. Scope this run to data maintenance. Make no application code changes, installations, purchases, or new schedules. Keep all private profile information out of web research: search only for the names, years, countries and makers the queue gives you. If the workflow is missing (the command `torflix-catalog status` does not run), report the blocker without modifying the installation.
+Maintain the Torflix series catalog and recommendation assets using the installed maintenance workflow. Scope this run to data maintenance. Make no application code changes, installations, purchases, or new schedules. Keep all private profile information out of web research: search only for the names, years, countries and makers the queue gives you. If the workflow is missing (there is no `run-report.md`, and the command `torflix-catalog status` does not run), report the blocker without modifying the installation.
 
-## What you work with
+## Which case this is
+
+- **There is a file `run-report.md` in the working folder.** The launcher put it there. It holds the lock and runs every command itself, before and after you; you have none, only files of this folder and the web. Do step 3, and nothing else of the steps:
+  - `run-report.md` says how reading what changed went, for your report. `queue.jsonl` has the series to research, one JSON object a line, all within the budget. `guide.json` is the vocabulary and the scales.
+  - Write each record to `records/<maze>.json` as soon as it is done, so that nothing is lost if the run is cut short. The launcher checks them and takes them in.
+  - A series you put off goes into `deferred.json`, one object: `{"44217": "too little to be found"}`.
+  - **If there is a file `refused.txt`**, this is the second turn: it names the records that have something wrong and says what. Correct those files, leave one as it is that cannot be made right, and do no other research.
+  - Finish with the report of step 7, as far as you can tell. The launcher builds, checks and activates.
+- **There is none.** You do the whole run with the commands below. Begin with `torflix-catalog status`. If `period_done` is true and `waiting_for_research` or the budget `config.research` is 0, say so and stop. Otherwise choose a token such as the date and time, `begin` with it, and do every step. `run` can take two hours the first time and some ten minutes later on: start it in the background.
+
+## The commands
 
 Everything goes through one command, `torflix-catalog`. It finds the catalog by itself (`%APPDATA%\Torflix\data\catalog` on Windows, `~/Library/Application Support/Torflix/catalog` on macOS, or where `TORFLIX_CATALOG` says).
 
@@ -18,18 +28,14 @@ Everything goes through one command, `torflix-catalog`. It finds the catalog by 
 | `torflix-catalog run --token T` | Steps 2 and 4 below without research: reads what changed from TVmaze and Wikidata, resolves identities, makes missing vectors, builds and checks an index, puts it in use, writes a report. Goes on where it stopped. Exits at once when this month is done |
 | `torflix-catalog queue --take N` | The next N series to research, one JSON object a line |
 | `torflix-catalog guide` | The record's vocabulary and scales |
-| `torflix-catalog ingest DIR --token T` | Checks every `*.json` record in DIR and keeps the good ones |
+| `torflix-catalog ingest --dry-run DIR` | Says what is wrong with the `*.json` records in DIR, and keeps nothing |
+| `torflix-catalog ingest DIR --token T` | Checks them and keeps the good ones. A series whose record is refused is put off for 20 days, and for good the third time: do a dry run first |
 | `torflix-catalog defer MAZE "why" --token T` | Puts a series off for 20 days |
 | `torflix-catalog build --token T` | Stages an index with what was taken in, checks it, puts it in use |
 | `torflix-catalog check` | Checks the index in use again |
 | `torflix-catalog find NAME` | What the index in use says of a series |
 | `torflix-catalog rollback --token T` | Back to the version before |
 | `torflix-catalog end --token T` | Gives the lock back |
-
-Two cases:
-
-- **There is a file `run-report.md` in the working folder.** The launcher put it there: it holds the lock, step 2 has been run, and the file says how it went, for your report. The commands know the token by themselves: leave `--token` away, and do not `begin` or `end`. The launcher builds once more and gives the lock back after you. Start at step 3.
-- **There is none.** Begin with `torflix-catalog status`. If `period_done` is true and `waiting_for_research` or the budget `config.research` is 0, say so and stop. Otherwise choose a token such as the date and time, `begin` with it, and do every step. `run` can take two hours the first time and some ten minutes later on: start it in the background.
 
 If `begin` or `run` says that another run is under way, stop and report it.
 
@@ -39,7 +45,7 @@ If `begin` or `run` says that another run is under way, stop and report it.
 
 2. **Discover changes.** `torflix-catalog run` fetches new series, returning shows, corrections, and late additions since the last successful sync, with a small overlap for delayed updates; reconciles IDs and deduplicates; includes previously missed niche and international series; queues incomplete records and keeps unresolved identities separate (the report counts them). If a source fails, what was there stays, the checkpoint does not move, and the next run tries again: report it and go on.
 
-3. **Research the queue.** Take no more series than `config.research`, in the order `torflix-catalog queue` gives them. For each, read permitted online sources and write one record as described below, to `records/<maze>.json` in the working folder. Then `torflix-catalog ingest records`. A record refused comes with the reasons: correct what is wrong and ingest it again, at most twice. Never change a fact, a source or a confidence only to get a record in. If too little can be found, `defer` the series with a short reason instead of writing a weak record. Ingest after about every ten series, so that nothing is lost if the run is cut short.
+3. **Research the queue.** Take no more series than `config.research`, in the order `torflix-catalog queue` gives them. For each, read permitted online sources and write one record as described below, to `records/<maze>.json` in the working folder. With the commands: `torflix-catalog ingest --dry-run records` says what is wrong with them; correct it, at most twice, then `ingest` them once. Never change a fact, a source or a confidence only to get a record in. If too little can be found, put the series off with a short reason instead of writing a weak record.
 
 4. **Refresh the index.** `torflix-catalog build` validates, updates the changed embeddings only, stages a compatible catalog and search index, and puts it in use. Valid prior records stay on partial failure and unfinished items stay in the queue.
 
@@ -86,7 +92,7 @@ If `begin` or `run` says that another run is under way, stop and report it.
 
 - `description`: 120 to 900 characters, better 250 to 500, in English, about how the series feels to watch and what it is interested in. In your own words: no sentence or striking phrase of a source or synopsis. No names of actors, no praise or ratings, no comparison to other series.
 - `signature`: what sets this one apart, 8 to 70 characters, reading naturally after "the": "The *uneasy office humor* of …". Leave out the article and the full stop. `null` when nothing does.
-- `traits`: 3 to 14 terms from `torflix-catalog guide`, only what the series is really about or really feels like. A theme of one episode is none.
+- `traits`: 3 to 14 terms of the guide, only what the series is really about or really feels like. A theme of one episode is none.
 - `scales`: all of them. The guide says what 1, 3 and 5 mean; hold on to those words rather than to other series you did this month. `value: null` where the sources do not tell.
 - Confidence: `high` takes two independent publications that agree, `medium` one that is clear, `low` what follows only indirectly.
 - `facts` are what is so and `sources` say so; how it feels goes in the other fields.

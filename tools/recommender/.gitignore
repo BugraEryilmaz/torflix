@@ -1,8 +1,12 @@
 # Data and models stay out of the repository: see README.md.
 __pycache__/
+*.db
 *.gz
+*.index
+*.jsonl
 *.npy
 *.npz
 *.parquet
 *.pt
 *.safetensors
+torflix-taste*.json

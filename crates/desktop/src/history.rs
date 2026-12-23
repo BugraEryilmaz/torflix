@@ -46,6 +46,8 @@ pub struct Found {
     keys: HashMap<Named, Key>,
     /// Films that may be episodes of a series, and that series.
     guesses: HashMap<Named, Named>,
+    /// What those are if they are no films, where the series is known here.
+    likely: HashMap<Named, Key>,
     /// Titles for the viewer to tell. Nothing is saved of them before.
     pub unsure: Vec<Unsure>,
     /// Titles still to be looked up.
@@ -133,16 +135,22 @@ pub fn read(paths: &[PathBuf], model: &Path, index: Option<&Path>) -> Result<Fou
         Some(model.key(at))
     };
     let mut missing = Vec::new();
-    let mut keys = HashMap::new();
+    let (mut keys, mut likely) = (HashMap::new(), HashMap::new());
     for title in titles {
-        // An episode may read like a film.
-        let guess = || found.guesses.get(title);
-        match known(title).or_else(|| known(guess()?)) {
-            Some(key) => drop(keys.insert(title.clone(), key)),
-            None => missing.push(title.clone()),
+        if let Some(key) = known(title) {
+            keys.insert(title.clone(), key);
+            continue;
         }
+        // An episode may read like a film, and a film like an episode: TMDB
+        // or the viewer tells which it is.
+        if let Some(guess) = found.guesses.get(title)
+            && let Some(key) = known(guess)
+        {
+            likely.insert(title.clone(), key);
+        }
+        missing.push(title.clone());
     }
-    (found.keys, found.missing) = (keys, missing);
+    (found.keys, found.missing, found.likely) = (keys, missing, likely);
     // Which of several is not for TMDB to tell.
     found.missing.retain(|title| {
         let options = listed.get(title);
@@ -192,6 +200,9 @@ impl Found {
                 match (told, self.guesses.get(&title)) {
                     (Told::Known(key), _) => Ok(Told::Known(key)),
                     (told, None) => Ok(told),
+                    (_, Some(_)) if self.likely.contains_key(&title) => {
+                        Ok(Told::Known(self.likely[&title]))
+                    }
                     (told, Some(guess)) => Ok(match (look_up(http, key, guess)?, told) {
                         (Told::Unknown, told) => told,
                         (Told::Unsure(mut series), Told::Unsure(films)) => {
@@ -220,6 +231,25 @@ impl Found {
             }
         }
         failed
+    }
+
+    /// Leave to the viewer what TMDB was not there to tell: whether what may
+    /// be an episode of a series known here is one.
+    pub fn ask_viewer(&mut self) {
+        for title in std::mem::take(&mut self.missing) {
+            match (self.likely.get(&title), self.guesses.get(&title)) {
+                (Some(key), Some(series)) => self.unsure.push(Unsure {
+                    options: vec![Choice {
+                        key: *key,
+                        name: series.name.clone(),
+                        year: series.year,
+                    }],
+                    title,
+                    chosen: Some(0),
+                }),
+                _ => self.missing.push(title),
+            }
+        }
     }
 
     /// Take the viewer's word for what was unclear. What they left out stays
@@ -556,12 +586,20 @@ mod tests {
         )
         .unwrap();
         let mut found = read(&[list], Path::new(""), Some(&index)).unwrap();
+        // They may be films of that name, for all that is known here.
+        assert_eq!((found.marks().len(), found.missing.len()), (0, 2));
+        assert_eq!(found.unsure.len(), 1);
+        found.ask_viewer();
+        assert_eq!((found.unsure.len(), found.missing.len()), (3, 0));
+        let mut sure = found.unsure.split_off(1);
+        std::mem::swap(&mut sure, &mut found.unsure);
+        found.settle();
+        found.unsure = sure;
         // Episodes that read like films are the series' own.
         let marks = found.marks();
         assert_eq!(marks.len(), 2);
         assert!(marks.iter().all(|m| m.key.1 == 3 && m.value == 2));
         assert_eq!(marks[0].name.as_deref(), Some("Coastline"));
-        assert_eq!(found.unsure.len(), 1);
         let years: Vec<_> = found.unsure[0].options.iter().map(|o| o.year).collect();
         assert_eq!(years, [Some(2011), Some(2013)], "the better known first");
         assert!(

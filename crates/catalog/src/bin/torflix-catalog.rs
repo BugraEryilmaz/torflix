@@ -18,11 +18,12 @@ const USAGE: &str = "torflix-catalog [--folder DIR] [--token T] COMMAND
                            write config.json
   encoder                  download the encoder's files (about 90 MB, no key)
   begin --token T          take the lock for a run of several commands
-  run [--scheduled] [--force] [--dry-run] [--pages N] [--batch N]
+  run [--force] [--dry-run] [--pages N] [--batch N]
                            read what changed and put a checked index to use
   queue [--take N]         series waiting for research, as JSON
   guide                    the record layout and vocabulary, as JSON
-  ingest FILE|DIR...       take researched records in
+  ingest [--dry-run] FILE|DIR...
+                           take researched records in, or only say what is wrong with them
   defer MAZE NOTE          try a series again later
   build                    put what was taken in to use
   check [VERSION]          check an index
@@ -165,12 +166,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         "ingest" => {
+            let dry = flag(&mut args, "--dry-run");
             ensure!(!args.is_empty(), "Which files?");
             let _lock = Lock::take(&folder, token)?;
             let mut catalog = Catalog::open(&folder.0)?;
             let mut report = Report {
                 period: catalog.period(),
                 active: folder.active().active,
+                dry,
                 ..Report::default()
             };
             let mut files: Vec<PathBuf> = Vec::new();
@@ -185,10 +188,13 @@ fn main() -> Result<()> {
             }
             files.sort();
             catalog.take_in(&files, &mut report)?;
-            println!("{} records taken in", report.researched);
             for why in &report.refused {
                 println!("refused: {why}");
             }
+            if dry {
+                return Ok(());
+            }
+            println!("{} records taken in", report.researched);
             println!(
                 "{} series wait. Put them to use with: torflix-catalog build",
                 report.waiting
@@ -216,7 +222,8 @@ fn main() -> Result<()> {
                 ..Report::default()
             };
             catalog.build(&limits, &mut report, &mut |step| eprintln!("{step}"))?;
-            keep_report(&folder, &report)
+            keep_report(&folder, &report)?;
+            report.rejected()
         }
         "check" => {
             let version = match args.first() {
@@ -265,7 +272,9 @@ fn main() -> Result<()> {
 fn status(folder: &Folder) -> Result<()> {
     let catalog = Catalog::open(&folder.0)?;
     let active = folder.active();
-    let index = folder.in_use().map(|p| Index::open(&p)).transpose()?;
+    let index = folder.in_use().map(|p| Index::open(&p)).transpose();
+    let broken = index.as_ref().err().map(|e| format!("{e:#}"));
+    let index = index.ok().flatten();
     let runs: Vec<_> = catalog
         .store
         .runs(6)?
@@ -280,6 +289,7 @@ fn status(folder: &Folder) -> Result<()> {
         "period_done": catalog.done()?,
         "active": active,
         "index": index.as_ref().map(Index::about),
+        "index_trouble": broken,
         "encoder_installed": catalog.encoder().map(|e| e.name()),
         "listed": catalog.store.mark("listed")?,
         "unfinished_listing": catalog.store.mark("pass")?,
@@ -292,16 +302,9 @@ fn status(folder: &Folder) -> Result<()> {
 }
 
 fn run(folder: &Folder, token: Option<&str>, mut args: Vec<String>) -> Result<()> {
-    let (scheduled, force) = (flag(&mut args, "--scheduled"), flag(&mut args, "--force"));
+    let force = flag(&mut args, "--force");
     let dry = flag(&mut args, "--dry-run");
     let config = Config::read(folder)?;
-    if scheduled {
-        ensure!(
-            !config.machine.is_empty() && config.machine == machine(),
-            "This machine is not the one that keeps the catalog. Make it so with: \
-             torflix-catalog setup --machine this"
-        );
-    }
     let _lock = Lock::take(folder, token)?;
     // A dry run works on a copy, so that nothing it reads is kept.
     let scratch = folder.0.join("dry-run");
@@ -341,7 +344,8 @@ fn run(folder: &Folder, token: Option<&str>, mut args: Vec<String>) -> Result<()
     let mut report = made?;
     report.requests = web.made();
     report.dry = dry;
-    keep_report(folder, &report)
+    keep_report(folder, &report)?;
+    report.rejected()
 }
 
 fn fetch_encoder(folder: &Folder) -> Result<()> {

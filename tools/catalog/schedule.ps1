@@ -60,7 +60,7 @@ $months = 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'Augus
     'October', 'November', 'December' | ForEach-Object { "<$_ />" }
 $shell = (Get-Process -Id $PID).Path
 $escape = { param($t) [Security.SecurityElement]::Escape($t) }
-$arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -File `"$tools\monthly.ps1`""
+$arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -File `"$tools\monthly.ps1`" -Scheduled"
 if ($env:TORFLIX_CATALOG) { $arguments += " -Catalog `"$env:TORFLIX_CATALOG`"" }
 # A missed run is made up for once (StartWhenAvailable), and a second one is
 # not started beside the first (IgnoreNew).

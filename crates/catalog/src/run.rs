@@ -2,6 +2,7 @@
 //! checked index to use. It can stop anywhere and go on from there, and a
 //! run with nothing to do does nothing.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use jiff::{Timestamp, ToSpan, Zoned};
 use serde::{Deserialize, Serialize};
-use torflix_recommend::Told;
+use torflix_recommend::{Index, Told};
 
 use crate::build::{self, Checked, Folder};
 use crate::encode::Encoder;
@@ -262,6 +263,11 @@ pub struct Report {
 }
 
 impl Report {
+    /// Why the index that was made is not in use, if it did not pass.
+    pub fn rejected(&self) -> Result<()> {
+        self.checked.as_ref().map_or(Ok(()), build::must_pass)
+    }
+
     /// The report as a person reads it.
     pub fn text(&self) -> String {
         let mut out = format!(
@@ -711,12 +717,16 @@ impl Catalog {
         report.waiting = self.store.queued()?;
 
         let encoder = self.encoder.as_ref();
+        // Series whose saved vector is of a text they no longer have.
+        let mut outdated: HashSet<u32> = HashSet::new();
+        let mut wordless = Vec::new();
         if let Some(encoder) = encoder {
             report.encoder = encoder.name().to_owned();
             let had = self.store.inputs(encoder.name())?;
             let mut missing: Vec<(u8, u32, String, String)> = Vec::new();
             for show in &gathered.shows {
                 let Some(text) = build::text(show, records.get(&show.maze)) else {
+                    wordless.push(show.maze);
                     continue;
                 };
                 let input = sha1_smol::Sha1::from(&text).digest().to_string();
@@ -725,6 +735,7 @@ impl Catalog {
                     _ => missing.push((show.fame, show.maze, input, text)),
                 }
             }
+            outdated = missing.iter().map(|m| m.1).collect();
             missing.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             missing.truncate(limits.batch);
             let all = missing.len();
@@ -748,6 +759,7 @@ impl Catalog {
                     .map(|((_, maze, input, _), v)| (*maze, input.clone(), v))
                     .collect();
                 self.store.put_vectors(encoder.name(), &rows)?;
+                rows.iter().for_each(|r| _ = outdated.remove(&r.0));
                 report.vectors += rows.len();
             }
         } else {
@@ -757,10 +769,12 @@ impl Catalog {
         }
 
         progress("Building the index");
-        let vectors = match encoder {
+        let mut vectors = match encoder {
             Some(encoder) => self.store.vectors(encoder.name())?,
             None => Default::default(),
         };
+        outdated.extend(wordless);
+        vectors.retain(|maze, _| !outdated.contains(maze));
         // The same series, vectors and encoder make the same index.
         let mut print = sha1_smol::Sha1::new();
         print.update(&serde_json::to_vec(&gathered.shows)?);
@@ -771,7 +785,11 @@ impl Catalog {
             }
         }
         let print = print.digest().to_string();
-        let using = self.folder.in_use().is_some();
+        // One that cannot be read is made again.
+        let using = self
+            .folder
+            .in_use()
+            .is_some_and(|p| Index::open(&p).is_ok());
         if using && self.store.mark("built")?.as_deref() == Some(&print) {
             report.active = self.folder.active().active;
             report
@@ -798,7 +816,8 @@ impl Catalog {
     }
 
     /// Take in what research wrote. A record that will not do is refused
-    /// with why, its series tried again later, and the others are kept.
+    /// with why, its series tried again later, and the others are kept. A
+    /// dry report only says what would be refused.
     pub fn take_in(&mut self, files: &[PathBuf], report: &mut Report) -> Result<()> {
         let facts = self.store.facts()?;
         let gathered = build::gather(&self.store)?;
@@ -825,7 +844,7 @@ impl Catalog {
                         let maze = serde_json::from_str::<serde_json::Value>(&line)
                             .ok()
                             .and_then(|v| u32::try_from(v["maze"].as_u64()?).ok());
-                        if let Some(maze) = maze {
+                        if let Some(maze) = maze.filter(|_| !report.dry) {
                             self.store
                                 .defer(maze, &later, "its record could not be read")?;
                             report.deferred += 1;
@@ -844,13 +863,19 @@ impl Catalog {
                 let names = item.and_then(|i| facts.get(i)).map(|(f, _)| &f.names[..]);
                 let wrong = record.problems(&listed, names.unwrap_or_default(), &self.today);
                 if wrong.is_empty() {
-                    self.store.put_record(&record, &self.today)?;
+                    if !report.dry {
+                        self.store.put_record(&record, &self.today)?;
+                    }
                     report.researched += 1;
                 } else {
                     let why = wrong.join("; ");
-                    self.store.defer(record.maze, &later, &why)?;
-                    report.refused.push(format!("{}: {why}", listed.name));
-                    report.deferred += 1;
+                    if !report.dry {
+                        self.store.defer(record.maze, &later, &why)?;
+                        report.deferred += 1;
+                    }
+                    report
+                        .refused
+                        .push(format!("{name}, {}: {why}", listed.name));
                 }
             }
         }
@@ -891,11 +916,9 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
-    use serde_json::{Value, json};
-    use torflix_recommend::Index;
-
     use super::*;
     use crate::research::tests::record;
+    use serde_json::{Value, json};
 
     /// Services with a few series, some of which can be out of order.
     struct Fake {
@@ -1140,6 +1163,18 @@ mod tests {
             line(&unknown),
         ];
         fs::write(&file, text.join("\n")).unwrap();
+        // A look at what is wrong with them changes nothing.
+        let mut look = Report {
+            dry: true,
+            ..Report::default()
+        };
+        catalog
+            .take_in(std::slice::from_ref(&file), &mut look)
+            .unwrap();
+        assert_eq!((look.researched, look.refused.len()), (1, 3));
+        assert!(catalog.store.records().unwrap().is_empty());
+        assert_eq!(catalog.store.waiting(9, "2026-12-01").unwrap().len(), 2);
+
         let mut report = Report::default();
         catalog.take_in(&[file], &mut report).unwrap();
         assert_eq!(
@@ -1170,6 +1205,36 @@ mod tests {
     }
 
     #[test]
+    fn a_vector_of_an_older_text_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = catalog(dir.path(), "2026-12-01");
+        catalog.refresh(&fake(), &limits(), |_| {}).unwrap();
+        catalog.store.put_record(&record(), "2026-12-01").unwrap();
+        let none = Limits {
+            batch: 0,
+            ..limits()
+        };
+        let mut report = Report::default();
+        catalog.build(&none, &mut report, &mut |_| {}).unwrap();
+        // One of two is too few, and the index from before stays.
+        assert_eq!(report.checked.as_ref().unwrap().with_vector, 1);
+        assert!(report.rejected().is_err());
+        assert_eq!(report.active, Some(1));
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_read_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = catalog(dir.path(), "2026-12-01");
+        catalog.refresh(&fake(), &limits(), |_| {}).unwrap();
+        fs::write(catalog.folder.index(1), b"cut short").unwrap();
+        let mut report = Report::default();
+        catalog.build(&limits(), &mut report, &mut |_| {}).unwrap();
+        assert_eq!(report.active, Some(2));
+        assert_eq!(index(&catalog).shows().len(), 2);
+    }
+
+    #[test]
     fn another_encoder_makes_all_vectors_anew_and_none_are_mixed() {
         let dir = tempfile::tempdir().unwrap();
         let web = fake();
@@ -1195,7 +1260,7 @@ mod tests {
         less.links.push(["Q9", "702", "", "", ""]);
         catalog.today = "2027-01-01".into();
         let report = catalog.refresh(&less, &limits(), |_| {}).unwrap();
-        assert!(!report.complete);
+        assert!(!report.complete && report.rejected().is_err());
         let problems = report.checked.unwrap().problems;
         assert!(
             problems.iter().any(|p| p.contains("TMDB numbers")),

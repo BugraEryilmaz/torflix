@@ -1626,8 +1626,9 @@ impl Shell {
             .collect();
         let reply = self.store.run(move |r| {
             let mut cards = Vec::new();
+            let hidden = r.suppressed(profile, torflix_store::now_ms())?;
             for row in r.suggestions(&[torflix_store::seed_name(key)])? {
-                if row.title.key() == key {
+                if row.title.key() == key || hidden.contains(&row.title.key()) {
                     continue;
                 }
                 let year = row

@@ -264,6 +264,10 @@ pub fn weigh(parts: &[Part]) -> Vec<Says> {
                 None => return Says::default(),
                 Some(Verdict::Against) => DISLIKED,
                 Some(Verdict::Watched(None)) => 0.,
+                // However many are disliked, one more is never a liking.
+                Some(Verdict::Watched(Some(r))) if r <= Opinion::Disliked.rating() => {
+                    ((r - usual) / 2.).clamp(-2., DISLIKED)
+                }
                 Some(Verdict::Watched(Some(r))) => ((r - usual) / 2.).clamp(-2., 2.),
             };
             if away <= DISLIKED {
@@ -364,6 +368,9 @@ mod tests {
         let low = weigh(&[rated(9.), rated(9.), rated(3.)])[2];
         assert_eq!((low.watched, low.lately), (0., 0.));
         assert!(low.away < DISLIKED);
+        // Nothing but dislikes does not make them the usual.
+        let all = weigh(&[rated(Opinion::Disliked.rating()); 12]);
+        assert!(all.iter().all(|s| s.watched == 0. && s.away <= DISLIKED));
         let mut against = rated(1.);
         against.verdict = Some(Verdict::Against);
         against.age_days = Some(0.);

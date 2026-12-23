@@ -38,17 +38,17 @@ The catalog is in `catalog` in [Torflix's data folder](desktop.md#where-data-liv
 
 Running it again after a crash, a power cut or a lost connection is always right: it goes on where it stopped. A run that finds nothing new makes no vectors and no new index. A run whose program was ended is no longer in the way of the next; a monthly run, which is several programs, is taken over four hours after its last step.
 
-**Another computer.** Each one has a catalog of its own and can fill it with the button in Settings. To spare it the research, copy the `*.json` files under `research/` over and give them to `torflix-catalog ingest DIR`, then `build`. Run the schedule on one computer only; `config.json` names it, and `run --scheduled` refuses on any other.
+**Another computer.** Each one has a catalog of its own and can fill it with the button in Settings. To spare it the research, copy the `*.json` files under `research/` over and give them to `torflix-catalog ingest DIR`, then `build`. Run the schedule on one computer only; `config.json` names it, and the scheduled run does nothing on any other.
 
 ## The monthly run
 
-`tools/catalog/monthly.ps1` takes the lock, runs `torflix-catalog run --scheduled`, then hands the queue to Claude Code (`claude`), which reads about each series and writes a record in the layout below, and at last builds, checks and activates an index. [`monthly.md`](../tools/catalog/monthly.md) is what the agent is told. It is a prompt of its own, with a version, and can be given to any agent that can search, read pages and run commands, by hand or from another scheduler.
+`tools/catalog/monthly.ps1` takes the lock, runs `torflix-catalog run`, then hands the queue to Claude Code (`claude`), which reads about each series and writes a record in the layout below. It checks the records, gives the agent one more turn to correct those with something wrong, takes them in, and at last builds, checks and activates an index. [`monthly.md`](../tools/catalog/monthly.md) is what the agent is told. It is a prompt of its own, with a version, and can be given to any agent that can search, read pages and run commands, by hand or from another scheduler.
 
 `schedule.ps1 -Install` copies the command, the script and the prompt to `%LOCALAPPDATA%\Torflix\catalog-tools`, names this computer in `config.json` and adds a task to Windows' Task Scheduler. It looks for the task first and changes it rather than adding another. A run missed while the computer was off is made up for once, and none starts beside another. It needs PowerShell 7 and a signed-in user. Install it again after updating Torflix's source.
 
 The agent uses the signed-in Claude subscription. Unless `paid` in `config.json` is above 0, the script takes API keys out of its environment, so nothing can be billed to one. A subscription with extra usage turned on can still charge for it; turn that off in the account if it must not. The sign-in runs out after a while: `claude setup-token` makes one for unattended work. Without `claude`, or when it fails, the rest of the run is done all the same, the queue waits, and the script ends with code 2 or says why there was no research.
 
-The agent may use only `torflix-catalog`, web search, reading of pages, and files in its own working folder. It never sees a profile, a history or a rating: the queue holds only series.
+The agent may use only web search, reading of pages, and files in its own working folder. It can run no command, since a page it reads may try to have one run: the script gives it the queue as a file and takes its records in. It never sees a profile, a history or a rating: the queue holds only series.
 
 Budget (`torflix-catalog setup --research 40 --minutes 120 --requests 1500`): series researched each month, minutes and requests of a run. The agent has two hours (`-AgentMinutes`).
 

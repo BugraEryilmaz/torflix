@@ -64,8 +64,8 @@ impl Asked {
     }
 }
 
-/// An answer, or that it is not seen.
-type Answer = (Asked, Option<Opinion>);
+/// An answer, or that it is not seen, and what was said before it.
+type Answer = (Asked, Option<Opinion>, Option<Opinion>);
 
 pub(crate) struct KnowingPage {
     pub focus: FocusHandle,
@@ -142,10 +142,18 @@ impl KnowingPage {
     /// Every judgment there is, the latest one of each title.
     fn answered(&self) -> Vec<(Key, Opinion)> {
         let now: HashMap<Key, Option<Opinion>> =
-            self.said.iter().map(|(a, o)| (a.key, *o)).collect();
+            self.said.iter().map(|(a, o, _)| (a.key, *o)).collect();
         let before = self.before.iter().filter(|(k, _)| !now.contains_key(k));
-        let said = self.said.iter().filter_map(|(a, o)| Some((a.key, (*o)?)));
+        let said = self
+            .said
+            .iter()
+            .filter_map(|(a, o, _)| Some((a.key, (*o)?)));
         before.copied().chain(said).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ask_again(&mut self, asked: Asked) {
+        self.chosen = Some(asked);
     }
 
     /// The title asked about now.
@@ -153,8 +161,8 @@ impl KnowingPage {
         if let Some(chosen) = &self.chosen {
             return Some(chosen.clone());
         }
-        let unseen = self.said.iter().filter(|(_, o)| o.is_none());
-        let apart: HashSet<Key> = unseen.map(|(a, _)| a.key).collect();
+        let unseen = self.said.iter().filter(|(_, o, _)| o.is_none());
+        let apart: HashSet<Key> = unseen.map(|(a, ..)| a.key).collect();
         let at = quiz::next(quiz::starters(), &self.answered(), &apart)?;
         Some(of_starter(&quiz::starters()[at]))
     }
@@ -354,9 +362,10 @@ impl Shell {
         self.knowing.chosen = None;
         self.knowing.status = SharedString::default();
         // Said again, it counts as said last.
-        self.knowing.said.retain(|(a, _)| a.key != asked.key);
+        self.knowing.said.retain(|(a, ..)| a.key != asked.key);
+        let before = self.marks.opinions.get(&asked.key).copied();
         self.save_opinion(&asked, opinion, cx);
-        self.knowing.said.push((asked, opinion));
+        self.knowing.said.push((asked, opinion, before));
         cx.notify();
     }
 
@@ -396,11 +405,11 @@ impl Shell {
 
     /// Take the last answer back and ask again.
     pub(crate) fn unanswer(&mut self, cx: &mut Context<Self>) {
-        let Some((asked, opinion)) = self.knowing.said.pop() else {
+        let Some((asked, opinion, before)) = self.knowing.said.pop() else {
             return;
         };
-        if opinion.is_some() {
-            self.save_opinion(&asked, None, cx);
+        if opinion != before {
+            self.save_opinion(&asked, before, cx);
         }
         self.knowing.chosen = Some(asked);
         cx.notify();
@@ -906,7 +915,7 @@ impl Shell {
         body = body.child(search.child(hits));
         if !page.said.is_empty() {
             let mut said = choices();
-            for (i, (asked, opinion)) in page.said.iter().enumerate().rev().take(40) {
+            for (i, (asked, opinion, _)) in page.said.iter().enumerate().rev().take(40) {
                 let word = opinion.map_or("not seen", Opinion::name);
                 let again = asked.clone();
                 said = said.child(

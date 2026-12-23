@@ -105,6 +105,8 @@ pub(crate) struct Marks {
     pub seen: HashSet<Key>,
     /// Stopped, and not watched again since.
     pub stopped: HashSet<Key>,
+    /// Not to be suggested again.
+    pub hidden: HashSet<Key>,
 }
 
 impl Marks {
@@ -127,7 +129,10 @@ impl Marks {
                         all.opinions.insert(mark.key, opinion);
                     }
                 }
-                What::Stopped | What::Hidden | What::Later => {}
+                What::Hidden => {
+                    all.hidden.insert(mark.key);
+                }
+                What::Stopped | What::Later => {}
             }
         }
         all
@@ -165,6 +170,9 @@ fn rating_items(marks: &Marks, of: &Rated) -> Vec<MenuItem> {
             true => MenuItem::new("I am still watching it", None, Command::Stopped(false)),
             false => MenuItem::new("I stopped watching it", None, Command::Stopped(true)),
         });
+        if marks.hidden.contains(&key) {
+            items.push(MenuItem::new("Suggest it again", None, Command::Unhide));
+        }
     }
     items
 }
@@ -238,7 +246,9 @@ fn catalog_said(report: &torflix_catalog::Report) -> String {
         count(listed.new, "series", "series"),
         count(listed.changed, "series", "series")
     );
-    if let Some(checked) = &report.checked {
+    if let Some(checked) = &report.checked
+        && report.rejected().is_ok()
+    {
         said += &format!(
             " {} can be suggested now.",
             count(checked.shows, "series", "series")
@@ -419,6 +429,10 @@ impl Shell {
             (What::Stopped, 0) => {
                 self.marks.stopped.remove(&key);
                 self.notice = format!("“{name}” is back among what you watch").into();
+            }
+            (What::Hidden, 0) => {
+                self.marks.hidden.remove(&key);
+                self.notice = format!("“{name}” may be suggested again").into();
             }
             // These are said elsewhere.
             (What::Opinion | What::Hidden | What::Later, _) => {}
@@ -779,6 +793,7 @@ impl Shell {
                 }
             };
         }
+        found.ask_viewer();
         let marks = found.marks();
         let changed = store.run(move |r| r.import_marks(profile, &marks)).await?;
         let outcome = found.outcome(changed);
@@ -867,6 +882,14 @@ impl Shell {
 
     pub(crate) fn forget_taste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_page.taste.forgetting = false;
+        // What it finds would be saved after all was forgotten.
+        if self.settings_page.taste.importing() {
+            self.report(
+                "A history is still being brought in. Forget when it is done.".into(),
+                cx,
+            );
+            return;
+        }
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };

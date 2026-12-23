@@ -18,6 +18,7 @@ use crate::recommend;
 use crate::ui::home::{Page, Shell};
 use crate::ui::knowing::View;
 use crate::ui::settings::Category;
+use crate::ui::taste::Import;
 
 const OBSCURE: u64 = 99_999;
 
@@ -304,6 +305,20 @@ fn a_few_answers_are_kept_and_count(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(said(&store, ada), [loved]);
     assert_eq!(asked(cx), third, "asked again");
+    // Another answer about the first one, taken back, leaves what was said.
+    shell.update(cx, |s, cx| {
+        let again = s.knowing.said[0].0.clone();
+        s.knowing.ask_again(again);
+        cx.notify();
+    });
+    for answer in ["1", "0"] {
+        cx.simulate_keystrokes(answer);
+        cx.run_until_parked();
+        assert_ne!(said(&store, ada), [loved]);
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(said(&store, ada), [loved]);
+    }
 
     // A series of the catalog, found by name and rated before.
     watched_whole(&store, ada, 10_000, "Mystery 0");
@@ -337,6 +352,14 @@ fn a_few_answers_are_kept_and_count(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(saved["said"].as_array().unwrap().len(), marks.len());
+    // Not while a history is brought in, which would be saved after.
+    shell.update_in(cx, |s, window, cx| {
+        s.settings_page.taste.import = Import::Asking(1, 2);
+        s.forget_taste(window, cx);
+        s.settings_page.taste.import = Import::None;
+    });
+    cx.run_until_parked();
+    assert_eq!(said(&store, ada), marks);
     shell.update_in(cx, |s, window, cx| s.forget_taste(window, cx));
     cx.run_until_parked();
     assert!(said(&store, ada).is_empty());
@@ -468,6 +491,18 @@ fn lists_are_compared_blindly(cx: &mut TestAppContext) {
     assert_eq!(said(&store, ada), before);
     remake(&shell, cx);
     assert_eq!(store.run_blocking(picks).unwrap(), shelf);
+
+    // The catalog has no films: with it and without it is one way for them.
+    let format = |cx: &mut VisualTestContext, format| {
+        shell.update_in(cx, |s, window, cx| {
+            s.change_profile(|p| p.format = format, window, cx);
+            s.next_pair(window, cx);
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| s.knowing.pair.is_some())
+    };
+    assert!(!format(cx, Format::Movies));
+    assert!(format(cx, Format::Mixed));
 
     shell.update_in(cx, |s, window, cx| s.show_knowing(View::Inside, window, cx));
     cx.run_until_parked();
