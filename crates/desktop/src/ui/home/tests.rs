@@ -5739,6 +5739,7 @@ mod marks;
 mod matching;
 mod motion;
 mod offers;
+mod perf;
 mod pictures;
 mod programs;
 mod rate;

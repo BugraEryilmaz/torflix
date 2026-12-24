@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use torflix_core::WorkId;
@@ -289,6 +289,7 @@ fn use_bundled_vulkan_driver() {
 }
 
 fn main() {
+    let launched = Instant::now();
     #[cfg(target_os = "macos")]
     use_bundled_vulkan_driver();
     let args = args().unwrap_or_else(|error| {
@@ -454,13 +455,17 @@ fn main() {
             },
             move |window, cx| {
                 window.set_window_title("Torflix");
-                if on_trial {
-                    // The database opened and the first frame was presented by
-                    // the time the second is drawn: this version works.
-                    window.on_next_frame(move |window, _| {
-                        window.on_next_frame(move |_, _| updates::confirm(&data_dir))
-                    });
-                }
+                // The first frame was presented by the time the second is
+                // drawn.
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, _| {
+                        log::info!("First frame after {} ms", launched.elapsed().as_millis());
+                        // The database opened too: this version works.
+                        if on_trial {
+                            updates::confirm(&data_dir);
+                        }
+                    })
+                });
                 let shell = cx.new(|cx| {
                     let mut shell = Shell::new(services, start, window, cx);
                     shell.tray = shell_tray;

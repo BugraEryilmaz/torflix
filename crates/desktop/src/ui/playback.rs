@@ -848,6 +848,10 @@ impl Shell {
                         work.duration = state.duration;
                     }
                 }
+                if pictured(&state) && self.session.as_ref().is_some_and(|s| !s.opened) {
+                    let waited = self.opening_wait(cx) * 1000.;
+                    log::info!("First picture {waited:.0} ms after Play");
+                }
                 self.choose_tracks(&state);
                 // First, so the captions are kept for the file that plays now.
                 self.follow_switch(&state, window, cx);

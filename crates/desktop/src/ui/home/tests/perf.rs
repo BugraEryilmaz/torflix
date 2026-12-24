@@ -1,0 +1,303 @@
+//! How long the interface and its database take with a large library. It
+//! prints times and checks nothing, so it runs only when asked:
+//!
+//! `cargo test --release -p torflix-desktop perf:: -- --ignored --nocapture`
+//!
+//! `TORFLIX_PERF_DB` names a file to keep the library in, for runs of the
+//! whole app on it.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use gpui::{TestAppContext, VisualTestContext, px, size};
+use torflix_core::ProfileId;
+use torflix_core::catalog::{CatalogEpisode, Credit, ExternalId, TitleKind, ids};
+use torflix_core::policy::watch::{Checkpoint, Reason};
+use torflix_store::{
+    Because, Card, CatalogLink, Db, Mark, Picked, Repo, Store, TitleRef, What, now_ms,
+};
+
+use super::journey::series;
+use super::*;
+use crate::recommend;
+
+const SERIES: usize = 300;
+const FOLLOWED: usize = 100;
+const SEASONS: u32 = 6;
+const EPISODES: u32 = 10;
+const FILMS: usize = 2000;
+const DAY: i64 = 86_400_000;
+
+fn poster(n: usize) -> Option<String> {
+    Some(format!("/perf{n}.jpg"))
+}
+
+/// Ada with 2,000 films, 300 series of 60 episodes, 100 of them followed,
+/// a watchlist, favorites, ratings and full shelves of suggestions.
+fn fill(r: &Repo) -> anyhow::Result<ProfileId> {
+    let now = now_ms();
+    let ada = r.create_profile("Ada")?.id;
+    let mut settings = r.profile_settings(ada)?;
+    settings.started = true;
+    r.save_profile_settings(ada, &settings)?;
+    let mut device = r.device_settings()?;
+    device.archive_search = false;
+    device.peertube_hosts.clear();
+    device.torrents_allowed = true;
+    r.save_device_settings(&device)?;
+    let credits: Vec<Credit> = (0..15)
+        .map(|i| Credit {
+            name: format!("Person {i}"),
+            role: if i == 0 { "Director" } else { "Someone" }.into(),
+            cast: i > 0,
+        })
+        .collect();
+    let play = |work, position_ms| -> anyhow::Result<()> {
+        let revision = r.progress(ada, work)?.revision;
+        let checkpoint = Checkpoint {
+            position_ms,
+            duration_ms: Some(3_000_000),
+            completed: position_ms > 2_900_000,
+            reason: Reason::Pause,
+        };
+        r.checkpoint(ada, work, revision, &checkpoint)?;
+        Ok(())
+    };
+    for i in 0..SERIES {
+        let mut title = series(&format!("Series {i:03}"), &(10_000 + i).to_string());
+        title.poster = poster(i);
+        title.credits = credits.clone();
+        let episodes: Vec<CatalogEpisode> = (1..=SEASONS)
+            .flat_map(|season| (1..=EPISODES).map(move |number| (season, number)))
+            .map(|(season, number)| CatalogEpisode {
+                season,
+                number: Some(number),
+                name: format!("Episode {number}"),
+                date: Some(format!("{}-{number:02}-01", 2015 + season)),
+                stamp_ms: None,
+                special: false,
+                providers: vec!["tmdb".into()],
+                conflict: None,
+                released: None,
+            })
+            .collect();
+        let id = r.save_catalog(&title, &episodes)?;
+        let watched: Vec<_> = episodes
+            .iter()
+            .take(10 + i % 45)
+            .map(|e| (e.season, e.number.unwrap()))
+            .collect();
+        r.mark_episodes(ada, id, &watched, true)?;
+        if i < FOLLOWED {
+            r.follow(ada, id)?;
+        }
+        // Some of its episodes are saved, and one was left half way.
+        for (n, episode) in episodes.iter().skip(watched.len()).take(4).enumerate() {
+            let path = format!(
+                "/series/{i}/{}x{}.mkv",
+                episode.season,
+                episode.number.unwrap()
+            );
+            let work = r.add_local_file(Path::new(&path), 1)?.id;
+            let link = CatalogLink {
+                id,
+                episode: Some((episode.season, episode.number.unwrap())),
+            };
+            r.link_work(work, &link, &format!("Series {i:03} · {}", episode.name))?;
+            if n == 0 && i % 3 == 0 {
+                play(work, 900_000)?;
+            }
+        }
+    }
+    for i in 0..FILMS {
+        let work = r
+            .add_local_file(Path::new(&format!("/films/Film {i:04}.mkv")), 1)?
+            .id;
+        // One in four was never matched.
+        if i % 4 > 0 {
+            let mut title = film();
+            title.name = format!("Film {i:04}");
+            title.poster = poster(SERIES + i);
+            title.credits = credits.clone();
+            title.ids = vec![ExternalId {
+                provider: ids::TMDB_MOVIE.into(),
+                value: (20_000 + i).to_string(),
+            }];
+            let id = r.save_catalog(&title, &[])?;
+            r.link_work(work, &CatalogLink { id, episode: None }, &title.name)?;
+        }
+        match i % 5 {
+            0 | 1 => play(work, 2_990_000)?,
+            2 => play(work, 600_000)?,
+            _ => {}
+        }
+    }
+    let title = |i: usize| TitleRef {
+        kind: if i.is_multiple_of(2) {
+            TitleKind::Movie
+        } else {
+            TitleKind::Series
+        },
+        tmdb_id: 50_000 + i as u64,
+        name: format!("Suggestion {i}"),
+        year: Some(2000 + (i % 25) as i32),
+        overview: "People meet, things happen, and not everyone goes home. ".repeat(4),
+        poster: poster(SERIES + FILMS + i),
+        genres: vec!["Drama".into(), "Mystery".into()],
+    };
+    for i in 0..1200 {
+        r.save_card(&Card {
+            title: title(i),
+            makers: vec!["Someone".into()],
+            cast: (0..8).map(|n| format!("Person {n}")).collect(),
+            language: "en".into(),
+            released: Some("2020-01-01".into()),
+        })?;
+        r.set_mark(
+            ada,
+            &Mark {
+                key: (TitleKind::Movie, 90_000 + i as u64),
+                episode: None,
+                what: if i % 3 == 0 { What::Seen } else { What::Rating },
+                value: 1 + (i % 10) as u32,
+                at_ms: now - i as i64 * DAY,
+                name: Some(format!("Elsewhere {i}")),
+                year: Some(1990),
+            },
+        )?;
+    }
+    for i in 0..150 {
+        r.set_feedback(ada, &title(i), Some(true), None)?;
+        r.set_watchlist(ada, &title(200 + i), true)?;
+    }
+    for (n, (shelf, _)) in recommend::SHELVES.iter().enumerate() {
+        let picks: Vec<Picked> = (0..100)
+            .map(|i| {
+                let title = title(400 + n * 100 + i);
+                Picked {
+                    key: title.key(),
+                    name: title.name,
+                    year: title.year,
+                    because: Because {
+                        names: vec!["Series 001".into(), "Film 0002".into()],
+                        ..Default::default()
+                    },
+                }
+            })
+            .collect();
+        r.save_picks(ada, shelf, &picks)?;
+        r.name_shelf(ada, shelf, Some("More like it"))?;
+    }
+    Ok(ada)
+}
+
+/// Prints the median and the worst of `times`.
+fn say(what: &str, mut times: Vec<Duration>) {
+    times.sort();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.;
+    println!(
+        "{what:<34} median {:>8.2} ms   worst {:>8.2} ms",
+        ms(times[times.len() / 2]),
+        ms(times[times.len() - 1])
+    );
+}
+
+fn timed<T>(what: &str, runs: usize, mut f: impl FnMut() -> T) {
+    say(
+        what,
+        (0..runs)
+            .map(|_| {
+                let from = Instant::now();
+                std::hint::black_box(f());
+                from.elapsed()
+            })
+            .collect(),
+    );
+}
+
+/// The time to build, lay out and paint the whole window.
+fn frames(what: &str, cx: &mut VisualTestContext) {
+    let times = (0..60)
+        .map(|_| {
+            cx.update(|window, cx| {
+                window.refresh();
+                let from = Instant::now();
+                window.draw(cx).clear(cx);
+                from.elapsed()
+            })
+        })
+        .collect();
+    say(what, times);
+}
+
+#[gpui::test]
+#[ignore = "prints how long things take, and checks nothing"]
+fn a_large_library(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let kept = std::env::var_os("TORFLIX_PERF_DB").map(std::path::PathBuf::from);
+    let file = kept.unwrap_or_else(|| folder.path().join("perf.db"));
+    let store = Store::inline(Db::open(&file).unwrap());
+    let ada = store.run_blocking(fill).unwrap();
+    let read = |what: &str, f: fn(&Repo, ProfileId)| {
+        timed(what, 15, || {
+            store
+                .run_blocking(move |r| {
+                    f(r, ada);
+                    Ok(())
+                })
+                .unwrap()
+        });
+    };
+    println!();
+    read("Read: Home", |r, p| drop(load_saved(r, p).unwrap()));
+    read("Read: library", |r, p| drop(r.library(p).unwrap()));
+    read("Read: catalog titles", |r, _| {
+        drop(r.work_titles().unwrap())
+    });
+    read("Read: history", |r, p| {
+        drop(r.history(p, now_ms()).unwrap())
+    });
+    read("Read: followed series", |r, p| {
+        let device = r.device_settings().unwrap();
+        let shows = crate::background::readiness::shows(r, p, &device, true, now_ms());
+        drop(shows.unwrap())
+    });
+    timed("Start: profile and Home", 5, || {
+        Start::load(&store, Some("Ada".into())).unwrap()
+    });
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1280.), px(860.)));
+    cx.run_until_parked();
+    let saved = store.run_blocking(move |r| load_saved(r, ada)).unwrap();
+    timed("Interface: new Home applied", 15, || {
+        shell.update_in(cx, |s, window, cx| s.apply_saved(&saved, None, window, cx));
+    });
+    frames("Frame: Home", cx);
+    shell.update_in(cx, |s, window, cx| {
+        let last = s.shelves.len() - 1;
+        s.select(last, 1200, window, cx)
+    });
+    cx.run_until_parked();
+    frames("Frame: Home, end of the library", cx);
+    type Open = fn(&mut Shell, &mut Window, &mut Context<Shell>);
+    let pages: [(&str, Open); 5] = [
+        ("Frame: Activity", |s, w, cx| s.show_activity(w, cx)),
+        ("Frame: Discover", |s, w, cx| s.show_discover(w, cx)),
+        ("Frame: Downloads", |s, w, cx| s.show_downloads(w, cx)),
+        ("Frame: Settings", |s, w, cx| s.show_settings(w, cx)),
+        ("Frame: series page", |s, w, cx| {
+            let open = s.shelves.iter().flat_map(|s| &s.works);
+            let mut open = open.filter_map(|w| w.open.clone());
+            let open = open.find(|o| o.episode.is_some()).unwrap();
+            s.open_card(open, false, w, cx)
+        }),
+    ];
+    for (what, open) in pages {
+        shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+        cx.run_until_parked();
+        shell.update_in(cx, |s, window, cx| open(s, window, cx));
+        cx.run_until_parked();
+        frames(what, cx);
+    }
+    drop(store);
+}
