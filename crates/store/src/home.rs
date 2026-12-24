@@ -15,7 +15,7 @@ use crate::catalog::{CatalogId, CatalogLink};
 use crate::repo::{Repo, now_ms};
 
 /// A movie or series by its TMDB identity, with what Home shows of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TitleRef {
     pub kind: TitleKind,
     pub tmdb_id: u64,

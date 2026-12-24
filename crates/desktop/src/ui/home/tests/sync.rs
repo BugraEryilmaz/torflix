@@ -125,7 +125,7 @@ fn linking_reviews_the_first_merge_then_keeps_devices_in_step(cx: &mut TestAppCo
     // This device watched 5 minutes of it, and some of the sequel.
     let store = memory_store();
     let (first, second) = library(&store, 5, 10);
-    let start = Start::load(&store, Some("Ada".into())).unwrap();
+    let start = Start::load(&store, Some("Ada".into())).wait().unwrap();
     let services = services(store.clone(), 0);
     cx.update(bind_keys);
     let (shell, cx) = cx.add_window_view(move |window, cx| Shell::new(services, start, window, cx));

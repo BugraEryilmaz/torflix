@@ -2,6 +2,7 @@
 //! request in its own transaction, so the interface never waits on disk and
 //! there is exactly one writer.
 
+mod cache;
 mod catalog;
 mod follow;
 mod home;
@@ -34,9 +35,15 @@ pub use sync::{Conflict, Pending, Preview, SyncLink};
 
 pub struct Db {
     conn: Connection,
+    /// Titles read before, until one is saved anew.
+    catalogs: cache::Catalogs,
 }
 
+/// More than the statements Torflix has: each is prepared once.
+const STATEMENTS: usize = 512;
+
 fn configure(conn: &Connection) -> Result<()> {
+    conn.set_prepared_statement_cache_capacity(STATEMENTS);
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     // WAL keeps a crash from corrupting committed transactions. NORMAL can
@@ -53,22 +60,32 @@ impl Db {
         let mut conn = Connection::open(path).context("Cannot open the Torflix database")?;
         configure(&conn)?;
         migrate::run(&mut conn, Some(path))?;
-        Ok(Self { conn })
+        Ok(Self::of(conn))
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory()?;
         configure(&conn)?;
         migrate::run(&mut conn, None)?;
-        Ok(Self { conn })
+        Ok(Self::of(conn))
+    }
+
+    fn of(conn: Connection) -> Self {
+        Self {
+            conn,
+            catalogs: Default::default(),
+        }
     }
 
     /// Run `f` in one transaction. An error rolls everything back.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Repo) -> Result<T>) -> Result<T> {
         let tx = self.conn.transaction()?;
-        let value = f(&Repo::new(&tx))?;
-        tx.commit()?;
-        Ok(value)
+        let done = f(&Repo::new(&tx, &self.catalogs)).and_then(|value| {
+            tx.commit()?;
+            Ok(value)
+        });
+        self.catalogs.settle();
+        done
     }
 
     fn close(self) {
@@ -85,6 +102,14 @@ type Job = Box<dyn FnOnce(&mut Db) + Send>;
 
 /// The result of a queued request.
 pub struct Reply<T>(async_channel::Receiver<Result<T>>);
+
+impl<T> Reply<T> {
+    /// Block the calling thread until the result is there. Only for startup
+    /// and tests.
+    pub fn wait(self) -> Result<T> {
+        self.0.recv_blocking().map_err(|_| closed())?
+    }
+}
 
 impl<T: Send + 'static> std::future::IntoFuture for Reply<T> {
     type Output = Result<T>;
@@ -206,7 +231,7 @@ impl Store {
         &self,
         f: impl FnOnce(&Repo) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.submit(f).recv_blocking().map_err(|_| closed())?
+        self.run(f).wait()
     }
 
     /// Finish queued work, checkpoint the log and close the database. Later

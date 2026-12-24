@@ -130,6 +130,11 @@ fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::S
                 continue;
             }
         };
+        // A profile no longer synced leaves nothing to wake up for.
+        due.retain(|profile, _| {
+            let mut links = links.iter();
+            links.any(|l| l.enabled && l.profile == *profile) && credentials.contains_key(profile)
+        });
         for link in links.into_iter().filter(|l| l.enabled) {
             let profile = link.profile;
             let Some(credential) = credentials.get(&profile) else {

@@ -2,6 +2,7 @@
 //! database with the active profile's history. With `--samples`, generated
 //! cards exercise layout, long titles, delayed artwork and virtualization.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 
 use gpui::SharedString;
@@ -12,7 +13,7 @@ use torflix_core::{Progress, WorkId, WorkKind};
 use torflix_store::{CatalogId, TitleRef};
 
 /// What a card plays.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     File(PathBuf),
     /// File `file` of a saved torrent.
@@ -26,7 +27,7 @@ pub enum Source {
 pub(crate) const TRANSIENT: u64 = 1 << 40;
 
 /// A catalog movie or episode a card opens on its title page.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Open {
     pub title: TitleRef,
     /// The saved catalog title, which opens without the network.
@@ -35,7 +36,7 @@ pub struct Open {
 }
 
 /// A few words over a card's poster: Ready to play, New, Fri 14 Jan.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Badge {
     pub text: SharedString,
     pub tone: Tone,
@@ -90,6 +91,32 @@ pub struct Work {
 pub(crate) enum Subject {
     Episode(CatalogId, Number),
     Card(u64),
+}
+
+impl Hash for Work {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is not forgotten.
+        let Self {
+            id,
+            work,
+            title,
+            detail,
+            caption,
+            source,
+            provisional,
+            played,
+            duration,
+            watched,
+            open,
+            artwork,
+            suggestion,
+            badge,
+            copy,
+        } = self;
+        (id, work, title, detail, caption, source, provisional).hash(state);
+        (played.to_bits(), duration.map(f64::to_bits), watched).hash(state);
+        (open, artwork, suggestion, badge, copy).hash(state);
+    }
 }
 
 impl Work {
@@ -292,6 +319,44 @@ pub struct Saved {
     pub stopped: std::collections::HashSet<torflix_core::policy::suggest::Key>,
     /// A new profile that has not chosen what it likes yet.
     pub fresh: bool,
+}
+
+impl Saved {
+    /// The same for two readings that show the same Home.
+    pub fn digest(&self) -> u64 {
+        /// A map or a set, whose order is not its own.
+        fn unordered<T: Hash>(items: impl IntoIterator<Item = T>) -> u64 {
+            items.into_iter().fold(0, |sum: u64, item| {
+                let mut one = DefaultHasher::new();
+                item.hash(&mut one);
+                sum.wrapping_add(one.finish())
+            })
+        }
+        let Self {
+            continuing,
+            library,
+            titles,
+            badges,
+            up_next,
+            newly,
+            coming,
+            recommended,
+            new,
+            lesser,
+            interests,
+            different,
+            watchlist,
+            favorites,
+            stopped,
+            fresh,
+        } = self;
+        let mut all = DefaultHasher::new();
+        (continuing, library, up_next, newly, coming, recommended).hash(&mut all);
+        (new, lesser, interests, different, watchlist, favorites).hash(&mut all);
+        (unordered(titles), unordered(badges), unordered(stopped)).hash(&mut all);
+        fresh.hash(&mut all);
+        all.finish()
+    }
 }
 
 /// Titles that stress wrapping, shaping and fallback fonts.

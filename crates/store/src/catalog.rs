@@ -1,6 +1,8 @@
 //! The catalog, work links, a work's several sources, provider health and
 //! feed cursors.
 
+use std::sync::Arc;
+
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::catalog::{
@@ -17,7 +19,7 @@ use crate::repo::{NewTorrent, Repo, now_ms};
 pub type CatalogId = i64;
 
 /// The catalog movie, or episode of a series, a work plays.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CatalogLink {
     pub id: CatalogId,
     /// Season and episode, for a series.
@@ -154,6 +156,7 @@ impl Repo<'_> {
                 names[1]
             );
         }
+        self.catalogs.outdated(known.first().copied());
         let values = params![
             title.kind.as_str(),
             title.name,
@@ -288,12 +291,19 @@ impl Repo<'_> {
         Ok(id)
     }
 
-    pub fn catalog(&self, id: CatalogId) -> Result<Option<SavedCatalog>> {
-        let mut saved = self.catalog_as_given(id)?;
-        if let Some(saved) = &mut saved {
-            date_by_next(&mut saved.episodes);
+    /// A saved title. Home and background work read the same series again
+    /// and again, so what was read is kept until a title is saved.
+    pub fn catalog(&self, id: CatalogId) -> Result<Option<Arc<SavedCatalog>>> {
+        if let Some(known) = self.catalogs.get(id) {
+            return Ok(Some(known));
         }
-        Ok(saved)
+        let Some(mut saved) = self.catalog_as_given(id)? else {
+            return Ok(None);
+        };
+        date_by_next(&mut saved.episodes);
+        let saved = Arc::new(saved);
+        self.catalogs.keep(&saved);
+        Ok(Some(saved))
     }
 
     /// A saved title with only the dates its providers gave.
@@ -834,6 +844,45 @@ mod tests {
             provenance: r#"[{"provider":"archive"}]"#.into(),
             verified: Some((5, 8_000_000)),
         }
+    }
+
+    /// A title read again is the one read before, until it is saved anew;
+    /// a save that is rolled back leaves what was there.
+    #[test]
+    fn a_title_is_read_once_until_it_is_saved_anew() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut dark = title("Dark", &[(ids::TMDB_TV, "70523")]);
+        let secrets = [episode(1, Some(1), "Secrets")];
+        let id = db.transaction(|r| r.save_catalog(&dark, &secrets)).unwrap();
+        let other = title("1899", &[(ids::TMDB_TV, "90669")]);
+        let other = db.transaction(|r| r.save_catalog(&other, &[])).unwrap();
+        let mut read = |id| db.transaction(|r| Ok(r.catalog(id)?.unwrap())).unwrap();
+        let (first, beside) = (read(id), read(other));
+        assert!(Arc::ptr_eq(&first, &read(id)));
+
+        dark.overview = "Never kept.".into();
+        let failed: Result<()> = db.transaction(|r| {
+            r.save_catalog(&dark, &[])?;
+            assert_eq!(r.catalog(id)?.unwrap().title.overview, "Never kept.");
+            bail!("the transaction fails")
+        });
+        assert!(failed.is_err());
+        let mut read = |id| db.transaction(|r| Ok(r.catalog(id)?.unwrap())).unwrap();
+        assert_eq!(read(id), first);
+
+        dark.overview = "Kept.".into();
+        db.transaction(|r| {
+            // Read before it is saved in the same transaction.
+            r.catalog(id)?;
+            r.save_catalog(&dark, &secrets)
+        })
+        .unwrap();
+        let mut read = |id| db.transaction(|r| Ok(r.catalog(id)?.unwrap())).unwrap();
+        assert_eq!(read(id).title.overview, "Kept.");
+        assert!(
+            Arc::ptr_eq(&beside, &read(other)),
+            "another title stays read"
+        );
     }
 
     #[test]

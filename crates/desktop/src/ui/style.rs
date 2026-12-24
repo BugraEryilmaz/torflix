@@ -298,7 +298,7 @@ pub fn busy(id: &'static str, text: &str, why: &'static str) -> Stateful<gpui::D
 pub const DISABLED_TEXT: u32 = 0x6d6b85;
 
 /// What a status says at a glance, before its words are read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tone {
     /// It plays now.
     Good,

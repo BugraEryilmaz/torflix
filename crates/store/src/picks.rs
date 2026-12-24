@@ -120,27 +120,32 @@ impl Repo<'_> {
     /// A title that was suggested, as Home shows it: from its card, or from
     /// a list it was on.
     pub fn suggested_title(&self, key: Key) -> Result<Option<TitleRef>> {
-        if let Some(card) = self.card(key)? {
-            return Ok(Some(card.title));
-        }
-        Ok(self
-            .tx
-            .prepare_cached(
-                "SELECT name, year, overview, poster, genres FROM suggestions
-                 WHERE kind = ?1 AND tmdb_id = ?2 LIMIT 1",
-            )?
-            .query_row(params![key.0.as_str(), key.1 as i64], |r| {
-                Ok(TitleRef {
-                    kind: key.0,
-                    tmdb_id: key.1,
-                    name: r.get(0)?,
-                    year: r.get(1)?,
-                    overview: r.get(2)?,
-                    poster: r.get(3)?,
-                    genres: home::genres(&r.get::<_, String>(4)?),
+        // Without the people on the card, which nobody looks at here.
+        for sql in [
+            "SELECT name, year, overview, poster, genres FROM title_cards
+             WHERE kind = ?1 AND tmdb_id = ?2",
+            "SELECT name, year, overview, poster, genres FROM suggestions
+             WHERE kind = ?1 AND tmdb_id = ?2 LIMIT 1",
+        ] {
+            let found = self
+                .tx
+                .query_row(sql, params![key.0.as_str(), key.1 as i64], |r| {
+                    Ok(TitleRef {
+                        kind: key.0,
+                        tmdb_id: key.1,
+                        name: r.get(0)?,
+                        year: r.get(1)?,
+                        overview: r.get(2)?,
+                        poster: r.get(3)?,
+                        genres: home::genres(&r.get::<_, String>(4)?),
+                    })
                 })
-            })
-            .optional()?)
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
     }
 
     /// Titles with a card.

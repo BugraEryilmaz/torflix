@@ -353,76 +353,78 @@ fn main() {
         };
         play.get_or_insert(work);
     }
-    let start =
-        Start::load(&store, args.profile.clone()).unwrap_or_else(|e| fail(format!("{e:#}"), 1));
-    if args.play && start.active.is_none() {
-        fail("--play needs a profile: add --profile NAME", 2);
-    }
+    // Home is read while the graphics start: neither waits for the other.
+    let start = Start::load(&store, args.profile.clone());
     let play = play.filter(|_| args.play);
     let http = torflix_providers::Http::new(None)
         .unwrap_or_else(|e| fail(format!("Cannot start the HTTP client: {e:#}"), 1));
     let http = std::sync::Arc::new(http);
     let credentials = Credentials::os();
-    // Following and preparation run while the app does, but not in timed
-    // probe runs, which measure playback alone.
-    let (background, live) = if play.is_none() && args.bench.is_none() {
-        let live = std::sync::Arc::new(background::Live::new(http.clone(), &credentials, &device));
-        let background = background::Background::start(background::Setup {
-            store: store.clone(),
-            providers: live.clone(),
-            notifier: std::sync::Arc::new(platform::notify::Os),
-            http: http.clone(),
-            config: config.clone(),
-            device: device.clone(),
-            profile: start.active.as_ref().map(|a| a.profile.id),
-            battery: platform::power::on_battery,
-        });
-        (Some(background), Some(live))
-    } else {
-        (None, None)
-    };
-    // Watch sync runs only for profiles the viewer linked, and not in timed
-    // probe runs.
-    let syncer =
-        (play.is_none() && args.bench.is_none()).then(|| sync::Syncer::start(store.clone()));
-    // Timed probe runs measure playback alone.
-    let updater = if play.is_none() && args.bench.is_none() {
-        updates::Updater::start(&paths, device.updates, relaunch)
-    } else {
-        Err("Not checked in timed runs".into())
-    };
-    let data_dir = paths.data.clone();
-    // Windows starts Torflix without options, so a run with a data folder of
-    // its own has nothing to register.
-    let startup = match data_root {
-        Some(_) => None,
-        None => Startup::installed(),
-    };
-    if let Some(startup) = &startup {
-        startup.follow();
-    }
-    let services = Services {
-        syncer,
-        updater,
-        startup,
-        store,
-        credentials,
-        paths,
-        config,
-        http,
-        samples: args.samples,
-        artwork_delay: args.artwork_delay,
-        background,
-        live,
-    };
-    let (bench, background, hidden, want_tray) =
-        (args.bench, args.background, args.hidden, args.tray);
-
-    let has_background = services.background.is_some();
     let (send, commands) = async_channel::unbounded();
     let second_launch = send.clone();
     instance.on_show(move || second_launch.try_send(tray::Command::Show).is_ok());
     gpui_platform::application().run(move |cx: &mut App| {
+        let start = start.wait().unwrap_or_else(|e| fail(format!("{e:#}"), 1));
+        if args.play && start.active.is_none() {
+            fail("--play needs a profile: add --profile NAME", 2);
+        }
+        // Following and preparation run while the app does, but not in timed
+        // probe runs, which measure playback alone.
+        let (background, live) = if play.is_none() && args.bench.is_none() {
+            let live =
+                std::sync::Arc::new(background::Live::new(http.clone(), &credentials, &device));
+            let background = background::Background::start(background::Setup {
+                store: store.clone(),
+                providers: live.clone(),
+                notifier: std::sync::Arc::new(platform::notify::Os),
+                http: http.clone(),
+                config: config.clone(),
+                device: device.clone(),
+                profile: start.active.as_ref().map(|a| a.profile.id),
+                battery: platform::power::on_battery,
+            });
+            (Some(background), Some(live))
+        } else {
+            (None, None)
+        };
+        // Watch sync runs only for profiles the viewer linked, and not in timed
+        // probe runs.
+        let syncer =
+            (play.is_none() && args.bench.is_none()).then(|| sync::Syncer::start(store.clone()));
+        // Timed probe runs measure playback alone.
+        let updater = if play.is_none() && args.bench.is_none() {
+            updates::Updater::start(&paths, device.updates, relaunch)
+        } else {
+            Err("Not checked in timed runs".into())
+        };
+        let data_dir = paths.data.clone();
+        // Windows starts Torflix without options, so a run with a data folder
+        // of its own has nothing to register.
+        let startup = match data_root {
+            Some(_) => None,
+            None => Startup::installed(),
+        };
+        if let Some(startup) = &startup {
+            startup.follow();
+        }
+        let services = Services {
+            syncer,
+            updater,
+            startup,
+            store,
+            credentials,
+            paths,
+            config,
+            http,
+            samples: args.samples,
+            artwork_delay: args.artwork_delay,
+            background,
+            live,
+        };
+        let (bench, background, hidden, want_tray) =
+            (args.bench, args.background, args.hidden, args.tray);
+
+        let has_background = services.background.is_some();
         ui::home::bind_keys(cx);
         // A scrolling measurement moves the shelves itself.
         cx.set_reduce_motion(bench.is_some() || platform::motion::reduced());

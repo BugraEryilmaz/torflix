@@ -281,7 +281,7 @@ impl SourceSearch {
 }
 
 pub struct TitleView {
-    pub catalog: SavedCatalog,
+    pub catalog: Arc<SavedCatalog>,
     pub poster: Option<PathBuf>,
     pub season: Option<u32>,
     /// Index into the catalog's episodes.
@@ -1515,7 +1515,7 @@ impl Shell {
     /// source as soon as one is found; a series waits for an episode.
     pub fn show_title(
         &mut self,
-        catalog: SavedCatalog,
+        catalog: Arc<SavedCatalog>,
         poster: Option<PathBuf>,
         play: bool,
         window: &mut Window,

@@ -48,7 +48,9 @@ fn open_store<'a>(
     cx.update(bind_keys);
     // Tests read where things end up. Those about motion turn it on.
     cx.update(|cx| cx.set_reduce_motion(true));
-    let start = Start::load(&store, profile.map(str::to_owned)).unwrap();
+    let start = Start::load(&store, profile.map(str::to_owned))
+        .wait()
+        .unwrap();
     let services = services(store, samples);
     cx.add_window_view(move |window, cx| Shell::new(services, start, window, cx))
 }
@@ -344,15 +346,17 @@ fn screen_readers_see_labelled_virtualized_shelves(cx: &mut TestAppContext) {
         assert!(tree.contains(shelf), "{shelf} missing");
     }
     // Every label carries the whole title, however the card truncates it.
-    let long = shell.read_with(cx, |s, _| {
-        s.shelves
-            .iter()
-            .flat_map(|s| s.works.iter().take(4))
-            .map(|w| w.title.clone())
-            .max_by_key(|t| t.len())
+    let (shelf, long) = shell.read_with(cx, |s, _| {
+        let shelves = s.shelves.iter().enumerate();
+        shelves
+            .flat_map(|(i, s)| s.works.iter().take(4).map(move |w| (i, w.title.clone())))
+            .max_by_key(|(_, t)| t.len())
             .unwrap()
     });
     assert!(long.len() > 60, "{long}");
+    shell.update_in(cx, |s, window, cx| s.select(shelf, 0, window, cx));
+    cx.run_until_parked();
+    let tree = a11y(cx);
     assert!(tree.contains(long.as_ref()), "{long} missing");
     // Only cards near the viewport exist, not 2000.
     let options = tree.matches("ListBoxOption").count();
@@ -1810,7 +1814,7 @@ fn catalog_store(
     title: torflix_core::catalog::CatalogTitle,
     episodes: Vec<torflix_core::catalog::CatalogEpisode>,
     region: Option<&str>,
-) -> (Store, torflix_store::SavedCatalog) {
+) -> (Store, Arc<torflix_store::SavedCatalog>) {
     let store = memory_store();
     let region = region.map(str::to_owned);
     let saved = store
@@ -2353,8 +2357,9 @@ fn a_failure_stays_with_its_title(cx: &mut TestAppContext) {
 
     // Home, then another title: as a click on a card does.
     let mut other = saved.clone();
-    other.id += 1;
-    other.title.name = "Wing It".into();
+    let changed = Arc::make_mut(&mut other);
+    changed.id += 1;
+    changed.title.name = "Wing It".into();
     shell.update_in(cx, |s, window, cx| {
         s.show_home(window, cx);
         s.show_title(other, None, false, window, cx);
@@ -5743,6 +5748,7 @@ mod perf;
 mod pictures;
 mod programs;
 mod rate;
+mod reading;
 mod seasons;
 mod still;
 mod taste;

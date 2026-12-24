@@ -1,5 +1,7 @@
 //! Downloading a season from its series' page.
 
+use std::sync::Arc;
+
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use torflix_core::catalog::CatalogEpisode;
 use torflix_store::{SavedCatalog, Store};
@@ -10,7 +12,7 @@ use crate::ui::home::{Page, Shell};
 use crate::ui::menu::Command;
 
 /// A series of four episodes, the last of which has not aired.
-fn coastline() -> (Store, SavedCatalog) {
+fn coastline() -> (Store, Arc<SavedCatalog>) {
     let (store, _ada) = ada_store(false);
     let saved = store
         .run_blocking(|r| {
@@ -33,7 +35,7 @@ fn coastline() -> (Store, SavedCatalog) {
 fn show(
     shell: &Entity<Shell>,
     cx: &mut VisualTestContext,
-    saved: SavedCatalog,
+    saved: Arc<SavedCatalog>,
     torrents_allowed: bool,
 ) {
     shell.update_in(cx, |s, window, cx| {
@@ -121,7 +123,7 @@ fn an_open_page_follows_a_series_numbered_otherwise(cx: &mut TestAppContext) {
     let mut more = saved.episodes.clone();
     more.push(episode(5, "Swell", None, None));
     let shown = refresh(cx, more.clone());
-    assert_eq!(shown, (saved.episodes, Some(1), Some(1)));
+    assert_eq!(shown, (saved.episodes.clone(), Some(1), Some(1)));
 
     // The last two are a season of their own now.
     for (number, episode) in (1..).zip(&mut more[2..]) {

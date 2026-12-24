@@ -635,7 +635,9 @@ impl Repo<'_> {
             if title.name.is_empty() {
                 let number = title.key.1.to_string();
                 let known = match self.catalog_by_id(ids::tmdb(title.key.0), &number)? {
-                    Some(id) => self.catalog(id)?.map(|c| (c.title.name, c.title.year)),
+                    Some(id) => self
+                        .catalog(id)?
+                        .map(|c| (c.title.name.clone(), c.title.year)),
                     None => self.suggested_title(title.key)?.map(|t| (t.name, t.year)),
                 };
                 if let Some((name, year)) = known {

@@ -105,7 +105,7 @@ fn describe(r: &Repo, key: Key) -> Result<Option<Described>> {
         return Ok(None);
     };
     Ok(r.catalog(id)?.map(|saved| {
-        let title = saved.title;
+        let title = &saved.title;
         let job = match key.0 {
             TitleKind::Movie => "Director",
             TitleKind::Series => "Creator",
@@ -117,9 +117,9 @@ fn describe(r: &Repo, key: Key) -> Result<Option<Described>> {
         Described {
             makers: names(&|c| !c.cast && c.role == job),
             cast: names(&|c| c.cast),
-            overview: title.overview,
-            genres: title.genres,
-            language: title.original_language.unwrap_or_default(),
+            overview: title.overview.clone(),
+            genres: title.genres.clone(),
+            language: title.original_language.clone().unwrap_or_default(),
             year: title.year,
         }
     }))

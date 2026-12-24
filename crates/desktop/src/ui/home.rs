@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnimationExt, App, Context, FocusHandle, FontWeight, KeyBinding, Orientation,
-    PathPromptOptions, Role, ScrollHandle, SharedString, Task, Window, actions, canvas, div, point,
-    prelude::*, px, rgb,
+    AnimationExt, App, Bounds, Context, FocusHandle, FontWeight, KeyBinding, Orientation,
+    PathPromptOptions, Pixels, Role, ScrollHandle, SharedString, Task, Window, actions, canvas,
+    div, point, prelude::*, px, rgb,
 };
 use torflix_core::policy::health::Health;
 use torflix_core::{DeviceSettings, Profile, ProfileId, ProfileSettings, WorkId};
 use torflix_providers::Http;
-use torflix_store::Store;
+use torflix_store::{Reply, Store};
 
 use crate::Config;
 use crate::background::{Background, Command as BackgroundCommand, Event as BackgroundEvent, Live};
@@ -352,6 +352,8 @@ pub struct Active {
     pub profile: Profile,
     pub settings: ProfileSettings,
     pub saved: Saved,
+    /// What `saved` shows, to tell the next reading from it.
+    pub digest: u64,
 }
 
 /// What the window opens with, read before it appears.
@@ -366,8 +368,8 @@ pub struct Start {
 impl Start {
     /// Load the profiles, choosing one if `preferred` names it (creating it
     /// if needed) or if only one exists. Otherwise the picker opens.
-    pub fn load(store: &Store, preferred: Option<String>) -> anyhow::Result<Self> {
-        store.run_blocking(move |r| {
+    pub fn load(store: &Store, preferred: Option<String>) -> Reply<Self> {
+        store.run(move |r| {
             let mut profiles = r.profiles()?;
             let chosen = match preferred {
                 Some(name) => {
@@ -404,9 +406,11 @@ impl Start {
 
 pub(crate) fn load_active(r: &torflix_store::Repo, profile: Profile) -> anyhow::Result<Active> {
     r.use_profile(profile.id)?;
+    let saved = load_saved(r, profile.id)?;
     Ok(Active {
         settings: r.profile_settings(profile.id)?,
-        saved: load_saved(r, profile.id)?,
+        digest: saved.digest(),
+        saved,
         profile,
     })
 }
@@ -451,6 +455,35 @@ impl Page {
         )
     }
 }
+
+/// One reading of Home at a time: whatever is asked during it is answered
+/// by one more after it.
+#[derive(Default)]
+struct Reading {
+    on: bool,
+    #[cfg(test)]
+    times: usize,
+    /// How often the shelves were filled from one.
+    #[cfg(test)]
+    applied: usize,
+    again: bool,
+    /// The card to select after the next one, for the profile that asked.
+    select: Option<(ProfileId, u64)>,
+    /// What the shelves show, by its digest, and whether its cards were held
+    /// in their places. None once something else filled the shelves.
+    shown: Option<(u64, bool)>,
+}
+
+/// Background work tells of each thing it did, dozens at once after a start.
+/// The first is shown at once, and those within [`NEWS`] of it together.
+#[derive(Default)]
+pub(crate) struct News {
+    pub settling: bool,
+    pub more: bool,
+}
+
+/// How long news from the background is gathered.
+pub(crate) const NEWS: Duration = Duration::from_millis(400);
 
 /// What to do once the running session has saved its last checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -569,6 +602,10 @@ pub struct Shell {
     /// Home was opened from its tab and nothing was chosen on it since: once
     /// its cards are in order, the first of each shelf is the chosen one.
     fresh_visit: bool,
+    /// Home being read again, and what was asked meanwhile.
+    reading: Reading,
+    /// News from background work that is still coming in.
+    pub(crate) news: News,
     /// The page shown last, the title it was of, and how many times either
     /// changed: each change eases the new page in.
     page_shown: (Page, Option<torflix_store::CatalogId>, usize),
@@ -801,6 +838,8 @@ impl Shell {
             page_hold: Default::default(),
             arranged: false,
             fresh_visit: false,
+            reading: Reading::default(),
+            news: News::default(),
             page_shown: (Page::Home, None, 0),
             header_bottom: Default::default(),
             store,
@@ -1174,11 +1213,9 @@ impl Shell {
         // News from the background, with the keys on a tab or a button: they
         // stay there, and the shelves only take their new places.
         let elsewhere = select.is_none() && self.off_shelves(window, cx);
-        // Cards do not change places under the viewer. They take their own
-        // order when Home comes up, or while another window is in front.
-        let looking = self.page == Page::Home && self.arranged && window.is_window_active();
-        let keep = select.is_none() && looking;
+        let keep = select.is_none() && self.holds_places(window);
         self.arranged = self.page == Page::Home;
+        self.reading.shown = None;
         let fresh = std::mem::take(&mut self.fresh_visit);
         let titles: Vec<&'static str> = self.shelves.iter().map(|s| s.title).collect();
         // A refresh while the viewer chooses genres leaves the keys there, and
@@ -1357,6 +1394,7 @@ impl Shell {
             self.settings_page.taste.reset();
         }
         self.apply_saved(&active.saved, select, window, cx);
+        self.reading.shown = Some((active.digest, false));
         self.focus_shelf(window, cx);
         if self.welcome.is_some() {
             self.focus_welcome(window, cx);
@@ -1375,6 +1413,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        {
+            self.reading.applied += 1;
+        }
         // A title leaves the watchlist by itself once it is watched.
         self.watchlist = saved
             .watchlist
@@ -1436,19 +1478,62 @@ impl Shell {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
-        let reply = self.store.run(move |r| load_saved(r, profile));
+        if self.reading.on {
+            self.reading.again = true;
+            if let Some(card) = card {
+                self.reading.select = Some((profile, card));
+            }
+            return;
+        }
+        self.reading.on = true;
+        #[cfg(test)]
+        {
+            self.reading.times += 1;
+        }
+        let reply = self.store.run(move |r| {
+            let saved = load_saved(r, profile)?;
+            Ok((saved.digest(), saved))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
-            let _ = this.update_in(cx, |shell, window, cx| match saved {
-                // The profile may have changed while this was loading.
-                Ok(saved) if shell.profile.as_ref().map(|p| p.id) == Some(profile) => {
-                    shell.apply_saved(&saved, card, window, cx);
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.reading.on = false;
+                let current = shell.profile.as_ref().map(|p| p.id);
+                match saved {
+                    // The profile may have changed while this was loading.
+                    Ok((digest, saved)) if current == Some(profile) => {
+                        if card.is_some() || !shell.shows_already(digest, window) {
+                            let held = card.is_none() && shell.holds_places(window);
+                            shell.apply_saved(&saved, card, window, cx);
+                            shell.reading.shown = Some((digest, held));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => shell.unread("The library could not be read.", &e, cx),
                 }
-                Ok(_) => {}
-                Err(e) => shell.unread("The library could not be read.", &e, cx),
+                if std::mem::take(&mut shell.reading.again) {
+                    let select = shell.reading.select.take();
+                    let select = select.filter(|(p, _)| current == Some(*p));
+                    shell.refresh(select.map(|(_, card)| card), window, cx);
+                }
             });
         })
         .detach();
+    }
+
+    /// Cards do not change places under the viewer. They take their own
+    /// order when Home comes up, or while another window is in front.
+    fn holds_places(&self, window: &Window) -> bool {
+        self.page == Page::Home && self.arranged && window.is_window_active()
+    }
+
+    /// Home shows what was read already, each card where it would go now.
+    fn shows_already(&self, digest: u64, window: &Window) -> bool {
+        let Some((shown, held)) = self.reading.shown else {
+            return false;
+        };
+        let arranged = self.page == Page::Home && self.arranged && !self.fresh_visit;
+        arranged && shown == digest && (!held || self.holds_places(window))
     }
 
     /// Something saved on this computer could not be read: said plainly,
@@ -1981,9 +2066,14 @@ impl Shell {
         let used = shelf.viewport();
         let (left, width) = used;
         let width = if width > 0. { width } else { viewport_fallback };
-        // Render only the cards in view, plus two on each side.
+        // Render only the cards in view, plus two on each side, and none of a
+        // shelf far above or below: its row keeps its place without them.
+        let near = self.near(index, window);
         let first = ((left / stride).floor() as usize).saturating_sub(2);
-        let last = (((left + width) / stride).ceil() as usize + 2).min(count);
+        let last = match near {
+            true => (((left + width) / stride).ceil() as usize + 2).min(count),
+            false => first,
+        };
         let (poster_w, poster_h) = crate::ui::card::poster_size(card, scale);
         let mut cards = Vec::with_capacity(last.saturating_sub(first));
         for item in first..last {
@@ -2124,10 +2214,16 @@ impl Shell {
                             // when the window widens at the end of a shelf.
                             .child({
                                 let scroll = shelf.scroll.clone();
+                                let page = self.page_scroll.clone();
                                 canvas(
-                                    move |_, window, _| {
+                                    move |bounds, window, _| {
                                         let (left, width) = viewport(&scroll);
-                                        if (left - used.0).abs() > 0.5
+                                        // A shelf may have come near as others
+                                        // above it went.
+                                        let view = page.bounds();
+                                        let came = !near && close(bounds.top(), bounds.top(), view);
+                                        if came
+                                            || (left - used.0).abs() > 0.5
                                             || (width - used.1).abs() > 0.5
                                         {
                                             window.request_animation_frame();
@@ -2140,6 +2236,28 @@ impl Shell {
                             }),
                     ),
             )
+    }
+
+    /// Whether a shelf is in view or so close that its cards are made ready.
+    fn near(&self, index: usize, window: &Window) -> bool {
+        // The keys are on it, and move the page to it.
+        if index == self.current {
+            return true;
+        }
+        let view = self.page_scroll.bounds();
+        let place = self.page_scroll.bounds_for_item(self.shelf_place(index));
+        match place.filter(|_| view.size.height > px(0.)) {
+            Some(place) => {
+                let offset = self.page_scroll.offset().y;
+                close(place.top() + offset, place.bottom() + offset, view)
+            }
+            // Not laid out yet: every row is about as high as its cards.
+            None => {
+                let rem = window.rem_size();
+                let row = crate::ui::card::card_height(self.shelves[index].card.get(), rem);
+                row * index as f32 <= window.viewport_size().height
+            }
+        }
     }
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2381,7 +2499,7 @@ impl Shell {
         };
         let mut bench = self.bench.take().unwrap();
         println!(
-            "Scroll bench: {} frames over {:.0} px of {} ({} cards), {} posters decoded",
+            "Scroll bench: {} frames over {:.0} px of {} ({} cards), {} posters kept",
             bench.intervals.len(),
             bench.scrolled,
             self.shelves[bench.shelf].title,
@@ -2392,12 +2510,15 @@ impl Shell {
             stats("Frame interval", &mut bench.intervals);
             stats("Element build", &mut bench.renders);
         }
-        println!(
-            "Working set after scrolling: {} posters kept",
-            self.posters.loaded()
-        );
         self.quit(cx);
     }
+}
+
+/// Whether part of what lies from `top` to `bottom` is in view, or at most
+/// half a view away.
+fn close(top: Pixels, bottom: Pixels, view: Bounds<Pixels>) -> bool {
+    let beyond = view.size.height / 2.;
+    bottom >= view.top() - beyond && top <= view.bottom() + beyond
 }
 
 impl Render for Shell {

@@ -294,6 +294,11 @@ pub fn file_language(path: &str) -> Option<String> {
         .then(|| lang.to_ascii_lowercase())
 }
 
+/// How often the player is looked at while it plays.
+const SAMPLE: Duration = Duration::from_millis(500);
+/// How often while a picture that is up is not moving yet.
+const SOON: Duration = Duration::from_millis(20);
+
 fn sample(
     mpv: &Mpv,
     clock: f64,
@@ -788,6 +793,9 @@ pub unsafe fn play(
     };
     let mut notice = String::new();
     let mut deadline = Instant::now();
+    // A picture came up, after opening or a seek: until this is over it is
+    // looked at often, so what waits for it hears within a frame or two.
+    let mut fresh: Option<Instant> = None;
     let mut last = Snapshot::default();
     // Playlist entries: the one playing, and replaced ones whose end must
     // be ignored.
@@ -827,6 +835,8 @@ pub unsafe fn play(
             }
             Update::Restart => {
                 presented |= loaded;
+                deadline = Instant::now();
+                fresh = Some(deadline + SAMPLE);
                 if pending.as_ref().is_some_and(|p| p.loaded) {
                     restarted = true;
                 }
@@ -1097,7 +1107,9 @@ pub unsafe fn play(
                 };
             }
             emit(last.clone());
-            deadline = Instant::now() + Duration::from_millis(500);
+            let now = Instant::now();
+            fresh = fresh.filter(|until| starving && now < *until);
+            deadline = now + if fresh.is_some() { SOON } else { SAMPLE };
         }
     }
 }

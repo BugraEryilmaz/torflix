@@ -249,6 +249,14 @@ fn a_large_library(cx: &mut TestAppContext) {
         });
     };
     println!();
+    let art = tempfile::tempdir().unwrap();
+    let grain =
+        |x: u32, y: u32| image::Rgb([(x / 2) as u8, (y / 2) as u8, (x / 9 * 9 + y / 9) as u8]);
+    let picture = image::RgbImage::from_fn(342, 513, grain);
+    picture.save(art.path().join("w342-a.jpg")).unwrap();
+    timed("Poster: read and fitted", 15, || {
+        crate::ui::poster::artwork_image(art.path(), "/a.jpg", None, 225, 338).unwrap()
+    });
     read("Read: Home", |r, p| drop(load_saved(r, p).unwrap()));
     read("Read: library", |r, p| drop(r.library(p).unwrap()));
     read("Read: catalog titles", |r, _| {
@@ -257,13 +265,25 @@ fn a_large_library(cx: &mut TestAppContext) {
     read("Read: history", |r, p| {
         drop(r.history(p, now_ms()).unwrap())
     });
+    read("Read: watched episodes of every series", |r, p| {
+        for id in r.started_series(p).unwrap() {
+            drop(r.watched_episodes(p, id).unwrap());
+        }
+    });
+    read("Read: suggestions", |r, p| {
+        for (shelf, _) in recommend::SHELVES {
+            for pick in r.picks(p, shelf).unwrap() {
+                drop(r.suggested_title(pick.key).unwrap());
+            }
+        }
+    });
     read("Read: followed series", |r, p| {
         let device = r.device_settings().unwrap();
         let shows = crate::background::readiness::shows(r, p, &device, true, now_ms());
         drop(shows.unwrap())
     });
     timed("Start: profile and Home", 5, || {
-        Start::load(&store, Some("Ada".into())).unwrap()
+        Start::load(&store, Some("Ada".into())).wait().unwrap()
     });
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_resize(size(px(1280.), px(860.)));
@@ -295,7 +315,7 @@ fn a_large_library(cx: &mut TestAppContext) {
     for (what, open) in pages {
         shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
         cx.run_until_parked();
-        shell.update_in(cx, |s, window, cx| open(s, window, cx));
+        shell.update_in(cx, open);
         cx.run_until_parked();
         frames(what, cx);
     }

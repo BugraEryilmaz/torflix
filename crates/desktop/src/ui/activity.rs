@@ -15,7 +15,7 @@ use torflix_torrent::Cache;
 use crate::background::Command as BackgroundCommand;
 use crate::background::readiness::{Show, shows};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
-use crate::ui::home::{Page, Shell};
+use crate::ui::home::{NEWS, Page, Shell};
 use crate::ui::library::Open;
 use crate::ui::status::{ago, air_day, now_ms, of};
 use crate::ui::style;
@@ -224,6 +224,21 @@ impl Shell {
 
     /// Background work changed something.
     pub(crate) fn background_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.news.settling {
+            self.news.more = true;
+            return;
+        }
+        self.news.settling = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(NEWS).await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.news.settling = false;
+                if std::mem::take(&mut shell.news.more) {
+                    shell.background_changed(window, cx);
+                }
+            });
+        })
+        .detach();
         self.count_unread(cx);
         match self.page {
             // Up Next, Newly Available and Coming Soon follow schedules and finds.
@@ -267,7 +282,7 @@ impl Shell {
             for queued in r.jobs()? {
                 let name = |catalog: i64| -> anyhow::Result<String> {
                     Ok(r.catalog(catalog)?
-                        .map(|c| c.title.name)
+                        .map(|c| c.title.name.clone())
                         .unwrap_or_else(|| "a removed title".into()))
                 };
                 let mut work = None;

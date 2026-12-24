@@ -154,6 +154,20 @@ const JOB_COLUMNS: &str =
 const PLAYS: &str = "EXISTS (SELECT 1 FROM prefetch_plans p
      WHERE p.state = 'ready' AND 'prepare:' || p.info_hash || ':' || p.file_index = jobs.key)";
 
+// CROSS JOIN: from the series' titles to their progress. The other way round
+// goes through everything the profile ever played, for each series, which
+// SQLite chooses without statistics.
+const WATCHED: &str = "SELECT w.season, w.episode FROM works w
+     CROSS JOIN progress p ON p.work_id = w.id AND p.profile_id = ?1
+     WHERE w.catalog_id = ?2 AND w.season IS NOT NULL AND w.episode IS NOT NULL
+     AND p.watched = 1
+     UNION
+     SELECT season, number FROM episode_marks
+     WHERE profile_id = ?1 AND catalog_id = ?2 AND watched = 1";
+const LAST_PLAYED: &str =
+    "SELECT max(p.last_played_ms) FROM works w CROSS JOIN progress p ON p.work_id = w.id
+     WHERE p.profile_id = ?1 AND w.catalog_id = ?2";
+
 impl Repo<'_> {
     // Follows
 
@@ -282,15 +296,7 @@ impl Repo<'_> {
         profile: ProfileId,
         catalog: CatalogId,
     ) -> Result<HashSet<Number>> {
-        let mut query = self.tx.prepare_cached(
-            "SELECT w.season, w.episode FROM works w
-                 JOIN progress p ON p.work_id = w.id AND p.profile_id = ?1
-             WHERE w.catalog_id = ?2 AND w.season IS NOT NULL AND w.episode IS NOT NULL
-                 AND p.watched = 1
-             UNION
-             SELECT season, number FROM episode_marks
-             WHERE profile_id = ?1 AND catalog_id = ?2 AND watched = 1",
-        )?;
+        let mut query = self.tx.prepare_cached(WATCHED)?;
         Ok(query
             .query_map(params![profile.0, catalog], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
@@ -349,12 +355,9 @@ impl Repo<'_> {
 
     /// When this profile last played any episode of a series.
     pub fn last_played(&self, profile: ProfileId, catalog: CatalogId) -> Result<Option<i64>> {
-        Ok(self.tx.query_row(
-            "SELECT max(p.last_played_ms) FROM progress p JOIN works w ON w.id = p.work_id
-             WHERE p.profile_id = ?1 AND w.catalog_id = ?2",
-            params![profile.0, catalog],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .tx
+            .query_row(LAST_PLAYED, params![profile.0, catalog], |r| r.get(0))?)
     }
 
     /// Dates episodes were listed with before they moved.
@@ -961,6 +964,28 @@ mod tests {
 
     use super::*;
     use crate::{Db, NewSource, NewTorrent};
+
+    /// What one series asks of the database grows with its episodes, not with
+    /// everything the profile played.
+    #[test]
+    fn a_series_is_read_without_going_through_the_whole_history() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            for sql in [WATCHED, LAST_PLAYED] {
+                let mut query = r.tx.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let steps = query.query_map([1, 1], |r| r.get::<_, String>(3))?;
+                let plan: Vec<String> = steps.collect::<rusqlite::Result<_>>()?;
+                let progress = plan.iter().find(|step| step.contains(" p "));
+                let progress = progress.expect("it reads the progress");
+                assert!(
+                    progress.contains("profile_id=? AND work_id=?"),
+                    "one title's at a time: {plan:#?}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     fn series(db: &mut Db, dates: [&str; 3]) -> CatalogId {
         let title = CatalogTitle {
