@@ -2,37 +2,55 @@
 //! episode numbers, resolution and HDR. Search matching, release ranking
 //! and file choice all start here. Names are hints, never proof.
 
-/// Lowercase words of letters and digits. Accented Latin letters lose their
-/// accents and a leading article is dropped.
+use unicode_normalization::UnicodeNormalization;
+
+/// Lowercase words of letters and digits. Letters lose their accents and
+/// other marks, and a leading article is dropped. So is "and", which names
+/// write as "&" or leave out just as often.
 pub fn words(text: &str) -> Vec<String> {
     let folded: String = text
         .chars()
         .flat_map(char::to_lowercase)
+        .nfd()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        // Other scripts' marks, such as those of Japanese, stay in one letter.
+        .nfc()
         .map(|c| match c {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'ç' => 'c',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ñ' => 'n',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            '&' => ' ',
+            // Strokes are part of the letter to Unicode.
+            'đ' => 'd',
+            'ł' => 'l',
+            'ø' => 'o',
             c if c.is_alphanumeric() => c,
             _ => ' ',
         })
         .collect();
     let mut words: Vec<String> = folded.split_whitespace().map(str::to_owned).collect();
+    if words.iter().any(|w| w != "and") {
+        words.retain(|w| w != "and");
+    }
     if words.len() > 1 && matches!(words[0].as_str(), "the" | "a" | "an") {
         words.remove(0);
     }
     words
 }
 
+/// A name as it is, and without its apostrophes. [`words`] reads an
+/// apostrophe as a space, and releases write either: `Grey.s.Anatomy` or
+/// `Greys.Anatomy`. Two names are compared in the same form.
+pub fn spellings(text: &str) -> [String; 2] {
+    [text.to_owned(), text.replace(['\'', '’', '‘'], "")]
+}
+
 /// Every word of `wanted` appears in `candidate`, in order.
 pub fn contains_title(candidate: &str, wanted: &str) -> bool {
-    let candidate = words(candidate);
-    let mut rest = candidate.iter();
-    words(wanted).iter().all(|w| rest.any(|c| c == w))
+    spellings(candidate)
+        .iter()
+        .zip(&spellings(wanted))
+        .any(|(candidate, wanted)| {
+            let candidate = words(candidate);
+            let mut rest = candidate.iter();
+            words(wanted).iter().all(|w| rest.any(|c| c == w))
+        })
 }
 
 /// The first four-digit year from 1880 to 2099 in a string.
@@ -129,6 +147,28 @@ mod tests {
             "Night of the Living Dead"
         ));
         assert!(contains_title("Métropolis 1927", "Metropolis"));
+    }
+
+    #[test]
+    fn spellings_of_a_title() {
+        for (release, title) in [
+            ("Greys.Anatomy.S20E01", "Grey's Anatomy"),
+            ("Greys.Anatomy.S20E01", "Grey’s Anatomy"),
+            ("Grey's.Anatomy.S20E01", "Grey’s Anatomy"),
+            ("Grey.s.Anatomy.S20E01", "Grey's Anatomy"),
+            ("L.Amica.Geniale.S01E01", "L'amica geniale"),
+            ("Shogun.2024.S01E01", "Shōgun"),
+            // The mark as a character of its own, as macOS writes names.
+            ("Sho\u{304}gun.2024.S01E01", "Shogun"),
+            ("Lodz.2020", "Łódź"),
+            ("Mr.and.Mrs.Smith.S01E01", "Mr. & Mrs. Smith"),
+            ("Mr.Mrs.Smith.S01E01", "Mr. and Mrs. Smith"),
+        ] {
+            assert!(contains_title(release, title), "{release} for {title}");
+        }
+        assert_eq!(words("And"), ["and"]);
+        // Marks that make another letter in other scripts stay.
+        assert_eq!(words("ガメラ"), ["ガメラ"]);
     }
 
     #[test]
