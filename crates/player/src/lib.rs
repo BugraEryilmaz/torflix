@@ -408,10 +408,22 @@ fn credits_chapter(chapters: &[(f64, String)]) -> Option<f64> {
         .skip(1)
         .filter(|(_, (_, title))| {
             let title = title.to_lowercase();
-            !title.contains("opening")
-                && ["credits", "ending", "outro"]
-                    .iter()
-                    .any(|name| title.contains(name))
+            // "the" goes too, so "After the credits" reads like "After credits".
+            let words: Vec<&str> = title
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty() && *w != "the")
+                .collect();
+            let named = words.iter().enumerate().any(|(i, w)| {
+                // Ending2: one of an anime's endings.
+                let w = w.trim_matches(|c: char| c.is_ascii_digit());
+                let before = i.checked_sub(1).map_or("", |i| words[i]);
+                let after = words.get(i + 1).copied().unwrap_or_default();
+                matches!(w, "credits" | "endcredits" | "ending" | "outro")
+                    // A never-ending story, or a scene around the credits.
+                    && !matches!(before, "never" | "pre" | "before" | "mid" | "post" | "after")
+                    && !matches!(after, "scene" | "scenes")
+            });
+            named && !title.contains("opening")
         })
         .map(|(_, (at, _))| *at)
         .next_back()
@@ -1128,6 +1140,39 @@ mod tests {
             Some(1800.)
         );
         assert_eq!(at(&["Credits"]), None, "the whole file");
+        for name in [
+            "Outro",
+            "ED - Ending",
+            "Ending2",
+            "EndCredits",
+            "The Ending",
+        ] {
+            assert_eq!(at(&["Part A", name]), Some(600.), "{name}");
+        }
+        // Names that only contain one, or that say "ending" of the story.
+        for name in [
+            "Pretending",
+            "Descending",
+            "Never-ending",
+            "The Never Ending Story",
+            "Ending Scene",
+        ] {
+            assert_eq!(at(&["Part A", name]), None, "{name}");
+        }
+        // A scene after the credits is not where they start.
+        for name in [
+            "Post-credits scene",
+            "Mid-Credits Scene",
+            "Postcredits",
+            "After the Credits",
+            "Credits Scene",
+        ] {
+            assert_eq!(at(&["Part A", "Ending", name]), Some(600.), "{name}");
+        }
+        assert_eq!(
+            at(&["Part A", "Credits and Post-Credits Scene"]),
+            Some(600.)
+        );
         assert_eq!(at(&[]), None);
     }
 
