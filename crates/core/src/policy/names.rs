@@ -57,10 +57,50 @@ pub fn contains_title(candidate: &str, wanted: &str) -> bool {
     spelled_alike(candidate, wanted).is_some()
 }
 
+/// The words of a name without those of `title`, whose words say nothing of
+/// the release: `italian` in `The.Italian.Job.2003`. A name can hold the
+/// title once in every part between slashes, as a path or a name in two
+/// languages does. A title word that comes again in its part stays.
+pub fn words_beyond(name: &str, title: &str) -> Vec<String> {
+    name.split(['/', '\\'])
+        .flat_map(|part| {
+            let Some((mut found, title)) = spelled_alike(part, title) else {
+                return words(part);
+            };
+            if !title.is_empty()
+                && let Some(at) = found.windows(title.len()).position(|w| *w == title)
+            {
+                found.drain(at..at + title.len());
+            }
+            found
+        })
+        .collect()
+}
+
 /// The first four-digit year from 1880 to 2099 in a string.
 pub fn year_in(text: &str) -> Option<i32> {
+    years(text).next()
+}
+
+/// The year a name gives for the work `title` of `year`. A year in the
+/// title itself, as in Blade Runner 2049 or the series 1923, is no date.
+/// When the work is of that year too, the name has to say it again.
+pub fn year_beyond(name: &str, title: &str, year: Option<i32>) -> Option<i32> {
+    let own: Vec<i32> = years(title).collect();
+    let mut rest: Vec<i32> = years(name).collect();
+    for y in &own {
+        if let Some(at) = rest.iter().position(|r| r == y) {
+            rest.remove(at);
+        }
+    }
+    // A name in two languages holds the title's year twice.
+    rest.into_iter()
+        .find(|y| !own.contains(y) || year.is_some_and(|year| (year - y).abs() <= 1))
+}
+
+fn years(text: &str) -> impl Iterator<Item = i32> {
     let bytes = text.as_bytes();
-    (0..bytes.len().saturating_sub(3)).find_map(|i| {
+    (0..bytes.len().saturating_sub(3)).filter_map(|i| {
         let digits = &bytes[i..i + 4];
         let bounded = (i == 0 || !bytes[i - 1].is_ascii_digit())
             && bytes.get(i + 4).is_none_or(|b| !b.is_ascii_digit());

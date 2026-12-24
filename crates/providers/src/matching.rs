@@ -3,7 +3,7 @@
 //! person can count the false matches.
 
 pub use torflix_core::policy::names::{
-    contains_title, episode_in, hdr_in, height_in, spelled_alike, words, year_in,
+    contains_title, episode_in, hdr_in, height_in, spelled_alike, words, year_beyond, year_in,
 };
 
 /// Why a candidate is probably not the wanted title, or None if it looks right.
@@ -172,7 +172,7 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
         .is_some_and(|n| words(n).len() >= 2 && contains_title(candidate, n));
     // A year before the series began names another show or a remake's
     // original, e.g. Dark Shadows (1991) for Dark (2017).
-    if let Some(year) = year_in(candidate)
+    if let Some(year) = year_beyond(candidate, want.show, Some(want.year))
         && year < want.year - 1
     {
         return Some("earlier than the series");

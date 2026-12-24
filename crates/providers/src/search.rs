@@ -17,7 +17,7 @@ use torflix_core::settings::{LANGUAGES, normalize_language};
 
 use crate::archive::Archive;
 use crate::matching::{
-    EpisodeWant, contains_title, episode_mismatch, mismatch, season_pack, year_in,
+    EpisodeWant, contains_title, episode_mismatch, mismatch, season_pack, year_beyond, year_in,
 };
 use crate::peertube::PeerTube;
 use crate::torznab::{self, Item, Query, Torznab};
@@ -260,7 +260,7 @@ pub fn confidence(name: &str, request: &Request) -> (Confidence, Option<String>)
             }
         }
         None => {
-            let found = year_in(name);
+            let found = year_beyond(name, &request.title, request.year);
             if let Some(why) = mismatch(name, &request.title, request.year, found, None, None) {
                 return (Confidence::Low, Some(why.into()));
             }
@@ -429,8 +429,9 @@ fn archive(http: &Http, request: &Request) -> Result<Vec<Candidate>> {
         if fetched >= ARCHIVE_ITEMS {
             break;
         }
-        let item_year = year_in(&item.year).or_else(|| year_in(&item.title));
         let year = if movie { request.year } else { None };
+        let item_year =
+            year_in(&item.year).or_else(|| year_beyond(&item.title, &request.title, year));
         if mismatch(&item.title, &request.title, year, item_year, None, None).is_some() {
             continue;
         }
@@ -539,7 +540,10 @@ fn from_item(item: &Item, provider: &str, label: &str, request: &Request) -> Opt
         // A torrent of the whole season: the episode's file is chosen by
         // its name once the file list arrives, and a pack without one is
         // passed over.
-        _ if candidate.pack => match (year_in(&item.title), request.year) {
+        _ if candidate.pack => match (
+            year_beyond(&item.title, &request.title, request.year),
+            request.year,
+        ) {
             (Some(found), Some(began)) if found < began - 1 => {
                 (Confidence::Low, Some("earlier than the series".into()))
             }
@@ -817,6 +821,89 @@ mod tests {
             ),
             (Confidence::High, None)
         );
+    }
+
+    #[test]
+    fn a_title_that_is_a_year_is_not_the_release_s_date() {
+        let show = |title: &str, year| Request {
+            kind: Some(TitleKind::Series),
+            title: title.into(),
+            year: Some(year),
+            episode: Some((1, 1)),
+            ..Default::default()
+        };
+        let judged = |name: &str, request: &Request| {
+            let mut item = Item::default();
+            item.title = name.into();
+            item.magnet = Some(format!("magnet:?xt=urn:btih:{}", "a".repeat(40)));
+            let c = from_item(&item, "torznab", "idx", request).unwrap();
+            (c.confidence, c.doubt)
+        };
+        let runner = movie("Blade Runner 2049", 2017);
+        let mut wrong = Vec::new();
+        for (name, request) in [
+            ("1923.S01E01.1080p.WEB.H264-GRP", show("1923", 2022)),
+            ("1923.2022.S01E01.1080p", show("1923", 2022)),
+            ("1923 / 1923 / S01E01 [WEBRip]", show("1923", 2022)),
+            ("1923.S01.1080p", show("1923", 2022)),
+            ("1883.S01E01.1080p", show("1883", 2021)),
+            ("1899.S01.1080p", show("1899", 2022)),
+            ("Blade.Runner.2049.2017.2160p", runner.clone()),
+            (
+                "Бегущий по лезвию 2049 / Blade Runner 2049 (2017)",
+                runner.clone(),
+            ),
+            ("1917.2019.1080p", movie("1917", 2019)),
+            (
+                "2001.A.Space.Odyssey.1968.1080p",
+                movie("2001: A Space Odyssey", 1968),
+            ),
+            ("2012.2009.1080p", movie("2012", 2009)),
+            // A film named after the year it came out.
+            ("1984.1984.1080p", movie("1984", 1984)),
+        ] {
+            let found = judged(name, &request);
+            if found != (Confidence::High, None) {
+                wrong.push(format!("{name}: {found:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // A date beside the title still counts.
+        for (name, request, why) in [
+            (
+                "1923.1991.S01E01",
+                show("1923", 2022),
+                "earlier than the series",
+            ),
+            (
+                "1923.1991.S01.1080p",
+                show("1923", 2022),
+                "earlier than the series",
+            ),
+            ("1984.1956.1080p", movie("1984", 1984), "different year"),
+            (
+                "Blade.Runner.2049.2017.1080p",
+                movie("Blade Runner", 1982),
+                "different year",
+            ),
+        ] {
+            assert_eq!(
+                judged(name, &request),
+                (Confidence::Low, Some(why.into())),
+                "{name}"
+            );
+        }
+        // Only the title: the date is not known.
+        for (name, request) in [
+            ("Blade.Runner.2049.2160p", runner),
+            ("1984.1080p", movie("1984", 1984)),
+        ] {
+            assert_eq!(
+                judged(name, &request),
+                (Confidence::Medium, Some("no year in the name".into())),
+                "{name}"
+            );
+        }
     }
 
     #[test]
