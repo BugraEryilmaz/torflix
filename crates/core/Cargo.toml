@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 # engine or native player dependencies.
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 serde_json = "1"

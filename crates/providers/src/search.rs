@@ -732,6 +732,94 @@ mod tests {
     }
 
     #[test]
+    fn common_spellings_of_a_title_are_confident() {
+        let show = |title: &str, episode| Request {
+            kind: Some(TitleKind::Series),
+            title: title.into(),
+            episode: Some(episode),
+            ..Default::default()
+        };
+        let mut wrong = Vec::new();
+        for (title, episode, name) in [
+            (
+                "Grey's Anatomy",
+                (20, 1),
+                "Greys.Anatomy.S20E01.1080p.WEB.h264-GRP",
+            ),
+            (
+                "Grey’s Anatomy",
+                (20, 1),
+                "Greys.Anatomy.S20E01.1080p.WEB.h264-GRP",
+            ),
+            ("Grey's Anatomy", (20, 1), "Grey.s.Anatomy.S20E01.1080p"),
+            ("Shōgun", (1, 1), "Shogun.2024.S01E01.1080p.WEB.h264-GRP"),
+            (
+                "The Office",
+                (2, 5),
+                "The.Office.US.S02E05.720p.BluRay.x264-GRP",
+            ),
+            ("The Office", (2, 5), "the.office.us.s02e05.720p.mkv"),
+            ("The Office", (2, 5), "The.Office.US.S02E05.720p-Us"),
+            ("Konuşanlar", (1, 31), "Konusanlar.S01E31.1080p.WEB-DL"),
+            ("Kızılcık Şerbeti", (3, 10), "Kizilcik.Serbeti.S03E10.1080p"),
+            ("Istanbul", (1, 1), "İstanbul.S01E01.1080p"),
+            ("This Is Us", (1, 1), "[Group] This.Is.Us.S01E01.1080p"),
+            (
+                "Mr. & Mrs. Smith",
+                (1, 1),
+                "Mr.and.Mrs.Smith.2024.S01E01.1080p.WEB-DL",
+            ),
+            ("Mr. & Mrs. Smith", (1, 1), "Mr.Mrs.Smith.2024.S01E01.1080p"),
+            ("Will & Grace", (1, 1), "Will.and.Grace.S01E01.1080p"),
+            ("Law & Order", (1, 1), "Law.and.Order.S01E01.1080p"),
+            (
+                "Love, Death & Robots",
+                (1, 1),
+                "Love.Death.and.Robots.S01E01.1080p",
+            ),
+        ] {
+            let found = confidence(name, &show(title, episode));
+            if found != (Confidence::High, None) {
+                wrong.push(format!("{name} for {title}: {found:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for (title, name) in [
+            ("Grey's Anatomy", "Greys.Anatomy.S20.1080p.WEB.h264-GRP"),
+            ("The Office", "The.Office.US.S20.1080p.BluRay"),
+        ] {
+            assert!(season_pack(name, title, 20), "{name}");
+        }
+        // A longer name is still another series.
+        for (title, name) in [
+            ("Grey's Anatomy", "Greys.Anatomy.B.Team.S01E01.1080p"),
+            ("Chef!", "Chef's.Table.S01E01.1080p"),
+            ("Chef's", "Chefs.Table.S01E01.1080p"),
+            ("Law & Order", "Law.and.Order.SVU.S01E01.1080p"),
+            ("Will", "Will.and.Grace.S01E01.1080p"),
+            ("The Office", "The.Office.US.Superfan.S01E01.1080p"),
+            // A title word, not a country.
+            ("Between", "Between.Us.S01E01.1080p"),
+        ] {
+            assert_eq!(
+                confidence(name, &show(title, (1, 1))),
+                (
+                    Confidence::Low,
+                    Some("it is another series, with a longer name".into())
+                ),
+                "{name} for {title}"
+            );
+        }
+        assert_eq!(
+            confidence(
+                "Schindlers.List.1993.1080p",
+                &movie("Schindler's List", 1993)
+            ),
+            (Confidence::High, None)
+        );
+    }
+
+    #[test]
     fn manual_links() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
         let magnet = manual(&format!(

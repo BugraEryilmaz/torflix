@@ -3,7 +3,7 @@
 //! person can count the false matches.
 
 pub use torflix_core::policy::names::{
-    contains_title, episode_in, hdr_in, height_in, words, year_in,
+    contains_title, episode_in, hdr_in, height_in, spelled_alike, words, year_in,
 };
 
 /// Why a candidate is probably not the wanted title, or None if it looks right.
@@ -100,18 +100,36 @@ fn tag(word: &str) -> bool {
     word.chars().any(|c| c.is_ascii_digit()) || NOISE.contains(&word)
 }
 
+/// Country tags that release names put after a show's name.
+const COUNTRIES: &[&str] = &["us", "usa", "uk", "au", "nz", "ca"];
+
 /// Release names end the show's name right before the episode or season
 /// number. More title words there name another show: Dark Hole for Dark,
 /// Doctor Who Confidential for Doctor Who, or Bosch Legacy for Bosch. When
 /// the words do not even begin as the show's name does, it is more likely
 /// the show under a translated name, and the reason says that instead.
-fn another_show(before: &[String], show: &[String]) -> Option<&'static str> {
+///
+/// A country right after the name tells two shows of one name apart. Which
+/// of them is wanted is not known here, so it counts as no tag at all.
+fn another_show(candidate: &str, before: &[String], show: &[String]) -> Option<&'static str> {
     // The show's own words stay, so a name of numbers such as 9-1-1 is
     // still seen.
-    let named: Vec<&String> = before
+    let mut named: Vec<&String> = before
         .iter()
         .filter(|w| !tag(w) || show.contains(w))
         .collect();
+    // "Us" is a word of the title, as in Between Us for Between.
+    let us = candidate
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|w| w.eq_ignore_ascii_case("us"))
+        == Some("Us");
+    if named.len() > show.len()
+        && named.last().is_some_and(|w| {
+            COUNTRIES.contains(&w.as_str()) && !show.contains(w) && !(us && *w == "us")
+        })
+    {
+        named.pop();
+    }
     let another = named.len() >= show.len()
         && named.iter().any(|w| show.contains(w))
         && !named[named.len() - show.len()..]
@@ -159,12 +177,12 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
     {
         return Some("earlier than the series");
     }
-    let found = words(candidate);
+    let (found, show) =
+        spelled_alike(candidate, want.show).unwrap_or_else(|| (words(candidate), words(want.show)));
     if let Some(numbers) = episode_in(candidate) {
         if numbers != want.episode {
             return Some("different episode number");
         }
-        let show = words(want.show);
         // Where the number is among the words: one word like s04e01 or 1x03,
         // or two when a separator splits it, as in S04-E01.
         let token = (0..found.len()).find_map(|p| {
@@ -176,7 +194,7 @@ pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static 
             }
         });
         if let Some((start, _)) = token
-            && let Some(why) = another_show(&found[..start], &show)
+            && let Some(why) = another_show(candidate, &found[..start], &show)
         {
             return Some(why);
         }
@@ -244,11 +262,12 @@ fn one_edit(a: &str, b: &str) -> bool {
 /// as in `Show S01 Complete` or `Show Season 1`, or a pack of several
 /// seasons that holds it, as in `Show S01-S07` or `Show Seasons 1-7`.
 pub fn season_pack(candidate: &str, show: &str, season: u32) -> bool {
-    if !contains_title(candidate, show) || episode_in(candidate).is_some() {
+    let Some((found, show)) = spelled_alike(candidate, show) else {
+        return false;
+    };
+    if episode_in(candidate).is_some() {
         return false;
     }
-    let found = words(candidate);
-    let show = words(show);
     let tagged = |w: &str| w.strip_prefix('s').and_then(season_number);
     let named = |w: &str| matches!(w, "season" | "seasons" | "temporada" | "temporadas");
     // A range ends past its start, and a year after a season is no end.
@@ -257,7 +276,7 @@ pub fn season_pack(candidate: &str, show: &str, season: u32) -> bool {
         _ => from == season,
     };
     (0..found.len()).any(|i| {
-        if another_show(&found[..i], &show).is_some() {
+        if another_show(candidate, &found[..i], &show).is_some() {
             return false;
         }
         let next = found.get(i + 1).map(String::as_str);
