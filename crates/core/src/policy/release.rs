@@ -7,7 +7,7 @@
 //! one that failed to read is rejected. Low-confidence matches are never
 //! chosen automatically; the source picker shows them with the reason.
 
-use crate::policy::names::{hdr_in, height_in, words};
+use crate::policy::names::{hdr_in, height_in, words_beyond};
 use crate::settings::{HdrChoice, Quality, normalize_language};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -142,8 +142,13 @@ const LANGUAGE_WORDS: &[(&str, &str)] = &[
 
 /// Read what a release or file name claims.
 pub fn traits(name: &str) -> Traits {
+    traits_of(name, "")
+}
+
+/// The same for a release of `title`, whose own words are no tags.
+fn traits_of(name: &str, title: &str) -> Traits {
     let lower = name.to_lowercase();
-    let w = words(name);
+    let w = words_beyond(name, title);
     let has = |word: &str| w.iter().any(|x| x == word);
     let hdr = if lower.contains("dolby vision") || has("dv") || has("dovi") {
         // A release naming HDR10 beside DV carries an HDR10 base layer.
@@ -220,13 +225,9 @@ pub fn traits(name: &str) -> Traits {
     } else {
         None
     };
-    let edition = if lower.contains("director's cut")
-        || lower.contains("directors cut")
-        || lower.contains("directors.cut")
-        || lower.contains("director’s cut")
-    {
+    let edition = if pair("directors", "cut") || (pair("director", "s") && pair("s", "cut")) {
         Some("director's cut")
-    } else if lower.contains("final cut") || lower.contains("final.cut") {
+    } else if pair("final", "cut") {
         Some("final cut")
     } else if has("extended") {
         Some("extended")
@@ -376,6 +377,9 @@ pub enum Verified {
 /// A release of the wanted title, merged across providers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
+    /// The work the search was for. Its words in the names below say
+    /// nothing of the release.
+    pub title: String,
     /// The release or item name.
     pub name: String,
     /// Lowercase hex, when a provider or the magnet link states it.
@@ -430,6 +434,7 @@ impl Candidate {
     pub fn new(name: impl Into<String>, locator: Locator, provenance: Provenance) -> Self {
         let locator_hash = locator.info_hash();
         Self {
+            title: String::new(),
             name: undecorated(name.into()),
             info_hash: locator_hash,
             locators: vec![locator],
@@ -450,9 +455,9 @@ impl Candidate {
     /// The release's claims, with provider facts taking precedence over
     /// the name.
     pub fn traits(&self) -> Traits {
-        let mut traits = traits(&self.name);
+        let mut traits = traits_of(&self.name, &self.title);
         if let Some(file) = &self.file {
-            let from_file = self::traits(file);
+            let from_file = traits_of(file, &self.title);
             traits.height = traits.height.or(from_file.height);
             traits.hdr = traits.hdr.or(from_file.hdr);
             traits.codec = traits.codec.or(from_file.codec);
@@ -1867,6 +1872,90 @@ mod tests {
         assert_eq!(ranked[0].index, 1);
         assert_eq!(ranked[1].tier, Tier::Recommended);
         assert_eq!(confident(&ranked).count(), 2);
+    }
+
+    /// A title's own words are not tags of its releases, and the same words
+    /// beyond the title still are.
+    #[test]
+    fn a_title_s_own_words_are_not_tags() {
+        let judged = |title: &str, name: &str| {
+            let want = Want {
+                original_language: Some("en".into()),
+                ..Default::default()
+            };
+            let mut list = [listing("t", name, magnet('1'))];
+            list[0].title = title.into();
+            rank(
+                &list,
+                &Preferences::default(),
+                &Capability::default(),
+                &want,
+            )
+            .remove(0)
+        };
+        let boys = "Trailer Park Boys";
+        for (title, name) in [
+            (boys, "Trailer.Park.Boys.S01E01.720p.WEB.x264"),
+            (boys, "Парни / Trailer Park Boys / S01E01 720p"),
+            (
+                "Trailer Park Boys: Don't Legalize It",
+                "Trailer.Park.Boys.Dont.Legalize.It.2014.1080p",
+            ),
+            ("Cam", "Cam.2018.1080p.NF.WEB-DL"),
+            ("The Final Cut", "The.Final.Cut.2004.1080p.BluRay.x264"),
+            ("Uncut Gems", "Uncut.Gems.2019.1080p.WEB.H264"),
+            ("The Italian Job", "The.Italian.Job.2003.1080p.BluRay.x264"),
+            ("Russian Doll", "Russian.Doll.S01E01.1080p.WEB.H264"),
+            ("The French Dispatch", "The.French.Dispatch.2021.1080p"),
+        ] {
+            let r = judged(title, name);
+            assert_eq!(r.tier, Tier::Recommended, "{name}");
+            assert!(
+                r.reasons.iter().any(|r| r == "Original audio (English)"),
+                "{name}: {:?}",
+                r.reasons
+            );
+            assert!(r.notes.is_empty(), "{name}: {:?}", r.notes);
+        }
+        for (title, name, edition) in [
+            (
+                "The Final Cut",
+                "The.Final.Cut.2004.Directors.Cut",
+                "director's cut",
+            ),
+            ("Blade Runner", "Blade.Runner.1982.Final.Cut", "final cut"),
+            (
+                "Alien",
+                "Alien.1979.Director\u{2019}s.Cut",
+                "director's cut",
+            ),
+        ] {
+            let edited = traits_of(name, title).edition;
+            assert_eq!(edited.as_deref(), Some(edition), "{name}");
+        }
+        for (title, name) in [
+            (boys, "Trailer.Park.Boys.S01E01.SAMPLE"),
+            (boys, "Trailer.Park.Boys.The.Movie.2006.Trailer"),
+            ("Cam", "Cam.2018.CAM.x264"),
+        ] {
+            let r = judged(title, name);
+            assert!(matches!(r.tier, Tier::Rejected(_)), "{name}");
+        }
+        let dub = judged("The Italian Job", "The.Italian.Job.2003.iTALiAN.1080p");
+        assert!(
+            dub.notes
+                .iter()
+                .any(|n| n == "Audio may be Italian rather than English"),
+            "{:?}",
+            dub.notes
+        );
+        // The path of the file in the torrent, whose folder names it too.
+        let mut c = listing("t", "Trailer.Park.Boys.S01E01.720p", magnet('1'));
+        c.title = boys.into();
+        c.file = Some("Trailer.Park.Boys.S01/Trailer.Park.Boys.S01E01.mkv".into());
+        assert!(!c.traits().extra);
+        c.file = Some("Trailer.Park.Boys.S01E01/Sample/tpb.mkv".into());
+        assert!(c.traits().extra);
     }
 
     #[test]

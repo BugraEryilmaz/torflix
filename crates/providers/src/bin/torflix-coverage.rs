@@ -25,7 +25,7 @@ use torflix_providers::archive::Archive;
 use torflix_providers::catalog::{Catalog, Title};
 use torflix_providers::matching::{
     EpisodeWant, contains_title, episode_in, hdr_in, height_in, mismatch, season_pack, too_small,
-    year_in,
+    year_beyond, year_in,
 };
 use torflix_providers::metainfo::{self, Metainfo};
 use torflix_providers::opensubtitles::{self, OpenSubtitles};
@@ -601,7 +601,7 @@ impl Run<'_> {
         };
         found.total = Some(items.len() as u64);
         for item in items.iter().take(EXAMINE) {
-            let year = year_in(&item.year).or(year_in(&item.title));
+            let year = year_in(&item.year).or(want.year_in(&item.title));
             let first = format!("“{}”", item.title);
             if let Some(why) = want.film_mismatch(&item.title, year, None) {
                 found.examined.push(format!("{first}: {why}"));
@@ -697,7 +697,7 @@ impl Run<'_> {
             let first = format!("“{}”", hit.name);
             let reason = match want.episode {
                 Some(episode) => want.episode_mismatch(&hit.name, episode),
-                None => want.film_mismatch(&hit.name, year_in(&hit.name), Some(hit.duration)),
+                None => want.film_mismatch(&hit.name, want.year_in(&hit.name), Some(hit.duration)),
             };
             if let Some(why) = reason {
                 found
@@ -782,11 +782,12 @@ impl Run<'_> {
                 .episode
                 .is_some_and(|(season, _)| season_pack(&item.title, want.query, season));
             let reason = match want.episode {
-                Some(_) if pack => year_in(&item.title)
+                Some(_) if pack => want
+                    .year_in(&item.title)
                     .filter(|year| *year < want.title.year - 1)
                     .map(|_| "earlier than the series"),
                 Some(episode) => want.episode_mismatch(&item.title, episode),
-                None => want.film_mismatch(&item.title, year_in(&item.title), None),
+                None => want.film_mismatch(&item.title, want.year_in(&item.title), None),
             }
             .or(item
                 .imdb
@@ -1085,6 +1086,10 @@ struct Want<'a> {
 impl Want<'_> {
     fn movie_year(&self) -> Option<i32> {
         (self.title.kind == Kind::Movie).then_some(self.title.year)
+    }
+
+    fn year_in(&self, name: &str) -> Option<i32> {
+        year_beyond(name, self.query, Some(self.title.year))
     }
 
     /// Title, extras, year and length checks, and for a film, no episode

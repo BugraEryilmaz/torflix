@@ -2008,8 +2008,11 @@ fn discover_shows_a_title_and_ranks_merged_sources(cx: &mut TestAppContext) {
         s.add_manual(window, cx);
     });
     shell.read_with(cx, |s, _| {
-        let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
+        let view = s.discover.title.as_ref().unwrap();
+        let search = view.search.as_ref().unwrap();
         assert_eq!(search.candidates.len(), 4);
+        let mine = search.candidates.iter().find(|c| c.name == "Mine").unwrap();
+        assert_eq!(mine.title, view.catalog.title.name);
     });
 
     // Escape returns to the results, then Home.
