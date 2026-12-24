@@ -96,12 +96,16 @@ fn a_saved_next_episode_keeps_fullscreen_until_it_plays(cx: &mut TestAppContext)
     });
     let mut clock = 0.;
     play_through(&shell, cx, &mut clock, 0., 600.);
+    shell.update(cx, |s, _| s.session.as_mut().unwrap().state.muted = true);
     end(&shell, cx, End::Natural);
     for _ in 0..4 {
         store.run_blocking(|_| Ok(())).unwrap();
         cx.run_until_parked();
     }
     assert_eq!(playing(&shell, cx), Some(second), "the next episode plays");
+    shell.read_with(cx, |s, _| {
+        assert!(s.session.as_ref().unwrap().state.muted, "and as quietly");
+    });
     assert!(cx.update(|window, _| window.is_fullscreen()));
     play_through(&shell, cx, &mut clock, 0., 5.);
     assert!(cx.update(|window, _| window.is_fullscreen()), "and stays");
@@ -1365,6 +1369,7 @@ fn a_switch_is_never_an_opening_again(cx: &mut TestAppContext) {
             info_hash: "e".repeat(40),
             file: 0,
             origin: None,
+            delays: Vec::new(),
         });
         cx.notify();
     });
@@ -1819,4 +1824,125 @@ fn a_title_left_partway_plays_from_its_beginning(cx: &mut TestAppContext) {
             Some("In your library")
         );
     });
+}
+
+/// A panel belongs to the title it was opened over: the next title, asked
+/// for afresh or playing on from this one, starts without it, and its bar
+/// goes away by itself.
+#[gpui::test]
+fn a_panel_closes_with_the_title_it_was_open_over(cx: &mut TestAppContext) {
+    for key in ["v", "l", "i", "o"] {
+        for onward in [false, true] {
+            let what = format!("{key}, onward: {onward}");
+            let (store, first, second) = two_episodes();
+            let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+            let _sent = fake_player(&shell, cx);
+            cx.update(|_, cx| cx.set_reduce_motion(false));
+            let mut clock = 0.;
+            play_work(&shell, cx, first);
+            play_through(&shell, cx, &mut clock, 0., 30.);
+            press(cx, key);
+            assert!(cx.debug_bounds("panel-layer").is_some(), "{what}");
+            if onward {
+                press(cx, "n");
+                end(&shell, cx, End::Stopped);
+                assert_eq!(playing(&shell, cx), Some(second), "{what}");
+            } else {
+                end(&shell, cx, End::Stopped);
+                play_work(&shell, cx, second);
+            }
+            shell.read_with(cx, |s, _| assert!(s.panel.is_none(), "{what}"));
+            assert!(cx.debug_bounds("panel-layer").is_none(), "{what}");
+            assert!(cx.debug_bounds("panel-leaving").is_none(), "{what}");
+            play_through(&shell, cx, &mut clock, 0., 5.);
+            cx.executor().advance_clock(Duration::from_secs(10));
+            cx.run_until_parked();
+            shell.update_in(cx, |s, window, cx| {
+                assert!(!s.bar_visible(window, cx), "{what}")
+            });
+        }
+    }
+}
+
+/// Quiet lasts as long as one title goes on to the next. Given up there,
+/// the title started afresh after it is heard.
+#[gpui::test]
+fn quiet_ends_with_a_next_episode_given_up(cx: &mut TestAppContext) {
+    let mute = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, _| s.session.as_mut().unwrap().state.muted = true)
+    };
+    let muted = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.session.as_ref().unwrap().state.muted)
+    };
+    // Up next asks on the whole screen: taken, it is as quiet; answered
+    // with Back, what plays later is not.
+    for take in [true, false] {
+        let (store, first, second) = two_episodes();
+        let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+        shell.update(cx, |s, _| s.settings.autoplay = false);
+        let _sent = fake_player(&shell, cx);
+        let mut clock = 0.;
+        play_work(&shell, cx, first);
+        cx.update(|window, _| window.toggle_fullscreen());
+        play_through(&shell, cx, &mut clock, 0., 600.);
+        mute(&shell, cx);
+        end(&shell, cx, End::Natural);
+        shell.read_with(cx, |s, _| assert!(s.next_asks.is_some()));
+        press(cx, if take { "enter" } else { "escape" });
+        if !take {
+            assert_eq!(playing(&shell, cx), None);
+            play_work(&shell, cx, second);
+        }
+        assert_eq!(playing(&shell, cx), Some(second));
+        assert_eq!(muted(&shell, cx), take);
+    }
+    // The next episode's page looks for a source: Escape while it does, or
+    // none found.
+    for found_nothing in [false, true] {
+        let (store, _ada) = ada_store(false);
+        let saved = store
+            .run_blocking(|r| {
+                let id = r.save_catalog(
+                    &series("Coastline", "100"),
+                    &[
+                        episode(1, "Pilot", Some("2020-01-01"), None),
+                        episode(2, "Lies", Some("2020-01-08"), None),
+                    ],
+                )?;
+                Ok(r.catalog(id)?.unwrap())
+            })
+            .unwrap();
+        let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+        let _sent = fake_player(&shell, cx);
+        shell.update_in(cx, |s, window, cx| {
+            s.show_title(saved, None, false, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        find_and_save(&shell, cx, 1, 0);
+        let first = playing(&shell, cx).expect("the first episode plays");
+        let (answer, events) = async_channel::unbounded();
+        shell.update(cx, |s, _| {
+            s.discover.fake_sources = Some((vec!["torznab:Home".into()], events))
+        });
+        let mut clock = 0.;
+        play_through(&shell, cx, &mut clock, 0., 30.);
+        mute(&shell, cx);
+        press(cx, "n");
+        end(&shell, cx, End::Stopped);
+        shell.read_with(cx, |s, _| assert!(s.finding_next()));
+        if found_nothing {
+            answer
+                .send_blocking(torflix_providers::search::Event::Done)
+                .unwrap();
+            cx.run_until_parked();
+        } else {
+            press(cx, "escape");
+        }
+        shell.read_with(cx, |s, _| {
+            assert!(!s.handoff && s.session.is_none(), "{found_nothing}")
+        });
+        play_work(&shell, cx, first);
+        assert!(!muted(&shell, cx), "nothing found: {found_nothing}");
+    }
 }

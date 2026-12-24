@@ -13,7 +13,7 @@ use torflix_core::policy::tracks::{
 };
 use torflix_core::settings::{SubtitleMode, language_name};
 use torflix_core::{ProfileSettings, TrackRule, WorkId};
-use torflix_player::{Action, AddSubtitle, Snapshot};
+use torflix_player::{Action, AddSubtitle, Snapshot, SwitchStatus};
 use torflix_providers::subtitles::{
     Candidate, OPENSUBTITLES_CREDIT, display_name, fetch_first, search, validate,
 };
@@ -128,6 +128,17 @@ impl Captions {
             externals: 0,
             problem: None,
         }
+    }
+
+    /// Another file took over: delays are kept under `media` from here, and
+    /// the shown subtitle takes the one remembered there.
+    pub fn moved(&mut self, media: String, delays: Vec<(String, i64)>) {
+        if let Some(prepared) = &mut self.prepared {
+            prepared.media = media;
+        }
+        self.delays = delays.into_iter().collect();
+        self.shown = None;
+        self.expected = None;
     }
 
     pub fn original(&self) -> Option<&str> {
@@ -251,7 +262,10 @@ impl Shell {
             .as_ref()
             .map(|p| p.media.clone())
             .unwrap_or_default();
-        if captions.shown.as_ref() != Some(&shown) {
+        if matches!(state.switch, SwitchStatus::Switching { .. }) {
+            // Between two files no subtitle is listed, and the player takes
+            // no delay.
+        } else if captions.shown.as_ref() != Some(&shown) {
             let delay = shown
                 .as_ref()
                 .and_then(|key| captions.delays.get(key))

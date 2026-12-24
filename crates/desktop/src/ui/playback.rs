@@ -833,8 +833,9 @@ impl Shell {
                     }
                 }
                 self.choose_tracks(&state);
-                self.follow_captions(&state, cx);
+                // First, so the captions are kept for the file that plays now.
                 self.follow_switch(&state, window, cx);
+                self.follow_captions(&state, cx);
                 self.guard_space();
                 let choosing = self.panel == Some(crate::ui::controls::Panel::Sources);
                 let session = self.session.as_mut().expect("checked above");
@@ -901,6 +902,9 @@ impl Shell {
                 if let Some(updater) = &self.updater {
                     updater.set_playing(false);
                 }
+                // A panel was opened over this title, not over the next one.
+                self.panel = None;
+                self.chrome.panel_was = None;
                 // A switch target still opening stops, and releases the engine.
                 session.switcher.cancel.cancel();
                 if let Some(pending) = &session.switcher.pending {

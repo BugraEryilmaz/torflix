@@ -328,6 +328,7 @@ fn a_switch_is_called_off_while_it_waits(cx: &mut TestAppContext) {
             info_hash: "b".repeat(40),
             file: 0,
             origin: None,
+            delays: Vec::new(),
         };
         let held = (pending.cancel.clone(), pending.settled.clone());
         shell.update(cx, |s, cx| {

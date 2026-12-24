@@ -21,6 +21,7 @@ use torflix_store::SavedSource;
 use torflix_torrent::Cancel;
 
 use crate::sources::{self, Keep, Origin};
+use crate::subtitles;
 use crate::ui::card::MUTED;
 use crate::ui::home::{Shell, button_style};
 use crate::ui::style;
@@ -45,6 +46,8 @@ pub struct Pending {
     pub file: usize,
     /// Known once the target's metainfo is read.
     pub origin: Option<Origin>,
+    /// The subtitle delays remembered for the target, read with it.
+    pub delays: Vec<(String, i64)>,
     /// Stops opening it, and leaves what plays alone.
     pub cancel: Cancel,
     /// Set by whichever comes first: the viewer calling it off, or the
@@ -454,6 +457,7 @@ impl Shell {
             info_hash: info_hash.clone(),
             file,
             origin: None,
+            delays: Vec::new(),
             cancel: cancel.clone(),
             settled: settled.clone(),
         });
@@ -466,12 +470,13 @@ impl Shell {
         let id = session.id;
         let (send, receive) = async_channel::bounded(1);
         let hash = info_hash.clone();
+        let media = subtitles::media_key(Some(&info_hash), file, None);
         let worker_token = token.clone();
         std::thread::spawn(move || {
             let opened = store
-                .run_blocking(move |r| r.metainfo(&hash))
+                .run_blocking(move |r| Ok((r.metainfo(&hash)?, r.subtitle_delays(&media)?)))
                 .map_err(|e| format!("{e:#}"))
-                .and_then(|metainfo| {
+                .and_then(|(metainfo, delays)| {
                     let origin = Origin::Torrent {
                         info_hash: info_hash.clone(),
                         metainfo: Arc::new(metainfo),
@@ -481,9 +486,9 @@ impl Shell {
                         sources::open_origin(&origin, &config, &device, limit, &keep, &cancel)?;
                     let at = if same_time { time } else { 0. };
                     sources::warm(&mut source, at, duration, WARM_BUDGET, &cancel)?;
-                    Ok((origin, source))
+                    Ok((origin, delays, source))
                 });
-            let (origin, source) = match opened {
+            let (origin, delays, source) = match opened {
                 Ok(opened) if !cancel.is_cancelled() && !settled.swap(true, Ordering::AcqRel) => {
                     opened
                 }
@@ -494,7 +499,7 @@ impl Shell {
                 }
             };
             // Before the player has it, so the commit knows what plays.
-            let _ = send.send_blocking(Ok(origin));
+            let _ = send.send_blocking(Ok((origin, delays)));
             let rollback = {
                 let (keep, cancel) = (keep.clone(), session_cancel);
                 Box::new(move || {
@@ -527,8 +532,9 @@ impl Shell {
                     return;
                 };
                 match sent {
-                    Ok(origin) => {
+                    Ok((origin, delays)) => {
                         pending.origin = Some(origin);
+                        pending.delays = delays;
                         switcher.status = format!("Switching to {label}").into();
                     }
                     Err(e) => {
@@ -646,6 +652,10 @@ impl Shell {
                 let pending = switcher.pending.take().expect("checked above");
                 log::info!("Switched at {from:.2} s to {to:.2} s in {seconds:.2} s");
                 switcher.origin = pending.origin;
+                session.captions.moved(
+                    subtitles::media_key(Some(&pending.info_hash), pending.file, None),
+                    pending.delays,
+                );
                 // Streaming now, maybe after a download: guard the cache drive.
                 if session.space.is_none() {
                     session.space = Some(crate::ui::playback::SpaceGuard::new(

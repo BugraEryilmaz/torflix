@@ -4369,6 +4369,7 @@ fn only_the_requested_switch_saves_a_new_source(cx: &mut TestAppContext) {
         info_hash: "b".repeat(40),
         file: 1,
         origin: Some(torrent_origin('b')),
+        delays: Vec::new(),
     };
     let status = |shell: &Entity<Shell>, cx: &mut VisualTestContext, generation, switch| {
         shell.update_in(cx, |s, window, cx| {
@@ -4945,6 +4946,116 @@ fn subtitle_delays_are_kept_per_subtitle(cx: &mut TestAppContext) {
     show(cx, Some(1), 0);
     let saved = store.run_blocking(|r| r.subtitle_delays("aa:0")).unwrap();
     assert_eq!(saved, [("en||false|false".to_owned(), 900)]);
+}
+
+/// Another release has delays of its own: the switch brings back the one
+/// remembered for it, and a change made after it is saved for it alone.
+/// The samples in between, which list no subtitle, change nothing.
+#[gpui::test]
+fn subtitle_delays_follow_a_switch_to_another_release(cx: &mut TestAppContext) {
+    use torflix_player::SwitchStatus;
+
+    const KEY: &str = "en||false|false";
+    let store = memory_store();
+    let work = two_sources(&store, None);
+    let (old, new) = (
+        format!("{}:1", "a".repeat(40)),
+        format!("{}:1", "b".repeat(40)),
+    );
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let (shelf, item) = shell.read_with(cx, |s, _| s.find(work.0 as u64).unwrap());
+    let sent = session_on(&shell, cx, shelf, item);
+    let media = old.clone();
+    shell.update_in(cx, |s, window, cx| {
+        let prepared = crate::ui::captions::Prepared {
+            media,
+            ..Default::default()
+        };
+        s.handle(Event::Prepared(Box::new(prepared)), window, cx);
+        s.session.as_mut().unwrap().switcher.origin = Some(torrent_origin('a'));
+    });
+    let show = |cx: &mut VisualTestContext, tracks: Vec<Track>, delay, switch: &SwitchStatus| {
+        shell.update_in(cx, |s, window, cx| {
+            s.handle(
+                Event::Snapshot(Box::new(Snapshot {
+                    tracks,
+                    subtitle_delay_ms: delay,
+                    switch: switch.clone(),
+                    ..Default::default()
+                })),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+    };
+    let shown = || bilingual(2, Some(2));
+    let saved = |media: &str| {
+        let media = media.to_owned();
+        store
+            .run_blocking(move |r| r.subtitle_delays(&media))
+            .unwrap()
+    };
+    let switching = |cx: &mut VisualTestContext, to: char, delays: Vec<(String, i64)>| {
+        shell.update(cx, |s, _| {
+            s.session.as_mut().unwrap().switcher.pending = Some(crate::ui::switching::Pending {
+                cancel: Default::default(),
+                settled: Default::default(),
+                token: "switch".into(),
+                label: "Another release".into(),
+                info_hash: to.to_string().repeat(40),
+                file: 1,
+                origin: Some(torrent_origin(to)),
+                delays,
+            })
+        });
+        SwitchStatus::Switching {
+            label: "switch".into(),
+        }
+    };
+    let switched = SwitchStatus::Switched {
+        label: "switch".into(),
+        from: 30.,
+        to: 30.,
+        seconds: 1.,
+    };
+    show(cx, shown(), 0, &SwitchStatus::Idle);
+    show(cx, shown(), 700, &SwitchStatus::Idle);
+    assert_eq!(saved(&old), [(KEY.to_owned(), 700)]);
+
+    // Rolled back: nothing was sent in between, and a change is still saved.
+    let during = switching(cx, 'b', Vec::new());
+    show(cx, Vec::new(), 700, &during);
+    let back = SwitchStatus::RolledBack {
+        label: "switch".into(),
+        reason: "The new file could not be played".into(),
+    };
+    show(cx, shown(), 700, &back);
+    assert_eq!(sent.try_iter().count(), 0, "nothing for the player to drop");
+    show(cx, shown(), 800, &back);
+    assert_eq!(saved(&old), [(KEY.to_owned(), 800)]);
+
+    // Switched, to a release with no delay of its own yet.
+    let during = switching(cx, 'b', Vec::new());
+    show(cx, Vec::new(), 800, &during);
+    show(cx, shown(), 800, &switched);
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SubtitleDelayTo(0)]
+    );
+    show(cx, shown(), 0, &switched);
+    show(cx, shown(), -300, &switched);
+    assert_eq!(saved(&new), [(KEY.to_owned(), -300)]);
+    assert_eq!(saved(&old), [(KEY.to_owned(), 800)], "as it was left");
+
+    // And back, to the delay the first one was left with.
+    let during = switching(cx, 'a', saved(&old));
+    show(cx, Vec::new(), -300, &during);
+    show(cx, shown(), -300, &switched);
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SubtitleDelayTo(800)]
+    );
 }
 
 #[gpui::test]
