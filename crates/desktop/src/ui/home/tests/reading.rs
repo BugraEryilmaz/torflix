@@ -138,3 +138,110 @@ fn shelves_far_away_have_no_cards(cx: &mut TestAppContext) {
     assert!(drawn(cx), "the last shelf has its cards once it is reached");
     assert_eq!(height(cx), whole, "the page does not jump as cards come");
 }
+
+/// The disk is not read through for every piece of news on Activity.
+#[gpui::test]
+fn the_cache_is_measured_once_for_a_burst(cx: &mut TestAppContext) {
+    use crate::ui::activity::MEASURED_EVERY;
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    cx.run_until_parked();
+    let times =
+        |cx: &mut gpui::VisualTestContext| shell.read_with(cx, |s, _| s.activity.measuring.times);
+    assert_eq!(times(cx), 1);
+    assert!(shell.read_with(cx, |s, _| s.activity.usage.measured));
+    for _ in 0..5 {
+        shell.update_in(cx, |s, window, cx| s.background_changed(window, cx));
+        cx.executor().advance_clock(NEWS);
+        cx.run_until_parked();
+    }
+    assert_eq!(times(cx), 1, "not for each");
+    cx.executor().advance_clock(MEASURED_EVERY);
+    cx.run_until_parked();
+    assert_eq!(times(cx), 2, "what changed last is counted");
+    cx.executor().advance_clock(MEASURED_EVERY * 5);
+    cx.run_until_parked();
+    assert_eq!(times(cx), 2, "nothing more comes once it is quiet");
+}
+
+/// News of the library that waits its turn is not lost on the way to
+/// another page: that page plays from the library too.
+#[gpui::test]
+fn news_of_the_library_outlives_a_change_of_page(cx: &mut TestAppContext) {
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.run_until_parked();
+    let news = |shell: &gpui::Entity<crate::ui::home::Shell>, cx: &mut gpui::VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| {
+            s.news.library = true;
+            s.background_changed(window, cx);
+        })
+    };
+    let shown = |cx: &mut gpui::VisualTestContext, name: &str| {
+        shell.read_with(cx, |s, _| {
+            let mut works = s.shelves.iter().flat_map(|s| &s.works);
+            works.any(|w| w.title.contains(name))
+        })
+    };
+    news(&shell, cx);
+    cx.run_until_parked();
+    // It becomes playable while earlier news settles, and the viewer leaves.
+    add(&store, "Harbour");
+    news(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    cx.run_until_parked();
+    assert!(!shown(cx, "Harbour"));
+    cx.executor().advance_clock(NEWS);
+    cx.run_until_parked();
+    assert!(shown(cx, "Harbour"), "Activity can play it");
+
+    // The same where the page is another from the start.
+    add(&store, "Coastline");
+    news(&shell, cx);
+    cx.executor().advance_clock(NEWS);
+    cx.run_until_parked();
+    assert!(shown(cx, "Coastline"));
+}
+
+/// Another profile is chosen while news settles and Home is read, and the
+/// library changes once more before it is up: what comes up is the new
+/// one's, with that change.
+#[gpui::test]
+fn a_change_of_profile_ends_with_its_own_home(cx: &mut TestAppContext) {
+    let store = memory_store();
+    let profile = |name: &'static str| {
+        store
+            .run_blocking(move |r| Ok(r.create_profile(name)?.id))
+            .unwrap()
+    };
+    let (ada, grace) = (profile("Ada"), profile("Grace"));
+    let (shell, cx) = open_store(cx, store.clone(), 0, None);
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| s.switch_profile(ada, window, cx));
+    cx.run_until_parked();
+    for (to, film) in [(grace, "Harbour"), (ada, "Coastline"), (grace, "Spring")] {
+        add(&store, &format!("{film} before"));
+        shell.update_in(cx, |s, window, cx| {
+            s.background_changed(window, cx);
+            s.background_changed(window, cx);
+            // The new one's Home is read here, and is up only later.
+            s.switch_profile(to, window, cx);
+        });
+        add(&store, film);
+        shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+        cx.run_until_parked();
+        let check = |cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |s, _| {
+                assert_eq!(s.profile.as_ref().map(|p| p.id), Some(to));
+                let mut works = s.shelves.iter().flat_map(|s| &s.works);
+                assert!(works.any(|w| w.title == film), "{film} is on it");
+                assert!(!s.reading.on && !s.reading.again);
+            })
+        };
+        check(cx);
+        cx.executor().advance_clock(NEWS * 2);
+        cx.run_until_parked();
+        check(cx);
+    }
+}

@@ -373,14 +373,29 @@ impl Repo<'_> {
     /// The catalog title and episode of every work linked to one. A title
     /// without a TMDB ID has `tmdb_id` 0.
     pub fn work_titles(&self) -> Result<HashMap<WorkId, (CatalogLink, TitleRef)>> {
-        let mut query = self.tx.prepare_cached(
+        self.titles_of("", [])
+    }
+
+    /// The same of one work.
+    pub fn work_title(&self, work: WorkId) -> Result<Option<(CatalogLink, TitleRef)>> {
+        let mut found = self.titles_of("WHERE w.id = ?1", [work.0])?;
+        Ok(found.remove(&work))
+    }
+
+    fn titles_of(
+        &self,
+        which: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<HashMap<WorkId, (CatalogLink, TitleRef)>> {
+        let mut query = self.tx.prepare_cached(&format!(
             "SELECT w.id, w.catalog_id, w.season, w.episode, c.kind, i.value, c.name, c.year,
                     c.overview, c.poster, c.genres
              FROM works w JOIN catalog_titles c ON c.id = w.catalog_id
              LEFT JOIN catalog_ids i ON i.title_id = c.id
-                 AND i.provider = CASE c.kind WHEN 'movie' THEN 'tmdb-movie' ELSE 'tmdb-tv' END",
-        )?;
-        let rows = query.query_map([], |r| {
+                 AND i.provider = CASE c.kind WHEN 'movie' THEN 'tmdb-movie' ELSE 'tmdb-tv' END
+             {which}"
+        ))?;
+        let rows = query.query_map(params, |r| {
             let season: Option<u32> = r.get(2)?;
             let episode: Option<u32> = r.get(3)?;
             let kind: String = r.get(4)?;
@@ -617,7 +632,10 @@ mod tests {
             assert!(started.contains(&coastline));
             let progress = r.episode_progress(ada, coastline)?;
             assert_eq!(progress[&(1, 2)], (work.id, 60_000, Some(600_000)));
-            let (_, title) = &r.work_titles()?[&work.id];
+            let titles = r.work_titles()?;
+            assert_eq!(r.work_title(work.id)?.as_ref(), titles.get(&work.id));
+            assert_eq!(r.work_title(WorkId(9999))?, None);
+            let (_, title) = &titles[&work.id];
             assert_eq!(title.poster.as_deref(), Some("/s.jpg"));
             assert_eq!(
                 r.finished_titles(ada)?.len(),

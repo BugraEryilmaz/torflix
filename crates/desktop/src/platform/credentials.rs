@@ -5,6 +5,7 @@
 //! session only, and Settings says so. Secrets never go to the database or
 //! the logs.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 const SERVICE: &str = "Torflix";
@@ -132,6 +133,9 @@ pub struct Credentials {
     backend: Option<Box<dyn Backend>>,
     session: HashMap<String, String>,
     storage: Storage,
+    /// Which secrets the store was found to hold, never what they are:
+    /// asking it takes a while, and pages ask each time they are drawn.
+    held: RefCell<HashMap<String, bool>>,
 }
 
 impl Credentials {
@@ -146,6 +150,7 @@ impl Credentials {
                 backend: Some(backend),
                 session: HashMap::new(),
                 storage: Storage::Os,
+                held: Default::default(),
             },
             Err(reason) => Self::session_only(reason),
         }
@@ -157,6 +162,7 @@ impl Credentials {
             backend: None,
             session: HashMap::new(),
             storage: Storage::Session { reason },
+            held: Default::default(),
         }
     }
 
@@ -184,8 +190,29 @@ impl Credentials {
         }
     }
 
+    /// Whether there is a secret, and not a blank one. Only the first time
+    /// is the OS store asked.
+    pub fn has(&self, name: &str) -> bool {
+        if let Some(held) = self.held.borrow().get(name) {
+            return *held;
+        }
+        match self.read(name) {
+            Ok(secret) => {
+                let held = secret.is_some_and(|s| !s.trim().is_empty());
+                self.held.borrow_mut().insert(name.into(), held);
+                held
+            }
+            // It may be readable the next time.
+            Err(e) => {
+                log::warn!("Cannot read a saved credential: {e}");
+                false
+            }
+        }
+    }
+
     /// Save a secret. If the OS store refuses it, keep it for this session.
     pub fn set(&mut self, name: &str, secret: &str) -> Storage {
+        self.held.get_mut().remove(name);
         if let Some(backend) = &self.backend {
             match write_whole(&**backend, name, secret) {
                 Ok(()) => {
@@ -204,6 +231,7 @@ impl Credentials {
     }
 
     pub fn delete(&mut self, name: &str) -> Result<(), String> {
+        self.held.get_mut().remove(name);
         self.session.remove(name);
         let Some(backend) = &self.backend else {
             return Ok(());
@@ -218,7 +246,7 @@ impl Credentials {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::Cell;
     use std::rc::Rc;
 
     use super::*;
@@ -229,10 +257,12 @@ mod tests {
         refuse_writes: bool,
         /// Refuse a piece with this in it.
         refuse: Option<&'static str>,
+        asked: Rc<Cell<usize>>,
     }
 
     impl Backend for Memory {
         fn get(&self, name: &str) -> Result<Option<String>, String> {
+            self.asked.set(self.asked.get() + 1);
             Ok(self.secrets.borrow().get(name).cloned())
         }
         fn set(&self, name: &str, secret: &str) -> Result<(), String> {
@@ -277,6 +307,24 @@ mod tests {
         assert_eq!(again.get("tmdb").as_deref(), Some("s3cret"));
         credentials.delete("tmdb").unwrap();
         assert_eq!(again.get("tmdb"), None);
+    }
+
+    #[test]
+    fn whether_there_is_a_secret_is_asked_once() {
+        let memory = Memory::default();
+        let mut credentials = Credentials::with(Box::new(memory.clone()));
+        let before = memory.asked.get();
+        assert!((0..50).all(|_| !credentials.has("tmdb")));
+        assert_eq!(memory.asked.get(), before + 1);
+        credentials.set("tmdb", "s3cret");
+        assert!((0..50).all(|_| credentials.has("tmdb")));
+        assert_eq!(memory.asked.get(), before + 2);
+        credentials.set("tmdb", " ");
+        assert!(!credentials.has("tmdb"), "a blank one is none");
+        credentials.set("tmdb", "s3cret");
+        assert!(credentials.has("tmdb"));
+        credentials.delete("tmdb").unwrap();
+        assert!(!credentials.has("tmdb"));
     }
 
     #[test]

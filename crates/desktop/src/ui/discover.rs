@@ -4075,7 +4075,7 @@ impl Shell {
             self.discover.status = SharedString::default();
             return;
         }
-        if self.credentials.get(TMDB).is_none() {
+        if !self.credentials.has(TMDB) {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
@@ -4256,10 +4256,7 @@ impl Shell {
                 this.discover.query.focus.focus(window, cx);
                 cx.notify();
             }));
-        let connected = self
-            .credentials
-            .get(crate::ui::settings::TMDB)
-            .is_some_and(|k| !k.trim().is_empty());
+        let connected = self.credentials.has(TMDB);
         let mut search = div()
             .flex()
             .flex_wrap()

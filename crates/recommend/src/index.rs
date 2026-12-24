@@ -3,11 +3,13 @@
 //! the app only reads it, so nothing here needs a network or an encoder.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+use safetensors::Dtype;
 use safetensors::tensor::TensorView;
-use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use torflix_core::catalog::TitleKind;
 use torflix_core::policy::suggest::Key;
@@ -146,26 +148,27 @@ impl Index {
             .with_context(|| format!("Cannot read {}", path.display()))?
             .len();
         ensure!(size < LARGEST, "This file is too large to be an index");
-        Self::read(&std::fs::read(path).context("Cannot read the index")?)
+        Self::parse(File::open(path).context("Cannot read the index")?)
     }
 
     pub fn read(bytes: &[u8]) -> Result<Self> {
+        Self::parse(Cursor::new(bytes))
+    }
+
+    fn parse(from: impl Read + Seek) -> Result<Self> {
         const OTHER: &str = "This file is not a Torflix index of series";
-        let (_, header) = SafeTensors::read_metadata(bytes).context(OTHER)?;
-        let facts = header.metadata().clone().unwrap_or_default();
-        match facts.get("format").map(String::as_str).unwrap_or_default() {
+        let reader = Reader::new(from).context(OTHER)?;
+        match reader.fact("format") {
             FORMAT => {}
             other if other.starts_with("torflix-index-") => {
                 bail!("This index is for another version of Torflix")
             }
             _ => bail!(OTHER),
         }
-        let about: IndexAbout = facts
-            .get("about")
-            .and_then(|a| serde_json::from_str(a).ok())
+        let about: IndexAbout = serde_json::from_str(reader.fact("about"))
+            .ok()
             .context("The index does not say what it is")?;
-        let reader = Reader(SafeTensors::deserialize(bytes).context(OTHER)?);
-        let shows: Vec<Show> = serde_json::from_slice(reader.bytes("shows", Dtype::U8)?)
+        let shows: Vec<Show> = serde_json::from_slice(&reader.bytes("shows", Dtype::U8)?)
             .context("The index cannot be read")?;
         ensure!(shows.len() == about.shows, "The index is not complete");
         let vectors = match about.dims {

@@ -3,6 +3,7 @@ mod dxgi;
 mod ffi;
 mod framing;
 mod pictures;
+mod shaders;
 mod stream;
 
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use ffi::{END_EOF, Mpv, Update};
 pub use framing::{Action, Edge, Framing};
 pub use pictures::{NoPicture, Picture, Pictures};
+use shaders::Shaders;
 use stream::{Input, ReadFailure};
 pub use stream::{Progress, ReadSeek, Source};
 use torflix_core::policy::switch::{self, Compat, Handoff};
@@ -40,6 +42,9 @@ pub struct Options {
     /// Read ahead into memory, for sources whose reads can wait on the
     /// network. It smooths short stalls and keeps the next pieces requested.
     pub read_ahead: bool,
+    /// A folder to keep compiled shaders in, so that the next film opens
+    /// sooner.
+    pub shaders: Option<PathBuf>,
     /// No video or audio output, for tests. The host surface is ignored.
     pub headless: bool,
 }
@@ -57,6 +62,7 @@ impl Default for Options {
             hardware_decoding: true,
             subtitle_files: Vec::new(),
             read_ahead: false,
+            shaders: None,
             headless: false,
         }
     }
@@ -764,6 +770,11 @@ pub unsafe fn play(
             ("hwdec", hwdec("videotoolbox")),
         ]);
     }
+    // Tidied once the player below is gone.
+    let shaders = Shaders::keep(options.shaders.as_deref().filter(|_| !options.headless));
+    if let Some((_, folder)) = &shaders {
+        settings.push(("gpu-shader-cache-dir", folder));
+    }
     // The playing file's: libmpv ends a file whose read failed as if it
     // played to the end.
     let mut failed = ReadFailure::default();
@@ -796,6 +807,9 @@ pub unsafe fn play(
     // A picture came up, after opening or a seek: until this is over it is
     // looked at often, so what waits for it hears within a frame or two.
     let mut fresh: Option<Instant> = None;
+    // Until then such a look asks only whether the picture is there: what
+    // else there is to tell takes longer to find out.
+    let mut whole = Instant::now();
     let mut last = Snapshot::default();
     // Playlist entries: the one playing, and replaced ones whose end must
     // be ignored.
@@ -836,7 +850,7 @@ pub unsafe fn play(
             Update::Restart => {
                 presented |= loaded;
                 deadline = Instant::now();
-                fresh = Some(deadline + SAMPLE);
+                (fresh, whole) = (Some(deadline + SAMPLE), deadline);
                 if pending.as_ref().is_some_and(|p| p.loaded) {
                     restarted = true;
                 }
@@ -1065,6 +1079,16 @@ pub unsafe fn play(
         }
 
         if Instant::now() >= deadline {
+            // Opening, seeking or buffering: playback waits for data.
+            let starving = mpv.get("paused-for-cache") == "yes"
+                || (mpv.get("core-idle") == "yes" && mpv.get("pause") != "yes")
+                || mpv.get("time-pos").parse::<f64>().is_err();
+            let now = Instant::now();
+            fresh = fresh.filter(|until| starving && now < *until);
+            if fresh.is_some() && now < whole {
+                deadline = now + SOON;
+                continue;
+            }
             if pending.is_none()
                 && let Some((width, height)) = dims(&mpv)
                 && framing.follow_size(&mut cropped, (width, height))
@@ -1076,10 +1100,6 @@ pub unsafe fn play(
                     Err(e) => e,
                 };
             }
-            // Opening, seeking or buffering: playback waits for data.
-            let starving = mpv.get("paused-for-cache") == "yes"
-                || (mpv.get("core-idle") == "yes" && mpv.get("pause") != "yes")
-                || mpv.get("time-pos").parse::<f64>().is_err();
             let progress = status(starving);
             last = sample(
                 &mpv,
@@ -1107,9 +1127,11 @@ pub unsafe fn play(
                 };
             }
             emit(last.clone());
-            let now = Instant::now();
-            fresh = fresh.filter(|until| starving && now < *until);
-            deadline = now + if fresh.is_some() { SOON } else { SAMPLE };
+            whole = Instant::now() + SAMPLE;
+            deadline = match fresh {
+                Some(_) => Instant::now() + SOON,
+                None => whole,
+            };
         }
     }
 }

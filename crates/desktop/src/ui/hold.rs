@@ -112,6 +112,20 @@ impl Hold {
         }
     }
 
+    /// The parts that were more than half a view away from what `scroll`
+    /// shows when they were last laid out, and how high each was.
+    pub(crate) fn far(&self, scroll: &ScrollHandle) -> HashMap<SharedString, Pixels> {
+        let room = f32::from(scroll.bounds().size.height);
+        let from = -f32::from(scroll.offset().y);
+        let away = |start: f32, end: f32| end < from - room / 2. || start > from + room * 1.5;
+        let state = self.0.borrow();
+        let parts = state.drawn.iter().filter(|_| room > 0.);
+        parts
+            .filter(|(_, start, end)| away(*start, *end))
+            .map(|(what, start, end)| (what.clone(), px(end - start)))
+            .collect()
+    }
+
     /// Where the part `what` starts in the scroller, before it is scrolled.
     #[cfg(test)]
     pub(crate) fn start(&self, what: &str) -> Option<f32> {

@@ -63,6 +63,8 @@ pub const STALL: Duration = Duration::from_secs(20);
 
 /// The transfer rate is averaged over this window.
 const RATE_WINDOW: Duration = Duration::from_secs(10);
+/// How often the space the cache's other entries take is read while one plays.
+const IDLE_EVERY: Duration = Duration::from_secs(10);
 
 /// Ends a resolve, an open or a sidecar read early. It never blocks and may
 /// be used from any thread. Clones share the token.
@@ -1155,8 +1157,22 @@ impl Stream {
             Source::Web { seed, .. } => Err(seed.clone()),
         };
         let history = Mutex::new(VecDeque::new());
+        let idle = Mutex::new(None);
         move |starving| {
             let now = Instant::now();
+            // What the other entries hold is read from the disk, and hardly
+            // changes while this one plays.
+            let others = {
+                let mut idle = idle.lock().unwrap();
+                match *idle {
+                    Some((at, usage)) if now - at < IDLE_EVERY => usage,
+                    _ => {
+                        let usage = cache.idle_usage().ok();
+                        *idle = Some((now, usage));
+                        usage
+                    }
+                }
+            };
             let waiting = state.waiting.lock().unwrap().map(|since| now - since);
             let (source, host, verified, counter, peers) = match &source {
                 Ok((handle, index)) => {
@@ -1187,7 +1203,7 @@ impl Stream {
                 received: counter,
                 peers,
                 waiting,
-                cache: cache.status(verified),
+                cache: cache.status(others, verified),
                 starving,
             }
         }

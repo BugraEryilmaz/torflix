@@ -10,7 +10,7 @@ use torflix_core::{
     DeviceSettings, Profile, ProfileId, ProfileSettings, Progress, Work, WorkId, WorkKind,
 };
 
-use crate::cache::Catalogs;
+use crate::cache::{Catalogs, LastHistory};
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -30,6 +30,7 @@ pub enum Applied {
 pub struct Repo<'a> {
     pub(crate) tx: Tx<'a>,
     pub(crate) catalogs: &'a Catalogs,
+    pub(crate) last: &'a LastHistory,
 }
 
 /// A transaction that keeps every statement it prepares for the next time.
@@ -138,10 +139,15 @@ fn positive(value: Option<u64>) -> Option<i64> {
 }
 
 impl<'a> Repo<'a> {
-    pub(crate) fn new(tx: &'a Transaction<'a>, catalogs: &'a Catalogs) -> Self {
+    pub(crate) fn new(
+        tx: &'a Transaction<'a>,
+        catalogs: &'a Catalogs,
+        last: &'a LastHistory,
+    ) -> Self {
         Self {
             tx: Tx(tx),
             catalogs,
+            last,
         }
     }
 

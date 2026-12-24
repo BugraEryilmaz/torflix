@@ -3,8 +3,9 @@
 //!
 //! `cargo test --release -p torflix-desktop perf:: -- --ignored --nocapture`
 //!
-//! `TORFLIX_PERF_DB` names a file to keep the library in, for runs of the
-//! whole app on it.
+//! `TORFLIX_PERF_DATA` names a folder to keep the library and its posters
+//! in, for runs of the whole app on it, and `TORFLIX_PERF_VIDEO` a video
+//! that is first in its Continue Watching. See `docs/performance.md`.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -27,6 +28,9 @@ const SEASONS: u32 = 6;
 const EPISODES: u32 = 10;
 const FILMS: usize = 2000;
 const DAY: i64 = 86_400_000;
+/// More series than the store keeps in memory once read: 1,500 of them are
+/// 114,000 rows.
+const MANY: usize = 1500;
 
 fn poster(n: usize) -> Option<String> {
     Some(format!("/perf{n}.jpg"))
@@ -191,12 +195,47 @@ fn fill(r: &Repo) -> anyhow::Result<ProfileId> {
     Ok(ada)
 }
 
+/// A picture of its own for every poster there is.
+fn paint(folder: &Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    for n in 0..SERIES + FILMS + 1200 {
+        let (a, b) = (n as u32 * 37 % 256, n as u32 * 91 % 256);
+        let picture = image::RgbImage::from_fn(342, 513, |x, y| {
+            let edge = (x / 38 + y / 57) % 2 * 40;
+            image::Rgb([
+                ((x / 3 + a) % 216 + edge) as u8,
+                ((y / 3 + b) % 216) as u8,
+                edge as u8,
+            ])
+        });
+        picture
+            .save(folder.join(format!("w342-perf{n}.jpg")))
+            .unwrap();
+    }
+}
+
+/// `video` is what Ada watched last, at its start.
+fn started(r: &Repo, ada: ProfileId, video: &Path) -> anyhow::Result<()> {
+    let work = r.add_local_file(video, std::fs::metadata(video)?.len())?.id;
+    let revision = r.start_playback(ada, work)?.revision;
+    let checkpoint = Checkpoint {
+        position_ms: 1_000,
+        duration_ms: Some(3_000_000),
+        completed: false,
+        reason: Reason::Pause,
+    };
+    r.checkpoint(ada, work, revision, &checkpoint)?;
+    let mut settings = r.profile_settings(ada)?;
+    settings.volume = 0;
+    r.save_profile_settings(ada, &settings)
+}
+
 /// Prints the median and the worst of `times`.
 fn say(what: &str, mut times: Vec<Duration>) {
     times.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1000.;
     println!(
-        "{what:<34} median {:>8.2} ms   worst {:>8.2} ms",
+        "{what:<40} median {:>8.2} ms   worst {:>8.2} ms",
         ms(times[times.len() / 2]),
         ms(times[times.len() - 1])
     );
@@ -234,10 +273,18 @@ fn frames(what: &str, cx: &mut VisualTestContext) {
 #[ignore = "prints how long things take, and checks nothing"]
 fn a_large_library(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
-    let kept = std::env::var_os("TORFLIX_PERF_DB").map(std::path::PathBuf::from);
-    let file = kept.unwrap_or_else(|| folder.path().join("perf.db"));
-    let store = Store::inline(Db::open(&file).unwrap());
+    let kept = std::env::var_os("TORFLIX_PERF_DATA").map(std::path::PathBuf::from);
+    if let Some(kept) = &kept {
+        paint(&kept.join("artwork"));
+    }
+    let file = kept.unwrap_or_else(|| folder.path().into());
+    let store = Store::inline(Db::open(&file.join("perf.db")).unwrap());
     let ada = store.run_blocking(fill).unwrap();
+    if let Some(video) = std::env::var_os("TORFLIX_PERF_VIDEO") {
+        store
+            .run_blocking(move |r| started(r, ada, Path::new(&video)))
+            .unwrap();
+    }
     let read = |what: &str, f: fn(&Repo, ProfileId)| {
         timed(what, 15, || {
             store
@@ -257,13 +304,42 @@ fn a_large_library(cx: &mut TestAppContext) {
     timed("Poster: read and fitted", 15, || {
         crate::ui::poster::artwork_image(art.path(), "/a.jpg", None, 225, 338).unwrap()
     });
-    read("Read: Home", |r, p| drop(load_saved(r, p).unwrap()));
+    // The history is kept until something is written: most readings follow
+    // a change, and some do not.
+    let change = |r: &Repo, p: ProfileId| {
+        let mark = Mark {
+            key: (TitleKind::Movie, 90_000),
+            episode: None,
+            what: What::Rating,
+            value: 1 + (now_ms() % 10) as u32,
+            at_ms: now_ms(),
+            name: None,
+            year: None,
+        };
+        r.set_mark(p, &mark).unwrap();
+    };
+    read("Read: Home, nothing changed", |r, p| {
+        drop(load_saved(r, p).unwrap())
+    });
+    timed("Read: Home, after a change", 15, || {
+        store
+            .run_blocking(move |r| {
+                change(r, ada);
+                load_saved(r, ada)
+            })
+            .unwrap()
+    });
     read("Read: library", |r, p| drop(r.library(p).unwrap()));
     read("Read: catalog titles", |r, _| {
         drop(r.work_titles().unwrap())
     });
-    read("Read: history", |r, p| {
-        drop(r.history(p, now_ms()).unwrap())
+    timed("Read: history, after a change", 15, || {
+        store
+            .run_blocking(move |r| {
+                change(r, ada);
+                r.history(ada, now_ms())
+            })
+            .unwrap()
     });
     read("Read: watched episodes of every series", |r, p| {
         for id in r.started_series(p).unwrap() {
@@ -320,4 +396,32 @@ fn a_large_library(cx: &mut TestAppContext) {
         frames(what, cx);
     }
     drop(store);
+}
+
+/// Reading Home where there are more series than stay in memory: what each
+/// costs, against a library of a third of them, which all stay.
+#[test]
+#[ignore = "prints how long things take, and checks nothing"]
+fn more_series_than_are_kept() {
+    println!();
+    for count in [MANY / 3, MANY] {
+        let store = Store::inline(Db::open_in_memory().unwrap());
+        let ada = store
+            .run_blocking(move |r| {
+                let ada = r.create_profile("Ada")?.id;
+                for i in 0..count {
+                    let title = series(&format!("Series {i:04}"), &(10_000 + i).to_string());
+                    let episodes: Vec<_> = (1..=75)
+                        .map(|n| super::journey::episode(n, "Episode", Some("2020-01-01"), None))
+                        .collect();
+                    let id = r.save_catalog(&title, &episodes)?;
+                    r.mark_episodes(ada, id, &[(1, 1), (1, 2)], true)?;
+                }
+                Ok(ada)
+            })
+            .unwrap();
+        timed(&format!("Read: Home, {count} series begun"), 9, || {
+            store.run_blocking(move |r| load_saved(r, ada)).unwrap()
+        });
+    }
 }

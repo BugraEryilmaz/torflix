@@ -409,6 +409,16 @@ impl Repo<'_> {
     /// Every title the profile has watched, rated, marked or follows, here
     /// or elsewhere, each once.
     pub fn history(&self, profile: ProfileId, now: i64) -> Result<Vec<Watched>> {
+        let changes = self.tx.total_changes();
+        if let Some(kept) = self.last.get(profile, changes, now) {
+            return Ok(kept);
+        }
+        let history = self.read_history(profile, now)?;
+        self.last.keep(profile, changes, now, &history);
+        Ok(history)
+    }
+
+    fn read_history(&self, profile: ProfileId, now: i64) -> Result<Vec<Watched>> {
         let mut titles: HashMap<Key, Watched> = HashMap::new();
         let mut of = |key: Key, name: Option<&str>, year: Option<i32>| {
             let title = titles

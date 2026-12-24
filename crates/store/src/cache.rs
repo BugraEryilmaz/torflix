@@ -1,10 +1,13 @@
-//! Saved titles as they were last read. A series is hundreds of rows, and
-//! Home, Activity and background work ask for the same ones every time
-//! anything changes.
+//! What was last read and is asked for again: saved titles, and the history
+//! of a profile. A series is hundreds of rows, and Home, Activity and
+//! background work ask for the same ones every time anything changes.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use torflix_core::ProfileId;
+use torflix_core::policy::taste::Watched;
 
 use crate::catalog::{CatalogId, SavedCatalog};
 
@@ -55,6 +58,53 @@ impl Catalogs {
     /// The transaction ended.
     pub fn settle(&self) {
         self.saving.set(false);
+    }
+}
+
+/// How long a history that nothing changed stays true: episodes air, and
+/// with them what there is to watch.
+const TRUE_MS: i64 = 60_000;
+
+/// The last history read. Home, the marks on titles and suggestions each
+/// want it when anything changes.
+#[derive(Default)]
+pub(crate) struct LastHistory {
+    /// Rows this connection had changed when the transaction began.
+    began: Cell<u64>,
+    kept: RefCell<Option<KeptHistory>>,
+}
+
+struct KeptHistory {
+    of: ProfileId,
+    changes: u64,
+    read_ms: i64,
+    titles: Vec<Watched>,
+}
+
+impl LastHistory {
+    pub fn begin(&self, changes: u64) {
+        self.began.set(changes);
+    }
+
+    /// `changes` counts every row this connection ever changed, so it tells
+    /// whether anything did since.
+    pub fn get(&self, profile: ProfileId, changes: u64, now: i64) -> Option<Vec<Watched>> {
+        let kept = self.kept.borrow();
+        let kept = kept.as_ref()?;
+        let still = (kept.read_ms..kept.read_ms + TRUE_MS).contains(&now);
+        (kept.of == profile && kept.changes == changes && still).then(|| kept.titles.clone())
+    }
+
+    /// Not where this transaction changed something: that may be rolled back.
+    pub fn keep(&self, profile: ProfileId, changes: u64, now: i64, history: &[Watched]) {
+        if changes == self.began.get() {
+            *self.kept.borrow_mut() = Some(KeptHistory {
+                of: profile,
+                changes,
+                read_ms: now,
+                titles: history.to_vec(),
+            });
+        }
     }
 }
 

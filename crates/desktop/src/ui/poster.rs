@@ -250,9 +250,13 @@ impl Posters {
     /// Call once per frame after every visible card asked for its poster.
     pub fn finish_frame(&mut self, window: &mut Window) {
         let seen = std::mem::take(&mut self.seen);
-        // Dropping a task cancels the fetch for a card that left the view.
-        self.slots
-            .retain(|key, slot| !matches!(slot, Slot::Loading(_)) || seen.contains(key));
+        // Dropping a task cancels the fetch for a card that left the view,
+        // and one that was missing is asked for anew after a while anyway.
+        self.slots.retain(|key, slot| match slot {
+            Slot::Loading(_) => seen.contains(key),
+            Slot::Missing(since) => seen.contains(key) || since.elapsed() < RETRY,
+            Slot::Ready(..) => true,
+        });
         let mut ready: Vec<(u64, Key)> = self
             .slots
             .iter()

@@ -234,6 +234,10 @@ The catalog is read from TVmaze and Wikidata as a whole, the same for everyone. 
 
 **What you said** in Settings saves everything kept of the profile's taste to a JSON file, or forgets it. Forgetting takes back ratings, answers, favorites and what was hidden, here and on linked devices; what was played, the watchlist and what is followed stay. Which suggestions stood on Home and how lists were compared never leave the device.
 
+## Migration 14
+
+Adds `pick_rounds`: for each profile, what the shelves in `picks` were last made from. A start that finds nothing changed leaves them as they are and reads neither the model nor the catalog. It stays on the device.
+
 ## Migration 12
 
 Adds opinions, hidden titles and titles put off to `title_marks`, which older versions of Torflix on linked devices pass over. Adds `exposures` for the days a suggestion stood on Home unopened, `comparisons` for votes, `pick_shelves` for the names of the shelves, and `imdb_links` for TMDB's numbers of series the catalog knows only by their IMDb number. Those are kept for as long as the details below.

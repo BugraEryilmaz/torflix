@@ -369,6 +369,25 @@ pub struct Foreground {
     commands: mpsc::Sender<Command>,
 }
 
+impl Foreground {
+    /// Wait, for at most a few seconds, until a running preparation, or a
+    /// search reading the starts of sources, has stopped, so that two
+    /// engines never write the same cache entry. Blocks: call it on a
+    /// worker.
+    pub fn alone(&self) {
+        let mut gate = self.shared.gate.lock().unwrap();
+        let until = Instant::now() + YIELD_WAIT;
+        while gate.transfer.is_some() || gate.measuring.is_some() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                log::warn!("A preparation did not stop in time for playback");
+                break;
+            }
+            gate = self.shared.changed.wait_timeout(gate, left).unwrap().0;
+        }
+    }
+}
+
 impl Drop for Foreground {
     fn drop(&mut self) {
         let mut gate = self.shared.gate.lock().unwrap();
@@ -468,24 +487,21 @@ impl Background {
         let _ = self.commands.send(command);
     }
 
-    /// Hold background transfers for playback or a download. A running
-    /// preparation, and a search reading the starts of sources, stop
-    /// first, for at most a few seconds, so two engines never write the
-    /// same cache entry. Blocks: call it on a worker.
+    /// Hold background transfers for playback or a download, and wait for
+    /// the ones that run: see [`Foreground::alone`].
     pub fn foreground(&self) -> Foreground {
+        let held = self.hold();
+        held.alone();
+        held
+    }
+
+    /// Hold background transfers. A running one is told to stop, and may go
+    /// on for a moment.
+    pub fn hold(&self) -> Foreground {
         let mut gate = self.shared.gate.lock().unwrap();
         gate.foreground += 1;
         for cancel in gate.transfer.iter().chain(&gate.measuring) {
             cancel.cancel();
-        }
-        let until = Instant::now() + YIELD_WAIT;
-        while gate.transfer.is_some() || gate.measuring.is_some() {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                log::warn!("A preparation did not stop in time for playback");
-                break;
-            }
-            gate = self.shared.changed.wait_timeout(gate, left).unwrap().0;
         }
         Foreground {
             shared: self.shared.clone(),

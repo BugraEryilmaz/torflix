@@ -246,6 +246,31 @@ impl Repo<'_> {
             .optional()?)
     }
 
+    /// What the picks were last made from, as [`Self::save_round`] was told.
+    pub fn round(&self, profile: ProfileId) -> Result<Option<String>> {
+        let query = "SELECT round FROM pick_rounds WHERE profile_id = ?1";
+        Ok(self
+            .tx
+            .query_row(query, [profile.0], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Belongs in the transaction that saves the picks. `None` has them made
+    /// anew at the next start.
+    pub fn save_round(&self, profile: ProfileId, round: Option<&str>) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM pick_rounds WHERE profile_id = ?1",
+            params![profile.0],
+        )?;
+        if let Some(round) = round {
+            self.tx.execute(
+                "INSERT INTO pick_rounds VALUES (?1, ?2)",
+                params![profile.0, round],
+            )?;
+        }
+        Ok(())
+    }
+
     /// These stood on Home today. Days long past are forgotten.
     pub fn expose(&self, profile: ProfileId, titles: &[Key], now: i64) -> Result<()> {
         let day = now.div_euclid(86_400_000);

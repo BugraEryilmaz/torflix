@@ -41,7 +41,7 @@ The other options are listed in the [GPUI probe](gpui-probe.md#build-and-run).
 | Windows | `%APPDATA%\Torflix\data` | `%LOCALAPPDATA%\Torflix\cache` | `%LOCALAPPDATA%\Torflix\logs` |
 | macOS | `~/Library/Application Support/Torflix` | `~/Library/Caches/Torflix` | `~/Library/Logs/Torflix` |
 
-The database is `torflix.db` in the first folder, outside the cache, so clearing disposable data never removes history or settings. Torrent pieces go to `media` in the cache folder. The [series catalog](catalog.md) and the recommendation model, both optional, are `catalog` and `recommender.safetensors` beside the database. Settings lists these folders.
+The database is `torflix.db` in the first folder, outside the cache, so clearing disposable data never removes history or settings. Torrent pieces go to `media` in the cache folder, and the shaders libmpv compiled for the video to `shaders`. The [series catalog](catalog.md) and the recommendation model, both optional, are `catalog` and `recommender.safetensors` beside the database. Settings lists these folders.
 
 The database uses WAL and foreign keys. Migrations are numbered SQL files in `crates/store/migrations`, applied in order, each in its own transaction, with the version in SQLite's `user_version`. Before upgrading a database that already has data, Torflix copies it to `torflix.db.vN.bak` with `VACUUM INTO`. A database from a newer Torflix is refused with a message to update.
 

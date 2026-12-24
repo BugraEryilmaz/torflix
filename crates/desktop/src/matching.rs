@@ -103,8 +103,7 @@ pub fn guess(r: &Repo, profile: ProfileId, work: WorkId) -> Result<Guess> {
         .work(work)?
         .ok_or_else(|| anyhow!("That title no longer exists"))?;
     let matched = r
-        .work_titles()?
-        .remove(&work.id)
+        .work_title(work.id)?
         .map(|(link, title)| (title.name, link.episode));
     Ok(Guess {
         named: name_of(&work),

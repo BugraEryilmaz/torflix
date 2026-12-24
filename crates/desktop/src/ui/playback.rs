@@ -296,6 +296,7 @@ impl Shell {
             hardware_decoding: self.device.hardware_decoding,
             subtitle_files: Vec::new(),
             read_ahead: false,
+            shaders: Some(self.paths.cache.join("shaders")),
             headless: false,
         }
     }
@@ -446,9 +447,9 @@ impl Shell {
         let held = Arc::<AtomicBool>::default();
         let watch_held = held.clone();
         thread::spawn(move || {
-            // A background preparation gives way first, so two engines
-            // never fill the same cache entry.
-            let mut foreground = background.as_ref().map(|b| b.foreground());
+            // Background transfers give way. A file on the disk need not
+            // wait until they have.
+            let mut foreground = background.as_ref().map(|b| b.hold());
             let mut ahead: Option<Ahead> = None;
             if let Some((profile, work)) = saving {
                 match store.run_blocking(move |r| r.start_playback(profile, work)) {
@@ -499,6 +500,10 @@ impl Shell {
                 }
                 Source::Torrent { info_hash, file } => {
                     notice("Connecting to people who share it, and checking what is saved");
+                    // Two engines never fill the same cache entry.
+                    if let Some(held) = &foreground {
+                        held.alone();
+                    }
                     let hash = info_hash.clone();
                     store
                         .run_blocking(move |r| r.metainfo(&hash))
@@ -851,6 +856,15 @@ impl Shell {
                 if pictured(&state) && self.session.as_ref().is_some_and(|s| !s.opened) {
                     let waited = self.opening_wait(cx) * 1000.;
                     log::info!("First picture {waited:.0} ms after Play");
+                    // The opening card is gone from the next frame, and that
+                    // one was presented by the time another is drawn.
+                    let from = std::time::Instant::now();
+                    window.on_next_frame(move |window, _| {
+                        window.on_next_frame(move |_, _| {
+                            let shown = waited + from.elapsed().as_secs_f64() * 1000.;
+                            log::info!("Picture uncovered {shown:.0} ms after Play");
+                        })
+                    });
                 }
                 self.choose_tracks(&state);
                 // First, so the captions are kept for the file that plays now.

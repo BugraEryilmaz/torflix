@@ -558,6 +558,7 @@ pub(crate) mod tests {
             replaced: false,
             resumes: false,
             again_ms: None,
+            watched: Default::default(),
         };
         let first = of(&show, 0);
         assert_eq!(first.short, "Getting ready · 72%");

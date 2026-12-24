@@ -37,6 +37,7 @@ pub struct Db {
     conn: Connection,
     /// Titles read before, until one is saved anew.
     catalogs: cache::Catalogs,
+    history: cache::LastHistory,
 }
 
 /// More than the statements Torflix has: each is prepared once.
@@ -74,13 +75,15 @@ impl Db {
         Self {
             conn,
             catalogs: Default::default(),
+            history: Default::default(),
         }
     }
 
     /// Run `f` in one transaction. An error rolls everything back.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Repo) -> Result<T>) -> Result<T> {
+        self.history.begin(self.conn.total_changes());
         let tx = self.conn.transaction()?;
-        let done = f(&Repo::new(&tx, &self.catalogs)).and_then(|value| {
+        let done = f(&Repo::new(&tx, &self.catalogs, &self.history)).and_then(|value| {
             tx.commit()?;
             Ok(value)
         });

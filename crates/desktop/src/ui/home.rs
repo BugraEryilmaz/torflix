@@ -467,6 +467,8 @@ struct Reading {
     #[cfg(test)]
     applied: usize,
     again: bool,
+    /// How often Home was asked to be read.
+    asked: u64,
     /// The card to select after the next one, for the profile that asked.
     select: Option<(ProfileId, u64)>,
     /// What the shelves show, by its digest, and whether its cards were held
@@ -480,6 +482,9 @@ struct Reading {
 pub(crate) struct News {
     pub settling: bool,
     pub more: bool,
+    /// Some of it is of the library, which other pages play from too: it is
+    /// read again whatever page is up when the news is shown.
+    pub library: bool,
 }
 
 /// How long news from the background is gathered.
@@ -804,7 +809,7 @@ impl Shell {
                 let mut posters = Posters::new(artwork_delay)
                     .with_artwork(paths.cache.join("artwork"))
                     .painting(samples > 0);
-                if credentials.get(crate::ui::settings::TMDB).is_some() {
+                if credentials.has(crate::ui::settings::TMDB) {
                     posters.set_fetch(Some(http.clone()));
                 }
                 posters
@@ -1134,10 +1139,7 @@ impl Shell {
                 let applied = this.update_in(cx, |shell, window, cx| match event {
                     BackgroundEvent::Changed => shell.background_changed(window, cx),
                     BackgroundEvent::Library(_) => {
-                        // Home refreshes as part of the change.
-                        if shell.page != Page::Home {
-                            shell.refresh(None, window, cx);
-                        }
+                        shell.news.library = true;
                         shell.background_changed(window, cx);
                     }
                     BackgroundEvent::Downloads => shell.reload_downloads(cx),
@@ -1478,6 +1480,7 @@ impl Shell {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
+        self.reading.asked += 1;
         if self.reading.on {
             self.reading.again = true;
             if let Some(card) = card {
@@ -1594,12 +1597,19 @@ impl Shell {
             return;
         };
         let reply = self.store.run(move |r| load_active(r, profile));
+        let asked = self.reading.asked;
         cx.spawn_in(window, async move |this, cx| {
             let active = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match active {
                 Ok(active) => {
                     shell.notice = SharedString::default();
+                    let changed = shell.reading.asked != asked;
                     shell.apply_active(active, None, window, cx);
+                    // Something changed since this was read, and was read
+                    // for the profile before it.
+                    if changed {
+                        shell.refresh(None, window, cx);
+                    }
                 }
                 Err(e) => shell.report(format!("Cannot open that profile: {e:#}"), cx),
             });
@@ -2011,6 +2021,16 @@ impl Shell {
     /// Stop background work, close the database after its queued writes,
     /// then end the app.
     pub(crate) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        // The viewer is done with the window. What follows may wait for a
+        // transfer to stop. Windows of tests are not there to hide.
+        #[cfg(not(test))]
+        cx.defer(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, cx| {
+                    crate::platform::tray::hide(window, cx);
+                });
+            }
+        });
         let stopped = self.background.as_ref().map(Background::stop);
         // Unsent changes stay queued for the next launch; a request in
         // flight is not waited for.

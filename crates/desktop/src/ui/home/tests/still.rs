@@ -513,3 +513,52 @@ fn a_title_page_stays_put_as_its_top_grows(cx: &mut TestAppContext) {
         assert!(on_screen(s).abs() < 1., "{}", on_screen(s));
     });
 }
+
+/// Rows of Activity far out of view are not made, and nothing tells: the
+/// page is as long, screen readers list every series, and Tab finds them all.
+#[gpui::test]
+fn activity_makes_the_rows_in_view(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    followed(&store, ada, 60);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    settle(&store, cx);
+    let draw = |cx: &mut VisualTestContext| {
+        shell.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            let scroll = &s.activity.scroll;
+            (s.activity.rows_built, scroll.max_offset().y)
+        })
+    };
+    // Every row was laid out once to know how high it is.
+    let (rows, length) = draw(cx);
+    assert!((1..25).contains(&rows), "{rows} rows made");
+    let listed = |cx: &mut VisualTestContext| {
+        let tree = a11y(cx);
+        (0..60)
+            .filter(|i| tree.contains(&format!("Series {i:02}")))
+            .count()
+    };
+    assert_eq!(listed(cx), 60);
+
+    // Further down there are rows too, and the page stays as long.
+    for part in [0.5, 1.] {
+        shell.update(cx, |s, cx| {
+            let to = s.activity.scroll.max_offset().y * part;
+            s.activity.scroll.set_offset(point(px(0.), -to));
+            cx.notify();
+        });
+        let (rows, now) = draw(cx);
+        assert!((1..25).contains(&rows), "{rows} rows made");
+        assert_eq!(now, length);
+        assert_eq!(listed(cx), 60);
+    }
+
+    // The keys go into the page: all of it is there for them.
+    shell.update_in(cx, |_, window, cx| window.focus_next(cx));
+    let (rows, _) = draw(cx);
+    assert_eq!(rows, 60);
+}

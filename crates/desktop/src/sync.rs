@@ -59,6 +59,12 @@ fn backoff(failures: u32) -> Duration {
     (PERIOD * 2u32.saturating_pow(failures.min(8) - 1)).min(MAX_BACKOFF)
 }
 
+/// When to look again, by when each synced profile is due.
+fn next_pass(due: &HashMap<ProfileId, Instant>, now: Instant) -> Instant {
+    let next = due.values().min().copied().unwrap_or(now + PERIOD);
+    next.max(now + Duration::from_millis(100))
+}
+
 impl Syncer {
     pub fn start(store: Store) -> Self {
         let (commands, receive) = mpsc::channel();
@@ -130,11 +136,11 @@ fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::S
                 continue;
             }
         };
-        // A profile no longer synced leaves nothing to wake up for.
-        due.retain(|profile, _| {
-            let mut links = links.iter();
-            links.any(|l| l.enabled && l.profile == *profile) && credentials.contains_key(profile)
-        });
+        let on: Vec<ProfileId> = links
+            .iter()
+            .filter(|l| l.enabled)
+            .map(|l| l.profile)
+            .collect();
         for link in links.into_iter().filter(|l| l.enabled) {
             let profile = link.profile;
             let Some(credential) = credentials.get(&profile) else {
@@ -157,8 +163,8 @@ fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::S
             let changed = outcome.unwrap_or(false);
             let _ = events.try_send(Synced { profile, changed });
         }
-        let next = due.values().min().copied().unwrap_or(now + PERIOD);
-        wake = next.max(Instant::now() + Duration::from_millis(100));
+        due.retain(|profile, _| on.contains(profile) && credentials.contains_key(profile));
+        wake = next_pass(&due, Instant::now());
         if let Some(at) = nudged {
             wake = wake.min(at);
         }
@@ -258,6 +264,39 @@ mod tests {
         let records = client.state(None).unwrap().unwrap().0.records;
         assert_eq!(records.len(), 1);
         assert!(records[0].watched);
+        let _ = syncer.stop().recv_blocking();
+        store.close_blocking();
+    }
+
+    /// With nothing to sync the thread sleeps: a profile whose sync was
+    /// turned off, or whose credential went, is not looked at over and over.
+    #[test]
+    fn a_profile_no_longer_synced_wakes_nothing() {
+        let now = Instant::now();
+        assert_eq!(next_pass(&HashMap::new(), now), now + PERIOD);
+        let due = HashMap::from([
+            (ProfileId(1), now + PERIOD * 4),
+            (ProfileId(2), now + PERIOD),
+        ]);
+        assert_eq!(next_pass(&due, now), now + PERIOD);
+
+        // Nobody listens at this address: each pass fails and says so.
+        let store = Store::spawn(Db::open_in_memory().unwrap());
+        let ada = store
+            .run_blocking(|r| {
+                let ada = r.create_profile("Ada")?.id;
+                r.link_sync(ada, "http://127.0.0.1:9", "space", 1)?;
+                r.finish_review(ada, &HashSet::new())?;
+                Ok(ada)
+            })
+            .unwrap();
+        let syncer = Syncer::start(store.clone());
+        syncer.send(Command::Credential(ada, Some("secret".into())));
+        syncer.send(Command::Now(ada));
+        next(&syncer);
+        syncer.send(Command::Credential(ada, None));
+        thread::sleep(Duration::from_millis(500));
+        assert!(syncer.events().try_recv().is_err(), "no more passes");
         let _ = syncer.stop().recv_blocking();
         store.close_blocking();
     }
