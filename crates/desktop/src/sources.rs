@@ -288,7 +288,7 @@ pub fn request(title: &CatalogTitle, episode: Option<&CatalogEpisode>) -> Reques
         title: title.name.clone(),
         year: title.year,
         imdb: title.id(ids::IMDB).map(str::to_owned),
-        episode: episode.and_then(|e| Some((e.season, e.number?))),
+        episode: episode.and_then(CatalogEpisode::release_number),
         episode_name: episode.map(|e| e.name.clone()).filter(|n| !n.is_empty()),
         runtime_minutes: title.runtime,
     }
@@ -423,7 +423,7 @@ pub fn video_for(
     title: &CatalogTitle,
     episode: Option<&CatalogEpisode>,
 ) -> Result<Option<usize>, String> {
-    let number = episode.and_then(|e| Some((e.season, e.number?)));
+    let number = episode.and_then(CatalogEpisode::release_number);
     let chosen =
         named_video(files, candidate.file.as_deref()).or_else(|| choose_video(files, number));
     let (true, Some(episode), Some(number)) = (candidate.pack, episode, number) else {
@@ -4176,8 +4176,17 @@ mod tests {
             special: false,
             providers: Vec::new(),
             conflict: None,
+            released: None,
         };
         assert_eq!(work_title(&title, Some(&episode)), "Show S01E02 · Lies");
+        assert_eq!(request(&title, Some(&episode)).episode, Some((1, 2)));
+        // Named as the page numbers it, searched for as its releases are.
+        let split = CatalogEpisode {
+            released: Some((2, 1)),
+            ..episode
+        };
+        assert_eq!(work_title(&title, Some(&split)), "Show S01E02 · Lies");
+        assert_eq!(request(&title, Some(&split)).episode, Some((2, 1)));
         let film = CatalogTitle {
             kind: TitleKind::Movie,
             ..title
@@ -4216,6 +4225,7 @@ mod tests {
             special: false,
             providers: Vec::new(),
             conflict: None,
+            released: None,
         };
         let mut pack = Candidate::new(
             "Bosch S04 1080p",
@@ -4246,6 +4256,14 @@ mod tests {
         assert_eq!(video(&season), Ok(Some(2)));
         let titled = files(&["S04E01 - Ask the Dust.mkv"]);
         assert_eq!(video(&titled), Ok(Some(0)));
+        // The same episode where the series is split into other seasons.
+        let split = CatalogEpisode {
+            season: 3,
+            number: Some(11),
+            released: Some((4, 1)),
+            ..episode.clone()
+        };
+        assert_eq!(video_for(&pack, &season, &title, Some(&split)), Ok(Some(2)));
         // Listed as a pack, but the episode is not in it.
         let error = video(&files(&["Bosch.S04E02.1080p.mkv"])).unwrap_err();
         assert!(error.contains("no file named S04E01"), "{error}");

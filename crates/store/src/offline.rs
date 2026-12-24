@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::catalog::{TitleKind, ids};
 use torflix_core::policy::download::{Removal, State, removal, safe_name};
+use torflix_core::policy::follow::find;
 use torflix_core::{ProfileId, TrackRule, WorkId, WorkKind};
 
 use crate::catalog::CatalogLink;
@@ -19,6 +20,8 @@ pub struct WorkContext {
     pub catalog_id: Option<i64>,
     pub series: bool,
     pub episode: Option<(u32, u32)>,
+    /// The number other services know the episode by.
+    pub released: Option<(u32, u32)>,
     pub imdb: Option<String>,
     /// ISO 639-1.
     pub original_language: Option<String>,
@@ -167,6 +170,11 @@ impl Repo<'_> {
             catalog_id: Some(link.id),
             series: saved.title.kind == TitleKind::Series,
             episode: link.episode,
+            released: link.episode.map(|number| {
+                find(&saved.episodes, number)
+                    .and_then(|e| e.release_number())
+                    .unwrap_or(number)
+            }),
             imdb: saved.title.id(ids::IMDB).map(str::to_owned),
             original_language: saved.title.original_language.clone(),
             runtime: saved.title.runtime,

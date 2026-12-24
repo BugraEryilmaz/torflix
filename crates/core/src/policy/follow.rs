@@ -235,6 +235,7 @@ mod tests {
             special: season == 0,
             providers: Vec::new(),
             conflict: None,
+            released: None,
         }
     }
 

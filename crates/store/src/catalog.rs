@@ -5,6 +5,7 @@ use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::catalog::{
     CatalogEpisode, CatalogTitle, Credit, ExternalId, RegionalRelease, ReleaseKind, TitleKind,
+    date_by_next,
 };
 use torflix_core::model::work_title;
 use torflix_core::policy::health::Health;
@@ -172,7 +173,16 @@ impl Repo<'_> {
         // Remember the date each listed episode had, to note a moved one.
         let mut before: std::collections::HashMap<(u32, u32), (Option<String>, Option<String>)> =
             std::collections::HashMap::new();
-        if let Some(&id) = known.first() {
+        let renumbering = match known.first() {
+            Some(&id) => self.renumbering(id, episodes)?,
+            None => None,
+        };
+        let releases = match known.first() {
+            Some(&id) => self.kept_releases(id, episodes, renumbering.as_ref())?,
+            None => std::collections::HashMap::new(),
+        };
+        // Renumbered, an episode is not one that had its number before.
+        if let Some(&id) = known.first().filter(|_| renumbering.is_none()) {
             let mut query = self.tx.prepare_cached(
                 "SELECT season, number, date, revised_from FROM catalog_episodes
                  WHERE title_id = ?1 AND number IS NOT NULL",
@@ -247,10 +257,15 @@ impl Repo<'_> {
                 .and_then(|n| before.get(&(episode.season, n)))
                 .and_then(|(date, revised)| revised.clone().or_else(|| date.clone()))
                 .filter(|first| Some(first) != episode.date.as_ref());
+            let own = episode.number.filter(|_| !episode.special);
+            let released = episode
+                .released
+                .or_else(|| releases.get(&(episode.season, own?)).copied());
             self.tx.execute(
                 "INSERT INTO catalog_episodes (title_id, season, number, name, date, stamp_ms,
-                                               special, providers, conflict, revised_from)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                               special, providers, conflict, revised_from,
+                                               release_season, release_number)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     episode.season,
@@ -261,14 +276,28 @@ impl Repo<'_> {
                     episode.special,
                     json(&episode.providers)?,
                     episode.conflict,
-                    revised_from
+                    revised_from,
+                    released.map(|(season, _)| season),
+                    released.map(|(_, number)| number)
                 ],
             )?;
+        }
+        if let Some(renumbering) = &renumbering {
+            self.apply_moves(id, renumbering)?;
         }
         Ok(id)
     }
 
     pub fn catalog(&self, id: CatalogId) -> Result<Option<SavedCatalog>> {
+        let mut saved = self.catalog_as_given(id)?;
+        if let Some(saved) = &mut saved {
+            date_by_next(&mut saved.episodes);
+        }
+        Ok(saved)
+    }
+
+    /// A saved title with only the dates its providers gave.
+    pub(crate) fn catalog_as_given(&self, id: CatalogId) -> Result<Option<SavedCatalog>> {
         let row = self
             .tx
             .query_row(
@@ -363,7 +392,8 @@ impl Repo<'_> {
         let episodes = self
             .tx
             .prepare_cached(
-                "SELECT season, number, name, date, stamp_ms, special, providers, conflict
+                "SELECT season, number, name, date, stamp_ms, special, providers, conflict,
+                        release_season, release_number
                  FROM catalog_episodes WHERE title_id = ?1 ORDER BY id",
             )?
             .query_map([id], |r| {
@@ -376,6 +406,7 @@ impl Repo<'_> {
                     special: r.get(5)?,
                     providers: from_json(&r.get::<_, String>(6)?),
                     conflict: r.get(7)?,
+                    released: r.get::<_, Option<u32>>(8)?.zip(r.get::<_, Option<u32>>(9)?),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -778,6 +809,7 @@ mod tests {
             special: number.is_none(),
             providers: vec!["tvmaze".into(), "tmdb".into()],
             conflict: (season == 1).then(|| "tmdb lists 2017-12-02".into()),
+            released: None,
         }
     }
 

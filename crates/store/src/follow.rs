@@ -945,6 +945,7 @@ mod tests {
                 special: false,
                 providers: Vec::new(),
                 conflict: None,
+                released: None,
             })
             .collect();
         db.transaction(|r| r.save_catalog(&title, &episodes))

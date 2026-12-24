@@ -41,6 +41,7 @@ fn episodes(count: u32) -> Vec<CatalogEpisode> {
             special: false,
             providers: Vec::new(),
             conflict: None,
+            released: None,
         })
         .collect()
 }

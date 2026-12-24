@@ -49,6 +49,7 @@ fn an_episode() -> WorkContext {
         catalog_id: Some(1),
         series: true,
         episode: Some((1, 2)),
+        released: Some((1, 2)),
         imdb: Some("tt0000001".into()),
         ..Default::default()
     }
@@ -187,6 +188,7 @@ fn only_an_episode_playing_online_is_asked_about(cx: &mut TestAppContext) {
     let film = WorkContext {
         series: false,
         episode: None,
+        released: None,
         ..an_episode()
     };
     assert_eq!(asks(film.clone(), false, cx), None);

@@ -9,6 +9,7 @@ mod marks;
 mod migrate;
 mod offline;
 mod picks;
+mod renumber;
 mod repo;
 mod sync;
 

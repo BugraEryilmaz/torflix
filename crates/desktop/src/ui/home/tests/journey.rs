@@ -62,6 +62,7 @@ pub(super) fn episode(
         special: false,
         providers: vec!["tmdb".into()],
         conflict: None,
+        released: None,
     }
 }
 

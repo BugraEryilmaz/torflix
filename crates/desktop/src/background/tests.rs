@@ -115,6 +115,7 @@ fn series_named(name: &str, id: &str, air_ms: i64) -> (CatalogTitle, Vec<Catalog
         special: false,
         providers: vec!["tmdb".into()],
         conflict: None,
+        released: None,
     };
     let date = jiff::Timestamp::from_millisecond(air_ms)
         .unwrap()

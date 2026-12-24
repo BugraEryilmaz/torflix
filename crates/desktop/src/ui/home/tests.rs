@@ -2099,6 +2099,7 @@ fn a_play_request_belongs_to_its_episode(cx: &mut TestAppContext) {
         special: false,
         providers: vec!["tmdb".into()],
         conflict: None,
+        released: None,
     };
     let (store, saved) = catalog_store(series, vec![episode(1, "Pilot"), episode(2, "Lies")], None);
     let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
@@ -4008,6 +4009,7 @@ fn a_series_needs_an_episode_and_lists_seasons(cx: &mut TestAppContext) {
         special: season == 0,
         providers: vec!["tmdb".into()],
         conflict: None,
+        released: None,
     };
     let episodes = vec![
         episode(0, None, "Behind the scenes", None),
@@ -4081,6 +4083,7 @@ fn an_episode_that_just_aired_is_news_on_home(cx: &mut TestAppContext) {
         special: false,
         providers: vec!["tmdb".into()],
         conflict: None,
+        released: None,
     };
     let episodes = vec![episode(1, "Pilot", days_ago(3))];
     let (store, saved) = catalog_store(series, episodes, None);
@@ -4131,6 +4134,7 @@ fn a_series_is_followed_and_corrected_from_its_page(cx: &mut TestAppContext) {
         special: season == 0,
         providers: vec!["tmdb".into()],
         conflict: None,
+        released: None,
     };
     let episodes = vec![
         episode(0, None, "Behind the scenes", None),

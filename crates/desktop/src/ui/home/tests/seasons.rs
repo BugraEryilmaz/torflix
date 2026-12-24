@@ -1,6 +1,7 @@
 //! Downloading a season from its series' page.
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
+use torflix_core::catalog::CatalogEpisode;
 use torflix_store::{SavedCatalog, Store};
 
 use super::journey::{ada_store, episode, series};
@@ -90,6 +91,54 @@ fn a_season_is_asked_for_in_one_go(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
     cx.run_until_parked();
     assert!(a11y(cx).contains("\"label\": \"Download season 1\""));
+}
+
+/// A page left open while a refresh numbers its series otherwise shows the
+/// new list, so a mark made on it is of the episode the viewer sees. One that
+/// only adds an episode leaves the page as it is.
+#[gpui::test]
+fn an_open_page_follows_a_series_numbered_otherwise(cx: &mut TestAppContext) {
+    let (store, saved) = coastline();
+    let id = saved.id;
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    show(&shell, cx, saved.clone(), true);
+    let refresh = |cx: &mut VisualTestContext, episodes: Vec<CatalogEpisode>| {
+        store
+            .run_blocking(move |r| r.save_catalog(&series("Coastline", "100"), &episodes))
+            .unwrap();
+        shell.update_in(cx, |s, _, cx| {
+            let view = s.discover.title.as_mut().unwrap();
+            view.episode = Some(1);
+            s.load_following(cx)
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            let view = s.discover.title.as_ref().unwrap();
+            assert_eq!(view.catalog.id, id);
+            (view.catalog.episodes.clone(), view.season, view.episode)
+        })
+    };
+    let mut more = saved.episodes.clone();
+    more.push(episode(5, "Swell", None, None));
+    let shown = refresh(cx, more.clone());
+    assert_eq!(shown, (saved.episodes, Some(1), Some(1)));
+
+    // The last two are a season of their own now.
+    for (number, episode) in (1..).zip(&mut more[2..]) {
+        (episode.season, episode.number) = (2, Some(number));
+        episode.released = Some((1, number + 2));
+    }
+    // Play was still looking for a source, of what is another episode now.
+    shell.update_in(cx, |s, _, _| {
+        s.discover.title.as_mut().unwrap().autoplay = true
+    });
+    let shown = refresh(cx, more.clone());
+    assert_eq!(shown, (more, Some(1), None));
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        assert!(!view.autoplay);
+    });
+    assert!(notice(&shell, cx).contains("numbered again"));
 }
 
 /// An episode's menu has the episode and the rest of its season, and what

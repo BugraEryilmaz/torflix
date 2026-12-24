@@ -54,8 +54,14 @@ fn name_of(work: &Work) -> Named {
 
 /// The other files of the show `work` is of, with their numbers: those not
 /// matched, or matched to the title it is matched to now. These keep the
-/// number they are matched to, which the viewer may have put right.
-fn others(r: &Repo, profile: ProfileId, work: &Work) -> Result<Vec<(WorkId, Number)>> {
+/// number they are matched to, which the viewer may have put right; the
+/// numbers from names are read as `saved` has them.
+fn others(
+    r: &Repo,
+    profile: ProfileId,
+    work: &Work,
+    saved: Option<&SavedCatalog>,
+) -> Result<Vec<(WorkId, Number)>> {
     let own = name_of(work);
     let show = words(&own.title);
     if own.episode.is_none() || show.is_empty() {
@@ -70,13 +76,26 @@ fn others(r: &Repo, profile: ProfileId, work: &Work) -> Result<Vec<(WorkId, Numb
             continue;
         }
         let name = name_of(&other);
-        let number = link.and_then(|link| link.episode).or(name.episode);
+        let number = link
+            .and_then(|link| link.episode)
+            .or_else(|| Some(own_number(saved, name.episode?)));
         if let Some(number) = number.filter(|_| words(&name.title) == show) {
             found.push((other.id, number));
         }
     }
     found.sort_by_key(|(id, number)| (*number, id.0));
     Ok(found)
+}
+
+/// The series' own number for the episode a file's name numbers `named`.
+fn own_number(saved: Option<&SavedCatalog>, named: Number) -> Number {
+    saved
+        .into_iter()
+        .flat_map(|saved| &saved.episodes)
+        .filter(|e| !e.special)
+        .find(|e| e.released == Some(named))
+        .and_then(|e| Some((e.season, e.number?)))
+        .unwrap_or(named)
 }
 
 pub fn guess(r: &Repo, profile: ProfileId, work: WorkId) -> Result<Guess> {
@@ -90,7 +109,7 @@ pub fn guess(r: &Repo, profile: ProfileId, work: WorkId) -> Result<Guess> {
     Ok(Guess {
         named: name_of(&work),
         matched,
-        others: others(r, profile, &work)?.len(),
+        others: others(r, profile, &work, None)?.len(),
     })
 }
 
@@ -144,8 +163,13 @@ pub fn apply(
     let Some(number) = number else {
         bail!("Say which episode it is, such as S1 E2");
     };
+    // As its name has it, unless the viewer said another.
+    let number = match name_of(&work).episode {
+        Some(named) if named == number => own_number(Some(saved), number),
+        _ => number,
+    };
     // Read before its own link changes.
-    let others = others(r, profile, &work)?;
+    let others = others(r, profile, &work, Some(saved))?;
     let Some(matched) = link_episode(r, work.id, saved, number)? else {
         bail!(
             "TMDB lists no S{} E{} of “{}”",
@@ -193,4 +217,78 @@ fn link_episode(
     };
     let title = sources::work_title(&saved.title, Some(episode));
     r.link_work(work, &link, &title).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use torflix_core::catalog::{CatalogEpisode, CatalogTitle};
+    use torflix_store::Db;
+
+    use super::*;
+
+    /// A series whose files are numbered by the broadcaster's seasons and
+    /// whose page has them in others: season 5 is its season 3.
+    #[test]
+    fn files_named_by_other_seasons_find_their_episodes() {
+        let title = CatalogTitle {
+            kind: TitleKind::Series,
+            name: "Heist".into(),
+            original_name: None,
+            year: None,
+            original_language: None,
+            overview: String::new(),
+            runtime: None,
+            status: String::new(),
+            genres: Vec::new(),
+            poster: None,
+            ids: Vec::new(),
+            releases: Vec::new(),
+            credits: Vec::new(),
+            seasons: vec![2, 3],
+            network: None,
+            timezone: None,
+        };
+        let episode = |season, number, released| CatalogEpisode {
+            season,
+            number: Some(number),
+            name: String::new(),
+            date: None,
+            stamp_ms: None,
+            special: false,
+            providers: Vec::new(),
+            conflict: None,
+            released: Some(released),
+        };
+        let episodes = [
+            episode(2, 1, (3, 1)),
+            episode(2, 2, (3, 2)),
+            episode(3, 1, (5, 1)),
+        ];
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let ada = r.create_profile("Ada")?.id;
+            let id = r.save_catalog(&title, &episodes)?;
+            let saved = r.catalog(id)?.unwrap();
+            let file = |name: &str| {
+                r.add_local_file(Path::new(&format!("/tv/{name}.mkv")), 10)
+                    .map(|w| w.id)
+            };
+            let first = file("Heist.S03E01")?;
+            let second = file("Heist.S03E02")?;
+            let fifth = file("Heist.S05E01")?;
+            let matched = apply(r, ada, first, &saved, Some((3, 1)))?;
+            assert_eq!((matched.others, matched.left), (2, 0));
+            assert_eq!(matched.work.title, "Heist S02E01");
+            let at = |work| r.work_link(work).map(|l| l.unwrap().episode.unwrap());
+            assert_eq!((at(first)?, at(second)?), ((2, 1), (2, 2)));
+            assert_eq!(at(fifth)?, (3, 1));
+            // A number the viewer gives is the page's.
+            assert_eq!(apply(r, ada, second, &saved, Some((2, 2)))?.left, 0);
+            assert_eq!(at(second)?, (2, 2));
+            Ok(())
+        })
+        .unwrap();
+    }
 }

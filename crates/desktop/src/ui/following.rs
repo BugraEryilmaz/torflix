@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, rgb};
-use torflix_core::catalog::TitleKind;
+use torflix_core::catalog::{CatalogEpisode, TitleKind};
 use torflix_core::policy::follow::{Number, regular};
 use torflix_store::{Follow, now_ms};
 
@@ -89,6 +89,21 @@ impl Following {
     }
 }
 
+/// Whether a refresh gave the `shown` episodes other numbers. One that only
+/// added episodes or changed what is said of them did not.
+fn numbered_otherwise(shown: &[CatalogEpisode], saved: &[CatalogEpisode]) -> bool {
+    let numbers = |episodes: &[CatalogEpisode]| -> HashMap<Number, Option<Number>> {
+        regular(episodes)
+            .into_iter()
+            .filter_map(|e| Some(((e.season, e.number?), e.released)))
+            .collect()
+    };
+    let saved = numbers(saved);
+    numbers(shown)
+        .iter()
+        .any(|(number, released)| saved.get(number) != Some(released))
+}
+
 impl Shell {
     /// Read the open series' follow and watched episodes.
     pub(crate) fn load_following(&mut self, cx: &mut Context<Self>) {
@@ -113,13 +128,11 @@ impl Shell {
                 None => None,
             };
             let watched = r.watched_episodes(profile, catalog)?;
-            let next = match r.catalog(catalog)? {
-                Some(saved) => {
-                    torflix_core::policy::follow::next_episode(&saved.episodes, &watched)
-                }
-                None => None,
-            };
-            Ok(Following {
+            let saved = r.catalog(catalog)?;
+            let next = saved.as_ref().and_then(|saved| {
+                torflix_core::policy::follow::next_episode(&saved.episodes, &watched)
+            });
+            let following = Following {
                 follow,
                 watched,
                 show,
@@ -131,17 +144,41 @@ impl Shell {
                     .collect(),
                 found: r.finds(catalog)?.into_keys().collect(),
                 offline: crate::seasons::held(r, profile, catalog)?,
-            })
+            };
+            Ok((following, saved))
         });
         cx.spawn(async move |this, cx| {
             let read = reply.await;
             let _ = this.update(cx, |shell, cx| match read {
-                Ok(read) => {
-                    if let Some(view) = shell.discover.title.as_mut()
-                        && view.catalog.id == catalog
-                        && shell.profile.as_ref().map(|p| p.id) == Some(profile)
-                    {
+                Ok((read, saved)) => {
+                    let same = shell.profile.as_ref().map(|p| p.id) == Some(profile);
+                    let title = shell.discover.title.as_ref();
+                    let Some(view) = title.filter(|v| same && v.catalog.id == catalog) else {
+                        return;
+                    };
+                    // What is marked, added and played goes by number, so the
+                    // page cannot keep a list numbered otherwise.
+                    let saved =
+                        saved.filter(|s| numbered_otherwise(&view.catalog.episodes, &s.episodes));
+                    let busy =
+                        view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some());
+                    if saved.is_some() {
+                        shell.discover.stop_playing_on_activation();
+                        if busy {
+                            shell.notice = "Its episodes were just numbered again. Choose one \
+                                            and press Play once more."
+                                .into();
+                        }
+                    }
+                    if let Some(view) = shell.discover.title.as_mut() {
                         view.following = read;
+                        if let Some(saved) = saved {
+                            view.catalog = saved;
+                            (view.season, view.episode) = (None, None);
+                            (view.work, view.search) = (None, None);
+                            view.season_picked = false;
+                            view.trouble = None;
+                        }
                         // The page opens at the episode the viewer is on.
                         if !view.season_picked
                             && view.episode.is_none()
