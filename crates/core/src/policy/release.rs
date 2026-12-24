@@ -225,13 +225,9 @@ fn traits_of(name: &str, title: &str) -> Traits {
     } else {
         None
     };
-    let edition = if lower.contains("director's cut")
-        || lower.contains("directors cut")
-        || lower.contains("directors.cut")
-        || lower.contains("director’s cut")
-    {
+    let edition = if pair("directors", "cut") || (pair("director", "s") && pair("s", "cut")) {
         Some("director's cut")
-    } else if lower.contains("final cut") || lower.contains("final.cut") {
+    } else if pair("final", "cut") {
         Some("final cut")
     } else if has("extended") {
         Some("extended")
@@ -381,6 +377,9 @@ pub enum Verified {
 /// A release of the wanted title, merged across providers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
+    /// The work the search was for. Its words in the names below say
+    /// nothing of the release.
+    pub title: String,
     /// The release or item name.
     pub name: String,
     /// Lowercase hex, when a provider or the magnet link states it.
@@ -435,6 +434,7 @@ impl Candidate {
     pub fn new(name: impl Into<String>, locator: Locator, provenance: Provenance) -> Self {
         let locator_hash = locator.info_hash();
         Self {
+            title: String::new(),
             name: undecorated(name.into()),
             info_hash: locator_hash,
             locators: vec![locator],
@@ -455,14 +455,9 @@ impl Candidate {
     /// The release's claims, with provider facts taking precedence over
     /// the name.
     pub fn traits(&self) -> Traits {
-        self.traits_of("")
-    }
-
-    /// The same for a release of `title`, whose own words are no claims.
-    fn traits_of(&self, title: &str) -> Traits {
-        let mut traits = traits_of(&self.name, title);
+        let mut traits = traits_of(&self.name, &self.title);
         if let Some(file) = &self.file {
-            let from_file = traits_of(file, title);
+            let from_file = traits_of(file, &self.title);
             traits.height = traits.height.or(from_file.height);
             traits.hdr = traits.hdr.or(from_file.hdr);
             traits.codec = traits.codec.or(from_file.codec);
@@ -640,8 +635,6 @@ pub struct Capability {
 /// The work a search is for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Want {
-    /// Its name. Words of it in a release's name say nothing of the release.
-    pub title: String,
     /// Minutes, from the catalog.
     pub runtime_minutes: Option<u32>,
     pub original_language: Option<String>,
@@ -808,7 +801,7 @@ fn score(
     capability: &Capability,
     want: &Want,
 ) -> Ranked {
-    let t = c.traits_of(&want.title);
+    let t = c.traits();
     let mut score: i64 = 0;
     let mut reasons: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -1887,11 +1880,11 @@ mod tests {
     fn a_title_s_own_words_are_not_tags() {
         let judged = |title: &str, name: &str| {
             let want = Want {
-                title: title.into(),
                 original_language: Some("en".into()),
                 ..Default::default()
             };
-            let list = [listing("t", name, magnet('1'))];
+            let mut list = [listing("t", name, magnet('1'))];
+            list[0].title = title.into();
             rank(
                 &list,
                 &Preferences::default(),
@@ -1909,6 +1902,8 @@ mod tests {
                 "Trailer.Park.Boys.Dont.Legalize.It.2014.1080p",
             ),
             ("Cam", "Cam.2018.1080p.NF.WEB-DL"),
+            ("The Final Cut", "The.Final.Cut.2004.1080p.BluRay.x264"),
+            ("Uncut Gems", "Uncut.Gems.2019.1080p.WEB.H264"),
             ("The Italian Job", "The.Italian.Job.2003.1080p.BluRay.x264"),
             ("Russian Doll", "Russian.Doll.S01E01.1080p.WEB.H264"),
             ("The French Dispatch", "The.French.Dispatch.2021.1080p"),
@@ -1920,6 +1915,23 @@ mod tests {
                 "{name}: {:?}",
                 r.reasons
             );
+            assert!(r.notes.is_empty(), "{name}: {:?}", r.notes);
+        }
+        for (title, name, edition) in [
+            (
+                "The Final Cut",
+                "The.Final.Cut.2004.Directors.Cut",
+                "director's cut",
+            ),
+            ("Blade Runner", "Blade.Runner.1982.Final.Cut", "final cut"),
+            (
+                "Alien",
+                "Alien.1979.Director\u{2019}s.Cut",
+                "director's cut",
+            ),
+        ] {
+            let edited = traits_of(name, title).edition;
+            assert_eq!(edited.as_deref(), Some(edition), "{name}");
         }
         for (title, name) in [
             (boys, "Trailer.Park.Boys.S01E01.SAMPLE"),
@@ -1939,10 +1951,11 @@ mod tests {
         );
         // The path of the file in the torrent, whose folder names it too.
         let mut c = listing("t", "Trailer.Park.Boys.S01E01.720p", magnet('1'));
+        c.title = boys.into();
         c.file = Some("Trailer.Park.Boys.S01/Trailer.Park.Boys.S01E01.mkv".into());
-        assert!(!c.traits_of(boys).extra);
+        assert!(!c.traits().extra);
         c.file = Some("Trailer.Park.Boys.S01E01/Sample/tpb.mkv".into());
-        assert!(c.traits_of(boys).extra);
+        assert!(c.traits().extra);
     }
 
     #[test]

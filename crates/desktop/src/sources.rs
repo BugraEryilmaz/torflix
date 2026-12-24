@@ -320,7 +320,6 @@ pub fn trusted(saved: &Saved) -> Vec<String> {
 
 pub fn want(title: &CatalogTitle) -> Want {
     Want {
-        title: title.name.clone(),
         runtime_minutes: title.runtime,
         original_language: title.original_language.clone(),
         edition: None,

@@ -139,11 +139,16 @@ pub fn search(
             std::thread::spawn(move || {
                 let started = Instant::now();
                 let event = match job(&http, &request) {
-                    Ok(candidates) => Event::Results {
-                        provider: name,
-                        candidates,
-                        elapsed: started.elapsed(),
-                    },
+                    Ok(mut candidates) => {
+                        for candidate in &mut candidates {
+                            candidate.title = request.title.clone();
+                        }
+                        Event::Results {
+                            provider: name,
+                            candidates,
+                            elapsed: started.elapsed(),
+                        }
+                    }
                     // A search that finds nothing is an answer.
                     Err(Error {
                         failure: Failure::NotFound,
@@ -1063,7 +1068,11 @@ mod tests {
                     provider,
                     candidates,
                     ..
-                } if provider == "torznab:good" => good = Some(candidates.len()),
+                } if provider == "torznab:good" => {
+                    let title = "Night of the Living Dead";
+                    assert!(candidates.iter().all(|c| c.title == title));
+                    good = Some(candidates.len());
+                }
                 Event::Results {
                     provider,
                     candidates,

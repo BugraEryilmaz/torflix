@@ -2434,7 +2434,10 @@ impl Shell {
     pub fn add_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.discover.manual.text.trim().to_owned();
         let capability = self.capability(window, cx);
-        let Some(search) = self.discover.title.as_mut().and_then(|t| t.search.as_mut()) else {
+        let Some(view) = self.discover.title.as_mut() else {
+            return;
+        };
+        let Some(search) = view.search.as_mut() else {
             return;
         };
         if search.adding.is_some() {
@@ -2443,7 +2446,8 @@ impl Shell {
             return;
         }
         match search::manual(&text) {
-            Some(candidate) => {
+            Some(mut candidate) => {
+                candidate.title = view.catalog.title.name.clone();
                 search.status = "Added. Choose it below to check and play it.".into();
                 self.discover.manual.text.clear();
                 self.merge_found(vec![candidate], true);
