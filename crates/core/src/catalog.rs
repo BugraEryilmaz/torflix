@@ -328,16 +328,6 @@ pub fn merge_schedule(
     scheduled: Vec<ProviderEpisode>,
     listed: Vec<ProviderEpisode>,
 ) -> Vec<CatalogEpisode> {
-    // In viewing order, with the specials last.
-    let mut merged = merge_lists(scheduled, listed);
-    date_by_next(&mut merged);
-    merged
-}
-
-fn merge_lists(
-    scheduled: Vec<ProviderEpisode>,
-    listed: Vec<ProviderEpisode>,
-) -> Vec<CatalogEpisode> {
     let Some(moved) = renumbered(&regular(&scheduled), &regular(&listed)) else {
         return merge_episodes(&[scheduled, listed]);
     };
@@ -364,6 +354,7 @@ fn merge_lists(
         }
         matched.push(episode);
     }
+    // In viewing order, with the specials last.
     let mut merged = merge_episodes(&[listed, matched]);
     let numbers = release_numbers(&merged, &released);
     for episode in merged.iter_mut().filter(|e| !e.special) {
@@ -378,7 +369,9 @@ fn merge_lists(
 ///
 /// An episode without one is taken to be as many seasons on as the one
 /// before it: a new season's own number may be an earlier season's release.
-/// It never takes the number of a known one.
+/// It never takes the number of a known one: where its own is taken too, it
+/// gets episode 0 of the season, so that nothing is found for it rather than
+/// another episode.
 pub fn release_numbers(
     episodes: &[CatalogEpisode],
     known: &HashMap<Number, Number>,
@@ -393,11 +386,14 @@ pub fn release_numbers(
                 ahead = i64::from(number.0) - i64::from(own.0);
                 number
             }
-            None => u32::try_from(i64::from(own.0) + ahead)
-                .map(|season| (season.max(1), own.1))
-                .ok()
-                .filter(|guess| !taken.contains(guess))
-                .unwrap_or(own),
+            None => {
+                let season = u32::try_from(i64::from(own.0) + ahead).unwrap_or(own.0);
+                let guess = (season.max(1), own.1);
+                [guess, own]
+                    .into_iter()
+                    .find(|number| !taken.contains(number))
+                    .unwrap_or((guess.0, 0))
+            }
         };
         if number != own {
             numbers.insert(own, number);
@@ -408,8 +404,10 @@ pub fn release_numbers(
 
 /// Give a regular episode with no date the one of the next in its season
 /// that has one: it aired by then. Without it, a season whose first episode
-/// lacks a date would wait for that one to be announced.
-fn date_by_next(episodes: &mut [CatalogEpisode]) {
+/// lacks a date would wait for that one to be announced. Episodes are matched
+/// by the dates the providers gave, so this is for reading a list, not for
+/// saving one. They are taken in viewing order.
+pub fn date_by_next(episodes: &mut [CatalogEpisode]) {
     let mut next: Option<(u32, String)> = None;
     for episode in episodes.iter_mut().rev() {
         if episode.special || episode.number.is_none() {
@@ -499,18 +497,16 @@ mod tests {
 
     #[test]
     fn an_episode_without_a_date_aired_by_the_next() {
-        let listed = vec![
+        let mut listed = merge_episodes(&[vec![
             ep("tmdb", 1, Some(1), "", None),
             ep("tmdb", 1, Some(2), "", None),
             ep("tmdb", 1, Some(3), "", Some("2026-10-29")),
             ep("tmdb", 1, Some(4), "", None),
             // Another season says nothing of the one before.
             ep("tmdb", 2, Some(1), "", Some("2027-10-28")),
-        ];
-        let dates: Vec<_> = merge_schedule(Vec::new(), listed)
-            .into_iter()
-            .map(|e| e.date)
-            .collect();
+        ]]);
+        date_by_next(&mut listed);
+        let dates: Vec<_> = listed.into_iter().map(|e| e.date).collect();
         let aired = Some("2026-10-29".to_owned());
         let later = Some("2027-10-28".to_owned());
         assert_eq!(dates, [aired.clone(), aired.clone(), aired, None, later]);

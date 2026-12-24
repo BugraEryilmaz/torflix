@@ -151,21 +151,33 @@ impl Shell {
             let read = reply.await;
             let _ = this.update(cx, |shell, cx| match read {
                 Ok((read, saved)) => {
-                    if let Some(view) = shell.discover.title.as_mut()
-                        && view.catalog.id == catalog
-                        && shell.profile.as_ref().map(|p| p.id) == Some(profile)
-                    {
+                    let same = shell.profile.as_ref().map(|p| p.id) == Some(profile);
+                    let title = shell.discover.title.as_ref();
+                    let Some(view) = title.filter(|v| same && v.catalog.id == catalog) else {
+                        return;
+                    };
+                    // What is marked, added and played goes by number, so the
+                    // page cannot keep a list numbered otherwise.
+                    let saved =
+                        saved.filter(|s| numbered_otherwise(&view.catalog.episodes, &s.episodes));
+                    let busy =
+                        view.autoplay || view.search.as_ref().is_some_and(|s| s.adding.is_some());
+                    if saved.is_some() {
+                        shell.discover.stop_playing_on_activation();
+                        if busy {
+                            shell.notice = "Its episodes were just numbered again. Choose one \
+                                            and press Play once more."
+                                .into();
+                        }
+                    }
+                    if let Some(view) = shell.discover.title.as_mut() {
                         view.following = read;
-                        // What is marked and played goes by number, so the
-                        // page cannot keep a list numbered otherwise.
-                        if let Some(saved) = saved
-                            && numbered_otherwise(&view.catalog.episodes, &saved.episodes)
-                            && view.search.as_ref().is_none_or(|s| s.adding.is_none())
-                        {
+                        if let Some(saved) = saved {
                             view.catalog = saved;
                             (view.season, view.episode) = (None, None);
                             (view.work, view.search) = (None, None);
                             view.season_picked = false;
+                            view.trouble = None;
                         }
                         // The page opens at the episode the viewer is on.
                         if !view.season_picked

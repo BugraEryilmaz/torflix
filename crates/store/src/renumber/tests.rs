@@ -119,7 +119,9 @@ fn watched_seasons_stay_watched_and_the_new_one_is_new() {
                 let seasons: HashSet<Number> =
                     numbers(again).into_iter().filter(|n| n.0 < 9).collect();
                 assert_eq!(watched, seasons);
-                assert_eq!(next_episode(again, &watched), Some((9, 1)));
+                // TMDB has no date for that one: it aired by the next.
+                let saved = r.catalog(id)?.unwrap().episodes;
+                assert_eq!(next_episode(&saved, &watched), Some((9, 1)));
                 assert!(r.revisions(id)?.is_empty());
             }
             Ok(())
@@ -151,12 +153,9 @@ fn the_newest_season_has_its_own_dates() {
     assert!(
         guessed
             .iter()
-            .filter_map(|e| e.released)
+            .filter_map(|e| e.release_number())
             .all(|n| !known.contains(&n))
     );
-    // TMDB has no date for the first of the season: it aired by the next.
-    let first = find(&episodes, (9, 1)).unwrap();
-    assert_eq!(first.date.as_deref(), Some("2026-10-29"));
     // Last season has the schedule's instants, and its releases' number.
     let last = find(&episodes, (8, 2)).unwrap();
     assert_eq!(last.date.as_deref(), Some("2025-11-06"));
@@ -194,6 +193,42 @@ fn release_numbers_outlast_a_schedule_that_does_not_answer() {
         })
         .unwrap();
     }
+}
+
+/// The date an episode is given for want of its own matches nothing: the old
+/// first episode would be lost, and the second be taken for it.
+#[test]
+fn a_date_taken_from_the_next_episode_matches_nothing() {
+    let list = |provider: &str, season, dates: [Option<&str>; 3]| -> Vec<ProviderEpisode> {
+        (1..)
+            .zip(dates)
+            .map(|(number, date)| ProviderEpisode {
+                provider: provider.into(),
+                season,
+                number: Some(number),
+                name: String::new(),
+                date: date.map(str::to_owned),
+                stamp_ms: None,
+                special: false,
+            })
+            .collect()
+    };
+    let (second, third) = (Some("2025-10-08"), Some("2025-10-15"));
+    let old = merge_schedule(
+        list(ids::TVMAZE, 2, [Some("2025-10-01"), second, third]),
+        Vec::new(),
+    );
+    let new = merge_schedule(Vec::new(), list("tmdb", 1, [None, second, third]));
+    let mut db = Db::open_in_memory().unwrap();
+    db.transaction(|r| {
+        let ada = r.create_profile("Ada")?.id;
+        let id = r.save_catalog(&series(), &old)?;
+        r.mark_episodes(ada, id, &[(2, 2)], true)?;
+        r.save_catalog(&series(), &new)?;
+        assert_eq!(r.watched_episodes(ada, id)?, HashSet::from([(1, 2)]));
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]

@@ -5,6 +5,7 @@ use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::catalog::{
     CatalogEpisode, CatalogTitle, Credit, ExternalId, RegionalRelease, ReleaseKind, TitleKind,
+    date_by_next,
 };
 use torflix_core::model::work_title;
 use torflix_core::policy::health::Health;
@@ -288,6 +289,15 @@ impl Repo<'_> {
     }
 
     pub fn catalog(&self, id: CatalogId) -> Result<Option<SavedCatalog>> {
+        let mut saved = self.catalog_as_given(id)?;
+        if let Some(saved) = &mut saved {
+            date_by_next(&mut saved.episodes);
+        }
+        Ok(saved)
+    }
+
+    /// A saved title with only the dates its providers gave.
+    pub(crate) fn catalog_as_given(&self, id: CatalogId) -> Result<Option<SavedCatalog>> {
         let row = self
             .tx
             .query_row(

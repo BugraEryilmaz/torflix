@@ -128,8 +128,17 @@ fn an_open_page_follows_a_series_numbered_otherwise(cx: &mut TestAppContext) {
         (episode.season, episode.number) = (2, Some(number));
         episode.released = Some((1, number + 2));
     }
+    // Play was still looking for a source, of what is another episode now.
+    shell.update_in(cx, |s, _, _| {
+        s.discover.title.as_mut().unwrap().autoplay = true
+    });
     let shown = refresh(cx, more.clone());
     assert_eq!(shown, (more, Some(1), None));
+    shell.read_with(cx, |s, _| {
+        let view = s.discover.title.as_ref().unwrap();
+        assert!(!view.autoplay);
+    });
+    assert!(notice(&shell, cx).contains("numbered again"));
 }
 
 /// An episode's menu has the episode and the rest of its season, and what

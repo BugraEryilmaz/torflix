@@ -66,7 +66,7 @@ impl Repo<'_> {
         catalog: CatalogId,
         episodes: &[CatalogEpisode],
     ) -> Result<Option<Renumbering>> {
-        let Some(saved) = self.catalog(catalog)? else {
+        let Some(saved) = self.catalog_as_given(catalog)? else {
             return Ok(None);
         };
         let of = |e: &CatalogEpisode| Some((e.season, e.number?));
