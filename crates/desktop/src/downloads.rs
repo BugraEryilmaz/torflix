@@ -241,11 +241,6 @@ pub fn delete_files(download: &Download) -> Result<(), String> {
     failed.map_or(Ok(()), Err)
 }
 
-/// Whether a complete download's video is where the library says.
-pub fn present(download: &Download) -> bool {
-    std::fs::metadata(download.video()).is_ok_and(|m| m.is_file() && m.len() == download.size)
-}
-
 /// The root a moved download now lives under, given the folder the viewer
 /// picked: its own folder, or the folder that holds it.
 pub fn found_root(download: &Download, picked: &Path) -> Option<PathBuf> {
@@ -276,8 +271,8 @@ pub fn recover(store: &Store, requeue: bool) -> anyhow::Result<()> {
     for d in downloads {
         let next = match d.state {
             State::Running | State::Verifying if requeue => Some((State::Queued, None)),
-            State::Complete if !present(&d) => Some((State::Missing, Some(GONE))),
-            State::Missing if present(&d) => Some((State::Complete, None)),
+            State::Complete if !d.present() => Some((State::Missing, Some(GONE))),
+            State::Missing if d.present() => Some((State::Complete, None)),
             _ => None,
         };
         if let Some((state, error)) = next {
@@ -323,7 +318,7 @@ mod tests {
         let old = tempfile::tempdir().unwrap();
         let new = tempfile::tempdir().unwrap();
         let d = sample(old.path());
-        assert!(!present(&d));
+        assert!(!d.present());
         std::fs::create_dir_all(new.path().join("Film")).unwrap();
         std::fs::write(new.path().join("Film/Film.mkv"), b"abcd").unwrap();
         assert_eq!(found_root(&d, new.path()), Some(new.path().to_owned()));

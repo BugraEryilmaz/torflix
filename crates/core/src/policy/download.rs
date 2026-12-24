@@ -141,11 +141,15 @@ pub enum Removal {
     /// The last profile let it go without asking to delete. The files stay
     /// and the download is listed for every profile until deleted.
     Orphaned,
+    /// The last profile let go of one whose files are gone. With no files
+    /// to keep it listed for, it leaves the list.
+    Forgotten,
 }
 
-pub fn removal(other_owners: usize, delete_files: bool) -> Removal {
+pub fn removal(other_owners: usize, delete_files: bool, missing: bool) -> Removal {
     match (other_owners, delete_files) {
         (0, true) => Removal::DeleteFiles,
+        (0, false) if missing => Removal::Forgotten,
         (0, false) => Removal::Orphaned,
         _ => Removal::KeepFiles,
     }
@@ -191,8 +195,10 @@ mod tests {
 
     #[test]
     fn only_the_last_owner_can_delete_the_files() {
-        assert_eq!(removal(1, true), Removal::KeepFiles);
-        assert_eq!(removal(0, true), Removal::DeleteFiles);
-        assert_eq!(removal(0, false), Removal::Orphaned);
+        assert_eq!(removal(1, true, false), Removal::KeepFiles);
+        assert_eq!(removal(0, true, false), Removal::DeleteFiles);
+        assert_eq!(removal(0, false, false), Removal::Orphaned);
+        assert_eq!(removal(1, false, true), Removal::KeepFiles);
+        assert_eq!(removal(0, false, true), Removal::Forgotten);
     }
 }

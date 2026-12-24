@@ -99,6 +99,11 @@ impl Download {
         self.root.join(PARTIAL).join(self.id.to_string())
     }
 
+    /// Whether a complete download's video is where the library says.
+    pub fn present(&self) -> bool {
+        std::fs::metadata(self.video()).is_ok_and(|m| m.is_file() && m.len() == self.size)
+    }
+
     pub fn kept_by(&self, profile: ProfileId) -> bool {
         self.owners.contains(&profile)
     }
@@ -404,7 +409,8 @@ impl Repo<'_> {
 
     /// Start downloading the file `work` plays into `root`, for `profile`.
     /// If that file is already downloaded or downloading, the profile keeps
-    /// it too. Returns the download and whether it is new.
+    /// it too. One whose files are gone starts over, for every profile that
+    /// kept it. Returns the download and whether it is new.
     pub fn start_download(
         &self,
         profile: ProfileId,
@@ -423,14 +429,16 @@ impl Repo<'_> {
         else {
             bail!("A local file is already on this computer");
         };
-        let existing: Option<i64> = self
-            .tx
-            .query_row(
-                "SELECT id FROM downloads WHERE info_hash = ?1 AND file_index = ?2",
-                params![info_hash, *file as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let mut keepers = Vec::new();
+        let existing = match self.download_of(info_hash, *file)? {
+            Some(d) if self.missing(&d)? => {
+                self.tx
+                    .execute("DELETE FROM downloads WHERE id = ?1", [d.id])?;
+                keepers = d.owners;
+                None
+            }
+            found => found.map(|d| d.id),
+        };
         let id = match existing {
             Some(id) => id,
             None => {
@@ -472,7 +480,10 @@ impl Repo<'_> {
                 self.tx.last_insert_rowid()
             }
         };
-        self.keep_download(id, profile)?;
+        keepers.push(profile);
+        for keeper in keepers {
+            self.keep_download(id, keeper)?;
+        }
         // It is no longer waited for. Left there, it would start again once
         // the viewer cancels it.
         if let Some(CatalogLink {
@@ -544,6 +555,19 @@ impl Repo<'_> {
         Ok(())
     }
 
+    /// Whether the download's files are gone. One marked missing whose video
+    /// is back is complete again.
+    fn missing(&self, download: &Download) -> Result<bool> {
+        if download.state != State::Missing {
+            return Ok(false);
+        }
+        let back = download.present();
+        if back {
+            self.set_download_state(download.id, State::Complete, None)?;
+        }
+        Ok(!back)
+    }
+
     pub fn set_download_state(&self, id: i64, state: State, error: Option<&str>) -> Result<()> {
         let changed = self.tx.execute(
             "UPDATE downloads SET state = ?2, error = ?3 WHERE id = ?1",
@@ -598,15 +622,16 @@ impl Repo<'_> {
 
     /// `profile` lets the download go. The files go only when no other
     /// profile keeps it and the viewer asked to delete them; the caller then
-    /// deletes them.
+    /// deletes them. One whose files are gone leaves the list with its last
+    /// profile.
     pub fn release_download(&self, id: i64, profile: ProfileId, delete: bool) -> Result<Released> {
         let download = self
             .download(id)?
             .ok_or_else(|| anyhow!("That download no longer exists"))?;
         let others = download.owners.iter().filter(|p| **p != profile).count();
-        let outcome = removal(others, delete);
+        let outcome = removal(others, delete, self.missing(&download)?);
         match outcome {
-            Removal::DeleteFiles => {
+            Removal::DeleteFiles | Removal::Forgotten => {
                 self.tx
                     .execute("DELETE FROM downloads WHERE id = ?1", [id])?;
                 self.forget_unused(&download.info_hash)?;
@@ -760,6 +785,91 @@ mod tests {
             assert!(r.metainfo(&"a".repeat(40)).is_err(), "nothing uses it now");
             let local = r.add_local_file(Path::new("/films/a.mkv"), 1)?;
             assert!(r.start_download(ada, local.id, &root).is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A finished download of a 1000-byte file, whose video is then deleted
+    /// and noticed missing.
+    fn lost(r: &Repo, who: ProfileId, work: WorkId, root: &Path) -> Result<Download> {
+        let (d, _) = r.start_download(who, work, root)?;
+        std::fs::create_dir_all(d.dir())?;
+        let d = r.complete_download(d.id, &[])?;
+        r.set_download_state(d.id, State::Missing, Some("gone"))?;
+        Ok(r.download(d.id)?.unwrap())
+    }
+
+    /// There are no files to keep it listed for, so the last profile to let
+    /// a missing download go takes it off the list, also when no profile
+    /// kept it any more.
+    #[test]
+    fn a_missing_download_leaves_the_list_with_its_last_profile() {
+        let mut db = Db::open_in_memory().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        db.transaction(|r| {
+            let ada = r.create_profile("Ada")?.id;
+            let grace = r.create_profile("Grace")?.id;
+            let work = r.add_torrent(&torrent('a', 1), "Film", false)?.work().id;
+            let d = lost(r, ada, work, root.path())?;
+            r.keep_download(d.id, grace)?;
+            r.release_download(d.id, ada, false)?;
+            assert_eq!(r.download(d.id)?.unwrap().owners, [grace]);
+            r.release_download(d.id, grace, false)?;
+            assert!(r.download(d.id)?.is_none());
+            // The same release can be downloaded again.
+            let (again, added) = r.start_download(ada, work, root.path())?;
+            assert!(added);
+            assert_eq!((again.state, again.done), (State::Queued, 0));
+
+            // Let go while its files were there, and lost since.
+            r.complete_download(again.id, &[])?;
+            r.release_download(again.id, ada, false)?;
+            assert!(r.download(again.id)?.unwrap().owners.is_empty());
+            r.set_download_state(again.id, State::Missing, Some("gone"))?;
+            r.release_download(again.id, grace, false)?;
+            assert!(r.download(again.id)?.is_none());
+
+            // Its drive came back and nobody noticed: the files are there,
+            // so it stays listed.
+            let back = lost(r, ada, work, root.path())?;
+            std::fs::write(back.video(), [0; 1000])?;
+            let released = r.release_download(back.id, ada, false)?;
+            assert_eq!(released.removal, Removal::Orphaned);
+            assert_eq!(r.download(back.id)?.unwrap().state, State::Complete);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Asked for again, a missing download is fetched again, into the folder
+    /// chosen now and for every profile that kept it. One whose file is back
+    /// is not.
+    #[test]
+    fn a_missing_download_asked_for_again_starts_over() {
+        let mut db = Db::open_in_memory().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let now = tempfile::tempdir().unwrap();
+        db.transaction(|r| {
+            let ada = r.create_profile("Ada")?.id;
+            let grace = r.create_profile("Grace")?.id;
+            let work = r.add_torrent(&torrent('a', 1), "Film", false)?.work().id;
+            lost(r, ada, work, root.path())?;
+            let (again, added) = r.start_download(grace, work, now.path())?;
+            assert!(added);
+            assert_eq!((again.state, again.done), (State::Queued, 0));
+            assert_eq!((again.error, again.completed_ms), (None, None));
+            assert_eq!(again.root, now.path());
+            assert_eq!(again.owners, [ada, grace]);
+            assert_eq!(r.downloads()?.len(), 1);
+
+            r.release_download(again.id, ada, false)?;
+            r.release_download(again.id, grace, true)?;
+            let back = lost(r, ada, work, root.path())?;
+            std::fs::write(back.video(), [0; 1000])?;
+            let (kept, added) = r.start_download(grace, work, now.path())?;
+            assert!(!added);
+            assert_eq!((kept.id, kept.state), (back.id, State::Complete));
             Ok(())
         })
         .unwrap();
