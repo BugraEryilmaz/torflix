@@ -16,7 +16,8 @@ pub fn words(text: &str) -> Vec<String> {
         // Other scripts' marks, such as those of Japanese, stay in one letter.
         .nfc()
         .map(|c| match c {
-            // Strokes are part of the letter to Unicode.
+            // To Unicode these are letters of their own, without marks.
+            'ı' => 'i',
             'đ' => 'd',
             'ł' => 'l',
             'ø' => 'o',
@@ -34,23 +35,26 @@ pub fn words(text: &str) -> Vec<String> {
     words
 }
 
-/// A name as it is, and without its apostrophes. [`words`] reads an
-/// apostrophe as a space, and releases write either: `Grey.s.Anatomy` or
-/// `Greys.Anatomy`. Two names are compared in the same form.
-pub fn spellings(text: &str) -> [String; 2] {
-    [text.to_owned(), text.replace(['\'', '’', '‘'], "")]
+/// The words of both names, when every word of `wanted` appears in
+/// `candidate`, in order. [`words`] reads an apostrophe as a space, and
+/// releases write either `Grey.s.Anatomy` or `Greys.Anatomy`: both names are
+/// read in the one of these spellings that fits.
+pub fn spelled_alike(candidate: &str, wanted: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let joined = |text: &str| words(&text.replace(['\'', '’', '‘'], ""));
+    [
+        (words(candidate), words(wanted)),
+        (joined(candidate), joined(wanted)),
+    ]
+    .into_iter()
+    .find(|(candidate, wanted)| {
+        let mut rest = candidate.iter();
+        wanted.iter().all(|w| rest.any(|c| c == w))
+    })
 }
 
 /// Every word of `wanted` appears in `candidate`, in order.
 pub fn contains_title(candidate: &str, wanted: &str) -> bool {
-    spellings(candidate)
-        .iter()
-        .zip(&spellings(wanted))
-        .any(|(candidate, wanted)| {
-            let candidate = words(candidate);
-            let mut rest = candidate.iter();
-            words(wanted).iter().all(|w| rest.any(|c| c == w))
-        })
+    spelled_alike(candidate, wanted).is_some()
 }
 
 /// The first four-digit year from 1880 to 2099 in a string.
@@ -161,11 +165,20 @@ mod tests {
             // The mark as a character of its own, as macOS writes names.
             ("Sho\u{304}gun.2024.S01E01", "Shogun"),
             ("Lodz.2020", "Łódź"),
+            ("Konusanlar.S01E31", "Konuşanlar"),
+            ("Konuşanlar.S01E31", "Konusanlar"),
+            ("Dogu.S01E01", "Doğu"),
+            ("Doğu.S01E01", "Dogu"),
+            ("Kizilcik.Serbeti.S03E10", "Kızılcık Şerbeti"),
+            ("Kızılcık.Şerbeti.S03E10", "Kizilcik Serbeti"),
+            ("Istanbul.S01E01", "İstanbul"),
+            ("İstanbul.S01E01", "Istanbul"),
             ("Mr.and.Mrs.Smith.S01E01", "Mr. & Mrs. Smith"),
             ("Mr.Mrs.Smith.S01E01", "Mr. and Mrs. Smith"),
         ] {
             assert!(contains_title(release, title), "{release} for {title}");
         }
+        assert_eq!(words("İstanbul"), ["istanbul"]);
         assert_eq!(words("And"), ["and"]);
         // Marks that make another letter in other scripts stay.
         assert_eq!(words("ガメラ"), ["ガメラ"]);

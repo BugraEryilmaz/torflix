@@ -3,7 +3,7 @@
 //! person can count the false matches.
 
 pub use torflix_core::policy::names::{
-    contains_title, episode_in, hdr_in, height_in, spellings, words, year_in,
+    contains_title, episode_in, hdr_in, height_in, spelled_alike, words, year_in,
 };
 
 /// Why a candidate is probably not the wanted title, or None if it looks right.
@@ -121,7 +121,8 @@ fn another_show(candidate: &str, before: &[String], show: &[String]) -> Option<&
     // "Us" is a word of the title, as in Between Us for Between.
     let us = candidate
         .split(|c: char| !c.is_alphanumeric())
-        .any(|w| w == "Us");
+        .find(|w| w.eq_ignore_ascii_case("us"))
+        == Some("Us");
     if named.len() > show.len()
         && named.last().is_some_and(|w| {
             COUNTRIES.contains(&w.as_str()) && !show.contains(w) && !(us && *w == "us")
@@ -166,23 +167,6 @@ pub struct EpisodeWant<'a> {
 /// another title is rejected: another series with the same name and
 /// numbering is the usual false match.
 pub fn episode_mismatch(candidate: &str, want: &EpisodeWant) -> Option<&'static str> {
-    mismatch_as_spelled(candidate, want)?;
-    let [_, candidate] = spellings(candidate);
-    let [_, show] = spellings(want.show);
-    let name = want.name.map(|name| {
-        let [_, name] = spellings(name);
-        name
-    });
-    let want = EpisodeWant {
-        show: &show,
-        name: name.as_deref(),
-        ..*want
-    };
-    mismatch_as_spelled(&candidate, &want)
-}
-
-/// [`episode_mismatch`] for one of the [`spellings`].
-fn mismatch_as_spelled(candidate: &str, want: &EpisodeWant) -> Option<&'static str> {
     let by_name = want
         .name
         .is_some_and(|n| words(n).len() >= 2 && contains_title(candidate, n));
@@ -193,12 +177,12 @@ fn mismatch_as_spelled(candidate: &str, want: &EpisodeWant) -> Option<&'static s
     {
         return Some("earlier than the series");
     }
-    let found = words(candidate);
+    let (found, show) =
+        spelled_alike(candidate, want.show).unwrap_or_else(|| (words(candidate), words(want.show)));
     if let Some(numbers) = episode_in(candidate) {
         if numbers != want.episode {
             return Some("different episode number");
         }
-        let show = words(want.show);
         // Where the number is among the words: one word like s04e01 or 1x03,
         // or two when a separator splits it, as in S04-E01.
         let token = (0..found.len()).find_map(|p| {
@@ -278,19 +262,12 @@ fn one_edit(a: &str, b: &str) -> bool {
 /// as in `Show S01 Complete` or `Show Season 1`, or a pack of several
 /// seasons that holds it, as in `Show S01-S07` or `Show Seasons 1-7`.
 pub fn season_pack(candidate: &str, show: &str, season: u32) -> bool {
-    spellings(candidate)
-        .iter()
-        .zip(&spellings(show))
-        .any(|(candidate, show)| pack_as_spelled(candidate, show, season))
-}
-
-/// [`season_pack`] for one of the [`spellings`].
-fn pack_as_spelled(candidate: &str, show: &str, season: u32) -> bool {
-    if !contains_title(candidate, show) || episode_in(candidate).is_some() {
+    let Some((found, show)) = spelled_alike(candidate, show) else {
+        return false;
+    };
+    if episode_in(candidate).is_some() {
         return false;
     }
-    let found = words(candidate);
-    let show = words(show);
     let tagged = |w: &str| w.strip_prefix('s').and_then(season_number);
     let named = |w: &str| matches!(w, "season" | "seasons" | "temporada" | "temporadas");
     // A range ends past its start, and a year after a season is no end.

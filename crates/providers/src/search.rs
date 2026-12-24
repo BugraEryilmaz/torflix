@@ -759,6 +759,10 @@ mod tests {
                 "The.Office.US.S02E05.720p.BluRay.x264-GRP",
             ),
             ("The Office", (2, 5), "the.office.us.s02e05.720p.mkv"),
+            ("The Office", (2, 5), "The.Office.US.S02E05.720p-Us"),
+            ("Konuşanlar", (1, 31), "Konusanlar.S01E31.1080p.WEB-DL"),
+            ("Kızılcık Şerbeti", (3, 10), "Kizilcik.Serbeti.S03E10.1080p"),
+            ("Istanbul", (1, 1), "İstanbul.S01E01.1080p"),
             ("This Is Us", (1, 1), "[Group] This.Is.Us.S01E01.1080p"),
             (
                 "Mr. & Mrs. Smith",
@@ -789,6 +793,8 @@ mod tests {
         // A longer name is still another series.
         for (title, name) in [
             ("Grey's Anatomy", "Greys.Anatomy.B.Team.S01E01.1080p"),
+            ("Chef!", "Chef's.Table.S01E01.1080p"),
+            ("Chef's", "Chefs.Table.S01E01.1080p"),
             ("Law & Order", "Law.and.Order.SVU.S01E01.1080p"),
             ("Will", "Will.and.Grace.S01E01.1080p"),
             ("The Office", "The.Office.US.Superfan.S01E01.1080p"),
