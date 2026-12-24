@@ -564,6 +564,7 @@ mod tests {
             special: false,
             providers: Vec::new(),
             conflict: None,
+            released: None,
         }
     }
 

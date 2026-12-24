@@ -7,14 +7,14 @@
 //! space are applied without queueing them again. Only works matched to a
 //! TMDB movie or episode are shared, by key.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{Result, anyhow};
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::{ProfileId, WorkId};
 use torflix_sync_protocol::{self as protocol, Action, Change, Key, Outcome, Record, State};
 
-use crate::catalog::CatalogLink;
+use crate::catalog::{CatalogId, CatalogLink};
 use crate::repo::{Repo, now_ms};
 
 /// A pending local change, by key, not yet sent.
@@ -59,6 +59,12 @@ pub struct Conflict {
     /// This device's position and watched state.
     pub local: (u64, bool),
     pub remote: Record,
+}
+
+/// What this device has of the episode `key` names: position and watched.
+pub(crate) struct EpisodeState {
+    key: String,
+    state: Option<(u64, bool)>,
 }
 
 /// What the first merge would do.
@@ -726,6 +732,76 @@ impl Repo<'_> {
              WHERE profile_id = ?1 AND key = ?2",
             params![profile.0, key],
         )?;
+        Ok(())
+    }
+
+    // Episodes numbered otherwise
+
+    /// What this device would share of each of `numbers`, if `profile` is
+    /// linked. See [`Repo::share_moved`].
+    pub(crate) fn episode_states(
+        &self,
+        profile: ProfileId,
+        catalog: CatalogId,
+        numbers: &BTreeSet<(u32, u32)>,
+    ) -> Result<Vec<EpisodeState>> {
+        // During the first review nothing is queued: its end shares it all.
+        if self.sync_link(profile)?.is_none_or(|l| l.reviewing) {
+            return Ok(Vec::new());
+        }
+        let mut states = Vec::new();
+        for &number in numbers {
+            let link = CatalogLink {
+                id: catalog,
+                episode: Some(number),
+            };
+            if let Some(key) = self.link_key(&link)? {
+                let state = self.local_state(profile, &key)?;
+                states.push(EpisodeState { key, state });
+            }
+        }
+        Ok(states)
+    }
+
+    /// Share what changed of these episodes since they were read: another
+    /// one has the number now. What was waiting to be sent, or for a choice
+    /// of the viewer, was about the one that had it.
+    pub(crate) fn share_moved(&self, profile: ProfileId, before: &[EpisodeState]) -> Result<()> {
+        for EpisodeState { key, state } in before {
+            let now = self.local_state(profile, key)?;
+            if now == *state {
+                continue;
+            }
+            for table in ["sync_outbox", "sync_conflicts"] {
+                self.tx.execute(
+                    &format!("DELETE FROM {table} WHERE profile_id = ?1 AND key = ?2"),
+                    params![profile.0, key],
+                )?;
+            }
+            self.mark_applied(profile, key)?;
+            let at = self.local_activity(profile, key)?;
+            let (position_ms, watched) = now.unwrap_or((0, false));
+            self.queue(profile, key, Pending::Reset { watched }, at)?;
+            if position_ms > 0 {
+                let duration_ms = match self.key_link(key)? {
+                    Some(link) => match self.work_for(&link)? {
+                        Some(work) => self.progress(profile, work.id)?.duration_ms,
+                        None => None,
+                    },
+                    None => None,
+                };
+                self.queue(
+                    profile,
+                    key,
+                    Pending::Progress {
+                        position_ms,
+                        duration_ms,
+                        completed: false,
+                    },
+                    at,
+                )?;
+            }
+        }
         Ok(())
     }
 

@@ -172,7 +172,12 @@ impl Repo<'_> {
         // Remember the date each listed episode had, to note a moved one.
         let mut before: std::collections::HashMap<(u32, u32), (Option<String>, Option<String>)> =
             std::collections::HashMap::new();
-        if let Some(&id) = known.first() {
+        let renumbering = match known.first() {
+            Some(&id) => self.renumbering(id, episodes)?,
+            None => None,
+        };
+        // Renumbered, an episode is not one that had its number before.
+        if let Some(&id) = known.first().filter(|_| renumbering.is_none()) {
             let mut query = self.tx.prepare_cached(
                 "SELECT season, number, date, revised_from FROM catalog_episodes
                  WHERE title_id = ?1 AND number IS NOT NULL",
@@ -249,8 +254,9 @@ impl Repo<'_> {
                 .filter(|first| Some(first) != episode.date.as_ref());
             self.tx.execute(
                 "INSERT INTO catalog_episodes (title_id, season, number, name, date, stamp_ms,
-                                               special, providers, conflict, revised_from)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                               special, providers, conflict, revised_from,
+                                               release_season, release_number)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     episode.season,
@@ -261,9 +267,14 @@ impl Repo<'_> {
                     episode.special,
                     json(&episode.providers)?,
                     episode.conflict,
-                    revised_from
+                    revised_from,
+                    episode.released.map(|(season, _)| season),
+                    episode.released.map(|(_, number)| number)
                 ],
             )?;
+        }
+        if let Some(renumbering) = &renumbering {
+            self.apply_moves(id, renumbering)?;
         }
         Ok(id)
     }
@@ -363,7 +374,8 @@ impl Repo<'_> {
         let episodes = self
             .tx
             .prepare_cached(
-                "SELECT season, number, name, date, stamp_ms, special, providers, conflict
+                "SELECT season, number, name, date, stamp_ms, special, providers, conflict,
+                        release_season, release_number
                  FROM catalog_episodes WHERE title_id = ?1 ORDER BY id",
             )?
             .query_map([id], |r| {
@@ -376,6 +388,7 @@ impl Repo<'_> {
                     special: r.get(5)?,
                     providers: from_json(&r.get::<_, String>(6)?),
                     conflict: r.get(7)?,
+                    released: r.get::<_, Option<u32>>(8)?.zip(r.get::<_, Option<u32>>(9)?),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -778,6 +791,7 @@ mod tests {
             special: number.is_none(),
             providers: vec!["tvmaze".into(), "tmdb".into()],
             conflict: (season == 1).then(|| "tmdb lists 2017-12-02".into()),
+            released: None,
         }
     }
 

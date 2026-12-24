@@ -126,7 +126,7 @@ pub fn write_matches(folder: &Path, work: i64, matches: &[SubtitleMatch]) -> Vec
 pub fn lookup(context: &WorkContext, need: &Need, release: Option<String>) -> Option<Lookup> {
     Some(Lookup {
         imdb: context.imdb.clone()?,
-        episode: context.episode,
+        episode: context.released,
         languages: need.languages.clone(),
         release,
         want_forced: false,
@@ -260,7 +260,9 @@ mod tests {
         assert!(lookup(&WorkContext::default(), &need, None).is_none());
         let context = WorkContext {
             imdb: Some("tt0063350".into()),
-            episode: Some((1, 2)),
+            // Subtitles are listed under the number releases have.
+            episode: Some((2, 1)),
+            released: Some((1, 2)),
             ..Default::default()
         };
         let found = lookup(&context, &need, Some("Film.mkv".into())).unwrap();

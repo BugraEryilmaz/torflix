@@ -9,9 +9,17 @@ This is stage 3 of the [roadmap](roadmap.md#3-catalog-source-comparison-and-qual
 - **Details.** Kind, year, runtime, genres, network and status, the synopsis, the director and writers, and up to eight cast members. The page credits TMDB as its terms require, and says that episode schedules come from TVmaze.
 - **Artwork.** The poster is fetched once at 342 pixels wide into `artwork` in the [cache directory](desktop.md#where-data-lives) and read from there afterwards.
 - **Release dates.** The earliest date of each kind (premiere, limited, theatrical, digital, physical, TV) in the region chosen in Settings, or in every region when that region has none or no region is set.
-- **Seasons and episodes.** Season chips, regular seasons first and specials last, and each episode's number, name and date. An episode with a known broadcast instant shows it in this computer's time zone. When TMDB and TVmaze disagree on a date or name the row says how. An air date only says when an episode was broadcast, not that a source exists.
+- **Seasons and episodes.** Season chips, regular seasons first and specials last, and each episode's number, name and date. An episode with a known broadcast instant shows it in this computer's time zone. When TMDB and TVmaze disagree on a date or name the row says how. TVmaze's numbering leads unless the two split the series into seasons differently, such as one counting a spring run as a season of its own. That is told by the air dates: most of a TVmaze season aired as a TMDB season with another number. Then the page shows TMDB's seasons and TVmaze only adds broadcast instants, matched by date. An air date only says when an episode was broadcast, not that a source exists.
 
 Each lookup is saved (migration 3, below). If TMDB cannot be reached, the last saved copy opens with a notice. Escape goes back to the results and then Home.
+
+## Seasons numbered differently
+
+Matched by number, two listings that split a series differently mix up episodes years apart, and a new season hides behind last year's of the same number. `policy/numbering.rs` in `crates/core` matches them by date instead.
+
+- **Searching.** Release names, season packs, subtitle services and IntroDB follow the broadcaster's seasons, as TVmaze does. Each episode therefore keeps TVmaze's number beside its own (migration 13, `release_season` and `release_number`), and is looked for by that one. An episode TVmaze does not have yet is taken to be as many seasons ahead as the one before it, which is a guess: its own number would find an earlier episode.
+- **Moving.** When a refresh changes a saved series' numbering, watched marks, ratings, library titles, wanted downloads, found sources and notifications move with their episodes, in the transaction that saves the list. An episode the old list hid counts as watched when the ones before and after it are. What belongs to an episode that is no longer listed is dropped, and its library title stays, unmatched.
+- **Sync.** The device that moves them shares the result as ordinary changes. A second linked device that still has the old numbering when it receives them moves its marks once more when it updates, so its marks for that series can end up a season off. Update every linked device before opening the series.
 
 ## Finding sources
 

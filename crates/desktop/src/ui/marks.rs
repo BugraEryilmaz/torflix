@@ -85,7 +85,7 @@ impl Shell {
         let context = &prepared.context;
         Some((
             context.imdb.clone().filter(|_| context.series)?,
-            context.episode?,
+            context.released?,
         ))
     }
 

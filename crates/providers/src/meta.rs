@@ -2,7 +2,7 @@
 //! cross-checked against TVmaze. TVmaze is optional: when it fails or does
 //! not know the show, TMDB's episode list stands alone.
 use torflix_core::catalog::{
-    CatalogEpisode, CatalogTitle, ExternalId, ProviderEpisode, TitleKind, ids, merge_episodes,
+    CatalogEpisode, CatalogTitle, ExternalId, ProviderEpisode, TitleKind, ids, merge_schedule,
 };
 
 use crate::tmdb::{self, Hit, Tmdb};
@@ -242,7 +242,7 @@ pub fn lookup(
     for &season in details.seasons.iter().take(SEASONS_MAX) {
         listed.extend(tmdb.season_episodes(tmdb_id, season)?);
     }
-    Ok((title, merge_episodes(&[scheduled, listed])))
+    Ok((title, merge_schedule(scheduled, listed)))
 }
 
 #[cfg(test)]

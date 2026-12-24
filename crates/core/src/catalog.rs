@@ -6,6 +6,11 @@
 //! providers disagree, both are kept: the episode notes the conflict instead
 //! of guessing.
 
+use std::collections::HashMap;
+
+use crate::policy::follow::Number;
+use crate::policy::numbering::{Listed, renumbered};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleKind {
     Movie,
@@ -210,6 +215,18 @@ pub struct CatalogEpisode {
     pub providers: Vec<String>,
     /// How the providers disagree, if they do.
     pub conflict: Option<String>,
+    /// The season and number its releases carry, when not its own: see
+    /// [`merge_schedule`].
+    pub released: Option<(u32, u32)>,
+}
+
+impl CatalogEpisode {
+    /// The season and number to look for it by, in the names of releases and
+    /// files and at subtitle services.
+    pub fn release_number(&self) -> Option<(u32, u32)> {
+        self.released
+            .or_else(|| self.number.map(|n| (self.season, n)))
+    }
 }
 
 /// A name a provider fills in when it has none: "Episode 3", "TBA".
@@ -271,6 +288,7 @@ pub fn merge_episodes(lists: &[Vec<ProviderEpisode>]) -> Vec<CatalogEpisode> {
                     special: episode.special,
                     providers: vec![episode.provider.clone()],
                     conflict: None,
+                    released: None,
                 });
                 continue;
             };
@@ -298,6 +316,75 @@ pub fn merge_episodes(lists: &[Vec<ProviderEpisode>]) -> Vec<CatalogEpisode> {
     merged
 }
 
+/// Merge a broadcast schedule with the catalog's own episode list. The
+/// schedule leads, except when the two split the series into seasons
+/// differently: matched by number, they would mix up episodes years apart
+/// and hide the newest behind old ones. Then the catalog's list is the
+/// series, and the schedule only adds broadcast instants to the episodes it
+/// has too, matched by date. These keep the schedule's number as the one
+/// their releases carry, since both follow the broadcaster's seasons. One the
+/// schedule does not have yet is taken to be as many seasons on as the one
+/// before it: its own number may be an earlier episode's release.
+pub fn merge_schedule(
+    scheduled: Vec<ProviderEpisode>,
+    listed: Vec<ProviderEpisode>,
+) -> Vec<CatalogEpisode> {
+    let Some(moved) = renumbered(&regular(&scheduled), &regular(&listed)) else {
+        return merge_episodes(&[scheduled, listed]);
+    };
+    let dates: HashMap<Number, Option<String>> = listed
+        .iter()
+        .filter_map(|e| Some(((e.season, e.number?), e.date.clone())))
+        .collect();
+    let mut released = HashMap::new();
+    let mut matched = Vec::new();
+    for mut episode in scheduled.into_iter().filter(|e| !e.special) {
+        let Some(number) = episode.number.map(|n| (episode.season, n)) else {
+            continue;
+        };
+        let Some(&own) = moved.get(&number) else {
+            continue;
+        };
+        released.insert(own, number);
+        (episode.season, episode.number) = (own.0, Some(own.1));
+        // The instant of another day is not this episode's.
+        if let (Some(Some(ours)), Some(theirs)) = (dates.get(&own), &episode.date)
+            && days_apart(ours, theirs).is_none_or(|d| d > 1)
+        {
+            episode.stamp_ms = None;
+        }
+        matched.push(episode);
+    }
+    // In viewing order, with the specials last.
+    let mut merged = merge_episodes(&[listed, matched]);
+    let mut ahead = 0;
+    for episode in merged.iter_mut().filter(|e| !e.special) {
+        let Some(own) = episode.number.map(|n| (episode.season, n)) else {
+            continue;
+        };
+        let number = match released.get(&own) {
+            Some(&number) => {
+                ahead = i64::from(number.0) - i64::from(own.0);
+                number
+            }
+            None => {
+                let season = u32::try_from(i64::from(own.0) + ahead).unwrap_or(own.0);
+                (season.max(1), own.1)
+            }
+        };
+        episode.released = (number != own).then_some(number);
+    }
+    merged
+}
+
+/// The numbered episodes that are no specials, as [`renumbered`] takes them.
+fn regular(list: &[ProviderEpisode]) -> Vec<Listed<'_>> {
+    list.iter()
+        .filter(|e| e.season > 0 && !e.special)
+        .filter_map(|e| Some(((e.season, e.number?), e.date.as_deref())))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +405,48 @@ mod tests {
             stamp_ms: (provider == "tvmaze").then_some(1_700_000_000_000),
             special: season == 0 || number.is_none(),
         }
+    }
+
+    #[test]
+    fn seasons_split_differently_are_the_catalogs() {
+        let scheduled = vec![
+            ep("tvmaze", 1, Some(1), "One", Some("2024-01-05")),
+            ep("tvmaze", 2, Some(1), "Two", Some("2024-05-03")),
+            ep("tvmaze", 2, Some(2), "Three", Some("2024-05-10")),
+            ep("tvmaze", 2, None, "Holiday Special", Some("2024-12-24")),
+        ];
+        let listed = vec![
+            ep("tmdb", 1, Some(1), "One", Some("2024-01-05")),
+            ep("tmdb", 1, Some(2), "Episode 2", Some("2024-05-04")),
+            ep("tmdb", 1, Some(3), "Drei", Some("2024-05-10")),
+            // The schedule's second season is not this one.
+            ep("tmdb", 2, Some(1), "Four", Some("2025-01-03")),
+            ep("tmdb", 0, Some(1), "Holiday Special", Some("2024-12-24")),
+        ];
+        let merged = merge_schedule(scheduled.clone(), listed.clone());
+        let said: Vec<_> = merged
+            .iter()
+            .map(|e| {
+                let number = (e.season, e.number.unwrap());
+                (number, e.name.as_str(), e.stamp_ms.is_some(), e.released)
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ((1, 1), "One", true, None),
+                ((1, 2), "Two", true, Some((2, 1))),
+                ((1, 3), "Drei", true, Some((2, 2))),
+                ((2, 1), "Four", false, Some((3, 1))),
+                ((0, 1), "Holiday Special", false, None),
+            ]
+        );
+        assert!(merged.iter().all(|e| e.conflict.is_none()));
+        assert_eq!(merged[3].date.as_deref(), Some("2025-01-03"));
+        // Split the same way, the schedule leads as before.
+        let same = merge_schedule(scheduled[..1].to_vec(), listed.clone());
+        assert_eq!(same, merge_episodes(&[scheduled[..1].to_vec(), listed]));
+        assert_eq!(same[0].providers, ["tvmaze", "tmdb"]);
     }
 
     #[test]

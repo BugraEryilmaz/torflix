@@ -88,6 +88,7 @@ fn episode(number: u32) -> CatalogEpisode {
         special: false,
         providers: vec!["tmdb".into()],
         conflict: None,
+        released: None,
     }
 }
 
