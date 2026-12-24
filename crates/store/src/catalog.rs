@@ -176,6 +176,10 @@ impl Repo<'_> {
             Some(&id) => self.renumbering(id, episodes)?,
             None => None,
         };
+        let releases = match known.first() {
+            Some(&id) => self.kept_releases(id, episodes, renumbering.as_ref())?,
+            None => std::collections::HashMap::new(),
+        };
         // Renumbered, an episode is not one that had its number before.
         if let Some(&id) = known.first().filter(|_| renumbering.is_none()) {
             let mut query = self.tx.prepare_cached(
@@ -252,6 +256,10 @@ impl Repo<'_> {
                 .and_then(|n| before.get(&(episode.season, n)))
                 .and_then(|(date, revised)| revised.clone().or_else(|| date.clone()))
                 .filter(|first| Some(first) != episode.date.as_ref());
+            let own = episode.number.filter(|_| !episode.special);
+            let released = episode
+                .released
+                .or_else(|| releases.get(&(episode.season, own?)).copied());
             self.tx.execute(
                 "INSERT INTO catalog_episodes (title_id, season, number, name, date, stamp_ms,
                                                special, providers, conflict, revised_from,
@@ -268,8 +276,8 @@ impl Repo<'_> {
                     json(&episode.providers)?,
                     episode.conflict,
                     revised_from,
-                    episode.released.map(|(season, _)| season),
-                    episode.released.map(|(_, number)| number)
+                    released.map(|(season, _)| season),
+                    released.map(|(_, number)| number)
                 ],
             )?;
         }

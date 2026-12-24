@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::params;
-use torflix_core::catalog::{CatalogEpisode, ids};
+use torflix_core::catalog::{CatalogEpisode, ids, release_numbers};
 use torflix_core::policy::follow::{Number, regular};
 use torflix_core::policy::numbering::{Listed, renumbered};
 use torflix_core::{ProfileId, WorkId};
@@ -52,6 +52,8 @@ struct Before {
 /// Everything [`Repo::apply_moves`] needs from before the new list is saved.
 pub(crate) struct Renumbering {
     moves: Moves,
+    /// The number the schedule had for each episode, by its new one.
+    scheduled: HashMap<Number, Number>,
     before: Vec<Before>,
 }
 
@@ -104,6 +106,7 @@ impl Repo<'_> {
         if scheduled.is_empty() || moved.iter().all(|(old, new)| old == new) {
             return Ok(None);
         }
+        let scheduled = moved.iter().map(|(old, new)| (*new, *old)).collect();
         let numbers: Vec<Number> = new.iter().filter_map(|e| of(e)).collect();
         let mut to = moved;
         // An episode only TMDB had was numbered by TMDB already.
@@ -140,8 +143,38 @@ impl Repo<'_> {
         }
         Ok(Some(Renumbering {
             moves: Moves { to, hidden },
+            scheduled,
             before,
         }))
+    }
+
+    /// The numbers releases carry, kept while the schedule does not answer:
+    /// `episodes` then have none, and a new season would be searched for by
+    /// the number of an earlier one's releases.
+    pub(crate) fn kept_releases(
+        &self,
+        catalog: CatalogId,
+        episodes: &[CatalogEpisode],
+        change: Option<&Renumbering>,
+    ) -> Result<HashMap<Number, Number>> {
+        let from_schedule = |e: &CatalogEpisode| e.providers.iter().any(|p| p == ids::TVMAZE);
+        if episodes.iter().any(from_schedule) {
+            return Ok(HashMap::new());
+        }
+        let known = match change {
+            Some(change) => change.scheduled.clone(),
+            None => self
+                .catalog(catalog)?
+                .map(|saved| {
+                    regular(&saved.episodes)
+                        .into_iter()
+                        .filter(|e| e.released.is_some() || from_schedule(e))
+                        .filter_map(|e| Some(((e.season, e.number?), e.release_number()?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        Ok(release_numbers(episodes, &known))
     }
 
     /// Move everything kept by an episode's number to its new one. What

@@ -6,7 +6,7 @@
 //! providers disagree, both are kept: the episode notes the conflict instead
 //! of guessing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::policy::follow::Number;
 use crate::policy::numbering::{Listed, renumbered};
@@ -322,10 +322,19 @@ pub fn merge_episodes(lists: &[Vec<ProviderEpisode>]) -> Vec<CatalogEpisode> {
 /// and hide the newest behind old ones. Then the catalog's list is the
 /// series, and the schedule only adds broadcast instants to the episodes it
 /// has too, matched by date. These keep the schedule's number as the one
-/// their releases carry, since both follow the broadcaster's seasons. One the
-/// schedule does not have yet is taken to be as many seasons on as the one
-/// before it: its own number may be an earlier episode's release.
+/// their releases carry, since both follow the broadcaster's seasons: see
+/// [`release_numbers`].
 pub fn merge_schedule(
+    scheduled: Vec<ProviderEpisode>,
+    listed: Vec<ProviderEpisode>,
+) -> Vec<CatalogEpisode> {
+    // In viewing order, with the specials last.
+    let mut merged = merge_lists(scheduled, listed);
+    date_by_next(&mut merged);
+    merged
+}
+
+fn merge_lists(
     scheduled: Vec<ProviderEpisode>,
     listed: Vec<ProviderEpisode>,
 ) -> Vec<CatalogEpisode> {
@@ -355,26 +364,65 @@ pub fn merge_schedule(
         }
         matched.push(episode);
     }
-    // In viewing order, with the specials last.
     let mut merged = merge_episodes(&[listed, matched]);
-    let mut ahead = 0;
+    let numbers = release_numbers(&merged, &released);
     for episode in merged.iter_mut().filter(|e| !e.special) {
-        let Some(own) = episode.number.map(|n| (episode.season, n)) else {
-            continue;
-        };
-        let number = match released.get(&own) {
+        let own = episode.number.map(|n| (episode.season, n));
+        episode.released = own.and_then(|own| numbers.get(&own).copied());
+    }
+    merged
+}
+
+/// The number the releases of each regular episode carry, where it is not
+/// its own, given the `known` ones by the episodes' own numbers.
+///
+/// An episode without one is taken to be as many seasons on as the one
+/// before it: a new season's own number may be an earlier season's release.
+/// It never takes the number of a known one.
+pub fn release_numbers(
+    episodes: &[CatalogEpisode],
+    known: &HashMap<Number, Number>,
+) -> HashMap<Number, Number> {
+    let taken: HashSet<Number> = known.values().copied().collect();
+    let mut ahead = 0;
+    let mut numbers = HashMap::new();
+    for episode in crate::policy::follow::regular(episodes) {
+        let own = (episode.season, episode.number.unwrap_or_default());
+        let number = match known.get(&own) {
             Some(&number) => {
                 ahead = i64::from(number.0) - i64::from(own.0);
                 number
             }
-            None => {
-                let season = u32::try_from(i64::from(own.0) + ahead).unwrap_or(own.0);
-                (season.max(1), own.1)
-            }
+            None => u32::try_from(i64::from(own.0) + ahead)
+                .map(|season| (season.max(1), own.1))
+                .ok()
+                .filter(|guess| !taken.contains(guess))
+                .unwrap_or(own),
         };
-        episode.released = (number != own).then_some(number);
+        if number != own {
+            numbers.insert(own, number);
+        }
     }
-    merged
+    numbers
+}
+
+/// Give a regular episode with no date the one of the next in its season
+/// that has one: it aired by then. Without it, a season whose first episode
+/// lacks a date would wait for that one to be announced.
+fn date_by_next(episodes: &mut [CatalogEpisode]) {
+    let mut next: Option<(u32, String)> = None;
+    for episode in episodes.iter_mut().rev() {
+        if episode.special || episode.number.is_none() {
+            continue;
+        }
+        match (&episode.date, &next) {
+            (Some(date), _) => next = Some((episode.season, date.clone())),
+            (None, Some((season, date))) if *season == episode.season => {
+                episode.date = Some(date.clone());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The numbered episodes that are no specials, as [`renumbered`] takes them.
@@ -447,6 +495,25 @@ mod tests {
         let same = merge_schedule(scheduled[..1].to_vec(), listed.clone());
         assert_eq!(same, merge_episodes(&[scheduled[..1].to_vec(), listed]));
         assert_eq!(same[0].providers, ["tvmaze", "tmdb"]);
+    }
+
+    #[test]
+    fn an_episode_without_a_date_aired_by_the_next() {
+        let listed = vec![
+            ep("tmdb", 1, Some(1), "", None),
+            ep("tmdb", 1, Some(2), "", None),
+            ep("tmdb", 1, Some(3), "", Some("2026-10-29")),
+            ep("tmdb", 1, Some(4), "", None),
+            // Another season says nothing of the one before.
+            ep("tmdb", 2, Some(1), "", Some("2027-10-28")),
+        ];
+        let dates: Vec<_> = merge_schedule(Vec::new(), listed)
+            .into_iter()
+            .map(|e| e.date)
+            .collect();
+        let aired = Some("2026-10-29".to_owned());
+        let later = Some("2027-10-28".to_owned());
+        assert_eq!(dates, [aired.clone(), aired.clone(), aired, None, later]);
     }
 
     #[test]

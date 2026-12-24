@@ -93,7 +93,7 @@ fn own_number(saved: Option<&SavedCatalog>, named: Number) -> Number {
         .into_iter()
         .flat_map(|saved| &saved.episodes)
         .filter(|e| !e.special)
-        .find(|e| e.release_number() == Some(named))
+        .find(|e| e.released == Some(named))
         .and_then(|e| Some((e.season, e.number?)))
         .unwrap_or(named)
 }

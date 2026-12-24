@@ -745,8 +745,7 @@ impl Repo<'_> {
         catalog: CatalogId,
         numbers: &BTreeSet<(u32, u32)>,
     ) -> Result<Vec<EpisodeState>> {
-        // During the first review nothing is queued: its end shares it all.
-        if self.sync_link(profile)?.is_none_or(|l| l.reviewing) {
+        if self.sync_link(profile)?.is_none() {
             return Ok(Vec::new());
         }
         let mut states = Vec::new();
@@ -767,21 +766,38 @@ impl Repo<'_> {
     /// one has the number now. What was waiting to be sent, or for a choice
     /// of the viewer, was about the one that had it.
     pub(crate) fn share_moved(&self, profile: ProfileId, before: &[EpisodeState]) -> Result<()> {
+        let reviewing = self.sync_link(profile)?.is_some_and(|l| l.reviewing);
         for EpisodeState { key, state } in before {
             let now = self.local_state(profile, key)?;
             if now == *state {
                 continue;
             }
-            for table in ["sync_outbox", "sync_conflicts"] {
-                self.tx.execute(
-                    &format!("DELETE FROM {table} WHERE profile_id = ?1 AND key = ?2"),
-                    params![profile.0, key],
-                )?;
-            }
-            self.mark_applied(profile, key)?;
-            let at = self.local_activity(profile, key)?;
+            let waiting: i64 = self.tx.query_row(
+                "SELECT ifnull(max(id), 0) FROM sync_outbox WHERE profile_id = ?1 AND key = ?2",
+                params![profile.0, key],
+                |r| r.get(0),
+            )?;
             let (position_ms, watched) = now.unwrap_or((0, false));
-            self.queue(profile, key, Pending::Reset { watched }, at)?;
+            // The end of the first review shares what there is then.
+            if !reviewing {
+                self.mark_applied(profile, key)?;
+                // Queued before the ones it replaces go, so that it comes
+                // after one the space may have had without us knowing.
+                let at = self.local_activity(profile, key)?;
+                self.queue(profile, key, Pending::Reset { watched }, at)?;
+            }
+            self.tx.execute(
+                "DELETE FROM sync_outbox WHERE profile_id = ?1 AND key = ?2 AND id <= ?3",
+                params![profile.0, key, waiting],
+            )?;
+            self.tx.execute(
+                "DELETE FROM sync_conflicts WHERE profile_id = ?1 AND key = ?2",
+                params![profile.0, key],
+            )?;
+            if reviewing {
+                continue;
+            }
+            let at = self.local_activity(profile, key)?;
             if position_ms > 0 {
                 let duration_ms = match self.key_link(key)? {
                     Some(link) => match self.work_for(&link)? {

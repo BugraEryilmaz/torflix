@@ -94,16 +94,8 @@ fn link(id: CatalogId, episode: Number) -> CatalogLink {
 #[test]
 fn watched_seasons_stay_watched_and_the_new_one_is_new() {
     let (scheduled, listed) = both("hareketler");
-    let mut undated = listed.clone();
-    // Its date there may be last year's, or missing.
-    undated
-        .iter_mut()
-        .find(|e| (e.season, e.number) == (9, Some(1)))
-        .unwrap()
-        .date = None;
     let lists = [
-        merge_schedule(scheduled.clone(), listed.clone()),
-        merge_schedule(scheduled, undated),
+        merge_schedule(scheduled, listed.clone()),
         // The schedule did not answer.
         merge_schedule(Vec::new(), listed.clone()),
     ];
@@ -151,6 +143,20 @@ fn the_newest_season_has_its_own_dates() {
             .filter_map(|e| e.release_number())
             .all(|n| !taken.contains(&n))
     );
+    // A guessed number is never one the schedule has for another episode.
+    let (known, guessed): (Vec<_>, Vec<_>) = episodes
+        .iter()
+        .partition(|e| e.providers.iter().any(|p| p == ids::TVMAZE));
+    let known: HashSet<_> = known.iter().filter_map(|e| e.release_number()).collect();
+    assert!(
+        guessed
+            .iter()
+            .filter_map(|e| e.released)
+            .all(|n| !known.contains(&n))
+    );
+    // TMDB has no date for the first of the season: it aired by the next.
+    let first = find(&episodes, (9, 1)).unwrap();
+    assert_eq!(first.date.as_deref(), Some("2026-10-29"));
     // Last season has the schedule's instants, and its releases' number.
     let last = find(&episodes, (8, 2)).unwrap();
     assert_eq!(last.date.as_deref(), Some("2025-11-06"));
@@ -163,6 +169,31 @@ fn the_newest_season_has_its_own_dates() {
     assert!(first.conflict.is_some());
     // Where the numbers agree there is nothing to keep.
     assert_eq!(find(&episodes, (4, 1)).unwrap().released, None);
+}
+
+/// The schedule not answering leaves the numbers releases carry as they were,
+/// also when that is the refresh that numbers the series otherwise.
+#[test]
+fn release_numbers_outlast_a_schedule_that_does_not_answer() {
+    let without = merge_schedule(Vec::new(), listing("hareketler", "tmdb"));
+    for lists in [
+        vec![by_date("hareketler"), without.clone()],
+        vec![by_number("hareketler"), without.clone(), without],
+    ] {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let mut id = 0;
+            for list in &lists {
+                id = r.save_catalog(&series(), list)?;
+            }
+            let saved = r.catalog(id)?.unwrap().episodes;
+            for (own, released) in [((8, 2), (9, 2)), ((9, 10), (10, 10)), ((4, 1), (4, 1))] {
+                assert_eq!(find(&saved, own).unwrap().release_number(), Some(released));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 #[test]
@@ -367,6 +398,48 @@ fn the_space_hears_of_what_moved() {
         // Saving it again says nothing.
         r.save_catalog(&series(), &by_date("heist"))?;
         assert!(r.outbox(ada, 10)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A mark the space took without its answer arriving is still replaced.
+#[test]
+fn a_move_wins_over_what_was_sent_and_not_answered() {
+    let mut db = Db::open_in_memory().unwrap();
+    db.transaction(|r| {
+        let ada = r.create_profile("Ada")?.id;
+        let id = r.save_catalog(&series(), &by_number("heist"))?;
+        r.link_sync(ada, "https://sync.example", "Home", 1)?;
+        r.finish_review(ada, &HashSet::new())?;
+        r.mark_episodes(ada, id, &[(4, 1)], true)?;
+        let sent = r.outbox(ada, 10)?;
+        let taken = apply(None, &sent[0], 1).unwrap();
+        assert!(taken.watched);
+        r.save_catalog(&series(), &by_date("heist"))?;
+        let next = r.outbox(ada, 10)?;
+        let next = next.iter().find(|c| c.key == taken.key).unwrap();
+        assert!(!apply(Some(&taken), next, 2).unwrap().watched);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// What was marked while the first merge waits for the viewer is shared by
+/// its new number alone.
+#[test]
+fn a_move_during_the_first_review_shares_only_what_is_left() {
+    let mut db = Db::open_in_memory().unwrap();
+    db.transaction(|r| {
+        let ada = r.create_profile("Ada")?.id;
+        let id = r.save_catalog(&series(), &by_number("heist"))?;
+        r.link_sync(ada, "https://sync.example", "Home", 1)?;
+        r.mark_episodes(ada, id, &[(4, 1)], true)?;
+        r.save_catalog(&series(), &by_date("heist"))?;
+        r.finish_review(ada, &HashSet::new())?;
+        let keys: HashSet<String> = r.outbox(ada, 10)?.into_iter().map(|c| c.key).collect();
+        let key = torflix_sync_protocol::episode_key(TMDB, 2, 9);
+        assert_eq!(keys, HashSet::from([key]));
         Ok(())
     })
     .unwrap();
