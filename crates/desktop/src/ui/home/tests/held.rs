@@ -173,6 +173,8 @@ fn late_sources_leave_the_keys_on_the_one_chosen(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(keyed(cx).contains("S01E01.480p"), "{}", keyed(cx));
+    // Taken, but not asked for: an answer from a real thread ends the run.
+    shell.update(cx, |s, _| s.discover.mute_sources = true);
     press(cx, "enter");
     shell.read_with(cx, |s, _| {
         let search = s.discover.title.as_ref().unwrap().search.as_ref().unwrap();
