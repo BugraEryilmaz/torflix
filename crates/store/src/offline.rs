@@ -429,12 +429,12 @@ impl Repo<'_> {
         else {
             bail!("A local file is already on this computer");
         };
-        let mut keepers = vec![profile];
+        let mut keepers = Vec::new();
         let existing = match self.download_of(info_hash, *file)? {
             Some(d) if self.missing(&d)? => {
                 self.tx
                     .execute("DELETE FROM downloads WHERE id = ?1", [d.id])?;
-                keepers.extend(d.owners);
+                keepers = d.owners;
                 None
             }
             found => found.map(|d| d.id),
@@ -480,6 +480,7 @@ impl Repo<'_> {
                 self.tx.last_insert_rowid()
             }
         };
+        keepers.push(profile);
         for keeper in keepers {
             self.keep_download(id, keeper)?;
         }
