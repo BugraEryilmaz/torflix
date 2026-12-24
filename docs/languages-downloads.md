@@ -61,14 +61,14 @@ What a download does from there is the same for all:
 - **Verification.** When the transfer ends, every piece of the file is checked against the torrent's hashes. If any fails, the download fetches the file again once, then fails with the count.
 - **Saving.** The file arrives in `.torflix-partial` inside the download folder and moves to its own folder only once verified. Beside it go the subtitles kept for the title, named `name.lang.ext`, and `torflix.json` with the title, the torrent, the IMDb ID, the episode, the original language and the subtitle files.
 - **Playing.** A title whose current source has a complete download plays from it, with no engine and no network, and its saved subtitles load with it. Subtitles kept for the title after it was downloaded load too.
-- **Missing drives.** At every start, and when the page opens or **Check again** is pressed, Torflix checks that each complete download's video is still there at the right size. If it is not, the download is marked missing and the title streams instead, saying so. When the drive comes back, it is marked complete again. **Locate…** points it at a folder it was moved to: either its own folder or the folder holding it.
+- **Missing drives.** At every start, and when the page opens or **Check again** is pressed, Torflix checks that each complete download's video is still there at the right size. If it is not, the download is marked missing and the title streams instead, saying so. When the drive comes back, it is marked complete again. **Locate…** points it at a folder it was moved to: either its own folder or the folder holding it. **Remove** takes it off the profile's list, and off everyone's when no other profile keeps it. Torflix deletes nothing then, so whatever is still in its folder stays there. Downloading the title again starts a missing download over in the folder chosen now, for every profile that kept it, unless its video is back.
 - **Usage.** The page shows how much space downloads take, apart from the media cache. Downloads never count toward the cache target and are never trimmed.
 
 ## Shared downloads
 
 Downloads belong to the computer, and each profile that downloads a title keeps it. A second profile downloading the same file of the same torrent shares the first download instead of fetching it again. The page lists the downloads this profile keeps and any that no profile keeps any more.
 
-- **Remove for me** lets this profile's copy go. The files stay. If no profile keeps it after that, it stays listed for everyone until its files are deleted.
+- **Remove for me** lets this profile's copy go. The files stay. If no profile keeps it after that, it stays listed for everyone until its files are deleted or found missing and it is removed.
 - **Delete files** appears only when no other profile keeps the download, and deletes the video, the files Torflix saved beside it and any partial data. Other files in the folder stay, and the folder goes only when it is empty.
 - **Cancel** on an unfinished download lets it go and deletes its partial data, unless another profile keeps it.
 - A torrent that a download still uses stays in the database even when no title uses it.

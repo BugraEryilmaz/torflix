@@ -721,6 +721,12 @@ impl Shell {
                             r.download.dir().display()
                         )
                         .into(),
+                        Removal::Forgotten => format!(
+                            "Removed “{}” from Downloads. Anything still in {} was left there",
+                            r.download.title,
+                            r.download.dir().display()
+                        )
+                        .into(),
                     },
                     (Err(e), _) => {
                         shell.report(format!("Cannot remove the download: {e:#}"), cx);
@@ -1149,6 +1155,7 @@ impl Shell {
             }
         });
         let owners = match (d.owners.is_empty(), others) {
+            (true, _) if d.state == State::Missing => "Kept by no profile".into(),
             (true, _) => "Kept by no profile. Delete its files when you no longer need them".into(),
             (false, 0) => String::new(),
             (false, 1) => "Another profile keeps it too".into(),

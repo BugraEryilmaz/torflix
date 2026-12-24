@@ -5568,6 +5568,74 @@ fn shared_downloads_delete_files_only_for_the_last_profile(cx: &mut TestAppConte
     assert!(left.is_empty());
 }
 
+/// A download whose video was deleted outside Torflix can be taken off the
+/// list, and its title downloaded again, from Home too while it is listed.
+#[gpui::test]
+fn a_download_whose_file_is_gone_can_be_removed_or_downloaded_again(cx: &mut TestAppContext) {
+    use torflix_core::policy::download::State;
+    use torflix_store::NewTorrent;
+    let root = tempfile::tempdir().unwrap();
+    let (store, ada, _, _) = two_profiles(None);
+    let path = root.path().to_owned();
+    let (work, first) = store
+        .run_blocking(move |r| {
+            let torrent = NewTorrent {
+                info_hash: "c".repeat(40),
+                name: "Harbour".into(),
+                metainfo: vec![1; 64],
+                file: 0,
+                path: "Harbour.mkv".into(),
+                size: 4,
+            };
+            let work = r.add_torrent(&torrent, "Harbour", false)?.work().id;
+            let (d, _) = r.start_download(ada, work, &path)?;
+            Ok((work, r.complete_download(d.id, &[])?))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let folder = root.path().join("Downloads");
+    shell.update(cx, |s, _| s.device.download_folder = Some(folder.clone()));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1200.), px(1200.)));
+    // The file was never there: opening the page notices.
+    cx.simulate_keystrokes("g");
+    let tree = a11y(cx);
+    assert!(tree.contains("Harbour, Drive or folder missing"), "{tree}");
+    click(cx, &*format!("download-{}-forget", first.id).leak());
+    let tree = a11y(cx);
+    assert!(!tree.contains("Harbour, Drive or folder missing"), "{tree}");
+    assert!(store.run_blocking(|r| r.downloads()).unwrap().is_empty());
+    let notice = |cx: &mut VisualTestContext| shell.read_with(cx, |s, _| s.notice.to_string());
+    let said = notice(cx);
+    assert!(said.contains("Removed “Harbour” from Downloads"), "{said}");
+    assert!(!said.contains("Its files stay"), "{said}");
+
+    let ask = |cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| s.show_home_fresh(window, cx));
+        cx.run_until_parked();
+        shell.update(cx, |s, cx| {
+            let harbour = s.selected_work().and_then(|w| w.work);
+            assert_eq!(harbour, Some(work), "the title just added is selected");
+            s.download_selected(cx);
+        });
+        cx.run_until_parked();
+        let said = notice(cx);
+        assert!(said.starts_with("Downloading “Harbour”"), "{said}");
+        let list = store.run_blocking(|r| r.downloads()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].state, &list[0].root), (State::Queued, &folder));
+        list[0].id
+    };
+    let id = ask(cx);
+    // Lost again, and asked for again while its row still says so.
+    store
+        .run_blocking(move |r| r.complete_download(id, &[]))
+        .unwrap();
+    cx.simulate_keystrokes("g");
+    assert!(a11y(cx).contains("Harbour, Drive or folder missing"));
+    ask(cx);
+}
+
 #[gpui::test]
 fn a_subtitle_file_the_player_refused_does_not_hold_up_the_track_choice(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 8);

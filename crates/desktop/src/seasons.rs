@@ -401,6 +401,24 @@ mod tests {
             let work = add(r, catalog, (1, 4), &fourth)?;
             r.start_download(ada, work, &root)?;
             assert!(r.wanted_downloads()?.is_empty());
+
+            // One whose files are gone is not here: asked for again, or
+            // wanted by another profile, it downloads again.
+            use torflix_core::policy::download::State;
+            let lose = || {
+                let id = r.download_for_work(work)?.unwrap().id;
+                r.set_download_state(id, State::Missing, None)
+            };
+            let state = || Ok::<_, anyhow::Error>(r.download_for_work(work)?.unwrap().state);
+            lose()?;
+            let again = ask(r, ada, catalog, &[(1, 4)], &root)?;
+            assert_eq!((again.started, again.here), (1, 0));
+            assert_eq!(state()?, State::Queued);
+            lose()?;
+            let grace = r.create_profile("Grace")?.id;
+            r.want_download(grace, catalog, (1, 4))?;
+            assert_eq!(settle(r, &root)?, 1);
+            assert_eq!(state()?, State::Queued);
             Ok(())
         })
         .unwrap();
