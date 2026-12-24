@@ -2337,6 +2337,10 @@ impl Render for Shell {
                 self.restore_focus(window, cx);
             }
         }
+        // Quiet goes on from one title to the next, not to one started afresh.
+        if !self.handoff {
+            self.muted = false;
+        }
         // Between titles nothing else tells the system's overlay.
         if self.session.is_none() {
             self.sync_media();
