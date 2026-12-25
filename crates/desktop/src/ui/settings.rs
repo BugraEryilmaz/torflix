@@ -1829,9 +1829,9 @@ impl Shell {
             .child(setting("Background transfers", limit))
             .child(note(
                 "background-note",
-                "Episodes saved ahead use at most three quarters of the media cache. When room is \
-                 short, the series you have left alone go first. They are saved one at a time and give \
-                 way to playback and downloads. Shared by every profile on this computer.",
+                "Episodes saved ahead use at most three quarters of the media cache, and when room \
+                 is short, those of series you have left alone go first. They are saved one at a \
+                 time, after playback and downloads. Shared by every profile on this computer.",
             ))
     }
 

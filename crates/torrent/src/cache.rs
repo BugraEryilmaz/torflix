@@ -180,6 +180,21 @@ impl Cache {
         Ok((idle, used))
     }
 
+    /// Disk space of the entries under `root` that are not in use, with what
+    /// was written to them last: it is brought to the disk first.
+    pub fn idle_at(root: &Path) -> io::Result<u64> {
+        let cache = Self {
+            root: root.to_owned(),
+            target: u64::MAX,
+            active: ACTIVE.clone(),
+        };
+        let sizes = cache.idle()?;
+        Ok(sizes
+            .iter()
+            .map(|path| allocated(path, true).unwrap_or_default())
+            .sum())
+    }
+
     /// Disk space allocated by entries not in use. NTFS reports written data
     /// only once it reaches the disk, so this can lag by seconds after a file
     /// closes and much longer while it is open. Callers count the playing

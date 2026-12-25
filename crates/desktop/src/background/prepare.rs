@@ -221,7 +221,7 @@ pub(super) fn tidy(env: &Env, limit: u64) {
             return;
         }
     };
-    let used = |folder: &Path| Cache::usage_at(folder).map_or(0, |(idle, _)| idle);
+    let used = |folder: &Path| Cache::idle_at(folder).unwrap_or(0);
     let before = used(&folder);
     for (hash, (metainfo, plans)) in plans {
         let entry = folder.join(&hash);
