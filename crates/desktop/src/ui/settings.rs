@@ -1808,7 +1808,24 @@ impl Shell {
                         this.change_device(|d| d.pause_on_battery = !d.pause_on_battery, w, cx)
                     }),
                 ),
-            );
+            )
+            // Only Windows is asked: see `platform::fullscreen`.
+            .when(cfg!(windows), |background| {
+                background.child(
+                    check(
+                        "pause-on-fullscreen",
+                        "Not while a game or other app is fullscreen",
+                        d.pause_on_fullscreen,
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.change_device(
+                            |d| d.pause_on_fullscreen = !d.pause_on_fullscreen,
+                            w,
+                            cx,
+                        )
+                    })),
+                )
+            });
         section("Following")
             .child(note(
                 "following-note",
@@ -1826,6 +1843,14 @@ impl Shell {
             ))
             .child(setting("Notify me of", notify))
             .child(setting("Background work", background))
+            .when(cfg!(windows), |section| {
+                section.child(note(
+                    "fullscreen-note",
+                    "While a game, or anything else but Torflix, fills a screen, a video in a \
+                     browser too, episodes can wait to be saved ahead. They go on by themselves \
+                     afterwards. Downloads you ask for do not wait.",
+                ))
+            })
             .child(setting("Background transfers", limit))
             .child(note(
                 "background-note",

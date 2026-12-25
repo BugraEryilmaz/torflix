@@ -44,6 +44,9 @@ pub use live::Live;
 
 /// The coordinator looks at the queue at least this often.
 const TICK: Duration = Duration::from_secs(30);
+/// How often a job that runs has the coordinator look for a fullscreen app,
+/// so a game that starts has the line and the drive soon.
+const LOOK: Duration = Duration::from_secs(2);
 /// A wall clock gap this long between ticks means the computer slept.
 const WAKE_GAP_MS: i64 = 3 * 60_000;
 /// Overdue jobs found at startup or on waking start within this long. Each
@@ -156,6 +159,7 @@ impl Env {
     fn transfers_wanted(&self) -> bool {
         !self.device.background_paused
             && self.transfers_allowed()
+            && !self.shared.fullscreen.load(Ordering::Acquire)
             && !(self.device.pause_on_battery && (self.battery)() == Some(true))
     }
 
@@ -240,6 +244,8 @@ struct Shared {
     changed: Condvar,
     /// The running preparation is a start that does not play yet.
     starting: AtomicBool,
+    /// A fullscreen app holds the transfers, as the coordinator last saw.
+    fullscreen: AtomicBool,
     /// How long each start's swarm has stayed silent over its turns so far,
     /// by job key. Gone once the swarm answers or is given up.
     silence: Mutex<HashMap<String, Duration>>,
@@ -252,6 +258,14 @@ impl Shared {
     /// Stop the running preparation, if any.
     fn cancel_transfer(&self) {
         if let Some(cancel) = &self.gate.lock().unwrap().transfer {
+            cancel.cancel();
+        }
+    }
+
+    /// Stop a search that is reading the starts of sources, if any. It goes
+    /// on without reading them.
+    fn cancel_measuring(&self) {
+        if let Some(cancel) = &self.gate.lock().unwrap().measuring {
             cancel.cancel();
         }
     }
@@ -435,6 +449,9 @@ pub struct Setup {
     pub profile: Option<ProfileId>,
     /// Whether the computer runs on battery.
     pub battery: fn() -> Option<bool>,
+    /// Whether a game or another app is fullscreen. Asked only while the
+    /// viewer wants that to hold transfers.
+    pub fullscreen: fn() -> bool,
 }
 
 impl Background {
@@ -462,6 +479,7 @@ impl Background {
             env,
             shared: shared.clone(),
             commands: commands.clone(),
+            fullscreen: setup.fullscreen,
         };
         std::thread::Builder::new()
             .name("torflix-background".into())
@@ -479,6 +497,11 @@ impl Background {
     /// before the switch shows, so no notification lands on the wrong one.
     pub fn set_profile(&self, profile: Option<ProfileId>) {
         *self.active.lock().unwrap() = profile;
+    }
+
+    /// A fullscreen app holds background transfers.
+    pub fn held_by_fullscreen(&self) -> bool {
+        self.shared.fullscreen.load(Ordering::Acquire)
     }
 
     pub fn events(&self) -> async_channel::Receiver<Event> {
@@ -529,9 +552,30 @@ struct Coordinator {
     env: Env,
     shared: Arc<Shared>,
     commands: mpsc::Sender<Command>,
+    fullscreen: fn() -> bool,
 }
 
 impl Coordinator {
+    /// See whether a fullscreen app holds the transfers, if the viewer wants
+    /// that and any could run.
+    fn look(&self) {
+        let device = &self.env.device;
+        let holds = device.pause_on_fullscreen
+            && !device.background_paused
+            && self.env.transfers_allowed()
+            && (self.fullscreen)();
+        if self.shared.fullscreen.swap(holds, Ordering::AcqRel) != holds {
+            log::info!(
+                "{}",
+                match holds {
+                    true => "Background transfers wait: an app is fullscreen",
+                    false => "Background transfers go on: no app is fullscreen",
+                }
+            );
+            self.env.changed();
+        }
+    }
+
     fn run(mut self, receive: mpsc::Receiver<Command>) {
         let mut checking = false;
         // The search the checks lane runs, if it is one.
@@ -621,6 +665,7 @@ impl Coordinator {
             }
             last_tick = now;
             self.shared.release_held(&self.commands);
+            self.look();
             if self.env.device.background_paused {
                 // Cache bookkeeping, such as after Clear media cache, still
                 // runs.
@@ -634,10 +679,14 @@ impl Coordinator {
                 }
                 continue;
             }
-            // Unplugging the charger stops a running preparation. Playback
-            // and a search that reads sources stop it themselves.
+            // Unplugging the charger and a fullscreen app stop a running
+            // preparation. Playback and a search that reads sources stop it
+            // themselves.
             if transferring && !self.env.transfers_wanted() {
                 self.shared.cancel_transfer();
+            }
+            if self.shared.fullscreen.load(Ordering::Acquire) {
+                self.shared.cancel_measuring();
             }
             if !checking {
                 checking = if pending.any() {
@@ -662,6 +711,10 @@ impl Coordinator {
         if !checking && pending.any() {
             return Duration::ZERO;
         }
+        let longest = match self.env.device.pause_on_fullscreen && (checking || transferring) {
+            true => LOOK,
+            false => TICK,
+        };
         let mut soonest: Option<i64> = None;
         for (transfers, busy) in [(false, checking), (true, transferring)] {
             if busy || (transfers && !self.transfers_ok()) {
@@ -685,9 +738,9 @@ impl Coordinator {
         }
         match soonest {
             Some(due) => {
-                Duration::from_millis((due - now_ms()).clamp(0, TICK.as_millis() as i64) as u64)
+                Duration::from_millis((due - now_ms()).clamp(0, longest.as_millis() as i64) as u64)
             }
-            None => TICK,
+            None => longest,
         }
     }
 

@@ -1,9 +1,10 @@
 //! Operating system integration: directories, the single-instance lock,
 //! logging, credential storage, the tray, starting with the system,
-//! notifications, power, motion and the pointer.
+//! notifications, power, fullscreen apps, motion and the pointer.
 
 pub mod credentials;
 pub mod cursor;
+pub mod fullscreen;
 pub mod instance;
 pub mod log;
 pub mod media;

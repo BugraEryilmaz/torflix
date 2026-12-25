@@ -77,6 +77,7 @@ pub(crate) fn load(
     profile: ProfileId,
     settings: &ProfileSettings,
     saved: &mut Saved,
+    fullscreen: bool,
     now: i64,
 ) -> anyhow::Result<()> {
     let history = r.history(profile, now)?;
@@ -94,7 +95,7 @@ pub(crate) fn load(
     let device = r.device_settings()?;
     let allowed = device.torrents_allowed;
     let followed: HashMap<i64, crate::background::readiness::Show> =
-        shows(r, profile, &device, allowed, now)?
+        shows(r, profile, &device, allowed, fullscreen, now)?
             .into_iter()
             .map(|s| (s.follow.catalog, s))
             .collect();

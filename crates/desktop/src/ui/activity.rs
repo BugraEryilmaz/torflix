@@ -244,6 +244,7 @@ impl Shell {
         };
         let device = self.device.clone();
         let allowed = device.torrents_allowed || !self.config.peers.is_empty();
+        let fullscreen = self.held_by_fullscreen();
         // Read while the page is open: what it lists is in front of the
         // viewer. The batch it opened with stays listed.
         let here = opened || self.page == Page::Activity;
@@ -314,7 +315,7 @@ impl Shell {
             }
             Ok(Read {
                 told_of,
-                shows: shows(r, profile, &device, allowed, now_ms())?,
+                shows: shows(r, profile, &device, allowed, fullscreen, now_ms())?,
                 plans,
                 queue,
                 notifications,
