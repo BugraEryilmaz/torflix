@@ -600,8 +600,9 @@ type Found = (Item, bool);
 ///
 /// The ID comes first where the indexer is known to take one, and the name
 /// follows when that did not settle it. An aggregate is asked by name first:
-/// see [`Torznab::aggregate`]. So is an indexer that has not said yet what it
-/// takes: by the time it has answered, it often has.
+/// see [`Torznab::aggregate`]. So is an indexer too slow for both, and one
+/// that has not said yet what it takes: by the time it has answered, it often
+/// has.
 fn ask_series(
     torznab: &Torznab,
     request: &Request,
@@ -611,28 +612,37 @@ fn ask_series(
 ) -> Result<Vec<Found>> {
     let began = Instant::now();
     let in_time = |asked: u32| began.elapsed() * (asked + 1) / asked <= ANSWERS_WITHIN;
-    let fitting = |found: &[Found]| found.iter().any(|(item, by_id)| fits(item, *by_id));
+    // A season that is still on has no pack, only its episodes. That answers
+    // the question too, and the episode's own results wait for no other.
+    let settled = |found: &[Found]| {
+        (episode.is_none() && !found.is_empty())
+            || found.iter().any(|(item, by_id)| fits(item, *by_id))
+    };
+    // What was found already must not be lost to a slow answer to the next
+    // question.
+    let next = |found: &[Found]| match found {
+        [] => torznab.clone(),
+        _ => {
+            let left = ANSWERS_WITHIN.saturating_sub(began.elapsed());
+            torznab.clone().timeout(torznab.limit().min(left))
+        }
+    };
     // What the ID finds, and whether all of it is this series. A parameter
     // an indexer ignores brings every show's episode of that number, so an
     // item has to state the ID, or else be named as the show is. One that
     // does neither is judged by its name like any other, unless it comes from
     // an aggregate, where most would be of other shows.
-    let by_id = |id: SeriesId| -> Result<(Vec<Found>, bool)> {
-        let items = match torznab.series(Series::Id(id), season, episode) {
-            Ok(items) => items,
-            // This search is broken there; the one by name may not be.
-            Err(Error {
-                failure: Failure::Status(_) | Failure::NotFound | Failure::Parse(_),
-                ..
-            }) => Vec::new(),
-            Err(e) => return Err(e),
-        };
+    let by_id = |torznab: &Torznab, id: SeriesId| -> Result<(Vec<Found>, bool)> {
         let mut whole = true;
         let mut own: Vec<Found> = Vec::new();
-        for item in items {
+        for item in torznab.series(Series::Id(id), season, episode)? {
             let stated = item.ids.contains(&id);
             let another = !stated && item.ids.iter().any(|i| i.kind == id.kind);
-            let sure = stated || (!another && fits(&item, false));
+            let named = match episode {
+                Some(_) => fits(&item, false),
+                None => contains_title(&item.title, &request.title),
+            };
+            let sure = stated || (!another && named);
             whole &= sure;
             if sure || !(another || torznab.aggregate()) {
                 own.push((item, stated));
@@ -645,16 +655,32 @@ fn ask_series(
     let mut asked = 1;
     let first = torznab
         .takes(&request.series_ids)
-        .filter(|_| !torznab.aggregate());
+        .filter(|_| !torznab.aggregate() && !torznab.slow());
     if let Some(id) = first {
-        let (own, whole) = by_id(id)?;
-        found = own;
-        if (whole && fitting(&found)) || !(found.is_empty() || in_time(asked)) {
-            return Ok(found);
+        let answer = by_id(torznab, id);
+        if !in_time(asked) {
+            torznab.set_slow();
+        }
+        match answer {
+            Ok((own, whole)) => {
+                found = own;
+                if (whole && settled(&found)) || !(found.is_empty() || in_time(asked)) {
+                    return Ok(found);
+                }
+            }
+            // This search may be broken there and the one by name not, but a
+            // refusal is the same for both.
+            Err(e)
+                if matches!(e.failure, Failure::Unauthorized | Failure::RateLimited(_))
+                    || !in_time(asked) =>
+            {
+                return Err(e);
+            }
+            Err(_) => {}
         }
         asked += 1;
     }
-    let named = match torznab.series(Series::Name(&request.title), season, episode) {
+    let named = match next(&found).series(Series::Name(&request.title), season, episode) {
         Ok(items) => items,
         Err(_) if !found.is_empty() => return Ok(found),
         Err(e) => return Err(e),
@@ -662,18 +688,18 @@ fn ask_series(
     let nothing = named.is_empty();
     found.extend(named.into_iter().map(|item| (item, false)));
     if first.is_none()
-        && !fitting(&found)
+        && !settled(&found)
         && (found.is_empty() || in_time(asked))
         && let Some(id) = torznab.takes(&request.series_ids)
     {
-        if let Ok((own, _)) = by_id(id) {
+        if let Ok((own, _)) = by_id(&next(&found), id) {
             found.extend(own);
         }
         asked += 1;
     }
-    if nothing && !fitting(&found) && (asked == 1 || in_time(asked)) {
+    if nothing && !settled(&found) && (asked == 1 || in_time(asked)) {
         let text = torznab::series_text(&request.title, season, episode);
-        match torznab.search_text(&text, true) {
+        match next(&found).search_text(&text, true) {
             Ok(items) => found.extend(items.into_iter().map(|item| (item, false))),
             Err(_) if !found.is_empty() => {}
             Err(e) => return Err(e),
@@ -1476,6 +1502,52 @@ mod tests {
         let mut item = Item::default();
         item.title = "The.Talkers.S01E31.1080p.WEB".into();
         assert_eq!(judge(&item, &request).0, Confidence::Medium);
+    }
+
+    /// The episode's own results wait for the season's, so a season without a
+    /// pack is not asked for in one way after another.
+    #[test]
+    fn a_season_without_a_pack_is_asked_for_once() {
+        let mut request = konusanlar();
+        request.title = "Konuşanlar".into();
+        const ID: &[(&str, &str)] = &[("tvdbid", "393200")];
+        for (path, id) in [
+            ("x", ID),
+            ("x", &[]),
+            ("api/v2.0/indexers/all/results/torznab", &[]),
+        ] {
+            let fake = Fake::new(
+                path,
+                || (200, Vec::new(), caps(",tvdbid")),
+                move |question| match question.contains("ep=31") {
+                    true => releases(&[("Konusanlar.S01E31", id)]),
+                    false => releases(&[("Konusanlar.S01E30", id), ("Konusanlar.S01E31", id)]),
+                },
+            )
+            .learnt(&request);
+            assert_eq!(fake.search(&request).unwrap().len(), 1);
+            let (episode, season) = fake.questions();
+            assert_eq!((episode.len(), season.len()), (1, 1), "{path} {id:?}");
+        }
+    }
+
+    /// Two answers of an indexer this slow may not both come in time, so the
+    /// one by name is not made to wait again.
+    #[test]
+    fn a_slow_indexer_is_asked_by_name_first() {
+        let mut request = konusanlar();
+        request.title = "Konuşanlar".into();
+        let fake = Fake::new(
+            "x",
+            || (200, Vec::new(), caps(",tvdbid")),
+            |_| releases(&[("Konusanlar.S01E31", &[])]),
+        )
+        .learnt(&request);
+        Torznab::new(&fake.http, &fake.endpoint.url, None).set_slow();
+        assert_eq!(fake.search(&request).unwrap().len(), 1);
+        let episode = fake.questions().0;
+        assert_eq!(episode.len(), 1);
+        assert!(!episode[0].contains("tvdbid"), "{episode:?}");
     }
 
     #[test]

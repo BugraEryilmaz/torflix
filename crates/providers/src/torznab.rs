@@ -88,6 +88,8 @@ pub struct Capabilities {
 pub(crate) struct Learned {
     caps: Capabilities,
     until: Instant,
+    /// Its answer by ID took so long that one by name after it may be late.
+    slow: bool,
 }
 
 /// One RSS item.
@@ -196,6 +198,7 @@ fn endpoint(url: &str) -> String {
     parsed.into()
 }
 
+#[derive(Clone)]
 pub struct Torznab<'a> {
     http: &'a Http,
     /// The endpoint, ending in `/api`.
@@ -245,6 +248,20 @@ impl<'a> Torznab<'a> {
             .copied()
     }
 
+    /// Whether to ask by name before the ID, because both may not end in time.
+    pub fn slow(&self) -> bool {
+        let known = self.http.capabilities.lock().unwrap();
+        known.get(&self.fingerprint()).is_some_and(|k| k.slow)
+    }
+
+    /// Remember that it answers a question by ID slowly.
+    pub fn set_slow(&self) {
+        let mut known = self.http.capabilities.lock().unwrap();
+        if let Some(known) = known.get_mut(&self.fingerprint()) {
+            known.slow = true;
+        }
+    }
+
     /// What stands for the endpoint where its capabilities are kept: its
     /// address can hold a key.
     fn fingerprint(&self) -> u64 {
@@ -265,6 +282,7 @@ impl<'a> Torznab<'a> {
             let entry = known.entry(print).or_insert(Learned {
                 caps: Capabilities::default(),
                 until: now,
+                slow: false,
             });
             if entry.until > now {
                 return;
@@ -274,11 +292,12 @@ impl<'a> Torznab<'a> {
         let (http, url) = (http.clone(), url.to_owned());
         std::thread::spawn(move || {
             if let Ok(caps) = Torznab::new(&http, &url, key).capabilities() {
-                let until = Instant::now() + CAPS_KEPT;
-                http.capabilities
-                    .lock()
-                    .unwrap()
-                    .insert(print, Learned { caps, until });
+                let learned = Learned {
+                    caps,
+                    until: Instant::now() + CAPS_KEPT,
+                    slow: false,
+                };
+                http.capabilities.lock().unwrap().insert(print, learned);
             }
         });
     }
@@ -296,12 +315,21 @@ impl<'a> Torznab<'a> {
             ("t", "tvsearch".to_owned()),
             match series {
                 Series::Name(name) => ("q", name.to_owned()),
+                // IMDb's have seven digits at least, and may begin with 0.
+                Series::Id(id) if id.kind == IdKind::Imdb => {
+                    (id.kind.parameter(), format!("{:07}", id.number))
+                }
                 Series::Id(id) => (id.kind.parameter(), id.number.to_string()),
             },
             ("season", season.to_string()),
         ];
         params.extend(episode.map(|episode| ("ep", episode.to_string())));
         or_none(self.get(&params, TV))
+    }
+
+    /// How long each request may take.
+    pub fn limit(&self) -> Duration {
+        self.timeout
     }
 
     /// Ask by IMDb ID or season and episode first. An endpoint that does not
@@ -890,6 +918,27 @@ mod tests {
             parse(NAME, body).unwrap()[0].ids,
             [id(IdKind::Tvdb, "81189"), id(IdKind::Imdb, "tt0903747")]
         );
+    }
+
+    #[test]
+    fn an_imdb_id_keeps_its_leading_zeros() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 2048];
+            let read = stream.read(&mut buffer).unwrap();
+            let none = "HTTP/1.1 400 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(none.as_bytes()).unwrap();
+            String::from_utf8_lossy(&buffer[..read]).into_owned()
+        });
+        let http = Http::new(None).unwrap();
+        let id = SeriesId::new(IdKind::Imdb, "tt0903747").unwrap();
+        let torznab = Torznab::new(&http, &format!("http://{address}/api"), None);
+        assert_eq!(torznab.series(Series::Id(id), 1, Some(2)).unwrap(), []);
+        let asked = served.join().unwrap();
+        assert!(asked.contains("imdbid=0903747&season=1&ep=2"), "{asked}");
     }
 
     #[test]
