@@ -628,6 +628,10 @@ pub struct Shell {
     pub(crate) started: Instant,
     /// When the next episode of a series on Home airs.
     airs: Option<i64>,
+    /// Series to offer following of, by name, the one played last first.
+    pub(crate) follow_offers: Vec<(torflix_store::CatalogId, String)>,
+    /// Follow and No thanks, in that offer.
+    pub(crate) follow_buttons: [FocusHandle; 2],
     bench: Option<Bench>,
     /// The card being played starts from its beginning, not where it was
     /// left. Read, and forgotten, as its session starts.
@@ -828,6 +832,8 @@ impl Shell {
             deferred: false,
             started: Instant::now(),
             airs: None,
+            follow_offers: Vec::new(),
+            follow_buttons: [(); 2].map(|_| cx.focus_handle().tab_stop(true)),
             bench: None,
             follows_motion: false,
             from_start: false,
@@ -1269,6 +1275,10 @@ impl Shell {
             .position(|s| Some(&s.focus) == focused.as_ref())
         {
             self.current = i;
+        } else if self.follow_buttons.iter().any(|b| b.is_focused(window)) {
+            // Enter must not answer a question that is scrolled away.
+            self.page_glide.stop();
+            self.page_scroll.set_offset(gpui::Point::default());
         }
         cx.notify();
     }
@@ -1287,7 +1297,7 @@ impl Shell {
         if !self.off_shelves(window, cx) {
             from.focus(window, cx);
         }
-        cx.notify();
+        self.follow_focus(window, cx);
     }
 
     pub(crate) fn focus_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1362,6 +1372,7 @@ impl Shell {
             .collect();
         self.marks.stopped = saved.stopped.clone();
         self.airs = saved.airs;
+        self.follow_offers = saved.follow_offers.clone();
         self.all_suggested = saved.recommended.clone();
         self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.
@@ -1515,16 +1526,32 @@ impl Shell {
         if moved {
             self.drop_opening();
         }
-        self.page_glide
-            .reveal_item(&self.page_scroll, self.shelf_place(shelf));
+        let place = self.shelf_place(shelf);
+        if self.shelf_place(self.shelves.len()) == self.page_scroll.children_count() {
+            self.page_glide.reveal_item(&self.page_scroll, place);
+        } else {
+            // A row came or went since Home was drawn, such as the offer to
+            // follow a series: the places are the next drawing's.
+            self.page_glide.stop();
+            self.page_scroll.scroll_to_item(place);
+        }
         cx.notify();
     }
 
+    /// The series Home offers to follow. One question at a time: the next
+    /// episode's offer goes first.
+    fn offered_follow(&self) -> Option<&(torflix_store::CatalogId, String)> {
+        self.follow_offers
+            .first()
+            .filter(|_| self.autoplay.is_none())
+    }
+
     /// Where a shelf is among the children of Home's scroller: after the
-    /// welcome and the lead. A shelf the lead stands in for is at the
-    /// lead's place.
+    /// welcome, the offer to follow a series and the lead. A shelf the lead
+    /// stands in for is at the lead's place.
     fn shelf_place(&self, shelf: usize) -> usize {
-        let before = usize::from(self.welcome.is_some());
+        let before =
+            usize::from(self.welcome.is_some()) + usize::from(self.offered_follow().is_some());
         match self.lead() {
             Some((solo, true)) if solo == shelf => before,
             Some((solo, true)) if solo < shelf => before + shelf,
@@ -2107,6 +2134,10 @@ impl Shell {
         let welcome = self.welcome_view(window, cx);
         let next = self.offer_line(cx);
         let offer = self.update_offer_view(window, cx);
+        let follow = self
+            .offered_follow()
+            .cloned()
+            .map(|(id, name)| self.follow_offer(id, &name, cx));
         let lead = self.lead_view(window, cx);
         // A shelf the lead stands in for has no row of its own.
         let stood_in = self.lead().filter(|(_, solo)| *solo).map(|(i, _)| i);
@@ -2298,6 +2329,7 @@ impl Shell {
                         .flex_col()
                         .gap_6()
                         .children(welcome.map(|welcome| hold.part("welcome", welcome)))
+                        .children(follow.map(|follow| hold.part("follow-offer", follow)))
                         .children(lead.map(|lead| hold.part("lead", lead)))
                         .children(shelves),
                 ),

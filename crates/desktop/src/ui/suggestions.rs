@@ -105,6 +105,7 @@ pub(crate) fn load(
             series.push(follow.catalog);
         }
     }
+    let offers = r.follow_offers(profile)?;
     let mut coming = Vec::new();
     let mut newly = Vec::new();
     let mut up_next: Vec<(u8, Work)> = Vec::new();
@@ -121,6 +122,9 @@ pub(crate) fn load(
         };
         if stopped.contains(&title.key()) {
             continue;
+        }
+        if offers.contains(&id) {
+            saved.follow_offers.push((id, title.name.clone()));
         }
         let watched = r.watched_episodes(profile, id)?;
         let next = next_episode(&catalog.episodes, &watched);
