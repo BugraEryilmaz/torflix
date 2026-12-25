@@ -23,6 +23,9 @@ mod seasons;
 mod sources;
 mod subtitles;
 mod sync;
+#[cfg(all(test, windows))]
+#[path = "../../torrent/src/test_start.rs"]
+mod test_start;
 mod torrents;
 mod ui;
 mod updates;

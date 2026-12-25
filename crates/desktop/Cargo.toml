@@ -70,8 +70,9 @@ objc2-media-player = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# Reads the system's media sessions back in the media session check.
-windows = { version = "0.61", features = ["Media_Control"] }
+# Reads the system's media sessions back in the media session check. The
+# console is for ../torrent/src/test_start.rs.
+windows = { version = "0.61", features = ["Media_Control", "Win32_System_Console"] }
 
 [build-dependencies]
 embed-resource = "3"

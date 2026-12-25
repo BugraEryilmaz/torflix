@@ -14,6 +14,8 @@ They run as services under the owner's account, beside the Thiscord runners on t
 
 Each platform job runs formatting (Windows only), Clippy with warnings denied, the workspace tests and a build, all `--locked`. macOS links Homebrew's upstream libmpv; Windows uses the libmpv development archive from [the playback probe](playback-probe.md), checked by SHA-256 and kept between jobs under `_work/torflix-tools`. Windows' built-in `tar` unpacks the `.7z`, so the runner needs no 7-Zip.
 
+Windows keeps programs without a window on the efficiency cores of a processor that has them: on the desktop, 8 of its 24 logical processors, shared by CI, every agent's build and every test run, while the performance cores sleep. The console's own process waits there too, and each thread that starts in a program with a console waits for it. The desktop and torrent tests judge real torrent engines in seconds, so on Windows those two test programs ask for full speed as they start and, unless they print to a terminal, let go of their console ([`test_start.rs`](../crates/torrent/src/test_start.rs)). A test there that starts a console program must pass `CREATE_NO_WINDOW`, or a window opens over the owner's work. Builds and lints stay on the efficiency cores.
+
 The repository is public, so fork pull requests from anyone outside the repository wait for approval before any workflow runs on these machines (repository setting: *Require approval for all external contributors*). Keep it that way while CI runs on personal machines.
 
 ## Development and worktrees
