@@ -22,7 +22,7 @@ The next episode is the first regular episode after the last one watched, crossi
 
 ## The offer to follow
 
-A profile that has played two episodes of a series to their end is asked once whether to follow it: **Follow “Coastline”?**, with **Follow** and **No thanks**. The question is part of Home, above the large title, and scrolls with the page. It is never over the picture, and nothing waits for the answer. It is about one series at a time, the one played last first, and comes after the next episode while that is offered there. The series' own page does not ask: Follow is beside Play there, with what it is for.
+A profile that has played two episodes of a series to their end is asked once whether to follow it: **Follow “Coastline”?**, with **Follow** and **No thanks**. The question is part of Home, above the large title, and scrolls with the page. It is never over the picture, and nothing waits for the answer. It is about one series at a time, the one played last first, and comes after the next episode while that is offered there, and after [how a finished title was](recommendations.md#when-a-title-was-finished). The series' own page does not ask: Follow is beside Play there, with what it is for.
 
 The question stays, also after a restart, until it is answered. **Follow** does what Follow on the series' page does, with the profile's own choices for preparing and notifying. **No thanks** is kept for that profile and series, and so is stopping to follow one: neither is asked about again, and Follow stays on the series' page. Tab reaches both buttons from the bar at the top of the page, and Enter or Space presses them.
 

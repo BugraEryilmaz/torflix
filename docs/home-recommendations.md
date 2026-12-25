@@ -28,6 +28,7 @@ Keys on Home:
 - **F** adds the card's title to Favorites or removes it.
 - **V** puts the card's title on the watchlist or takes it off.
 - **Y** opens the rating menu: a rating from 1 to 10 with **1** to **9** and **0** for 10, or that the title was seen elsewhere or stopped.
+- **1** to **9**, and **0** for 10, rate the title Home [asks about](recommendations.md#when-a-title-was-finished), while it asks.
 - **X** turns a suggestion down: not now, already seen, hide or dislike. **U** brings back the last one in this session.
 - **F1** or **?** lists every shortcut.
 
@@ -99,7 +100,7 @@ Window tests on GPUI's test platform, with no network:
 - The countdown, playing on its own after 10 s, Escape cancelling it, stopping early, and autoplay off waiting for Enter.
 - The player's controls stay inside the window at 175% text in a narrow, 4:3, 21:9 and portrait window. This test failed before text size was limited by the window.
 - A three-hour session keeps its place within one checkpoint, and a slow search answer does not replace a newer one.
-- A rating from a card, a title page, an episode and the notice after a last episode; a stopped series leaving Home and coming back; the recommendation settings.
+- A rating from a card, a title page, an episode, and [the question](recommendations.md#when-a-title-was-finished) after a film or a season, which waits while the next season plays, is kept through a restart and fits at every text size; a stopped series leaving Home and coming back; the recommendation settings.
 - Unit tests cover the scoring and reasons, atypical season numbering such as year-numbered seasons, gaps and specials, a crop removed when the picture changes shape, stale artwork, the TMDB trending and recommendations parsers, and the store's feedback and suggestion lists.
 
 The real binary was also run on Windows with a seeded data folder. It showed Up Next and Newly Available for a followed series, and the welcome with Recommended for a new profile.

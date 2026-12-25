@@ -15,6 +15,7 @@ use crate::background::readiness::{Show, shows};
 use crate::ui::card::MUTED;
 use crate::ui::home::Shell;
 use crate::ui::icons::{Icon, icon};
+use crate::ui::questions;
 use crate::ui::settings::{choices, note, plain_chip as chip, setting};
 use crate::ui::status::{now_ms, of};
 use crate::ui::style;
@@ -215,9 +216,10 @@ impl Shell {
         }
     }
 
-    /// Save a change to a series' follow or marks, then read it again and
-    /// let background work and Home catch up.
-    fn change_series(
+    /// Save a change to a title's follow or marks, or a no to a question
+    /// about it, then read it again and let background work and Home catch
+    /// up.
+    pub(crate) fn change_series(
         &mut self,
         catalog: CatalogId,
         change: impl FnOnce(&Repo, ProfileId, CatalogId) -> anyhow::Result<()> + Send + 'static,
@@ -318,52 +320,23 @@ impl Shell {
                 }
             })
         };
-        div()
-            .id("follow-offer")
-            .debug_selector(|| "follow-offer".into())
-            .role(Role::Status)
-            .aria_label(SharedString::from(format!("{ask} {WHY}")))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .p_4()
-            .rounded_lg()
-            .bg(rgb(style::PANEL))
+        let answers = div()
             .child(
-                div()
-                    .debug_selector(|| "follow-words".into())
-                    .flex_1()
-                    // Narrower than this, the buttons go below it.
-                    .min_w(gpui::rems(14.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(ask))
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(WHY)),
+                style::button("follow-yes", "Follow", false)
+                    .track_focus(&self.question_buttons[0])
+                    .aria_label(SharedString::from(format!("Follow “{name}”")))
+                    .on_click(answer(true)),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        style::button("follow-yes", "Follow", false)
-                            .track_focus(&self.follow_buttons[0])
-                            .aria_label(SharedString::from(format!("Follow “{name}”")))
-                            .on_click(answer(true)),
-                    )
-                    .child(
-                        style::quiet("follow-no", "No thanks")
-                            .track_focus(&self.follow_buttons[1])
-                            .debug_selector(|| "follow-no".into())
-                            .aria_label(SharedString::from(format!(
-                                "No thanks, do not follow “{name}”"
-                            )))
-                            .on_click(answer(false)),
-                    ),
-            )
-            .into_any_element()
+                style::quiet("follow-no", "No thanks")
+                    .track_focus(&self.question_buttons[1])
+                    .debug_selector(|| "follow-no".into())
+                    .aria_label(SharedString::from(format!(
+                        "No thanks, do not follow “{name}”"
+                    )))
+                    .on_click(answer(false)),
+            );
+        questions::row("follow-offer", "follow-words", ask, WHY, answers)
     }
 
     fn set_follow(

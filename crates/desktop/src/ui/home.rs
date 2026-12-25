@@ -560,8 +560,8 @@ pub struct Shell {
     /// opened from the keyboard appears beside the selected one.
     pub(crate) card_bounds: crate::ui::style::Laid,
     pub(crate) window_size: gpui::Size<gpui::Pixels>,
-    page_scroll: ScrollHandle,
-    page_glide: Rc<crate::ui::motion::Glide>,
+    pub(crate) page_scroll: ScrollHandle,
+    pub(crate) page_glide: Rc<crate::ui::motion::Glide>,
     page_hold: crate::ui::hold::Hold,
     /// Home came up with its cards in their own order, and the viewer is
     /// looking at them: what changes since leaves them where they are.
@@ -630,8 +630,14 @@ pub struct Shell {
     airs: Option<i64>,
     /// Series to offer following of, by name, the one played last first.
     pub(crate) follow_offers: Vec<(torflix_store::CatalogId, String)>,
-    /// Follow and No thanks, in that offer.
-    pub(crate) follow_buttons: [FocusHandle; 2],
+    /// The finished title to ask a rating of.
+    pub(crate) unrated: Option<torflix_store::Unrated>,
+    /// The last one Home was read with, in front of the viewer.
+    unrated_seen: Option<torflix_store::Unrated>,
+    /// When a digit last answered that.
+    pub(crate) digit_rated: Option<Instant>,
+    /// Follow, and the no of either question Home asks.
+    pub(crate) question_buttons: [FocusHandle; 2],
     bench: Option<Bench>,
     /// The card being played starts from its beginning, not where it was
     /// left. Read, and forgotten, as its session starts.
@@ -833,7 +839,10 @@ impl Shell {
             started: Instant::now(),
             airs: None,
             follow_offers: Vec::new(),
-            follow_buttons: [(); 2].map(|_| cx.focus_handle().tab_stop(true)),
+            unrated: None,
+            unrated_seen: None,
+            digit_rated: None,
+            question_buttons: [(); 2].map(|_| cx.focus_handle().tab_stop(true)),
             bench: None,
             follows_motion: false,
             from_start: false,
@@ -1275,10 +1284,9 @@ impl Shell {
             .position(|s| Some(&s.focus) == focused.as_ref())
         {
             self.current = i;
-        } else if self.follow_buttons.iter().any(|b| b.is_focused(window)) {
+        } else if self.question_buttons.iter().any(|b| b.is_focused(window)) {
             // Enter must not answer a question that is scrolled away.
-            self.page_glide.stop();
-            self.page_scroll.set_offset(gpui::Point::default());
+            self.show_question();
         }
         cx.notify();
     }
@@ -1373,6 +1381,7 @@ impl Shell {
         self.marks.stopped = saved.stopped.clone();
         self.airs = saved.airs;
         self.follow_offers = saved.follow_offers.clone();
+        self.unrated = saved.unrated.clone();
         self.all_suggested = saved.recommended.clone();
         self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.
@@ -1383,6 +1392,17 @@ impl Shell {
         }
         let data = library::shelves(saved, self.samples);
         self.set_shelves(data, select, window, cx);
+        // Back from playing, with a title to ask about that was not asked
+        // about yet: Home is at its top, where the question is, with a card
+        // chosen that is in sight too.
+        if self.page == Page::Home && self.unrated != self.unrated_seen {
+            self.unrated_seen = self.unrated.clone();
+            if select.is_some() && self.unrated.is_some() {
+                let first = self.shelves.first().map_or(0, |shelf| shelf.selected);
+                self.select(0, first, window, cx);
+                self.show_question();
+            }
+        }
         // The playing title's card shows live progress, not its last
         // checkpoint.
         if let Some(session) = &self.session {
@@ -1530,28 +1550,19 @@ impl Shell {
         if self.shelf_place(self.shelves.len()) == self.page_scroll.children_count() {
             self.page_glide.reveal_item(&self.page_scroll, place);
         } else {
-            // A row came or went since Home was drawn, such as the offer to
-            // follow a series: the places are the next drawing's.
+            // A row came or went since Home was drawn, such as a question:
+            // the places are the next drawing's.
             self.page_glide.stop();
             self.page_scroll.scroll_to_item(place);
         }
         cx.notify();
     }
 
-    /// The series Home offers to follow. One question at a time: the next
-    /// episode's offer goes first.
-    fn offered_follow(&self) -> Option<&(torflix_store::CatalogId, String)> {
-        self.follow_offers
-            .first()
-            .filter(|_| self.autoplay.is_none())
-    }
-
     /// Where a shelf is among the children of Home's scroller: after the
-    /// welcome, the offer to follow a series and the lead. A shelf the lead
-    /// stands in for is at the lead's place.
+    /// welcome, a question and the lead. A shelf the lead stands in for is
+    /// at the lead's place.
     fn shelf_place(&self, shelf: usize) -> usize {
-        let before =
-            usize::from(self.welcome.is_some()) + usize::from(self.offered_follow().is_some());
+        let before = usize::from(self.welcome.is_some()) + usize::from(self.asks());
         match self.lead() {
             Some((solo, true)) if solo == shelf => before,
             Some((solo, true)) if solo < shelf => before + shelf,
@@ -2134,10 +2145,7 @@ impl Shell {
         let welcome = self.welcome_view(window, cx);
         let next = self.offer_line(cx);
         let offer = self.update_offer_view(window, cx);
-        let follow = self
-            .offered_follow()
-            .cloned()
-            .map(|(id, name)| self.follow_offer(id, &name, cx));
+        let question = self.question_view(cx);
         let lead = self.lead_view(window, cx);
         // A shelf the lead stands in for has no row of its own.
         let stood_in = self.lead().filter(|(_, solo)| *solo).map(|(i, _)| i);
@@ -2294,6 +2302,7 @@ impl Shell {
                 cx.listener(|this, _: &ToggleWatchlist, w, cx| this.watchlist_selected(w, cx)),
             )
             .on_action(cx.listener(|this, _: &RateSelected, w, cx| this.rate_selected(w, cx)))
+            .on_key_down(cx.listener(Self::question_key))
             .on_action(cx.listener(|this, _: &DismissSelected, w, cx| this.dismiss_selected(w, cx)))
             .on_action(cx.listener(|this, _: &UndoDismiss, w, cx| this.undo_dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &CancelAutoplay, w, cx| {
@@ -2329,7 +2338,7 @@ impl Shell {
                         .flex_col()
                         .gap_6()
                         .children(welcome.map(|welcome| hold.part("welcome", welcome)))
-                        .children(follow.map(|follow| hold.part("follow-offer", follow)))
+                        .children(question.map(|question| hold.part("question", question)))
                         .children(lead.map(|lead| hold.part("lead", lead)))
                         .children(shelves),
                 ),

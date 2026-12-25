@@ -59,7 +59,22 @@ What was turned down before these were told apart is kept as a dislike, as it co
 
 **Y** opens the rating menu on any card, on a title page, and on search results from their menu. **1** to **9** choose a rating and **0** a 10. The same menu says **I have seen it**, for titles watched elsewhere, and **I stopped watching it**, which also stops following a series and takes it off Home until it is watched again. An episode is rated from its menu on the series' page.
 
-When a movie or a last episode ends and nothing follows it, a notice says that **Y** rates it. Nothing pops up.
+### When a title was finished
+
+Home asks how a movie was once it was played to its end, and how a series is at the end of a season: **How was “Coastline”?**, or **How is “Coastline” after season 2?**. One click on a number from 1 to 10 rates it, and so does one key: **1** to **9**, or **0** for a 10. It is the same rating as the menu's, and that of a series is always of the whole series: none is kept of a season.
+
+The question is in the place where Home [offers to follow a series](following-preparation.md#the-offer-to-follow), with the same manners: above the large title, scrolling with the page, never over the picture, and one at a time. The next episode's offer goes first and alone. Then comes the title finished last, and an offer to follow after that. Nothing waits for the answer: the next season plays on, and the question is there when the viewer is back on Home. It stays, also after a restart, for 30 days from when the title was finished.
+
+A key answers only for the title it was pressed for. While the question is scrolled away the first press brings it back into view, and for a second after a rating the digits do nothing, so that a typed "10" does not rate the next title.
+
+- **A title with a rating** is not asked about, wherever the rating came from, nor is one with an answer in [the questions](#the-first-five-minutes). A rating that was taken back counts as an answer.
+- **Not now** is kept. The same movie is not asked about again. A series is, once, when a later season ends: by then the viewer may know better. **Y** rates either at any time.
+- **Only playing to the end counts**, from the `completed` entries of `watch_events`, and only while the title is still marked watched. What was marked watched, brought in, seen elsewhere or played on another device does not, and neither does a title that is not matched to the catalog, or one the viewer said they stopped.
+- A season ends with the last episode listed of it. Where a schedule lists episodes only as they come, the question goes again when the next is listed.
+
+Playback that ends on another page, such as the title's own, has no such row. A notice there asks the same and says that **Y** rates it.
+
+Migration 15 adds `rating_declines`, the titles each profile would not rate and the season it was asked after.
 
 Ratings and the other marks are kept per profile in `title_marks`, and a linked profile [syncs them](watch-sync.md#ratings-and-other-marks).
 

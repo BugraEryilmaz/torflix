@@ -421,3 +421,113 @@ fn all_that_was_said_can_be_saved_shared_and_forgotten() {
         Ok(())
     });
 }
+
+/// What was played to its end here lately is asked about until it is rated:
+/// a movie once, and a series at the end of a season.
+#[test]
+fn a_rating_is_asked_of_what_was_finished_here() {
+    let mut db = Db::open_in_memory().unwrap();
+    db.transaction(|r| {
+        let (ada, bo) = (r.create_profile("Ada")?.id, r.create_profile("Bo")?.id);
+        let film = r.save_catalog(&catalog(TitleKind::Movie, "Film", 603), &[])?;
+        let mut listed = episodes(3);
+        listed[2].season = 2;
+        listed[2].number = Some(1);
+        let show = r.save_catalog(&catalog(TitleKind::Series, "Dark", 70523), &listed)?;
+        let work = |name: &str, id, episode| {
+            let path = std::env::temp_dir().join(name);
+            let work = r.add_local_file(&path, 1)?.id;
+            r.link_work(work, &CatalogLink { id, episode }, name)?;
+            anyhow::Ok(work)
+        };
+        let reel = work("Film", film, None)?;
+        let parts = [
+            work("Dark 1", show, Some((1, 1)))?,
+            work("Dark 2", show, Some((1, 2)))?,
+            work("Dark 3", show, Some((2, 1)))?,
+        ];
+        let unmatched = r.add_local_file(&std::env::temp_dir().join("Clip"), 1)?.id;
+        let play = |who, work, completed| {
+            let seen = Checkpoint {
+                position_ms: 0,
+                duration_ms: Some(1000),
+                completed,
+                reason: match completed {
+                    true => Reason::Completed,
+                    false => Reason::Stopped,
+                },
+            };
+            r.checkpoint(who, work, r.progress(who, work)?.revision, &seen)
+        };
+        let now = now_ms();
+        let asked = |who| -> Result<Vec<(CatalogId, Option<u32>)>> {
+            let unrated = r.unrated(who, now)?;
+            Ok(unrated.iter().map(|of| (of.catalog, of.season)).collect())
+        };
+
+        // Marks, a history brought in and a play that stopped early do not
+        // count, nor does what is matched to nothing.
+        r.mark(ada, reel, true)?;
+        r.mark_episodes(ada, show, &[(1, 1), (1, 2), (2, 1)], true)?;
+        r.import_marks(ada, &[seen(FILM, 1, now), seen(DARK, 3, now)])?;
+        play(ada, reel, false)?;
+        play(ada, unmatched, true)?;
+        assert_eq!(asked(ada)?, []);
+
+        play(ada, reel, true)?;
+        assert_eq!(asked(ada)?, [(film, None)]);
+        play(ada, parts[0], true)?;
+        assert_eq!(asked(ada)?, [(film, None)], "the season goes on");
+        play(ada, parts[1], true)?;
+        assert_eq!(asked(ada)?, [(show, Some(1)), (film, None)], "last first");
+        assert_eq!(asked(bo)?, [], "another profile");
+        let later = |days: i64| Ok::<_, anyhow::Error>(r.unrated(ada, now + days * DAY_MS)?.len());
+        assert_eq!((later(29)?, later(31)?), (2, 0), "not for ever");
+        r.mark(ada, reel, false)?;
+        assert_eq!(asked(ada)?, [(show, Some(1))], "not watched after all");
+        r.mark(ada, reel, true)?;
+
+        // A no is for good for the movie, and until a later season ends for
+        // the series.
+        let decline = |id, season| -> Result<()> {
+            r.decline_rating(ada, id, season)?;
+            // What is finished next is later by the clock too.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        };
+        decline(film, None)?;
+        decline(show, Some(1))?;
+        play(ada, reel, true)?;
+        play(ada, parts[1], true)?;
+        assert_eq!(asked(ada)?, [], "they were watched again");
+        play(ada, parts[2], true)?;
+        assert_eq!(asked(ada)?, [(show, Some(2))]);
+        // Asked after the first season's end, watched again since, the no
+        // is for the second's too: it was there to be answered.
+        play(ada, parts[1], true)?;
+        decline(show, Some(1))?;
+        assert_eq!(asked(ada)?, []);
+
+        // A rating answers, from wherever it came, and stays an answer once
+        // it is taken back. An episode's is not the series'. A word said of
+        // the title answers for as long as it stands.
+        play(bo, reel, true)?;
+        play(bo, parts[1], true)?;
+        r.set_mark(bo, &rating(DARK, Some((1, 2)), 7, now))?;
+        assert_eq!(asked(bo)?, [(show, Some(1)), (film, None)]);
+        r.import_marks(bo, &[rating(DARK, None, 7, now)])?;
+        assert_eq!(asked(bo)?, [(film, None)]);
+        r.set_mark(bo, &rating(DARK, None, 0, now))?;
+        assert_eq!(asked(bo)?, [(film, None)]);
+        let word = |value| Mark {
+            what: What::Opinion,
+            ..rating(FILM, None, value, now)
+        };
+        r.set_mark(bo, &word(Opinion::Liked.value()))?;
+        assert_eq!(asked(bo)?, []);
+        r.set_mark(bo, &word(0))?;
+        assert_eq!(asked(bo)?, [(film, None)]);
+        Ok(())
+    })
+    .unwrap();
+}

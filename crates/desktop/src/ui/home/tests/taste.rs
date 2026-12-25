@@ -7,11 +7,10 @@ use std::path::PathBuf;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use torflix_core::ProfileId;
 use torflix_core::catalog::TitleKind;
-use torflix_core::policy::watch::End;
 use torflix_store::{POPULAR, Store, TitleRef, What, now_ms, seed_name};
 
-use super::journey::{ada_store, end, episode, fake_player, play_work, series, two_episodes};
-use super::{a11y, open_store, play_through};
+use super::journey::{ada_store, episode, series, two_episodes};
+use super::{a11y, open_store};
 use crate::platform::paths::Paths;
 use crate::recommend;
 use crate::ui::home::{Page, Shell};
@@ -309,34 +308,6 @@ fn a_stopped_series_leaves_home(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
     cx.run_until_parked();
     shell.read_with(cx, |s, _| assert!(s.marks.stopped.is_empty()));
-}
-
-/// After the last episode Home asks how the series was, and Y answers. With
-/// another episode to go it does not.
-#[gpui::test]
-fn the_end_of_a_series_asks_for_a_rating(cx: &mut TestAppContext) {
-    let (store, first, second) = two_episodes();
-    let ada = store.run_blocking(|r| Ok(r.profiles()?[0].id)).unwrap();
-    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
-    let _sent = fake_player(&shell, cx);
-    let mut clock = 0.;
-    play_work(&shell, cx, first);
-    play_through(&shell, cx, &mut clock, 0., 600.);
-    end(&shell, cx, End::Natural);
-    assert!(!notice(&shell, cx).contains("Press Y"));
-    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
-    play_work(&shell, cx, second);
-    play_through(&shell, cx, &mut clock, 0., 600.);
-    end(&shell, cx, End::Natural);
-    assert_eq!(
-        notice(&shell, cx),
-        "How is “Coastline”? Press Y to rate it."
-    );
-    cx.simulate_keystrokes("y");
-    cx.simulate_keystrokes("8");
-    cx.run_until_parked();
-    let eight = (TitleKind::Series, 100, None, What::Rating, 8);
-    assert_eq!(said(&store, ada), [eight]);
 }
 
 /// Settings takes a model file, keeps its own copy, and Home shows what the
