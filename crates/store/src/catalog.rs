@@ -885,6 +885,26 @@ mod tests {
         );
     }
 
+    /// Nothing else writes while Torflix runs, but nothing stops it either.
+    #[test]
+    fn what_another_program_wrote_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torflix.db");
+        let mut db = Db::open(&path).unwrap();
+        let dark = title("Dark", &[(ids::TMDB_TV, "70523")]);
+        let id = db.transaction(|r| r.save_catalog(&dark, &[])).unwrap();
+        let name = |db: &mut Db| {
+            let read = |r: &Repo| Ok(r.catalog(id)?.unwrap().title.name.clone());
+            db.transaction(read).unwrap()
+        };
+        assert_eq!(name(&mut db), "Dark");
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .execute("UPDATE catalog_titles SET name = '1899'", [])
+            .unwrap();
+        assert_eq!(name(&mut db), "1899");
+    }
+
     #[test]
     fn catalog_titles_keep_their_id_across_refreshes() {
         let mut db = Db::open_in_memory().unwrap();

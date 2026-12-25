@@ -38,6 +38,8 @@ pub struct Db {
     /// Titles read before, until one is saved anew.
     catalogs: cache::Catalogs,
     history: cache::LastHistory,
+    /// Another number once something but this connection wrote.
+    version: i64,
 }
 
 /// More than the statements Torflix has: each is prepared once.
@@ -76,6 +78,7 @@ impl Db {
             conn,
             catalogs: Default::default(),
             history: Default::default(),
+            version: 0,
         }
     }
 
@@ -83,6 +86,15 @@ impl Db {
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Repo) -> Result<T>) -> Result<T> {
         self.history.begin(self.conn.total_changes());
         let tx = self.conn.transaction()?;
+        // Torflix writes through this connection alone, but nothing keeps
+        // another program from the file.
+        let version = tx
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get(0))?;
+        if std::mem::replace(&mut self.version, version) != version {
+            (self.catalogs, self.history) = Default::default();
+            self.history.begin(tx.total_changes());
+        }
         let done = f(&Repo::new(&tx, &self.catalogs, &self.history)).and_then(|value| {
             tx.commit()?;
             Ok(value)
