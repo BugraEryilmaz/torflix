@@ -1906,7 +1906,11 @@ mod tests {
     /// go, and it opens from the record with every piece it had.
     #[test]
     fn a_pack_is_cut_down_to_one_episode() {
-        const LEN: usize = 5 << 20;
+        const PIECE: u32 = 768 << 10;
+        // Not a whole number of pieces, so the episodes share some. What is
+        // left of a neighbour begins past 16 MiB: APFS allocates a smaller
+        // gap before it in full, where a real episode's is a hole.
+        const LEN: usize = 25 << 20;
         let source = tempfile::tempdir().unwrap();
         let folder = source.path().join("Show");
         std::fs::create_dir(&folder).unwrap();
@@ -1917,7 +1921,7 @@ mod tests {
         let seeder =
             Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
         // Every episode shares its first and last piece with a neighbour.
-        let metainfo = seeder.seed_pieces(&folder, Some(768 << 10)).unwrap();
+        let metainfo = seeder.seed_pieces(&folder, Some(PIECE)).unwrap();
         let peers = vec![seeder.listen_addr().unwrap()];
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path(), u64::MAX).unwrap();
@@ -1942,10 +1946,13 @@ mod tests {
         let middle = order.iter().position(|f| f.path.contains("E2")).unwrap();
         let entry = cache.hold(&saved(&metainfo).unwrap().info_hash).unwrap();
         let before = entry.size().unwrap();
+        assert!(before >= 3 * LEN as u64, "{before}: every episode is here");
         keep_file(entry.path(), &metainfo, middle).unwrap();
         assert!(entry.path().join(HAVE).is_file(), "it is on record");
         let after = entry.size().unwrap();
-        assert!(after < before / 2, "{after} of {before}");
+        // The episode, and of its neighbours what shares a piece with it.
+        let most = (LEN + 2 * PIECE as usize) as u64;
+        assert!(after <= most, "{after} of {before}, at most {most}");
         // Nobody shares it any more.
         drop(seeder);
         let kept = read(middle, &[]).unwrap();
