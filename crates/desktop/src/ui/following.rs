@@ -142,7 +142,8 @@ impl Shell {
             return;
         };
         if view.catalog.title.kind != TitleKind::Series {
-            return;
+            // What a film's page says of its download is on that list.
+            return self.reload_downloads(cx);
         }
         let catalog = view.catalog.id;
         let device = self.device.clone();

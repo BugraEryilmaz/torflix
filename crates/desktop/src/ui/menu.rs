@@ -60,6 +60,10 @@ pub enum Command {
     DownloadEpisode(usize),
     /// What is offered of the season shown.
     DownloadSeason,
+    /// The open film.
+    PlayTitle,
+    DownloadFilm,
+    ChooseTitleSource,
     ChooseSource(usize),
 }
 
@@ -457,6 +461,9 @@ impl Shell {
             }
             Command::DownloadEpisode(index) => self.download_episode(index, window, cx),
             Command::DownloadSeason => self.download_season(window, cx),
+            Command::PlayTitle => self.play_title(window, cx),
+            Command::DownloadFilm => self.download_film(window, cx),
+            Command::ChooseTitleSource => self.choose_title_source(window, cx),
             Command::ChooseSource(index) => self.choose_episode_source(index, window, cx),
         }
         cx.notify();
@@ -633,7 +640,14 @@ impl Shell {
                 self.result_menu(index, position, window, cx);
             }
             Page::Title => {
-                let Some(index) = self.discover.title.as_ref().and_then(|t| t.episode) else {
+                let Some(view) = self.discover.title.as_ref() else {
+                    return;
+                };
+                if view.catalog.title.kind == torflix_core::catalog::TitleKind::Movie {
+                    let position = at(self.card_bounds.borrow().get(&FILM_KEY).copied());
+                    return self.film_menu(position, window, cx);
+                }
+                let Some(index) = view.episode else {
                     return;
                 };
                 let position = at(self.card_bounds.borrow().get(&episode_key(index)).copied());
@@ -648,6 +662,9 @@ impl Shell {
 pub fn result_key(index: usize) -> u64 {
     (1 << 62) | index as u64
 }
+
+/// Where the open film's poster was laid out, among the card bounds.
+pub const FILM_KEY: u64 = 1 << 59;
 
 /// Where episode `index` was laid out, among the card bounds.
 pub fn episode_key(index: usize) -> u64 {

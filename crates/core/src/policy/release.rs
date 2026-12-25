@@ -209,7 +209,11 @@ fn traits_of(name: &str, title: &str) -> Traits {
     {
         Some(Origin::Dvd)
     } else if has("cam")
+        || has("camrip")
+        || has("hqcam")
         || has("hdcam")
+        || has("telecine")
+        || has("hdtc")
         || has("ts")
         || has("telesync")
         || has("hdts")
@@ -478,6 +482,14 @@ impl Candidate {
             }
         }
         traits
+    }
+
+    /// Whether the file at `path` in its torrent says that it was recorded in
+    /// a cinema, which the listing may have kept to itself.
+    pub fn filmed(&self, path: &str) -> bool {
+        // A video's extension is no tag: ".ts" would be one.
+        let name = path.rsplit_once('.').map_or(path, |(name, _)| name);
+        traits_of(name, &self.title).origin == Some(Origin::Camera)
     }
 
     /// The most seeders any provider reports.
@@ -1369,7 +1381,13 @@ mod tests {
             Some(Hdr::Hdr10),
             "a DV release with an HDR10 base"
         );
-        assert_eq!(traits("Film.2023.HDCAM.x264").origin, Some(Origin::Camera));
+        for tag in ["HDCAM", "CAMRip", "HQCAM", "HDTC", "TELECINE"] {
+            let name = format!("Film.2023.1080p.{tag}.x264");
+            assert_eq!(traits(&name).origin, Some(Origin::Camera), "{name}");
+        }
+        let vague = listing("t", "Film 2023 1080p", magnet('1'));
+        assert!(vague.filmed("Film (2023)/Film.2023.1080p.HDTS.x264.mkv"));
+        assert!(!vague.filmed("Film (2023)/Film.2023.1080p.WEB-DL.ts"));
         assert_eq!(
             traits("Film Directors Cut 1080p").edition.as_deref(),
             Some("director's cut")

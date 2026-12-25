@@ -7,10 +7,15 @@
 
 use std::collections::HashSet;
 
-use crate::catalog::CatalogEpisode;
+use crate::catalog::{CatalogEpisode, CatalogTitle, ReleaseKind};
 
 /// Season and episode number.
 pub type Number = (u32, u32);
+
+/// What stands for a film where an episode's number is asked for: among the
+/// wanted downloads and in the key of a search. No episode is wanted by this
+/// number, and a film has no other.
+pub const FILM: Number = (0, 0);
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -140,6 +145,38 @@ pub fn available_from(episode: &CatalogEpisode) -> Option<i64> {
     episode
         .stamp_ms
         .or_else(|| episode.date.as_deref().and_then(date_ms))
+}
+
+/// A film known only by the day it came to cinemas is looked for this long
+/// after: about when films reach shops and streaming services.
+const CINEMA_MS: i64 = 45 * DAY_MS;
+/// One that came to cinemas this long ago is looked for whatever day it is
+/// listed with at home: that is often a later edition of it.
+const LONG_OUT_MS: i64 = 180 * DAY_MS;
+/// The dates of a film that is not out at home are read again this often.
+pub const FILM_DATES_EVERY_MS: i64 = DAY_MS;
+
+/// When a film a viewer asked to download is first searched for: the day it
+/// is out at home (digital, on disc or on TV) in the first country, since
+/// its releases reach every other one, or [`CINEMA_MS`] after its first day
+/// in cinemas while no such day is known. Before that there is nothing to
+/// find but recordings made in a cinema. `None` when it is not out and has no
+/// date yet.
+pub fn film_from(film: &CatalogTitle) -> Option<i64> {
+    let first = |kinds: &[ReleaseKind]| {
+        let of_kind = film.releases.iter().filter(|r| kinds.contains(&r.kind));
+        of_kind.filter_map(|r| date_ms(&r.date)).min()
+    };
+    let home = first(&[ReleaseKind::Digital, ReleaseKind::Physical, ReleaseKind::Tv]);
+    // A festival can be a year before the cinemas.
+    let cinema = first(&[ReleaseKind::Theatrical, ReleaseKind::Limited])
+        .or_else(|| first(&[ReleaseKind::Premiere]));
+    match (home, cinema) {
+        (Some(home), Some(cinema)) => Some(home.min(cinema + LONG_OUT_MS)),
+        (Some(home), None) => Some(home),
+        (None, Some(cinema)) => Some(cinema + CINEMA_MS),
+        (None, None) => matches!(film.status.as_str(), "" | "Released").then_some(0),
+    }
 }
 
 pub fn find(episodes: &[CatalogEpisode], number: Number) -> Option<&CatalogEpisode> {
@@ -302,6 +339,64 @@ mod tests {
             episode(2, None, None),
             episode(2, Some(2), None),
         ]
+    }
+
+    #[test]
+    fn a_film_is_looked_for_once_it_is_out_at_home() {
+        use crate::catalog::{RegionalRelease, TitleKind};
+        let from = |status: &str, releases: &[(ReleaseKind, &str)]| {
+            film_from(&CatalogTitle {
+                kind: TitleKind::Movie,
+                name: "Film".into(),
+                original_name: None,
+                year: Some(2026),
+                original_language: None,
+                overview: String::new(),
+                runtime: None,
+                status: status.into(),
+                genres: Vec::new(),
+                poster: None,
+                ids: Vec::new(),
+                releases: releases
+                    .iter()
+                    .map(|(kind, date)| RegionalRelease {
+                        country: "US".into(),
+                        kind: *kind,
+                        date: (*date).into(),
+                        note: String::new(),
+                    })
+                    .collect(),
+                credits: Vec::new(),
+                seasons: Vec::new(),
+                network: None,
+                timezone: None,
+            })
+        };
+        use ReleaseKind::*;
+        let cinema = (Theatrical, "2026-12-01");
+        assert_eq!(
+            from(
+                "Released",
+                &[cinema, (Physical, "2027-03-01"), (Digital, "2027-01-20")]
+            ),
+            date_ms("2027-01-20"),
+            "the first day at home"
+        );
+        assert_eq!(
+            from("Released", &[(Premiere, "2026-05-01"), cinema]),
+            date_ms("2027-01-15"),
+            "in cinemas, with no day at home yet"
+        );
+        assert_eq!(
+            from(
+                "Released",
+                &[(Theatrical, "1994-01-01"), (Physical, "2027-03-01")]
+            ),
+            date_ms("1994-06-30"),
+            "an old film, whatever disc of it comes next"
+        );
+        assert_eq!(from("Released", &[]), Some(0));
+        assert_eq!(from("In Production", &[]), None);
     }
 
     #[test]

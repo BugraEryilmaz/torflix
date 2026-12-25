@@ -124,7 +124,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("L", "Add to Favorites, or remove"),
             ("V", "Add to the watchlist, or remove"),
             ("Y", "Rate the title, or say you have seen or stopped it"),
-            ("W", "Download the season shown for offline viewing"),
+            (
+                "W",
+                "Download the film, or the season shown, for offline viewing",
+            ),
             (
                 "R",
                 "To the titles like this one: Left, Right, then Enter opens one",
@@ -169,7 +172,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Escape", "Back"),
             (
                 "Shift+F10 or the Menu key",
-                "Actions for the chosen card, result or episode",
+                "Actions for the chosen card, result or episode, or the open film",
             ),
         ],
     ),

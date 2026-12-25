@@ -7,10 +7,9 @@ use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::catalog::{TitleKind, ids};
 use torflix_core::policy::download::{Removal, State, removal, safe_name};
-use torflix_core::policy::follow::find;
+use torflix_core::policy::follow::{FILM, find};
 use torflix_core::{ProfileId, TrackRule, WorkId, WorkKind};
 
-use crate::catalog::CatalogLink;
 use crate::repo::{Repo, now_ms};
 
 /// What playback and subtitle lookups need to know about a work's catalog
@@ -43,11 +42,13 @@ pub struct SubtitleMatch {
     pub body: Vec<u8>,
 }
 
-/// An episode a profile asked to download that no source is known for yet.
+/// An episode, or a film, a profile asked to download that no source is
+/// known for yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WantedDownload {
     pub profile: ProfileId,
     pub catalog: i64,
+    /// [`FILM`] for a film.
     pub episode: (u32, u32),
 }
 
@@ -486,12 +487,8 @@ impl Repo<'_> {
         }
         // It is no longer waited for. Left there, it would start again once
         // the viewer cancels it.
-        if let Some(CatalogLink {
-            id: catalog,
-            episode: Some(episode),
-        }) = self.work_link(work)?
-        {
-            self.forget_wanted(profile, catalog, episode)?;
+        if let Some(link) = self.work_link(work)? {
+            self.forget_wanted(profile, link.id, link.episode.unwrap_or(FILM))?;
         }
         let download = self
             .download(id)?
@@ -499,8 +496,8 @@ impl Repo<'_> {
         Ok((download, existing.is_none()))
     }
 
-    /// Remember that `profile` wants an episode downloaded once a source of
-    /// it is found.
+    /// Remember that `profile` wants an episode, or a film as [`FILM`],
+    /// downloaded once a source of it is found.
     pub fn want_download(
         &self,
         profile: ProfileId,
