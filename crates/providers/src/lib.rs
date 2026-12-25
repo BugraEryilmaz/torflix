@@ -116,6 +116,8 @@ pub struct Http {
     /// OpenSubtitles session tokens and API hosts by user name, so a login
     /// is reused for as long as this client lives.
     pub(crate) sessions: Mutex<std::collections::HashMap<String, (String, String)>>,
+    /// What Torznab endpoints support, by a hash of their address.
+    pub(crate) capabilities: Mutex<std::collections::HashMap<u64, torznab::Learned>>,
 }
 
 impl Http {
@@ -131,6 +133,7 @@ impl Http {
             calls: Mutex::default(),
             save,
             sessions: Mutex::default(),
+            capabilities: Mutex::default(),
         })
     }
 
