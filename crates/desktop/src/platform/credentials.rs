@@ -54,13 +54,16 @@ impl Backend for Keyring {
 
 /// Windows keeps at most 2560 bytes, 1280 UTF-16 units, in one credential.
 /// A longer secret, such as many indexers, is kept in pieces of this size.
-/// The Keychain has no such limit, and may ask for each entry.
-const PIECE: usize = if cfg!(windows) { 1200 } else { usize::MAX };
+const PIECE: usize = 1200;
 /// What the credential holds instead of a secret kept in pieces, followed by
 /// which of two sets they are in and how many they are, as in `a7`.
 const IN_PIECES: &str = "\u{1}pieces:";
 
 fn pieces_of(secret: &str) -> Vec<String> {
+    // The Keychain has no such limit, and may ask for each entry.
+    if !cfg!(windows) {
+        return vec![secret.to_owned()];
+    }
     let mut pieces = vec![String::new()];
     let mut size = 0;
     for c in secret.chars() {
