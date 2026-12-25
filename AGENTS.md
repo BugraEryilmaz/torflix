@@ -9,6 +9,7 @@
 
 - `.cargo/config.toml` shares intermediate build output across every checkout in `~/.cargo/torflix`. Reuse it; do not create per-task or per-branch target or build directories, and avoid `cargo clean`. For parallel builds use a fixed extra slot as described in [docs/ci.md](docs/ci.md).
 - CI runs on the owner's own machines as self-hosted runners: the Windows desktop and the MacBook Air. Keep both platform jobs in `.github/workflows/ci.yml` passing when changing build requirements. See [docs/ci.md](docs/ci.md).
+- On the Windows desktop start every cargo command at idle priority (`nice -n 19 cargo ...` in Git Bash), so that it yields to the owner's programs. CI does so by itself.
 
 ## Testing without getting in the way
 

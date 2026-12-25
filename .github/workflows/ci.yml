@@ -29,13 +29,17 @@ jobs:
           # The runners inherit their account's environment. Either of
           # these variables, even empty, replaces the rustflags in
           # .cargo/config.toml, and a stray value fails every build before
-          # it starts. `clean` removes them in the runner's own shell.
+          # it starts. `prepare` removes them in the runner's own shell. On
+          # Windows it also puts that shell, and so all it starts, at idle
+          # priority: the owner uses the computer meanwhile (docs/ci.md).
           - os: windows
             runner: [self-hosted, Windows, X64]
-            clean: Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:RUSTFLAGS -ErrorAction SilentlyContinue
+            prepare: |-
+              Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:RUSTFLAGS -ErrorAction SilentlyContinue
+              (Get-Process -Id $PID).PriorityClass = 'Idle'
           - os: macos
             runner: [self-hosted, macOS, ARM64]
-            clean: unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
+            prepare: unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -92,20 +96,20 @@ jobs:
       - name: Format
         if: runner.os == 'Windows'
         run: |
-          ${{ matrix.clean }}
+          ${{ matrix.prepare }}
           cargo fmt --all --check
 
       - name: Lint
         run: |
-          ${{ matrix.clean }}
+          ${{ matrix.prepare }}
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
         run: |
-          ${{ matrix.clean }}
+          ${{ matrix.prepare }}
           cargo test --workspace --locked
 
       - name: Build
         run: |
-          ${{ matrix.clean }}
+          ${{ matrix.prepare }}
           cargo build --workspace --locked
