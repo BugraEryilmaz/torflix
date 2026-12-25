@@ -496,6 +496,17 @@ impl Repo<'_> {
         Ok(found)
     }
 
+    /// Claim `job` alone, if it is due and nobody runs it.
+    pub fn take_job(&self, job: &Job, now: i64, lease: i64) -> Result<bool> {
+        let taken = self.tx.execute(
+            "UPDATE jobs SET lease_until_ms = ?3, again = 0
+             WHERE key = ?1 AND next_ms <= ?2
+                 AND (lease_until_ms IS NULL OR lease_until_ms < ?2)",
+            params![job.key(), now, now + lease],
+        )?;
+        Ok(taken == 1)
+    }
+
     /// The job ran. `next` queues it again then, `None` removes it. A job
     /// asked for while it ran is due at once.
     pub fn finish_job(&self, job: &Job, next: Option<i64>) -> Result<()> {
@@ -1176,6 +1187,11 @@ mod tests {
             assert_eq!(claimed.job, job);
             assert!(r.claim(false, 200, 1000, &[], 0)?.is_none(), "leased");
             assert_eq!(r.claim(true, 200, 1000, &[], 0)?.unwrap().job, transfer);
+            // One job alone is taken once it is due and nobody runs it.
+            r.yield_job(&transfer, 300, None)?;
+            assert!(!r.take_job(&transfer, 299, 1000)?, "not due yet");
+            assert!(r.take_job(&transfer, 300, 1000)?);
+            assert!(!r.take_job(&transfer, 301, 1000)?, "leased");
             // Asked for again while it runs: due once it finishes.
             r.enqueue(&job, 10_000_000, 0)?;
             r.finish_job(&job, Some(now_ms() + 3_600_000))?;

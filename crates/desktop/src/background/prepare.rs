@@ -1,9 +1,11 @@
 //! Preparing the start of an episode: fetching its head, its index at the
 //! end and the first minutes into the media cache, then checking what the
 //! cache really holds. Readiness counts only pieces that verify, and is
-//! checked again whenever the cache may have changed.
+//! checked again whenever the cache may have changed. The start of the
+//! episode after the one that plays may be fetched beside it: see `ahead`.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -17,6 +19,7 @@ use torflix_core::policy::prefetch::{
 use torflix_store::{PlanState, PrefetchPlan, now_ms};
 use torflix_torrent::{Cancel, cached_bytes, piece_length};
 
+use super::ahead::Playing;
 use super::{Env, Event, Outcome};
 use crate::{sources, torrents};
 
@@ -91,6 +94,15 @@ const REPORT: Duration = Duration::from_secs(1);
 /// A plan with no room in the cache waits this long before trying again.
 const ROOM_WAIT_MS: i64 = 3_600_000;
 
+/// What a preparation runs beside.
+#[derive(Default)]
+pub(super) struct Companion {
+    /// It is the episode after the one that plays: only it may run now.
+    pub next: bool,
+    /// What plays from a torrent, whose engine it is read through.
+    pub playing: Option<Playing>,
+}
+
 fn megabytes(bytes: u64) -> u64 {
     bytes / 1_000_000
 }
@@ -138,6 +150,7 @@ fn settle(env: &Env, plan: &PrefetchPlan, done: u64, assessment: &Assessment, wa
 fn save(env: &Env, plan: &PrefetchPlan, state: PlanState, done: u64, seconds: u32) {
     let (hash, file, work) = (plan.info_hash.clone(), plan.file, plan.work);
     let claimed = plan.clone();
+    let watching = env.shared.watching();
     let fresh = env.store.run_blocking(move |r| {
         let mut fresh = Vec::new();
         if !same(r, &claimed)? {
@@ -156,8 +169,18 @@ fn save(env: &Env, plan: &PrefetchPlan, state: PlanState, done: u64, seconds: u3
             return Ok(fresh);
         };
         let key = ready_key(link.id, number);
+        let upcoming = match watching {
+            Some(watching) => watching.upcoming(r, now_ms())?,
+            None => None,
+        };
         for owner in owners {
-            let wants = r.profile_settings(owner)?.notify_ready
+            // Not in the middle of the episode before it: the player offers
+            // it at the end.
+            let watches = upcoming
+                .as_ref()
+                .is_some_and(|next| next.profile == owner && next.link() == link);
+            let wants = !watches
+                && r.profile_settings(owner)?.notify_ready
                 && r.follow_of(owner, link.id)?.is_some_and(|f| f.notify);
             if wants
                 && r.notify(
@@ -251,13 +274,28 @@ pub fn recheck(env: &Env) {
 
 /// Fetch a plan's ranges through a background engine and record what the
 /// cache holds afterwards.
-pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) -> Outcome {
+pub(super) fn prepare(
+    env: &Env,
+    info_hash: &str,
+    file: usize,
+    companion: Companion,
+    cancel: &Cancel,
+) -> Outcome {
     let hash = info_hash.to_owned();
+    let watching = env.shared.watching().filter(|_| companion.next);
     let loaded = env.store.run_blocking(move |r| {
         let Some(plan) = r.plan(&hash, file)? else {
             return Ok(None);
         };
-        let reserved = r.reserved_bytes(&hash, file)?;
+        let mut reserved = r.reserved_bytes(&hash, file)?;
+        // The start of the episode that plays has done its work: it leaves
+        // its room to the next one's.
+        if let Some(watching) = watching
+            && let Some(played) = r.plan_for_work(watching.work)?
+            && matches!(played.state, PlanState::Ready | PlanState::Partial)
+        {
+            reserved = reserved.saturating_sub(played.plan.bytes);
+        }
         // How long the episode runs: as the player measured it, else the
         // catalog's runtime.
         let measured = r
@@ -340,7 +378,9 @@ pub(super) fn prepare(env: &Env, info_hash: &str, file: usize, cancel: &Cancel) 
     let runtime = runtime
         .filter(|s| *s > 0)
         .unwrap_or(sources::EPISODE_SECONDS);
-    let (fetched, header_ok) = fetch(env, &plan, &metainfo, runtime, done, deep, cancel);
+    let (fetched, header_ok) = fetch(
+        env, &plan, &metainfo, runtime, done, deep, companion, cancel,
+    );
     if !current(env, &plan) {
         // Nobody wants it any more, or it wants other ranges now. A new
         // plan has its own job.
@@ -529,6 +569,30 @@ enum Stop {
     Turn,
 }
 
+/// Keeps what arrives within a rate, over the time it has taken.
+struct Pace {
+    bytes_per_second: u32,
+    /// When the first bytes came, and what was here before.
+    since: Option<(Instant, u64)>,
+}
+
+impl Pace {
+    fn new(bytes_per_second: u32) -> Self {
+        Self {
+            bytes_per_second,
+            since: None,
+        }
+    }
+
+    /// Whether more has come by now than the rate allows, with `here` bytes
+    /// of the file on disk.
+    fn ahead(&mut self, here: u64) -> bool {
+        let (since, before) = *self.since.get_or_insert((Instant::now(), here));
+        let allowed = since.elapsed().as_secs_f64() * f64::from(self.bytes_per_second);
+        here.saturating_sub(before) as f64 > allowed
+    }
+}
+
 /// Read a plan's ranges through an engine: first the part that makes it
 /// play at once (its first minute and the end of the file), then the rest
 /// of the start, limited to the background rate. Once it plays at once it
@@ -540,6 +604,12 @@ enum Stop {
 /// another preparation waits, or once the swarm proves too slow to play a
 /// file that runs `runtime` seconds.
 /// Also says whether the header was read and checked.
+///
+/// Beside an episode that plays from a torrent (`companion`) it is read
+/// through that one's engine, all of it at the background rate: nothing may
+/// take the line from what plays. Its swarm is not judged by its rate there,
+/// which says as much of the line they share as of the swarm.
+#[allow(clippy::too_many_arguments)]
 fn fetch(
     env: &Env,
     plan: &PrefetchPlan,
@@ -547,8 +617,11 @@ fn fetch(
     runtime: u64,
     already: u64,
     deep: bool,
+    companion: Companion,
     cancel: &Cancel,
 ) -> (Result<(), Stop>, bool) {
+    let Companion { next, playing } = companion;
+    let shares = playing.is_some();
     // The part that makes it play at once is fetched as Play would fetch
     // it, so its swarm is judged against the file and not against a limit.
     // The background rate holds for the rest of the start, in a turn of its
@@ -558,18 +631,40 @@ fn fetch(
     if let Some(bps) = background.filter(|_| deep) {
         device.download_limit_mbps = (bps / 125_000).max(1);
     }
-    let limited_later = !deep && background.is_some();
+    let limited_later = !deep && background.is_some() && !shares;
     // A search that wants to read sources waits for this start from here
     // on, also while its torrent is still being joined.
     env.shared.starting.store(!deep, Ordering::Release);
     let limit = env.config.limit.unwrap_or(env.device.cache_limit_mib);
-    let torrents::Streaming {
-        stream,
-        engine,
-        cache,
-        ..
-    } = match torrents::open_stream(metainfo, plan.file, &env.config, &device, limit, cancel) {
-        Ok(streaming) => streaming,
+    // What keeps the stream alive, and the cache to trim once it is over.
+    // The cache of what plays is trimmed when that ends.
+    type Alive = (Box<dyn std::any::Any>, Option<torflix_torrent::Cache>);
+    let opened: Result<(_, Alive), String> = match playing {
+        Some(playing) => {
+            // What plays stops when the disk runs full: the next one's start
+            // must not be what fills it.
+            let floor = device.free_space_floor_mib.saturating_mul(1 << 20);
+            torrents::check_space(&env.config.folder(), floor + plan.plan.bytes)
+                .and_then(|()| {
+                    playing
+                        .engine
+                        .open_beside(
+                            metainfo,
+                            plan.file,
+                            env.config.peers.clone(),
+                            &playing.cache,
+                            background.and_then(NonZeroU32::new),
+                            cancel,
+                        )
+                        .map_err(torrents::describe)
+                })
+                .map(|(stream, beside)| (stream, (Box::new(beside) as Box<_>, None)))
+        }
+        None => torrents::open_stream(metainfo, plan.file, &env.config, &device, limit, cancel)
+            .map(|s| (s.stream, (Box::new(s.engine) as Box<_>, Some(s.cache)))),
+    };
+    let (stream, (engine, cache)) = match opened {
+        Ok(opened) => opened,
         Err(e) => {
             env.shared.starting.store(false, Ordering::Release);
             return (Err(Stop::Failed(e)), false);
@@ -585,10 +680,11 @@ fn fetch(
     // of the limit is asked then.
     let limit = device.download_bps().map(|limit| u64::from(limit) * 8);
     let needed = bitrate(stream.size, runtime).filter(|_| {
-        !plan
-            .error
-            .as_deref()
-            .is_some_and(|e| e.starts_with(TOO_SLOW))
+        !shares
+            && !plan
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(TOO_SLOW))
     });
     let passes = move |rate: u64| match (needed, limit) {
         (Some(plays), Some(limit)) if limit <= plays => rate >= limit / 2,
@@ -615,18 +711,23 @@ fn fetch(
     let looked = !silent_before.is_zero();
     // What its swarm has sent in this turn.
     let sent = Arc::new(AtomicU64::new(0));
+    // The file's bytes that are here.
+    let here = Arc::new(AtomicU64::new(transfer(false).verified));
     // Another preparation is due: any, or only one that does not play yet.
+    // None of them may run while something plays.
     let waits = {
         let (env, job) = (env.clone(), job.clone());
         move |starting: bool| {
             let (job, now) = (job.clone(), now_ms());
-            env.store
-                .run_blocking(move |r| r.preparation_waits(&job, now, starting))
-                .unwrap_or(false)
+            !next
+                && env
+                    .store
+                    .run_blocking(move |r| r.preparation_waits(&job, now, starting))
+                    .unwrap_or(false)
         }
     };
     let watchdog = {
-        let (read, finished, stalled, slow, turned, plays, cancel, waits, sent) = (
+        let (read, finished, stalled, slow, turned, plays, cancel, waits, sent, here) = (
             read.clone(),
             finished.clone(),
             stalled.clone(),
@@ -636,6 +737,7 @@ fn fetch(
             cancel.clone(),
             waits.clone(),
             sent.clone(),
+            here.clone(),
         );
         let (env, claimed) = (env.clone(), plan.clone());
         std::thread::spawn(move || {
@@ -650,7 +752,9 @@ fn fetch(
                 if now != last {
                     (last, since) = (now, Instant::now());
                 }
-                let received = transfer(false).received;
+                let moved = transfer(false);
+                let received = moved.received;
+                here.store(moved.verified, Ordering::Release);
                 if received != got {
                     (got, got_at) = (received, Instant::now());
                 }
@@ -747,6 +851,10 @@ fn fetch(
         order.push((minute, end));
     }
     let needed_to_play = plan.plan.ranges.len();
+    // A torrent that plays has no limit of its own for this file, and
+    // neither has a web seed: reading on waits until what has come fits the
+    // background rate.
+    let mut pace = background.filter(|_| shares).map(Pace::new);
     // Bytes of the start range read so far, for the seconds it holds.
     let mut of_start = 0;
     let result = (|| {
@@ -768,6 +876,11 @@ fn fetch(
             reader.seek(SeekFrom::Start(start)).map_err(failed)?;
             let mut at = start;
             while at < end {
+                if let Some(pace) = &mut pace {
+                    while pace.ahead(here.load(Ordering::Acquire)) && !cancel.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
                 let want = ((end - at) as usize).min(buffer.len());
                 let n = reader.read(&mut buffer[..want]).map_err(failed)?;
                 if n == 0 {
@@ -846,11 +959,13 @@ fn fetch(
     // prepared entry is the newest, so it stays.
     drop(reader);
     drop(engine);
-    if let Err(e) = cache.trim() {
-        log::warn!("Cache trim failed: {e}");
+    if let Some(cache) = cache {
+        if let Err(e) = cache.trim() {
+            log::warn!("Cache trim failed: {e}");
+        }
+        // The trim may have taken older prepared starts.
+        evicted(env);
     }
-    // The trim may have taken older prepared starts.
-    evicted(env);
     // A swarm that never answered is told by all the time it was asked,
     // over its turns.
     let quiet = match (

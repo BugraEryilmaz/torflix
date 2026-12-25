@@ -1,6 +1,7 @@
 //! Following: planning what background work the follows need, refreshing
 //! schedules, checking feeds and searching for aired episodes. Episodes a
-//! viewer asked to download are searched for the same way, followed or not.
+//! viewer asked to download are searched for the same way, followed or not,
+//! and so is the episode after the one that plays (see `ahead`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use torflix_providers::search::Event as SearchEvent;
 use torflix_store::{CatalogLink, Find, Follow, PlanState, Repo, SavedCatalog, now_ms};
 use torflix_torrent::Cancel;
 
+use super::ahead::Upcoming;
 use super::{Env, Event, Outcome};
 use crate::{downloads, seasons, sources, torrents};
 
@@ -87,9 +89,12 @@ fn needs_replacing(r: &Repo, work: &Work) -> Result<bool> {
         .is_none_or(|job| job.attempts >= REPLACE_AFTER))
 }
 
-/// Who follows a series and what each one is at.
+/// Who follows a series and what each one is at. Whoever watches an episode
+/// of it now counts as one more, for the episode after it.
 struct Follower {
-    follow: Follow,
+    profile: ProfileId,
+    /// Watching the episode before `next` at this moment.
+    watching: bool,
     next: Option<Number>,
     /// Preparation is on for this series.
     prepare: bool,
@@ -97,17 +102,38 @@ struct Follower {
     last_played: Option<i64>,
 }
 
-fn followers(r: &Repo, catalog: &SavedCatalog, follows: &[Follow]) -> Result<Vec<Follower>> {
+fn followers(
+    r: &Repo,
+    catalog: &SavedCatalog,
+    follows: &[Follow],
+    upcoming: Option<&Upcoming>,
+) -> Result<Vec<Follower>> {
     let mut list = Vec::new();
+    if let Some(next) = upcoming.filter(|next| next.catalog == catalog.id) {
+        // The series' own choice when it is followed, else the profile's.
+        let settings = r.profile_settings(next.profile)?;
+        let chosen = r
+            .follow_of(next.profile, catalog.id)?
+            .and_then(|f| f.prepare);
+        list.push(Follower {
+            profile: next.profile,
+            watching: true,
+            next: Some(next.number),
+            prepare: chosen.unwrap_or(settings.prepare),
+            minutes: settings.prepare_minutes,
+            last_played: Some(now_ms()),
+        });
+    }
     for follow in follows.iter().filter(|f| f.catalog == catalog.id) {
         let settings = r.profile_settings(follow.profile)?;
         let watched = r.watched_episodes(follow.profile, catalog.id)?;
         list.push(Follower {
+            profile: follow.profile,
+            watching: false,
             next: next_episode(&catalog.episodes, &watched),
             prepare: follow.prepare.unwrap_or(settings.prepare),
             minutes: settings.prepare_minutes,
             last_played: r.last_played(follow.profile, catalog.id)?,
-            follow: follow.clone(),
         });
     }
     Ok(list)
@@ -131,207 +157,246 @@ struct Wanted {
 /// schedule check per followed series, a search for each next or newly
 /// aired episode without a source, a feed check per feed, and a prepared
 /// start per release file that a preparing profile watches next, shared by
-/// every profile that wants the same bytes. Work nobody needs any more is
-/// dropped, and a preparation in progress for it stops.
+/// every profile that wants the same bytes. The episode after the one that
+/// plays is wanted as well, once it is time: its source from the torrent
+/// that plays, if that holds it, or from a search, and its start where the
+/// viewer has preparation on. Work nobody needs any more is dropped, and a
+/// preparation in progress for it stops.
 pub fn reconcile(env: &Env) -> Result<()> {
     let feeds = env.providers.feeds();
     let allowed = env.transfers_allowed();
     let root = downloads::root(&env.device);
     let now = now_ms();
-    env.store
-        .run_blocking(move |r| {
-            // Episodes wanted for downloading: the ones with a source by
-            // now start, whoever found it.
-            let settled = seasons::settle(r, &root)?;
-            let follows = r.all_follows()?;
-            let mut catalogs: Vec<i64> = follows.iter().map(|f| f.catalog).collect();
-            catalogs.sort();
-            catalogs.dedup();
-            let mut keep: BTreeSet<String> = BTreeSet::new();
-            let mut wanted: BTreeMap<(String, usize), Wanted> = BTreeMap::new();
-            for &id in &catalogs {
-                let Some(catalog) = r.catalog(id)? else {
-                    continue;
-                };
+    let watching = env.shared.watching();
+    let playing = watching.as_ref().map(|w| w.work);
+    let planned = env.store.run_blocking(move |r| {
+        // Episodes wanted for downloading: the ones with a source by
+        // now start, whoever found it.
+        let settled = seasons::settle(r, &root)?;
+        let follows = r.all_follows()?;
+        let followed: BTreeSet<i64> = follows.iter().map(|f| f.catalog).collect();
+        let upcoming = match &watching {
+            Some(watching) if allowed => watching.upcoming(r, now)?,
+            _ => None,
+        };
+        // What waits for a later try is tried now, once.
+        let hurry = watching.is_some_and(|w| w.first);
+        let (mut next_search, mut next_start) = (None, None);
+        let mut catalogs = followed.clone();
+        catalogs.extend(upcoming.iter().map(|next| next.catalog));
+        let mut keep: BTreeSet<String> = BTreeSet::new();
+        let mut wanted: BTreeMap<(String, usize), Wanted> = BTreeMap::new();
+        for &id in &catalogs {
+            let Some(catalog) = r.catalog(id)? else {
+                continue;
+            };
+            if followed.contains(&id) {
                 let schedule = Job::Schedule(id);
                 let due = catalog.refreshed_ms + schedule_delay(&catalog.episodes, now);
                 r.ensure_job(&schedule, due, 0)?;
                 keep.insert(schedule.key());
-                let people = followers(r, &catalog, &follows)?;
-                let finds = r.finds(id)?;
-                let mut episodes: BTreeMap<Number, Vec<&Follower>> = BTreeMap::new();
-                for person in &people {
-                    if let Some(next) = person.next {
-                        episodes.entry(next).or_default().push(person);
-                    }
-                }
-                if let Some(latest) = latest_aired(&catalog.episodes, now) {
-                    episodes.entry(latest).or_default();
-                }
-                for (number, next_for) in episodes {
-                    let Some(episode) = find(&catalog.episodes, number) else {
-                        continue;
-                    };
-                    let link = CatalogLink {
-                        id,
-                        episode: Some(number),
-                    };
-                    let work = r.work_for(&link)?;
-                    let preparers: Vec<&&Follower> =
-                        next_for.iter().filter(|p| p.prepare).collect();
-                    let found = finds.contains_key(&number);
-                    // A saved source that cannot be prepared gives way to
-                    // another one.
-                    let replace = match &work {
-                        Some(work) if !preparers.is_empty() && allowed => needs_replacing(r, work)?,
-                        _ => false,
-                    };
-                    // Search until a source is found, and until a preparing
-                    // profile has a library title to prepare. Before it airs,
-                    // the search waits for the air time.
-                    let search =
-                        !found || replace || (!preparers.is_empty() && work.is_none() && allowed);
-                    if search && let Some(at) = available_from(episode) {
-                        let job = Job::Lookup {
-                            catalog: id,
-                            season: number.0,
-                            number: number.1,
-                        };
-                        r.ensure_job(&job, at, 0)?;
-                        keep.insert(job.key());
-                    }
-                    let Some(work) = work else {
-                        continue;
-                    };
-                    if preparers.is_empty() || !aired(episode, now) {
-                        continue;
-                    }
-                    if r.download_for_work(work.id)?
-                        .is_some_and(|d| d.state == torflix_core::policy::download::State::Complete)
-                    {
-                        continue;
-                    }
-                    let WorkKind::Torrent {
-                        info_hash,
-                        file,
-                        size,
-                        ..
-                    } = &work.kind
-                    else {
-                        continue;
-                    };
-                    let sources = r.sources(work.id)?;
-                    let tried = sources.len();
-                    let runtime = sources
-                        .into_iter()
-                        .find(|s| s.current)
-                        .and_then(|s| s.duration_ms)
-                        .map(|ms| ms / 1000)
-                        .or(catalog.title.runtime.map(|m| u64::from(m) * 60))
-                        // A series with no stated runtime: a usual episode,
-                        // as the source's rate is judged. Otherwise a small
-                        // file's start would be most of the file.
-                        .or(Some(sources::EPISODE_SECONDS));
-                    let entry =
-                        wanted
-                            .entry((info_hash.clone(), *file))
-                            .or_insert_with(|| Wanted {
-                                work: work.id,
-                                size: *size,
-                                runtime,
-                                minutes: 0,
-                                owners: BTreeSet::new(),
-                                priority: i64::MIN,
-                            });
-                    for person in preparers {
-                        entry.owners.insert(person.follow.profile);
-                        entry.minutes = entry.minutes.max(person.minutes);
-                        let recent = person
-                            .last_played
-                            .or(available_from(episode))
-                            .unwrap_or_default();
-                        entry.priority = entry.priority.max(urgency(recent, tried));
-                    }
+            }
+            let people = followers(r, &catalog, &follows, upcoming.as_ref())?;
+            let finds = r.finds(id)?;
+            let mut episodes: BTreeMap<Number, Vec<&Follower>> = BTreeMap::new();
+            for person in &people {
+                if let Some(next) = person.next {
+                    episodes.entry(next).or_default().push(person);
                 }
             }
-            for want in r.wanted_downloads()? {
-                if !allowed {
-                    break;
+            let latest = latest_aired(&catalog.episodes, now).filter(|_| followed.contains(&id));
+            if let Some(latest) = latest {
+                episodes.entry(latest).or_default();
+            }
+            for (number, next_for) in episodes {
+                let Some(episode) = find(&catalog.episodes, number) else {
+                    continue;
+                };
+                let link = CatalogLink {
+                    id,
+                    episode: Some(number),
+                };
+                let mut work = r.work_for(&link)?;
+                // Watched up to right now: it is played in minutes, so it
+                // gets a source also without preparation.
+                let soon = upcoming.as_ref().filter(|next| next.link() == link);
+                if let (None, Some(next)) = (&work, soon) {
+                    work = seasons::from_playing(r, &catalog, number, next.playing)?;
                 }
-                let job = seasons::lookup(want.catalog, want.episode);
+                let preparers: Vec<&&Follower> = next_for.iter().filter(|p| p.prepare).collect();
+                let wants = !preparers.is_empty() || soon.is_some();
+                let found = finds.contains_key(&number);
+                // A saved source that cannot be prepared gives way to
+                // another one.
+                let replace = match &work {
+                    Some(work) if wants && allowed => needs_replacing(r, work)?,
+                    _ => false,
+                };
+                // Search until a source is found, and until a preparing
+                // profile has a library title to prepare. Before it airs,
+                // the search waits for the air time.
+                // One that is only wanted to play next needs no search
+                // once it has a source.
+                let news = latest == Some(number) || next_for.iter().any(|p| !p.watching);
+                let search = replace
+                    || (!found && (news || work.is_none()))
+                    || (wants && work.is_none() && allowed);
+                if search && let Some(at) = available_from(episode) {
+                    let job = Job::Lookup {
+                        catalog: id,
+                        season: number.0,
+                        number: number.1,
+                    };
+                    r.ensure_job(&job, at, 0)?;
+                    keep.insert(job.key());
+                    if soon.is_some() {
+                        if hurry {
+                            r.enqueue(&job, now, 0)?;
+                        }
+                        next_search = Some(job);
+                    }
+                }
+                let Some(work) = work else {
+                    continue;
+                };
+                if preparers.is_empty() || !(aired(episode, now) || soon.is_some()) {
+                    continue;
+                }
+                if r.download_for_work(work.id)?
+                    .is_some_and(|d| d.state == torflix_core::policy::download::State::Complete)
+                {
+                    continue;
+                }
+                let WorkKind::Torrent {
+                    info_hash,
+                    file,
+                    size,
+                    ..
+                } = &work.kind
+                else {
+                    continue;
+                };
+                let sources = r.sources(work.id)?;
+                let tried = sources.len();
+                let runtime = sources
+                    .into_iter()
+                    .find(|s| s.current)
+                    .and_then(|s| s.duration_ms)
+                    .map(|ms| ms / 1000)
+                    .or(catalog.title.runtime.map(|m| u64::from(m) * 60))
+                    // A series with no stated runtime: a usual episode,
+                    // as the source's rate is judged. Otherwise a small
+                    // file's start would be most of the file.
+                    .or(Some(sources::EPISODE_SECONDS));
+                if soon.is_some_and(|_| preparers.iter().any(|p| p.watching)) {
+                    next_start = Some(Job::Prepare {
+                        info_hash: info_hash.clone(),
+                        file: *file,
+                    });
+                }
+                let entry = wanted
+                    .entry((info_hash.clone(), *file))
+                    .or_insert_with(|| Wanted {
+                        work: work.id,
+                        size: *size,
+                        runtime,
+                        minutes: 0,
+                        owners: BTreeSet::new(),
+                        priority: i64::MIN,
+                    });
+                for person in preparers {
+                    entry.owners.insert(person.profile);
+                    entry.minutes = entry.minutes.max(person.minutes);
+                    let recent = person
+                        .last_played
+                        .or(available_from(episode))
+                        .unwrap_or_default();
+                    entry.priority = entry.priority.max(urgency(recent, tried));
+                }
+            }
+        }
+        for want in r.wanted_downloads()? {
+            if !allowed {
+                break;
+            }
+            let job = seasons::lookup(want.catalog, want.episode);
+            r.ensure_job(&job, now, 0)?;
+            keep.insert(job.key());
+        }
+        let mut planned: BTreeSet<(String, usize)> = BTreeSet::new();
+        for ((info_hash, file), want) in wanted {
+            let piece = torflix_torrent::piece_length(&r.metainfo(&info_hash)?)?;
+            let plan = prefetch::plan(want.size, want.runtime, piece, u32::from(want.minutes) * 60);
+            let owners: Vec<ProfileId> = want.owners.into_iter().collect();
+            r.save_plan(want.work, &info_hash, file, &plan, &owners)?;
+            let saved = r.plan(&info_hash, file)?.expect("saved above");
+            let job = Job::Prepare {
+                info_hash: info_hash.clone(),
+                file,
+            };
+            match saved.state {
+                PlanState::Waiting | PlanState::Running => {
+                    r.ensure_job(&job, now, want.priority)?
+                }
+                // Prepared again at the next schedule check.
+                PlanState::Stale | PlanState::Partial => r.ensure_job(
+                    &job,
+                    saved.updated_ms + schedule_delay(&[], now),
+                    want.priority,
+                )?,
+                // One that plays at once is still to be filled.
+                PlanState::Ready if saved.ready_seconds < saved.plan.seconds => {
+                    r.ensure_job(&job, now, want.priority)?
+                }
+                // A failed one retries on its own schedule.
+                PlanState::Failed | PlanState::Ready => {}
+            }
+            if hurry && next_start.as_ref() == Some(&job) && r.queued_job(&job)?.is_some() {
+                r.enqueue(&job, now, want.priority)?;
+            }
+            // A ready or failed start keeps a retry it already has.
+            let settled = matches!(saved.state, PlanState::Failed)
+                || (saved.state == PlanState::Ready && saved.ready_seconds >= saved.plan.seconds);
+            if !settled || r.queued_job(&job)?.is_some() {
+                keep.insert(job.key());
+            }
+            planned.insert((info_hash, file));
+        }
+        let mut dropped = Vec::new();
+        for plan in r.plans()? {
+            if !planned.contains(&(plan.info_hash.clone(), plan.file)) {
+                r.drop_plan(&plan.info_hash, plan.file)?;
+                dropped.push(Job::Prepare {
+                    info_hash: plan.info_hash,
+                    file: plan.file,
+                });
+            }
+        }
+        if !followed.is_empty() {
+            for label in &feeds {
+                let job = Job::Feed(label.clone());
                 r.ensure_job(&job, now, 0)?;
                 keep.insert(job.key());
             }
-            let mut planned: BTreeSet<(String, usize)> = BTreeSet::new();
-            for ((info_hash, file), want) in wanted {
-                let piece = torflix_torrent::piece_length(&r.metainfo(&info_hash)?)?;
-                let plan =
-                    prefetch::plan(want.size, want.runtime, piece, u32::from(want.minutes) * 60);
-                let owners: Vec<ProfileId> = want.owners.into_iter().collect();
-                r.save_plan(want.work, &info_hash, file, &plan, &owners)?;
-                let saved = r.plan(&info_hash, file)?.expect("saved above");
-                let job = Job::Prepare {
-                    info_hash: info_hash.clone(),
-                    file,
-                };
-                match saved.state {
-                    PlanState::Waiting | PlanState::Running => {
-                        r.ensure_job(&job, now, want.priority)?
-                    }
-                    // Prepared again at the next schedule check.
-                    PlanState::Stale | PlanState::Partial => r.ensure_job(
-                        &job,
-                        saved.updated_ms + schedule_delay(&[], now),
-                        want.priority,
-                    )?,
-                    // One that plays at once is still to be filled.
-                    PlanState::Ready if saved.ready_seconds < saved.plan.seconds => {
-                        r.ensure_job(&job, now, want.priority)?
-                    }
-                    // A failed one retries on its own schedule.
-                    PlanState::Failed | PlanState::Ready => {}
-                }
-                // A ready or failed start keeps a retry it already has.
-                let settled = matches!(saved.state, PlanState::Failed)
-                    || (saved.state == PlanState::Ready
-                        && saved.ready_seconds >= saved.plan.seconds);
-                if !settled || r.queued_job(&job)?.is_some() {
-                    keep.insert(job.key());
-                }
-                planned.insert((info_hash, file));
+        }
+        for queued in r.jobs()? {
+            if !keep.contains(&queued.job.key()) && !queued.running {
+                r.drop_job(&queued.job)?;
             }
-            let mut dropped = Vec::new();
-            for plan in r.plans()? {
-                if !planned.contains(&(plan.info_hash.clone(), plan.file)) {
-                    r.drop_plan(&plan.info_hash, plan.file)?;
-                    dropped.push(Job::Prepare {
-                        info_hash: plan.info_hash,
-                        file: plan.file,
-                    });
-                }
-            }
-            if !catalogs.is_empty() {
-                for label in &feeds {
-                    let job = Job::Feed(label.clone());
-                    r.ensure_job(&job, now, 0)?;
-                    keep.insert(job.key());
-                }
-            }
-            for queued in r.jobs()? {
-                if !keep.contains(&queued.job.key()) && !queued.running {
-                    r.drop_job(&queued.job)?;
-                }
-            }
-            Ok((dropped, settled))
-        })
-        .map(|(dropped, settled)| {
-            if !dropped.is_empty() {
-                log::info!("Stopped preparing {} starts nobody needs", dropped.len());
-            }
-            if settled > 0 {
-                let _ = env.events.try_send(Event::Downloads);
-            }
-        })
+        }
+        Ok((dropped, settled, next_start, next_search))
+    });
+    let (dropped, settled, next_start, next_search) = planned?;
+    if let Some(playing) = playing {
+        env.shared.planned_next(playing, next_start, next_search);
+    }
+    if !dropped.is_empty() {
+        log::info!("Stopped preparing {} starts nobody needs", dropped.len());
+    }
+    if settled > 0 {
+        let _ = env.events.try_send(Event::Downloads);
+    }
+    Ok(())
 }
 
 /// After waking, refresh every followed schedule now.
@@ -434,12 +499,18 @@ pub(super) fn feed(env: &Env, label: &str) -> Outcome {
 /// episode's library title. A saved source that could not be prepared is
 /// replaced by the next one that answers.
 pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -> Outcome {
+    let watching = env.shared.watching();
+    let allowed = env.transfers_allowed();
     let state = env.store.run_blocking(move |r| {
         let Some(saved) = r.catalog(catalog)? else {
             return Ok(None);
         };
         let follows = r.all_follows()?;
-        let people = followers(r, &saved, &follows)?;
+        let upcoming = match watching {
+            Some(watching) if allowed => watching.upcoming(r, now_ms())?,
+            _ => None,
+        };
+        let people = followers(r, &saved, &follows, upcoming.as_ref())?;
         let link = CatalogLink {
             id: catalog,
             episode: Some(number),
@@ -476,10 +547,7 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         };
         let mut settings = HashMap::new();
         for person in &people {
-            settings.insert(
-                person.follow.profile,
-                r.profile_settings(person.follow.profile)?,
-            );
+            settings.insert(person.profile, r.profile_settings(person.profile)?);
         }
         Ok(Some((
             saved, people, work, failed, find, health, settings, seek,
@@ -518,9 +586,11 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     if people.is_empty() {
         return Outcome::Done(None);
     }
+    // Whoever prepares it, or watches the episode before it now, needs a
+    // source to play from.
     let preparers: Vec<&Follower> = people
         .iter()
-        .filter(|p| p.prepare && p.next == Some(number))
+        .filter(|p| (p.prepare || p.watching) && p.next == Some(number))
         .collect();
     let replacing = failed.is_some() && !preparers.is_empty();
     if find.is_some() && !replacing && (preparers.is_empty() || work.is_some()) {
@@ -545,7 +615,7 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
         .first()
         .copied()
         .or(people.first())
-        .map(|p| p.follow.profile)
+        .map(|p| p.profile)
         .expect("someone follows");
     let mut prefs = sources::preferences(&settings[&lead]);
     prefs.trusted = env.providers.trusted();
@@ -588,7 +658,9 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     // then reads the starts of the sources as Play does, and keeps one
     // that arrives fast enough, in one go. Without the transfers
     // (playback has them, or the computer runs on battery) the torrents
-    // are only asked for, and preparing the episode judges its source.
+    // are only asked for, and preparing the episode judges its source. So
+    // the source of an episode that plays next is found without taking
+    // anything from the one that plays.
     let measuring = (!preparers.is_empty())
         .then(|| env.measure(cancel))
         .flatten();
@@ -918,7 +990,15 @@ fn announce(
     };
     let quality = find.quality.clone();
     let key = release_key(catalog, number);
-    let profiles: Vec<ProfileId> = people.iter().map(|p| p.follow.profile).collect();
+    // Whoever watches the episode before it is not told in the middle of
+    // that: the player offers it at the end.
+    let watching: Vec<ProfileId> = people
+        .iter()
+        .filter(|p| p.watching && p.next == Some(number))
+        .map(|p| p.profile)
+        .collect();
+    let mut profiles: Vec<ProfileId> = people.iter().map(|p| p.profile).collect();
+    profiles.retain(|p| !watching.contains(p));
     let headline = format!("New episode: {title}");
     let body = if quality.is_empty() {
         "A source was found".to_owned()

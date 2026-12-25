@@ -221,6 +221,64 @@ fn keep_have(folder: &Path, have: &[u8]) {
     }
 }
 
+/// Drop what the cache entry in `folder` holds of its torrent, apart from
+/// file `index`: the episodes of a season pack that were watched, while the
+/// start of the next one stays. No engine may have the entry open. The
+/// pieces the file shares with its neighbours stay whole, so nothing of it
+/// is fetched again.
+pub fn keep_file(folder: &Path, metainfo: &[u8], index: usize) -> anyhow::Result<()> {
+    let layout = parse(metainfo)?;
+    layout.path_in(folder, index)?;
+    // Away until the files match it again: a crash meanwhile leaves none,
+    // and everything is checked at the next open.
+    let record = folder.join(HAVE);
+    let have = std::fs::read(&record)
+        .ok()
+        .and_then(|bytes| bytes.strip_prefix(HAVE_MAGIC).map(<[u8]>::to_vec));
+    let _ = std::fs::remove_file(&record);
+    let pieces = layout.file_pieces(index);
+    let mut shared = Vec::new();
+    let mut tree = webseed::Tree::new(folder, false);
+    for piece in [pieces.start, pieces.end.saturating_sub(1)] {
+        if pieces.contains(&piece)
+            && !shared.iter().any(|(at, _)| *at == piece)
+            && let Some(data) = tree.read_piece(&layout, piece)?
+            && download::matches_hash(&layout, piece, &data)
+        {
+            shared.push((piece, data));
+        }
+    }
+    drop(tree);
+    for (other, file) in layout.files.iter().enumerate() {
+        if other == index || file.padding {
+            continue;
+        }
+        match std::fs::remove_file(layout.path_in(folder, other)?) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    let mut tree = webseed::Tree::new(folder, true);
+    for (piece, data) in &shared {
+        tree.write_piece(&layout, *piece, data, None)?;
+    }
+    if let Some(mut have) = have {
+        for piece in 0..have.len() as u32 * 8 {
+            // The first and the last piece hold bytes of other files.
+            let edge = piece == pieces.start || piece + 1 == pieces.end;
+            let kept = match edge {
+                true => shared.iter().any(|(at, _)| *at == piece),
+                false => pieces.contains(&piece),
+            };
+            if !kept {
+                have[piece as usize / 8] &= !(0x80 >> (piece % 8));
+            }
+        }
+        keep_have(folder, &have);
+    }
+    Ok(())
+}
+
 /// How long a stopping engine waits for its runtime to end once nothing of
 /// it can write any more. Ending takes a few milliseconds, unless one of
 /// the runtime's threads is stuck in the operating system: the lookup of a
@@ -556,6 +614,52 @@ impl Engine {
         cache: &Cache,
         cancel: &Cancel,
     ) -> anyhow::Result<Stream> {
+        self.open_limited(metainfo, index, peers, cache, None, cancel)
+    }
+
+    /// As [`Engine::open_file`], for reading something beside what this
+    /// engine plays. A torrent it did not have yet, or had put to rest, takes
+    /// at most `download_bps` bytes a second from its peers and rests again
+    /// once the returned [`Beside`] is dropped. One it plays from keeps its
+    /// own limits and goes on.
+    pub fn open_beside(
+        self: &Arc<Self>,
+        metainfo: &[u8],
+        index: usize,
+        peers: Vec<SocketAddr>,
+        cache: &Cache,
+        download_bps: Option<NonZeroU32>,
+        cancel: &Cancel,
+    ) -> anyhow::Result<(Stream, Beside)> {
+        let info_hash = saved(metainfo)?.info_hash;
+        // Before it opens: opening wakes a torrent that rests.
+        let playing = self.find(&info_hash).is_some_and(|t| !t.is_paused());
+        let beside = Beside {
+            engine: self.clone(),
+            rests: (!playing).then_some(info_hash),
+        };
+        let stream = self.open_limited(metainfo, index, peers, cache, download_bps, cancel)?;
+        Ok((stream, beside))
+    }
+
+    /// The torrent `info_hash`, if this engine has it.
+    fn find(&self, info_hash: &str) -> Option<Arc<ManagedTorrent>> {
+        self.session.with_torrents(|all| {
+            all.map(|(_, torrent)| torrent)
+                .find(|torrent| torrent.info_hash().as_string() == info_hash)
+                .cloned()
+        })
+    }
+
+    fn open_limited(
+        &self,
+        metainfo: &[u8],
+        index: usize,
+        peers: Vec<SocketAddr>,
+        cache: &Cache,
+        download_bps: Option<NonZeroU32>,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Stream> {
         self.runtime().block_on(async {
             let listing = self
                 .list(AddTorrent::from_bytes(metainfo.to_vec()), &[], cancel)
@@ -565,7 +669,7 @@ impl Engine {
             let folder = entry.path().to_owned();
             self.entries.lock().unwrap().push(entry);
             let opened = self
-                .open_in(&listing, index, peers, &folder, false, cancel)
+                .open_in(&listing, index, peers, &folder, false, download_bps, cancel)
                 .await?;
             self.streamed.lock().unwrap().insert(
                 (listing.info_hash.as_string(), index),
@@ -613,6 +717,8 @@ impl Engine {
     /// `folder`, at the paths librqbit uses. A `download` selects the file,
     /// so librqbit fetches all of it, and makes a web seed store whole
     /// pieces. Otherwise only the pieces around the read position come.
+    /// `download_bps` limits this torrent alone, when it is new here.
+    #[allow(clippy::too_many_arguments)]
     async fn open_in(
         &self,
         listing: &ListOnlyResponse,
@@ -620,6 +726,7 @@ impl Engine {
         peers: Vec<SocketAddr>,
         folder: &Path,
         download: bool,
+        download_bps: Option<NonZeroU32>,
         cancel: &Cancel,
     ) -> anyhow::Result<Opened> {
         let state = Arc::new(ReadState::default());
@@ -675,6 +782,10 @@ impl Engine {
                         output_folder: Some(folder.to_string_lossy().into_owned()),
                         overwrite: true,
                         initial_peers: Some(peers.clone()),
+                        ratelimits: LimitsConfig {
+                            download_bps,
+                            upload_bps: None,
+                        },
                         ..Default::default()
                     }),
                 )
@@ -704,6 +815,28 @@ impl Engine {
             },
             state,
         })
+    }
+}
+
+/// What was opened beside what an engine plays: see [`Engine::open_beside`].
+/// Keep it while the stream is read, and drop the reader first.
+pub struct Beside {
+    engine: Arc<Engine>,
+    /// The torrent to put to rest, unless it plays too.
+    rests: Option<String>,
+}
+
+impl Drop for Beside {
+    /// Nothing of the torrent is asked for or sent from here on. It keeps
+    /// what arrived, and the engine puts that on record when it stops.
+    fn drop(&mut self) {
+        let Some(torrent) = self.rests.take().and_then(|hash| self.engine.find(&hash)) else {
+            return;
+        };
+        self.engine.runtime().block_on(async {
+            // One that is paused already, or failed, has nothing to stop.
+            let _ = self.engine.session.pause(&torrent).await;
+        });
     }
 }
 
@@ -1686,6 +1819,123 @@ mod tests {
             kept.iter().zip(&found).all(|(was, is)| was & is == *was),
             "{kept:?} then {found:?}"
         );
+    }
+
+    /// A torrent read beside the one an engine plays keeps to a limit of its
+    /// own, stops with what reads it, and goes on from there when it is read
+    /// again. The one that plays is not touched.
+    #[test]
+    fn a_torrent_read_beside_another_rests_afterwards() {
+        const LEN: usize = 12 << 20;
+        let seed = |salt: usize| {
+            let source = tempfile::tempdir().unwrap();
+            let bytes: Vec<u8> = (0..LEN).map(|i| (i * salt % 251) as u8).collect();
+            let path = source.path().join("clip.mkv");
+            std::fs::write(&path, &bytes).unwrap();
+            let seeder =
+                Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+            let metainfo = seeder.seed_pieces(&path, Some(256 << 10)).unwrap();
+            (source, seeder, metainfo, bytes)
+        };
+        let (_plays, playing, plays, movie) = seed(7);
+        let (_next, other, next, _) = seed(11);
+        let peers = |engine: &Engine| vec![engine.listen_addr().unwrap()];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let engine = Arc::new(Engine::new(dir.path(), None, None).unwrap());
+        let cancel = Cancel::new();
+        let stream = engine
+            .open_file(&plays, 0, peers(&playing), &cache, &cancel)
+            .unwrap();
+        let mut player = stream.into_reader();
+        let mut head = vec![0; 1 << 20];
+        player.read_exact(&mut head).unwrap();
+
+        // 1 MB a second of what a local swarm sends at once.
+        let limit = NonZeroU32::new(1_000_000);
+        let (stream, beside) = engine
+            .open_beside(&next, 0, peers(&other), &cache, limit, &cancel)
+            .unwrap();
+        let received = stream.transfer();
+        let mut reader = stream.into_reader();
+        let started = Instant::now();
+        reader.read_exact(&mut head).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let got = received(false).received as f64 / started.elapsed().as_secs_f64();
+        assert!(got < 2_000_000., "{got} bytes a second");
+        drop(reader);
+        drop(beside);
+        let hash = saved(&next).unwrap().info_hash;
+        assert!(engine.find(&hash).unwrap().is_paused());
+        let have = engine.find(&hash).unwrap().paused_have();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(engine.find(&hash).unwrap().paused_have(), have);
+
+        // What plays goes on, also after something else of it was read.
+        let (_, beside) = engine
+            .open_beside(&plays, 0, peers(&playing), &cache, limit, &cancel)
+            .unwrap();
+        drop(beside);
+        let mut rest = Vec::new();
+        player.read_to_end(&mut rest).unwrap();
+        assert!(rest == movie[1 << 20..]);
+
+        // Read again, it wakes.
+        let (stream, _beside) = engine
+            .open_beside(&next, 0, peers(&other), &cache, limit, &cancel)
+            .unwrap();
+        let mut more = vec![0; 3 << 20];
+        stream.into_reader().read_exact(&mut more).unwrap();
+    }
+
+    /// Of a season pack in the cache one episode can be kept: the others
+    /// go, and it opens from the record with every piece it had.
+    #[test]
+    fn a_pack_is_cut_down_to_one_episode() {
+        const LEN: usize = 5 << 20;
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().join("Show");
+        std::fs::create_dir(&folder).unwrap();
+        for n in 1..=3 {
+            let bytes: Vec<u8> = (0..LEN).map(|i| (i * (5 + n) % 251) as u8).collect();
+            std::fs::write(folder.join(format!("E{n}.mkv")), bytes).unwrap();
+        }
+        let seeder =
+            Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        // Every episode shares its first and last piece with a neighbour.
+        let metainfo = seeder.seed_pieces(&folder, Some(768 << 10)).unwrap();
+        let peers = vec![seeder.listen_addr().unwrap()];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let read = |index: usize, peers: &[SocketAddr]| {
+            let engine = Engine::new(dir.path(), None, None).unwrap();
+            let stream = engine
+                .open_file(&metainfo, index, peers.to_vec(), &cache, &Cancel::new())
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut reader = stream.into_reader();
+            let interrupt = reader.cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(10));
+                interrupt.cancel();
+            });
+            reader.read_to_end(&mut bytes).map(|_| bytes)
+        };
+        for index in 0..3 {
+            read(index, &peers).unwrap();
+        }
+        let order = saved(&metainfo).unwrap().files;
+        let middle = order.iter().position(|f| f.path.contains("E2")).unwrap();
+        let entry = cache.hold(&saved(&metainfo).unwrap().info_hash).unwrap();
+        let before = entry.size().unwrap();
+        keep_file(entry.path(), &metainfo, middle).unwrap();
+        assert!(entry.path().join(HAVE).is_file(), "it is on record");
+        let after = entry.size().unwrap();
+        assert!(after < before / 2, "{after} of {before}");
+        // Nobody shares it any more.
+        drop(seeder);
+        let kept = read(middle, &[]).unwrap();
+        assert!(kept == std::fs::read(folder.join(&order[middle].path)).unwrap());
     }
 
     /// A piece a reader is stopped at that a slow peer was handed is shared

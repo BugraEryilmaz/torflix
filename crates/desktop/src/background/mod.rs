@@ -9,11 +9,14 @@
 //! checks, and one for transfers, which runs one preparation at a time. The
 //! transfer lane gives way to playback and downloads: they hold a
 //! [`Foreground`] guard, which stops a running preparation and keeps new
-//! ones from starting.
+//! ones from starting. One preparation may run beside a playing episode:
+//! that of the episode after it, while the player is well ahead of the
+//! picture (see [`Ahead`]).
 //!
 //! This module has no interface. The window sends [`Command`]s and applies
 //! [`Event`]s, and tests drive it without a window.
 
+mod ahead;
 mod follow;
 mod live;
 mod prepare;
@@ -36,6 +39,7 @@ use torflix_torrent::Cancel;
 use crate::Config;
 use crate::platform::notify::Notifier;
 
+pub use ahead::Ahead;
 pub use live::Live;
 
 /// The coordinator looks at the queue at least this often.
@@ -107,6 +111,10 @@ pub enum Command {
     Recheck,
     /// Device settings changed: pause, limits, transfers allowed.
     Device(DeviceSettings),
+    /// The playing episode can spare the line: look at the queue.
+    Wake,
+    /// The episode is over whose next one this is the search for.
+    Passed(Option<Job>),
     /// A lane finished its job.
     Done {
         transfers: bool,
@@ -198,6 +206,32 @@ struct Gate {
     transfer: Option<Cancel>,
     /// A search that is reading the starts of sources.
     measuring: Option<Cancel>,
+    /// What plays, once it is time to see to the episode after it.
+    watching: Option<ahead::Watching>,
+}
+
+/// What the transfer lane may run now.
+enum Lane {
+    Any,
+    /// Only the start of the episode after the one that plays.
+    Next(Job),
+    Closed,
+}
+
+impl Gate {
+    fn lane(&self) -> Lane {
+        match (self.foreground, &self.watching) {
+            _ if self.measuring.is_some() => Lane::Closed,
+            (0, _) => Lane::Any,
+            // Playback holds the only guard: no download, and no search of
+            // the viewer's, needs the line too.
+            (1, Some(watching)) if watching.spare => match &watching.job {
+                Some(job) => Lane::Next(job.clone()),
+                None => Lane::Closed,
+            },
+            _ => Lane::Closed,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -209,6 +243,9 @@ struct Shared {
     /// How long each start's swarm has stayed silent over its turns so far,
     /// by job key. Gone once the swarm answers or is given up.
     silence: Mutex<HashMap<String, Duration>>,
+    /// A start made ready while the episode before it played, until that
+    /// one's viewer has gone on to it.
+    held: Mutex<Option<ahead::Held>>,
 }
 
 impl Shared {
@@ -216,6 +253,23 @@ impl Shared {
     fn cancel_transfer(&self) {
         if let Some(cancel) = &self.gate.lock().unwrap().transfer {
             cancel.cancel();
+        }
+    }
+
+    /// What plays, once the episode after it is to be seen to.
+    fn watching(&self) -> Option<ahead::Watching> {
+        self.gate.lock().unwrap().watching.clone()
+    }
+
+    /// The preparation of the episode after `work` and the search for its
+    /// source, as planned now. What waited for a later try had its new one.
+    fn planned_next(&self, work: WorkId, job: Option<Job>, search: Option<Job>) {
+        if let Some(watching) = &mut self.gate.lock().unwrap().watching
+            && watching.work == work
+        {
+            watching.job = job;
+            watching.search = search;
+            watching.first = false;
         }
     }
 
@@ -308,7 +362,8 @@ impl Drop for Measuring {
     }
 }
 
-/// Held by playback and downloads. While any is held no preparation runs.
+/// Held by playback and downloads. While any is held no preparation runs,
+/// but for the one that [`Ahead`] lets through.
 pub struct Foreground {
     shared: Arc<Shared>,
     commands: mpsc::Sender<Command>,
@@ -458,6 +513,8 @@ struct Coordinator {
 impl Coordinator {
     fn run(mut self, receive: mpsc::Receiver<Command>) {
         let mut checking = false;
+        // The search the checks lane runs, if it is one.
+        let mut looking: Option<Job> = None;
         let mut transferring = false;
         let mut quit: Option<async_channel::Sender<()>> = None;
         let mut checks_cancel = Cancel::new();
@@ -479,6 +536,15 @@ impl Coordinator {
                 None => {}
                 Some(Command::Reconcile) => pending.reconcile = true,
                 Some(Command::Recheck) => pending.recheck = true,
+                Some(Command::Wake) => {}
+                Some(Command::Passed(next)) => {
+                    // Searched for because of what played: it stops, and
+                    // starts over only if a follow wants it too.
+                    if looking.is_some() && looking == next {
+                        checks_cancel.cancel();
+                        checks_cancel = Cancel::new();
+                    }
+                }
                 Some(Command::Device(device)) => {
                     self.env.device = device;
                     if !self.env.transfers_wanted() {
@@ -496,7 +562,7 @@ impl Coordinator {
                     if transfers {
                         transferring = false;
                     } else {
-                        checking = false;
+                        (checking, looking) = (false, None);
                     }
                 }
                 Some(Command::Downloaded {
@@ -533,6 +599,7 @@ impl Coordinator {
                 pending.reconcile = true;
             }
             last_tick = now;
+            self.shared.release_held();
             if self.env.device.background_paused {
                 // Cache bookkeeping, such as after Clear media cache, still
                 // runs.
@@ -556,11 +623,12 @@ impl Coordinator {
                     self.maintain(std::mem::take(&mut pending));
                     true
                 } else {
-                    self.claim(false, &checks_cancel)
+                    looking = self.claim(false, &checks_cancel);
+                    looking.is_some()
                 };
             }
             if !transferring && self.transfers_ok() {
-                transferring = self.claim(true, &Cancel::new());
+                transferring = self.claim(true, &Cancel::new()).is_some();
             }
         }
     }
@@ -578,7 +646,19 @@ impl Coordinator {
             if busy || (transfers && !self.transfers_ok()) {
                 continue;
             }
-            if let Ok(Some(due)) = self.env.store.run_blocking(move |r| r.next_due(transfers)) {
+            let next = match transfers.then(|| self.shared.gate.lock().unwrap().lane()) {
+                Some(Lane::Closed) => continue,
+                Some(Lane::Next(job)) => Some(job),
+                Some(Lane::Any) | None => None,
+            };
+            let due = self.env.store.run_blocking(move |r| match next {
+                Some(job) => Ok(r
+                    .queued_job(&job)?
+                    .filter(|queued| !queued.running)
+                    .map(|queued| queued.next_ms)),
+                None => r.next_due(transfers),
+            });
+            if let Ok(Some(due)) = due {
                 soonest = Some(soonest.map_or(due, |s| s.min(due)));
             }
         }
@@ -591,8 +671,8 @@ impl Coordinator {
     }
 
     fn transfers_ok(&self) -> bool {
-        let gate = self.shared.gate.lock().unwrap();
-        self.env.transfers_wanted() && gate.foreground == 0 && gate.measuring.is_none()
+        self.env.transfers_wanted()
+            && !matches!(self.shared.gate.lock().unwrap().lane(), Lane::Closed)
     }
 
     /// Run maintenance on the checks lane.
@@ -627,7 +707,8 @@ impl Coordinator {
     }
 
     /// Claim the most urgent due job of a lane and run it on a worker.
-    fn claim(&self, transfers: bool, cancel: &Cancel) -> bool {
+    /// Returns it.
+    fn claim(&self, transfers: bool, cancel: &Cancel) -> Option<Job> {
         let lease = if transfers {
             TRANSFER_LEASE_MS
         } else {
@@ -635,16 +716,27 @@ impl Coordinator {
         };
         // A transfer registers before it claims, under the lock playback
         // takes, so playback either waits for it or keeps it from starting.
+        let mut next = None;
+        let mut playing = None;
         let cancel = if transfers {
             let mut gate = self.shared.gate.lock().unwrap();
-            if gate.foreground > 0 || gate.measuring.is_some() {
-                return false;
+            match gate.lane() {
+                Lane::Closed => return None,
+                Lane::Next(job) => {
+                    next = Some(job);
+                    playing = gate.watching.as_ref().and_then(|w| w.playing());
+                }
+                Lane::Any => {}
             }
             let cancel = Cancel::new();
             gate.transfer = Some(cancel.clone());
             cancel
         } else {
             cancel.clone()
+        };
+        let companion = prepare::Companion {
+            next: next.is_some(),
+            playing,
         };
         // A start whose swarm has not answered yet goes behind the others
         // on their first source.
@@ -653,12 +745,14 @@ impl Coordinator {
         } else {
             Vec::new()
         };
-        let claimed = self.env.store.run_blocking(move |r| {
-            r.claim(transfers, now_ms(), lease, &behind, follow::SILENT_BEHIND)
+        let claimed = self.env.store.run_blocking(move |r| match next {
+            Some(job) => Ok(r.take_job(&job, now_ms(), lease)?.then_some(job)),
+            None => Ok(r
+                .claim(transfers, now_ms(), lease, &behind, follow::SILENT_BEHIND)?
+                .map(|claimed| claimed.job)),
         });
         let job = match claimed {
-            Ok(Some(job)) => Some(job.job),
-            Ok(None) => None,
+            Ok(job) => job,
             Err(e) => {
                 log::warn!("Cannot read the background queue: {e:#}");
                 None
@@ -666,16 +760,20 @@ impl Coordinator {
         };
         let Some(job) = job else {
             if transfers {
+                // What plays may stop from here on: its engine is let go of
+                // first.
+                drop(companion);
                 self.shared.gate.lock().unwrap().transfer = None;
                 self.shared.changed.notify_all();
             }
-            return false;
+            return None;
         };
+        let claimed = job.clone();
         let env = self.env.clone();
         let commands = self.commands.clone();
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let outcome = run(&env, &job, &cancel);
+            let outcome = run(&env, &job, companion, &cancel);
             // A start that failed may need another source: plan again once
             // the failure is recorded.
             let replan = transfers && matches!(outcome, Outcome::Retry(..));
@@ -706,7 +804,7 @@ impl Coordinator {
             }
             let _ = commands.send(Command::Done { transfers });
         });
-        true
+        Some(claimed)
     }
 }
 
@@ -742,7 +840,7 @@ fn downloaded(env: &Env, id: i64, work: Option<WorkId>, owners: &[ProfileId], ti
     }
 }
 
-fn run(env: &Env, job: &Job, cancel: &Cancel) -> Outcome {
+fn run(env: &Env, job: &Job, companion: prepare::Companion, cancel: &Cancel) -> Outcome {
     match job {
         Job::Schedule(catalog) => follow::schedule(env, *catalog),
         Job::Lookup {
@@ -751,7 +849,9 @@ fn run(env: &Env, job: &Job, cancel: &Cancel) -> Outcome {
             number,
         } => follow::lookup(env, *catalog, (*season, *number), cancel),
         Job::Feed(label) => follow::feed(env, label),
-        Job::Prepare { info_hash, file } => prepare::prepare(env, info_hash, *file, cancel),
+        Job::Prepare { info_hash, file } => {
+            prepare::prepare(env, info_hash, *file, companion, cancel)
+        }
     }
 }
 

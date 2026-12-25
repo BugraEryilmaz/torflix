@@ -54,6 +54,11 @@ impl Entry {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Its disk space.
+    pub fn size(&self) -> io::Result<u64> {
+        allocated(&self.path, true)
+    }
 }
 
 impl Drop for Entry {
@@ -109,6 +114,13 @@ impl Cache {
                 Err(e)
             }
         }
+    }
+
+    /// Keep `key`'s entry from being trimmed for as long as what this returns
+    /// lives, without opening it. None when there is no such entry.
+    pub fn hold(&self, key: &str) -> Option<Entry> {
+        self.root.join(key).join(MARKER).is_file().then_some(())?;
+        self.entry(key).ok()
     }
 
     /// Where `key`'s folder is, or would be.

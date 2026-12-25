@@ -472,7 +472,11 @@ impl Shell {
         let hash = info_hash.clone();
         let media = subtitles::media_key(Some(&info_hash), file, None);
         let worker_token = token.clone();
+        let background = self.background.clone();
         std::thread::spawn(move || {
+            // The next episode's preparation lets go of the engine first: it
+            // may be reading the very torrent this one goes on with.
+            let _foreground = background.as_ref().map(|b| b.foreground());
             let opened = store
                 .run_blocking(move |r| Ok((r.metainfo(&hash)?, r.subtitle_delays(&media)?)))
                 .map_err(|e| format!("{e:#}"))
