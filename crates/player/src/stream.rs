@@ -6,6 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[repr(C)]
 struct Stream {
@@ -64,6 +65,36 @@ pub struct Source {
     /// the player is short of data: it has not started, or it paused to
     /// buffer.
     pub status: Box<dyn Fn(bool) -> Progress + Send>,
+}
+
+/// A video on the web, which libmpv reads by itself: the addresses of two
+/// HLS playlists, one of the picture and one of the sound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Web {
+    pub video: String,
+    pub audio: String,
+    /// The browser it is asked for as.
+    pub agent: String,
+    /// It is given up on once nothing has come for this long.
+    pub patience: Duration,
+}
+
+/// What a session plays first.
+pub enum Media {
+    Source(Source),
+    Web(Web),
+}
+
+impl From<Source> for Media {
+    fn from(source: Source) -> Self {
+        Self::Source(source)
+    }
+}
+
+impl From<Web> for Media {
+    fn from(web: Web) -> Self {
+        Self::Web(web)
+    }
 }
 
 /// How a stream's transfer goes, sampled with each snapshot.

@@ -73,6 +73,7 @@ unsafe extern "C" {
     fn mpv_error_string(code: c_int) -> *const c_char;
     fn mpv_set_option_string(ctx: *mut c_void, key: *const c_char, value: *const c_char) -> c_int;
     fn mpv_command(ctx: *mut c_void, args: *const *const c_char) -> c_int;
+    fn mpv_command_async(ctx: *mut c_void, userdata: u64, args: *const *const c_char) -> c_int;
     fn mpv_command_ret(ctx: *mut c_void, args: *const *const c_char, result: *mut Node) -> c_int;
     fn mpv_free_node_contents(node: *mut Node);
     fn mpv_get_property_string(ctx: *mut c_void, name: *const c_char) -> *mut c_char;
@@ -101,6 +102,8 @@ pub enum Update {
     /// The current file's tracks are known and none is decoded yet. It waits
     /// for [`Mpv::go_on`] with this, after [`Mpv::hold_files`].
     Held(u64),
+    /// What came of [`Mpv::command_later`].
+    Reply(Result<(), String>),
     /// The current file was opened and its tracks are known.
     Loaded,
     /// A seek began.
@@ -128,12 +131,12 @@ fn check(code: i32) -> Result<(), String> {
 }
 
 impl Mpv {
-    pub fn new(input: Input, options: &[(&str, &str)]) -> Result<Self, String> {
+    pub fn new(input: Option<Input>, options: &[(&str, &str)]) -> Result<Self, String> {
         let handle = unsafe { mpv_create() };
         if handle.is_null() {
             return Err("Could not create libmpv".into());
         }
-        let mpv = Self(handle, Box::new(Mutex::new(Some(input))));
+        let mpv = Self(handle, Box::new(Mutex::new(input)));
         for &(key, value) in options {
             let name = CString::new(key).unwrap();
             let value = CString::new(value).unwrap();
@@ -166,6 +169,17 @@ impl Mpv {
         let mut pointers: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
         pointers.push(ptr::null());
         check(unsafe { mpv_command(self.0, pointers.as_ptr()) })
+            .map_err(|e| format!("{}: {e}", args[0]))
+    }
+
+    /// A command that may wait on the network. [`Update::Reply`] says when it
+    /// is done, and destroying the player ends it before that.
+    pub fn command_later(&self, args: &[&str]) -> Result<(), String> {
+        // mpv_command_async copies the array before returning.
+        let strings: Vec<_> = args.iter().map(|s| CString::new(*s).unwrap()).collect();
+        let mut pointers: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
+        pointers.push(ptr::null());
+        check(unsafe { mpv_command_async(self.0, 0, pointers.as_ptr()) })
             .map_err(|e| format!("{}: {e}", args[0]))
     }
 
@@ -208,6 +222,7 @@ impl Mpv {
         match event.id {
             0 => Update::Idle,
             1 => Update::Close,
+            5 => Update::Reply(check(event.error)),
             6 => {
                 let start = unsafe { &*event.data.cast::<StartFile>() };
                 Update::Start(start.playlist_entry_id)

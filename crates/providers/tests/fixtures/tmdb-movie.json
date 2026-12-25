@@ -9,6 +9,15 @@
   "cast": [{"name": "Ada Actor", "character": "Lead", "order": 0}],
   "crew": [{"name": "Dee Director", "job": "Director"}, {"name": "Ed Editor", "job": "Editor"}]
  },
+ "videos": {
+  "results": [
+   {"iso_639_1": "en", "iso_3166_1": "US", "name": "Official Trailer", "key": "aaaaaaaaaa1", "site": "YouTube", "size": 1080, "type": "Trailer", "official": true, "published_at": "2023-06-01T15:00:00.000Z", "id": "64a1"},
+   {"iso_639_1": "", "iso_3166_1": "US", "name": "Teaser", "key": "aaaaaaaaaa2", "site": "YouTube", "size": 1080, "type": "Teaser", "official": false, "published_at": "2023-05-01T15:00:00.000Z", "id": "64a2"},
+   {"iso_639_1": "en", "iso_3166_1": "US", "name": "Making of", "key": "aaaaaaaaaa3", "site": "YouTube", "size": 1080, "type": "Featurette", "official": true, "published_at": "2023-07-01T15:00:00.000Z", "id": "64a3"},
+   {"iso_639_1": "en", "iso_3166_1": "US", "name": "Trailer", "key": "123456789", "site": "Vimeo", "size": 1080, "type": "Trailer", "official": true, "published_at": "2023-07-01T15:00:00.000Z", "id": "64a4"},
+   {"iso_639_1": "en", "iso_3166_1": "US", "name": "Trailer", "key": "--exec calc", "site": "YouTube", "size": 1080, "type": "Trailer", "official": true, "published_at": "2023-07-01T15:00:00.000Z", "id": "64a5"}
+  ]
+ },
  "original_language": "fr",
  "release_date": "2023-08-23",
  "runtime": 151,

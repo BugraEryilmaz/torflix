@@ -24,6 +24,7 @@ use crate::platform::redact::Sensitive;
 use crate::sources::{self, Origin};
 use crate::subtitles;
 use crate::torrents;
+use crate::trailers;
 use crate::ui::captions::{Captions, Prepared};
 use crate::ui::home::{AfterStop, Page, Shell};
 use crate::ui::library::{Source, Work};
@@ -115,6 +116,11 @@ pub struct Session {
     pub held: Arc<AtomicBool>,
     /// The search for black bars in the picture.
     pub bars: crate::ui::bars::Search,
+    /// It is a trailer: YouTube's ID of it. A trailer is not viewing. With
+    /// nothing in `saving` it leaves no progress or mark, counts towards no
+    /// question or offer and has no next episode, and it stops where a film
+    /// would play on behind another page.
+    pub trailer: Option<String>,
 }
 
 /// A press of Play still being answered.
@@ -168,6 +174,7 @@ impl Session {
             opened: false,
             held: Arc::default(),
             bars: Default::default(),
+            trailer: None,
         }
     }
 }
@@ -448,7 +455,30 @@ impl Shell {
         let background = self.background.clone();
         let held = Arc::<AtomicBool>::default();
         let watch_held = held.clone();
+        let trailer = work.trailer();
         thread::spawn(move || {
+            if let Source::Trailer(key) = &source {
+                let _ = send.send_blocking(Event::Snapshot(Box::new(Snapshot {
+                    notice: "Getting the trailer from YouTube".into(),
+                    ..Default::default()
+                })));
+                options.read_ahead = true;
+                let ended = trailers::find(key, &opening).and_then(|web| {
+                    let show = |state| {
+                        let _ = send.try_send(Event::Snapshot(Box::new(state)));
+                    };
+                    // SAFETY: as below.
+                    unsafe {
+                        torflix_player::play(web, &options, host, receive, switch_requests, show)
+                    }
+                });
+                let ended = match ended {
+                    Err(_) if opening.is_cancelled() => Ok(End::Stopped),
+                    ended => ended,
+                };
+                let _ = send.send_blocking(Event::Ended(ended));
+                return;
+            }
             // A background preparation gives way first, so two engines
             // never fill the same cache entry.
             let mut foreground = background.as_ref().map(|b| b.foreground());
@@ -538,6 +568,7 @@ impl Shell {
                             Ok((opened.source, origin))
                         })
                 }
+                Source::Trailer(_) => unreachable!("played above"),
             };
             let result = opened.and_then(|(source, origin)| {
                 // Subtitle files of the release that had not arrived are
@@ -636,6 +667,7 @@ impl Shell {
             opened: false,
             held,
             bars: Default::default(),
+            trailer,
         });
         self.begun(window, cx);
         if let Some(updater) = &self.updater {
@@ -659,6 +691,7 @@ impl Shell {
     ) {
         let mut session = Session::fake(work.id, &work.title, actions);
         session.state.muted = self.options().muted;
+        session.trailer = work.trailer();
         if let (Some(id), Some(profile)) = (work.work, self.profile.as_ref().map(|p| p.id)) {
             let progress = self
                 .store
@@ -1031,7 +1064,9 @@ impl Shell {
                 let gone = self
                     .copy_asked
                     .filter(|_| matches!(&result, Err(e) if e == COPY_GONE));
-                if let Err(error) = &result
+                if let (Err(error), Some(key)) = (&result, &session.trailer) {
+                    self.trailer_failed(key, error, cx);
+                } else if let Err(error) = &result
                     && gone.is_none()
                 {
                     // Told in the words of the page it lands on: Enter and E
@@ -1073,6 +1108,9 @@ impl Shell {
                     self.select(shelf, item, window, cx);
                 } else if was_playing {
                     self.restore_focus(window, cx);
+                    if session.trailer.is_some() && self.page == Page::Title {
+                        self.trailer_ended(window, cx);
+                    }
                 }
                 let card = session.card;
                 // Home was in front already: it stays as it is.
@@ -1082,6 +1120,7 @@ impl Shell {
                 } else if let Err(error) = &result
                     && (unplayed || sources::gave_up(error))
                     && after == AfterStop::Return
+                    && session.trailer.is_none()
                     // A download's own file: its title's source is well.
                     && self.copy_played.is_none()
                 {
@@ -1106,6 +1145,7 @@ impl Shell {
                 // The viewer chose to watch the credits: the next episode
                 // is offered at the end, not counted down to.
                 let stayed = session.credits.dismissed;
+                let trailer = session.trailer.is_some();
                 let opening = self.openings;
                 let visit = self.discover.open_epoch;
                 cx.spawn_in(window, async move |this, cx| {
@@ -1113,9 +1153,11 @@ impl Shell {
                         saved.await;
                     }
                     // The next episode may have moved on.
-                    let _ = this.update(cx, |shell, _| {
-                        shell.background(crate::background::Command::Reconcile)
-                    });
+                    if !trailer {
+                        let _ = this.update(cx, |shell, _| {
+                            shell.background(crate::background::Command::Reconcile)
+                        });
+                    }
                     let _ = this.update_in(cx, |shell, window, cx| match after {
                         AfterStop::Quit => shell.shutdown(cx),
                         AfterStop::Switch(profile) => shell.switch_profile(profile, window, cx),
@@ -1208,10 +1250,11 @@ pub(crate) fn prepare(
             Source::Torrent { info_hash, file } => {
                 subtitles::media_key(Some(info_hash), *file, None)
             }
+            Source::Trailer(_) => String::new(),
         },
         release: match &source {
             Source::File(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()),
-            Source::Torrent { .. } => None,
+            Source::Torrent { .. } | Source::Trailer(_) => None,
         },
         ..Default::default()
     };
@@ -1221,7 +1264,7 @@ pub(crate) fn prepare(
     let media = prepared.media.clone();
     let torrent = match &source {
         Source::Torrent { info_hash, file } => Some((info_hash.clone(), *file)),
-        Source::File(_) => None,
+        Source::File(_) | Source::Trailer(_) => None,
     };
     let library = store.run_blocking(move |r| {
         let context = r.work_context(work)?;

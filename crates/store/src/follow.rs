@@ -1067,6 +1067,7 @@ mod tests {
             seasons: vec![1],
             network: None,
             timezone: None,
+            videos: None,
         };
         let episodes: Vec<CatalogEpisode> = dates
             .iter()

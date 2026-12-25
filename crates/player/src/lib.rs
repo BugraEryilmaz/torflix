@@ -17,7 +17,7 @@ use ffi::{END_EOF, Mpv, Update};
 pub use framing::{Action, Edge, Framing, SHAPES, shape_name};
 pub use pictures::{NoPicture, Picture, Pictures};
 use stream::{Input, ReadFailure};
-pub use stream::{Progress, ReadSeek, Source};
+pub use stream::{Media, Progress, ReadSeek, Source, Web};
 use torflix_core::policy::switch::{self, Compat, Handoff};
 pub use torflix_core::policy::tracks::{Track, TrackKind};
 pub use torflix_core::policy::watch::End;
@@ -26,6 +26,9 @@ pub use torflix_core::policy::watch::End;
 /// metadata that its colours need, or with metadata that cannot be read.
 pub const COLOURS_LOST: &str = "The release is in Dolby Vision only, and the data that its \
                                 colours need is missing or damaged";
+
+/// What is said when addresses stop bringing anything.
+pub const WEB_SILENT: &str = "nothing more arrived";
 
 /// How a session starts, from the profile's and device's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -752,15 +755,32 @@ fn video_output(hardware_decoding: bool) -> Vec<(&'static str, &'static str)> {
 /// returns. libmpv uses it as such, and the patched macOS build dereferences it.
 /// With `options.headless` it is not used.
 pub unsafe fn play(
-    source: Source,
+    media: impl Into<Media>,
     options: &Options,
     host: i64,
     actions: Receiver<Action>,
     requests: Receiver<impl Into<Request>>,
     mut emit: impl FnMut(Snapshot),
 ) -> Result<End, String> {
-    let format = format_of(&source.name)?;
-    let mut status = source.status;
+    let (input, web, mut status) = match media.into() {
+        Media::Source(source) => {
+            let input = Input {
+                size: source.size,
+                reader: source.reader,
+                interrupt: source.interrupt,
+                failed: ReadFailure::default(),
+            };
+            (Some((source.name, input)), None, source.status)
+        }
+        Media::Web(web) => {
+            let status: Status = Box::new(|_| Progress::default());
+            (None, Some(web), status)
+        }
+    };
+    let format = match &input {
+        Some((name, _)) => format_of(name)?,
+        None => "hls",
+    };
     let host = host.to_string();
     // Diagnostics only: the swapchain mode and colorspace mpv chose.
     let log = std::env::var("TORFLIX_MPV_LOG").unwrap_or_default();
@@ -774,7 +794,11 @@ pub unsafe fn play(
         ("load-scripts", "no"),
         ("ytdl", "no"),
         ("osc", "no"),
-        ("access-references", "no"),
+        // A file names nothing else to open. A web video's playlists do.
+        (
+            "access-references",
+            if web.is_some() { "yes" } else { "no" },
+        ),
         ("sub-auto", "no"),
         ("audio-file-auto", "no"),
         ("input-default-bindings", "no"),
@@ -811,18 +835,22 @@ pub unsafe fn play(
         settings.push(("wid", &host));
         settings.extend(video_output(options.hardware_decoding));
     }
+    if let Some(web) = &web {
+        settings.extend([
+            // libmpv does not check whom it talks to unless told so.
+            ("tls-verify", "yes"),
+            ("network-timeout", "15"),
+            ("user-agent", web.agent.as_str()),
+        ]);
+        // The authorities come with macOS; a bundled OpenSSL knows none.
+        #[cfg(target_os = "macos")]
+        settings.push(("tls-ca-file", "/etc/ssl/cert.pem"));
+    }
+    let input = input.map(|(_, input)| input);
     // The playing file's: libmpv ends a file whose read failed as if it
     // played to the end.
-    let mut failed = ReadFailure::default();
-    let mpv = Mpv::new(
-        Input {
-            size: source.size,
-            reader: source.reader,
-            interrupt: source.interrupt,
-            failed: failed.clone(),
-        },
-        &settings,
-    )?;
+    let mut failed = input.as_ref().map(|i| i.failed.clone()).unwrap_or_default();
+    let mpv = Mpv::new(input, &settings)?;
     mpv.hold_files()?;
     mpv.command(&["set", "start", &format!("{:.3}", options.start.max(0.))])?;
     // Added once each file is open: libmpv drops them with every load.
@@ -831,7 +859,8 @@ pub unsafe fn play(
         .iter()
         .map(|path| AddSubtitle::listed(path.clone()))
         .collect();
-    mpv.command(&["loadfile", stream::URI])?;
+    let address = web.as_ref().map_or(stream::URI, |web| web.video.as_str());
+    mpv.command(&["loadfile", address])?;
 
     let began = Instant::now();
     let mut framing = Framing {
@@ -863,6 +892,13 @@ pub unsafe fn play(
     let mut restarted = false;
     // The frame size the crop was made for.
     let mut cropped: Option<(u32, u32)> = None;
+    // The web video that waits for its sound.
+    let mut held: Option<u64> = None;
+    // When addresses last brought something, or were not asked to.
+    let mut heard = began;
+    // The last place known in the file, and its length: at its very end the
+    // player says neither.
+    let mut reached: Option<(f64, f64)> = None;
     loop {
         match mpv.poll() {
             Update::Close => return Ok(End::Stopped),
@@ -878,7 +914,20 @@ pub unsafe fn play(
                     covered = true;
                     cover(&mpv, true)?;
                 }
-                mpv.go_on(id)?;
+                match &web {
+                    // Not waited for here: its address can stay silent.
+                    Some(web) => {
+                        mpv.command_later(&["audio-add", &web.audio, "select"])?;
+                        held = Some(id);
+                    }
+                    None => mpv.go_on(id)?,
+                }
+            }
+            Update::Reply(added) => {
+                added.map_err(|e| format!("The sound could not be opened: {e}"))?;
+                if let Some(id) = held.take() {
+                    mpv.go_on(id)?;
+                }
             }
             Update::Loaded => {
                 loaded = true;
@@ -919,6 +968,12 @@ pub unsafe fn play(
                 {
                     // Its data stopped, wherever it had played to.
                     return Err(format!("The file stopped arriving: {why}"));
+                } else if reason == END_EOF
+                    && web.is_some()
+                    && reached.is_none_or(|(at, end)| at + 5. < end)
+                {
+                    // A lost connection ends it like the end of the file.
+                    return Err(WEB_SILENT.into());
                 } else if reason == END_EOF {
                     // The last sample can be half a second short of the end.
                     if let Some(end) = last.duration {
@@ -1165,6 +1220,15 @@ pub unsafe fn play(
                 starving,
             );
             last.summary = progress.summary;
+            reached = last.time.zip(last.duration).or(reached);
+            if !starving || (last.paused && presented) {
+                heard = Instant::now();
+            } else if web
+                .as_ref()
+                .is_some_and(|web| heard.elapsed() >= web.patience)
+            {
+                return Err(WEB_SILENT.into());
+            }
             last.generation = generation;
             last.loaded = loaded;
             last.presented = presented;

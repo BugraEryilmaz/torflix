@@ -109,6 +109,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Enter or P", "Play the movie or episode"),
             ("M", "Mark the episode watched or unwatched"),
             ("[ and ]", "Previous or next season"),
+            ("T", "Play the trailer, when there is one"),
             ("F", "Find sources"),
             ("B", "Play the best source"),
             ("Tab, Shift+Tab", "Next or previous button on the page"),

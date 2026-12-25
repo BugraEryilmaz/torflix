@@ -324,6 +324,7 @@ mod tests {
             seasons: vec![1],
             network: None,
             timezone: None,
+            videos: None,
         };
         let episodes: Vec<_> = (1..=4)
             .map(|n| CatalogEpisode {
