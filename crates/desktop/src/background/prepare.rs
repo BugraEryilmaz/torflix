@@ -886,7 +886,8 @@ fn fetch(
             while at < end {
                 if let Some(pace) = pace.as_ref().filter(|_| in_start && start >= header) {
                     pacing.store(true, Ordering::Release);
-                    while pace.ahead(here.load(Ordering::Acquire)) && !cancel.is_cancelled() {
+                    // Over once the watchdog has given the reading up.
+                    while pace.ahead(here.load(Ordering::Acquire)) && !watchdog.is_finished() {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     pacing.store(false, Ordering::Release);
