@@ -276,7 +276,8 @@ fn dolby_vision_only(mpv: &Mpv, track: &str) -> bool {
 }
 
 /// Whether such a picture has that metadata, for the frame decoded last,
-/// which is a little ahead of the one shown. None before the first.
+/// which is a little ahead of the one shown. None before the first. FFmpeg
+/// goes on with the last metadata for a frame that has none of its own.
 fn has_its_colours(mpv: &Mpv) -> Option<bool> {
     let matrix = mpv.get("video-dec-params/colormatrix");
     (matrix != "—").then(|| matrix == "dolbyvision")
@@ -846,8 +847,8 @@ pub unsafe fn play(
     let mut current: Option<i64> = None;
     let mut retired: Vec<i64> = Vec::new();
     let mut loaded = false;
-    // The file is in Dolby Vision only. Its picture is black until its
-    // colours are known to be right, from before a frame of it is decoded.
+    // The file is in Dolby Vision only. Its picture is black from before a
+    // frame of it is decoded until one with its metadata is out.
     let mut dolby_vision = false;
     let mut covered = false;
     // The player says so once a file's first frame is out.
@@ -882,10 +883,6 @@ pub unsafe fn play(
             Update::Loaded => {
                 loaded = true;
                 dolby_vision = dolby_vision_only(&mpv, "current-tracks/video");
-                if covered && !dolby_vision {
-                    covered = false;
-                    cover(&mpv, false)?;
-                }
                 for add in &externals {
                     if let Err(e) = add_subtitle(&mpv, add) {
                         notice = format!("Cannot load a subtitle file: {e}");
@@ -938,24 +935,22 @@ pub unsafe fn play(
             _ => {}
         }
 
-        if dolby_vision {
-            match has_its_colours(&mpv) {
-                Some(true) if covered => {
-                    covered = false;
-                    cover(&mpv, false)?;
-                }
-                // At any time: the data can be lost half way.
-                Some(false) => {
-                    dolby_vision = false;
-                    let _ = cover(&mpv, true);
-                    covered = true;
-                    if pending.is_none() {
-                        return Err(COLOURS_LOST.into());
-                    }
-                    failure.get_or_insert_with(|| COLOURS_LOST.into());
-                }
-                _ => {}
+        // At any time: the data can be lost half way.
+        if dolby_vision && has_its_colours(&mpv) == Some(false) {
+            // Nothing more of this file counts.
+            (loaded, presented, dolby_vision) = (false, false, false);
+            covered = true;
+            let _ = cover(&mpv, true);
+            if pending.is_none() {
+                return Err(COLOURS_LOST.into());
             }
+            failure.get_or_insert_with(|| COLOURS_LOST.into());
+        }
+        // Not before the file's own frame is out: until then libmpv shows
+        // the last one of the file before it, which may be in wrong colours.
+        if covered && presented {
+            covered = false;
+            cover(&mpv, false)?;
         }
 
         match actions.try_recv() {
