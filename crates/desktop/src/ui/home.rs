@@ -163,6 +163,12 @@ impl Shelf {
         self.card.get() + GAP
     }
 
+    /// How high its cards are, by the highest.
+    fn height(&self, rem: Pixels) -> Pixels {
+        let left = self.works.iter().any(|w| w.left_of_series.is_some());
+        crate::ui::card::card_height(self.card.get(), rem, left)
+    }
+
     /// How long the row is, from the first card to the end of the last.
     fn length(&self) -> f32 {
         (self.works.len() as f32 * self.stride() - GAP).max(0.)
@@ -448,8 +454,8 @@ impl Page {
 /// One reading of Home at a time: whatever is asked during it is answered
 /// by one more after it.
 #[derive(Default)]
-struct Reading {
-    on: bool,
+pub(crate) struct Reading {
+    pub(crate) on: bool,
     #[cfg(test)]
     times: usize,
     /// How often the shelves were filled from one.
@@ -599,7 +605,7 @@ pub struct Shell {
     /// its cards are in order, the first of each shelf is the chosen one.
     fresh_visit: bool,
     /// Home being read again, and what was asked meanwhile.
-    reading: Reading,
+    pub(crate) reading: Reading,
     /// News from background work that is still coming in.
     pub(crate) news: News,
     /// The page shown last, the title it was of, and how many times either
@@ -1280,8 +1286,12 @@ impl Shell {
         })
     }
 
+    /// A card to change where it is, such as by live progress. Home no
+    /// longer shows what was read, so the next reading fills it, also one
+    /// that finds nothing new.
     pub(crate) fn card_mut(&mut self, card: u64) -> Option<&mut Work> {
         let (shelf, item) = self.find(card)?;
+        self.reading.shown = None;
         Some(&mut self.shelves[shelf].works[item])
     }
 
@@ -1377,7 +1387,7 @@ impl Shell {
             self.settings_page.taste.reset();
         }
         self.apply_saved(&active.saved, select, window, cx);
-        self.reading.shown = Some((active.digest, false));
+        self.shows(active.digest, false);
         self.focus_shelf(window, cx);
         if self.welcome.is_some() {
             self.focus_welcome(window, cx);
@@ -1486,10 +1496,13 @@ impl Shell {
                 match saved {
                     // The profile may have changed while this was loading.
                     Ok((digest, saved)) if current == Some(profile) => {
+                        // Also where nothing shown changed: the minute's look
+                        // takes the time once it passed.
+                        shell.airs = saved.airs;
                         if card.is_some() || !shell.shows_already(digest, window) {
                             let held = card.is_none() && shell.holds_places(window);
                             shell.apply_saved(&saved, card, window, cx);
-                            shell.reading.shown = Some((digest, held));
+                            shell.shows(digest, held);
                         }
                     }
                     Ok(_) => {}
@@ -1509,6 +1522,12 @@ impl Shell {
     /// order when Home comes up, or while another window is in front.
     fn holds_places(&self, window: &Window) -> bool {
         self.page == Page::Home && self.arranged && window.is_window_active()
+    }
+
+    /// Home was filled from the reading of this digest. While a film plays
+    /// its card shows live progress instead, which the next one puts right.
+    fn shows(&mut self, digest: u64, held: bool) {
+        self.reading.shown = self.session.is_none().then_some((digest, held));
     }
 
     /// Home shows what was read already, each card where it would go now.
@@ -1999,6 +2018,7 @@ impl Shell {
         if !self.restart_after_quit {
             crate::platform::instance::quitting(&self.paths.data);
         }
+        Self::put_away(cx);
         if self.page == Page::Home {
             self.note_shown();
         }
@@ -2018,11 +2038,10 @@ impl Shell {
         }
     }
 
-    /// Stop background work, close the database after its queued writes,
-    /// then end the app.
-    pub(crate) fn shutdown(&mut self, cx: &mut Context<Self>) {
-        // The viewer is done with the window. What follows may wait for a
-        // transfer to stop. Windows of tests are not there to hide.
+    /// The viewer is done with the window. What follows may take a moment:
+    /// libmpv lets go of a large film, and a transfer stops. Windows of tests
+    /// are not there to hide.
+    fn put_away(cx: &mut Context<Self>) {
         #[cfg(not(test))]
         cx.defer(|cx| {
             for window in cx.windows() {
@@ -2031,6 +2050,13 @@ impl Shell {
                 });
             }
         });
+        let _ = cx;
+    }
+
+    /// Stop background work, close the database after its queued writes,
+    /// then end the app.
+    pub(crate) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        Self::put_away(cx);
         let stopped = self.background.as_ref().map(Background::stop);
         // Unsent changes stay queued for the next launch; a request in
         // flight is not waited for.
@@ -2214,11 +2240,7 @@ impl Shell {
                     .aria_orientation(Orientation::Horizontal)
                     .relative()
                     .w_full()
-                    .h(crate::ui::card::card_height(
-                        card,
-                        window.rem_size(),
-                        shelf.works.iter().any(|w| w.left_of_series.is_some()),
-                    ))
+                    .h(shelf.height(window.rem_size()))
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&shelf.scroll)
@@ -2241,7 +2263,8 @@ impl Shell {
                                         // A shelf may have come near as others
                                         // above it went.
                                         let view = page.bounds();
-                                        let came = !near && close(bounds.top(), bounds.top(), view);
+                                        let (top, bottom) = (bounds.top(), bounds.bottom());
+                                        let came = !near && close(top, bottom, view);
                                         if came
                                             || (left - used.0).abs() > 0.5
                                             || (width - used.1).abs() > 0.5
@@ -2252,7 +2275,10 @@ impl Shell {
                                     |_, _, _, _| {},
                                 )
                                 .absolute()
-                                .size_0()
+                                .top_0()
+                                .left_0()
+                                .w_0()
+                                .h_full()
                             }),
                     ),
             )
@@ -2274,8 +2300,7 @@ impl Shell {
             }
             // Not laid out yet: every row is about as high as its cards.
             None => {
-                let rem = window.rem_size();
-                let row = crate::ui::card::card_height(self.shelves[index].card.get(), rem);
+                let row = self.shelves[index].height(window.rem_size());
                 row * index as f32 <= window.viewport_size().height
             }
         }

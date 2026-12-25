@@ -5,17 +5,18 @@
 //!
 //! `TORFLIX_PERF_DATA` names a folder to keep the library and its posters
 //! in, for runs of the whole app on it, and `TORFLIX_PERF_VIDEO` a video
-//! that is first in its Continue Watching. `TORFLIX_PERF_TORRENT` names a
-//! `.torrent` whose video is the next episode of a series Ada follows. See
+//! that is first in its Continue Watching, or several with `;` between
+//! them. `TORFLIX_PERF_TORRENT` names a `.torrent` whose video is the next
+//! episode of a series Ada follows, and comes after those. See
 //! `docs/performance.md`.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gpui::{TestAppContext, VisualTestContext, px, size};
-use torflix_core::ProfileId;
 use torflix_core::catalog::{CatalogEpisode, Credit, ExternalId, TitleKind, ids};
 use torflix_core::policy::watch::{Checkpoint, Reason};
+use torflix_core::{ProfileId, WorkId};
 use torflix_store::{
     Because, Card, CatalogLink, Db, Imported, Mark, Picked, Repo, Store, TitleRef, What, now_ms,
 };
@@ -30,9 +31,10 @@ const SEASONS: u32 = 6;
 const EPISODES: u32 = 10;
 const FILMS: usize = 2000;
 const DAY: i64 = 86_400_000;
-/// Series of 75 episodes. The store keeps some 650 of them in memory once
-/// read: the first are fewer, the others two sizes past that.
-const MANY: [usize; 3] = [500, 1000, 2000];
+/// Series of 75 episodes. The store keeps 657 of them in memory once read:
+/// the first are fewer, the others far more, so that what each further one
+/// costs can be told.
+const MANY: [usize; 4] = [500, 1500, 2500, 3500];
 
 fn poster(n: usize) -> Option<String> {
     Some(format!("/perf{n}.jpg"))
@@ -216,9 +218,10 @@ fn paint(folder: &Path) {
     }
 }
 
-/// `video` is what Ada watched last, at its start.
-fn started(r: &Repo, ada: ProfileId, video: &Path) -> anyhow::Result<()> {
-    let work = r.add_local_file(video, std::fs::metadata(video)?.len())?.id;
+/// `work` is what Ada watched last, at its start.
+fn started(r: &Repo, ada: ProfileId, work: WorkId) -> anyhow::Result<()> {
+    // Those started in one millisecond are in no order.
+    std::thread::sleep(Duration::from_millis(5));
     let revision = r.start_playback(ada, work)?.revision;
     let checkpoint = Checkpoint {
         position_ms: 1_000,
@@ -256,6 +259,7 @@ fn arriving(r: &Repo, ada: ProfileId, metainfo: &[u8], folder: &Path) -> anyhow:
         episode: Some((1, 2)),
     };
     r.link_work(work.id, &link, "Arriving · Episode 2")?;
+    started(r, ada, work.id)?;
     let mut settings = r.profile_settings(ada)?;
     settings.prepare = true;
     r.save_profile_settings(ada, &settings)?;
@@ -264,18 +268,21 @@ fn arriving(r: &Repo, ada: ProfileId, metainfo: &[u8], folder: &Path) -> anyhow:
     r.save_device_settings(&device)
 }
 
-/// Prints the median and the worst of `times`.
-fn say(what: &str, mut times: Vec<Duration>) {
+/// Prints the quickest, the median and the worst of `times`, and returns the
+/// quickest: what else the computer does falls on it least.
+fn say(what: &str, mut times: Vec<Duration>) -> Duration {
     times.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1000.;
     println!(
-        "{what:<40} median {:>8.2} ms   worst {:>8.2} ms",
+        "{what:<40} best {:>8.2} ms   median {:>8.2} ms   worst {:>8.2} ms",
+        ms(times[0]),
         ms(times[times.len() / 2]),
         ms(times[times.len() - 1])
     );
+    times[0]
 }
 
-fn timed<T>(what: &str, runs: usize, mut f: impl FnMut() -> T) {
+fn timed<T>(what: &str, runs: usize, mut f: impl FnMut() -> T) -> Duration {
     say(
         what,
         (0..runs)
@@ -285,7 +292,7 @@ fn timed<T>(what: &str, runs: usize, mut f: impl FnMut() -> T) {
                 from.elapsed()
             })
             .collect(),
-    );
+    )
 }
 
 /// The time to build, lay out and paint the whole window.
@@ -314,16 +321,21 @@ fn a_large_library(cx: &mut TestAppContext) {
     let file = kept.unwrap_or_else(|| folder.path().into());
     let store = Store::inline(Db::open(&file.join("perf.db")).unwrap());
     let ada = store.run_blocking(fill).unwrap();
-    if let Some(video) = std::env::var_os("TORFLIX_PERF_VIDEO") {
-        store
-            .run_blocking(move |r| started(r, ada, Path::new(&video)))
-            .unwrap();
-    }
     if let Some(torrent) = std::env::var_os("TORFLIX_PERF_TORRENT") {
         let metainfo = std::fs::read(torrent).unwrap();
         let spare = folder.path().to_owned();
         store
             .run_blocking(move |r| arriving(r, ada, &metainfo, &spare))
+            .unwrap();
+    }
+    let videos = std::env::var("TORFLIX_PERF_VIDEO").unwrap_or_default();
+    for video in videos.split(';').rev().filter(|v| !v.is_empty()) {
+        let (video, size) = (video.to_owned(), std::fs::metadata(video).unwrap().len());
+        store
+            .run_blocking(move |r| {
+                let work = r.add_local_file(Path::new(&video), size)?.id;
+                started(r, ada, work)
+            })
             .unwrap();
     }
     let read = |what: &str, f: fn(&Repo, ProfileId)| {
@@ -445,6 +457,7 @@ fn a_large_library(cx: &mut TestAppContext) {
 #[ignore = "prints how long things take, and checks nothing"]
 fn more_series_than_are_kept() {
     println!();
+    let mut before = None;
     for count in MANY {
         let store = Store::inline(Db::open_in_memory().unwrap());
         let ada = store
@@ -461,8 +474,13 @@ fn more_series_than_are_kept() {
                 Ok(ada)
             })
             .unwrap();
-        timed(&format!("Read: Home, {count} series begun"), 9, || {
+        let took = timed(&format!("Read: Home, {count} series begun"), 9, || {
             store.run_blocking(move |r| load_saved(r, ada)).unwrap()
         });
+        if let Some((fewer, less)) = before.filter(|(fewer, _)| *fewer > MANY[0]) {
+            let each = took.saturating_sub(less).as_secs_f64() / (count - fewer) as f64;
+            println!("    each one more than {fewer}: {:.0} µs", each * 1e6);
+        }
+        before = Some((count, took));
     }
 }

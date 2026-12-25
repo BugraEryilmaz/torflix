@@ -466,7 +466,8 @@ enum Found {
 }
 
 /// Read all of it, unless it is the very same as last time, as `last` says,
-/// or without one the round the shelves were left by. `lists` asks for TMDB's lists even where a model does without them.
+/// or without one the round the shelves were left by. `lists` asks for
+/// TMDB's lists even where a model does without them.
 async fn gather(
     store: &Store,
     executor: &BackgroundExecutor,

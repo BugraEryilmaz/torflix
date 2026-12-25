@@ -65,7 +65,7 @@ pub(crate) const MEASURED_EVERY: Duration = Duration::from_secs(5);
 /// for meanwhile.
 #[derive(Default)]
 pub(crate) struct Loading {
-    on: bool,
+    pub(crate) on: bool,
     /// Asked for again, and whether by opening the page.
     again: Option<bool>,
     /// Times it was read, for the tests.

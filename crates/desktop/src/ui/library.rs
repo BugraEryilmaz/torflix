@@ -112,10 +112,11 @@ impl Hash for Work {
             suggestion,
             badge,
             copy,
+            left_of_series,
         } = self;
         (id, work, title, detail, caption, source, provisional).hash(state);
         (played.to_bits(), duration.map(f64::to_bits), watched).hash(state);
-        (open, artwork, suggestion, badge, copy).hash(state);
+        (open, artwork, suggestion, badge, copy, left_of_series).hash(state);
     }
 }
 

@@ -10,13 +10,13 @@ What Torflix is held to, how it is measured, and what keeps it there. The number
 cargo test --release --locked -p torflix-desktop perf:: -- --ignored --nocapture --test-threads 1
 ```
 
-"Read" lines are one transaction each, as the store runs them. "Frame" lines are the interface's part of a frame: building, layout and paint commands, without the graphics card. A frame at 120 Hz has 8.3 ms for all of it. `more_series_than_are_kept` reads Home with 500, 1,000 and 2,000 series begun, on either side of what the store keeps in memory.
+"Read" lines are one transaction each, as the store runs them. "Frame" lines are the interface's part of a frame: building, layout and paint commands, without the graphics card. A frame at 120 Hz has 8.3 ms for all of it. `more_series_than_are_kept` reads Home with 500, 1,500, 2,500 and 3,500 series begun; the store keeps 657 of them in memory, and between the others it says what each further one costs, by the quickest reading of each.
 
-**In the app, on Windows.** `tools/perf/perf.py` runs the program on a Windows desktop of its own: nothing shows, takes the focus or reaches the desktop in use. It works on a copy of the library and a dead proxy keeps it off the network. First keep the library of that test, its posters and a video that is first in Continue Watching:
+**In the app, on Windows.** `tools/perf/perf.py` runs the program on a Windows desktop of its own: nothing shows, takes the focus or reaches the desktop in use. It works on a copy of the library and a dead proxy keeps it off the network. Windows keeps programs that show nothing on the desktop in use to the slow cores of a processor that has two kinds, which doubles most times; Torflix in use is in front, so the tool asks for the fast ones, as the test does. First keep the library of that test, its posters and a video that is first in Continue Watching:
 
 ```powershell
 ffmpeg -f lavfi -i testsrc2=s=1920x1080:r=24 -f lavfi -i sine=440 -t 120 -c:v libx264 -g 48 -pix_fmt yuv420p -c:a aac C:/perf/film.mkv
-$env:TORFLIX_PERF_DATA = "C:/perf"; $env:TORFLIX_PERF_VIDEO = "C:/perf/film.mkv"
+$env:TORFLIX_PERF_DATA = "C:/perf"; $env:TORFLIX_PERF_VIDEO = "C:/perf/film.mkv"    # or several, with ; between them
 cargo test --release --locked -p torflix-desktop perf::a_large_library -- --ignored --nocapture
 ```
 
@@ -28,10 +28,13 @@ python tools/perf/perf.py play --data C:/perf new.exe            # --cold: as af
 python tools/perf/perf.py mpv --video C:/perf/film.mkv
 python tools/perf/perf.py scroll --data C:/perf --runs 3 new.exe
 python tools/perf/perf.py idle --data C:/perf --runs 3 new.exe
+python tools/perf/perf.py empty --data C:/perf --runs 3 target/release/examples/empty_window.exe
 python tools/perf/perf.py redraws --data C:/perf --runs 1 new.exe
-python tools/perf/perf.py session --data C:/perf --runs 1 --minutes 30 new.exe
+python tools/perf/perf.py session --data C:/perf --runs 1 --minutes 30 --films 3 new.exe
 python tools/perf/perf.py drops --data C:/perf --runs 1 --video C:/perf/uhd-hdr.mkv new.exe
 ```
+
+`empty` runs the example `empty_window` (`cargo build --release --locked -p torflix-desktop --example empty_window`): what is left of `idle` beyond it is Torflix's. `session` plays the first `--films` cards of Continue Watching in turn; with `--seed` and `--video` as for `quit` below, one of them comes from a seeder.
 
 `launch` with `recommender.safetensors` and `catalog` copied into the folder measures a start with the recommendation model. The first of each program makes the day's suggestions and reads it; the others do not.
 
@@ -59,7 +62,8 @@ What the numbers mean:
 | Uncovered | the same; the log's `Picture uncovered` | the frame after the first one without the opening card |
 | libmpv, first picture | a libmpv handle is made with the settings Torflix gives it | its first picture: in a process that has drawn nothing yet, and once more in the same one. The second is what to hold `play` against, since the app has drawn long before |
 | Frame, sideways or up and down | a frame begins | the next one does, while `--bench-of` moves something in each |
-| First frame of a page | the page was asked for | its first frame is over |
+| Page asked for to its first frame | the page is asked for, before anything of it is made | the frame after its first one begins |
+| Page asked for to it being read | the same | the first frame built with nothing left to read for it |
 | Drawn in 15 s | nothing happens | times Torflix built its window |
 | Quit with a transfer | the window is closed while an episode arrives | the process is gone |
 | Started again meanwhile | the second process is created | its first frame, for which it waits until the first has quit |
@@ -70,35 +74,38 @@ What the numbers mean:
 
 Windows now and then takes seconds, once a minute, to clear a process away that has ended. It came in clusters, to every build alike: nothing of Torflix runs in it, one thread is left and uses no processor time. The window is gone and the data folder unlocked by then, so Torflix can be started again.
 
+Other programs that start or end can also hold the graphics driver, and with it every program that draws: once, while a browser was started over and over beside it, a bare Direct3D device took 5 s to make with no Torflix running, and a launch 50 s. A frame of 100 ms or more beside an ordinary "Element build", or a first picture of seconds, is that until it comes back without them. Run it again.
+
 ## Where it stands
 
-On 25 December 2026, in turns with 0.7.1 on the same computer, which was busy with other builds. The library is the large one above. Quieter, the same launch took 202 ms against 282, and the first picture came after 158.
+On 25 December 2026, in turns with 0.7.1 on the same computer. The library is the large one above; with 40 films and 12 series the first frame takes 206 ms, and took 217.
 
 | | 0.7.1 | Now |
 | --- | --- | --- |
-| First frame, from the process | 549 ms | 419 ms |
-| Processor time 2.5 s later | 1,453 ms | 875 ms |
-| The same 8 s later, with the recommendation model | 2,500 ms | 1,016 ms |
-| Most memory at that launch | 621 MB | 224 MB, and 520 MB for the first one of a day |
-| First picture of a file | 1,043 ms | 229 ms, and 441 ms for the first film after an install |
-| Window gone after closing it, and quit | 81 ms | 3 ms, and 10 ms |
-| Quit while an episode arrives | not measured | 391 ms |
+| First frame, from the process | 298 ms | 220 ms |
+| Processor time 2.5 s later | 1,164 ms | 704 ms |
+| The same 8 s later, with the recommendation model | 2,672 ms | 922 ms |
+| Most memory at that launch | 617 MB | 229 MB, and 517 MB for the first one of a day |
+| First picture of a file | 862 ms | 154 ms, and 282 ms for the first film after an install |
+| Window gone after closing it, and quit | 71 ms | 2 ms, and 15 ms |
+| Window gone while a file plays, and quit | 166 ms | 2 ms, and 154 ms |
+| Quit while an episode arrives | not measured | 182 ms |
 
-Frames came every 8.3 ms, 99 of 100 within 8.6, with shelves, Home and Activity scrolled and pages changed. In 30 minutes of 489 rounds of browsing and 62 plays, private memory stayed between 252 and 263 MB from the second minute on, but for one reading of 320. Of a 4K HDR film of 30 Mbit/s no frame was dropped in 20 s.
+Frames came every 8.3 ms, 99 of 100 within 8.7, with shelves, Home and Activity scrolled and pages changed. The first frame of a page was over 16 ms after it was asked for, two frames of the display, and what was read for it was there within 25. In 30 minutes of 497 rounds of browsing and 63 plays, private memory stayed between 256 and 274 MB from the second minute on. Of a 4K HDR film of 30 Mbit/s no frame was dropped in six runs of 20 s, and 8 in a seventh. Each series past the store's cache costs 52 µs, at 2,000 as at 3,000 of them. A window in view takes some 1 % of a core at rest, of which an empty GPUI window takes 0.7; hidden, 0.5 and 0.3.
 
 ## What keeps it there
 
-**Launch.** Home is read on the database's thread while the graphics start. What runs in the background, sync and updates begin with the window. Suggestions are not made again: `pick_rounds` holds what the shelves were last made from, and a start with nothing new leaves the recommendation model and the catalog of series, which are 260 MB, on the disk. Once a day, and after anything they are made from changed, they are read, each table straight to where it stays.
+**Launch.** Of the 0.6 s of processor time a start with the large library takes, some 0.25 s go to the graphics and the first frame, 0.25 s to the 40 posters in and near the view, on other threads, and 0.1 s to the database. Next to nothing follows the first frame. Home is read on the database's thread while the graphics start. What runs in the background, sync and updates begin with the window. Suggestions are not made again: `pick_rounds` holds what the shelves were last made from, and a start with nothing new leaves the recommendation model and the catalog of series, which are 260 MB, on the disk. Once a day, and after anything they are made from changed, they are read, each table straight to where it stays.
 
 **Reading.** The store keeps every statement it prepared, the titles it read (up to 50,000 rows, some 12 MB; what does not fit is read each time), and the last history until something is written. A query about one series must not go through the whole history: `EXPLAIN QUERY PLAN` is checked by a test for those where SQLite once chose to.
 
-**Reacting.** News from the background is shown at once, and what follows within 400 ms together. One reading of Home, and one of Activity, runs at a time, with one more after it if it was asked for meanwhile. What waits is kept through a change of page or profile. Home is laid out again only if its digest changed. The cache folder is measured at most every five seconds, and only for Activity.
+**Reacting.** News from the background is shown at once, and what follows within 400 ms together. One reading of Home, one of Activity and one of Downloads runs at a time, with one more after it if it was asked for meanwhile. What waits is kept through a change of page or profile. Home is laid out again only if its digest changed, or if a film that plays wrote its progress on a card since. The cache folder is measured at most every five seconds, and only for Activity.
 
 **Drawing.** Cards of shelves, and rows of Activity, more than half a view away are not made: their place is kept. When something that only keeps its place comes into view as the page is laid out, the page is drawn again at once. With a screen reader, or once Tab went into Activity, all of them are made. Nothing is read from the database, the disk or the credential store while drawing. Files the viewer adds, moves or loads as subtitles are looked at on a thread of their own: their drive may sleep. At most 160 decoded posters stay in memory.
 
 **Playing.** A file on the disk does not wait for a transfer to stop. libmpv compiles its shaders for each film unless it has a folder to keep them in: `shaders` in the cache folder is that, and Torflix keeps it under 48 MiB. A switch to a torrent waits, as a torrent does from the start: two engines never write one cache entry. The player looks every 20 ms for the picture until it is out, and twice a second from then on.
 
-**Quitting.** The window goes first. A transfer is told to stop and what its engine leaves behind ends on a thread of its own. Torflix started again meanwhile waits for the lock on the data folder.
+**Quitting.** The window goes first. A transfer is told to stop and what its engine leaves behind ends on a thread of its own. Quitting waits at most ten seconds for it: what it had written is then checked again when it is used next, as after a crash. Torflix started again meanwhile waits for the lock on the data folder.
 
 **At rest** Torflix does nothing on any page. What a visible window still costs is GPUI's loop, which looks at each window once a frame of the display.
 

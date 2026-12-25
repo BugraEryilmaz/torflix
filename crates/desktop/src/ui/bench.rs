@@ -18,6 +18,8 @@ pub enum Of {
     Home,
     /// Activity, up and down.
     Activity,
+    /// The same once Tab went into the page: every row of it is made.
+    ActivityTab,
     /// One page after the other, twice a second.
     Pages,
     /// Each page with nothing going on, as in ordinary use: the background
@@ -33,6 +35,7 @@ impl std::str::FromStr for Of {
             "shelf" => Self::Shelf,
             "home" => Self::Home,
             "activity" => Self::Activity,
+            "activity-tab" => Self::ActivityTab,
             "pages" => Self::Pages,
             "idle" => Self::Idle,
             _ => return Err(()),
@@ -63,12 +66,17 @@ pub(crate) struct Bench {
     last: Option<Instant>,
     intervals: Vec<f32>,
     renders: Vec<f32>,
-    /// The page shown, when it goes, and whether the frame drawn last was
-    /// its first.
+    /// The page shown, and when it goes.
     page: usize,
     turn: Instant,
+    /// When a page was asked for whose first frame is not over, and whether
+    /// that is being drawn.
+    asked: Option<Instant>,
     new: bool,
     firsts: Vec<f32>,
+    /// The same for a page that is still read.
+    reading: Option<Instant>,
+    reads: Vec<f32>,
 }
 
 impl Bench {
@@ -117,7 +125,7 @@ impl Shell {
                 self.current = self.shelves.len() - 1;
                 self.page_scroll.scroll_to_item(self.current);
             }
-            Of::Activity => self.show_activity(window, cx),
+            Of::Activity | Of::ActivityTab => self.show_activity(window, cx),
             Of::Idle => return self.bench_idle(time, window, cx),
             Of::Home | Of::Pages => {}
         }
@@ -133,8 +141,11 @@ impl Shell {
             renders: Vec::new(),
             page: 0,
             turn: now + PAGE,
+            asked: None,
             new: false,
             firsts: Vec::new(),
+            reading: None,
+            reads: Vec::new(),
         });
     }
 
@@ -180,11 +191,20 @@ impl Shell {
             let took = (now - last).as_secs_f32() * 1000.;
             bench.intervals.push(took);
             bench.renders.push((now - began).as_secs_f32() * 1000.);
-            if std::mem::take(&mut bench.new) {
-                bench.firsts.push(took);
-            }
         }
         bench.last = Some(now);
+        // A page's first frame is over as the one after it is built.
+        if let Some(asked) = bench.asked
+            && std::mem::replace(&mut bench.new, true)
+        {
+            bench.firsts.push((now - asked).as_secs_f32() * 1000.);
+            (bench.asked, bench.new) = (None, false);
+        }
+        let read = self.reading.on || self.activity.loading.on || self.downloads.reading;
+        if let Some(asked) = bench.reading.filter(|_| !read) {
+            bench.reads.push((now - asked).as_secs_f32() * 1000.);
+            bench.reading = None;
+        }
         if now < bench.until {
             match bench.of {
                 Of::Shelf => {
@@ -198,17 +218,22 @@ impl Shell {
                 }
                 Of::Home => bench.go(&self.page_scroll),
                 Of::Activity => bench.go(&self.activity.scroll),
+                Of::ActivityTab => {
+                    if self.activity.loaded && self.activity.focus.is_focused(window) {
+                        window.focus_next(cx);
+                    }
+                    bench.go(&self.activity.scroll)
+                }
                 Of::Pages if now >= bench.turn => {
                     bench.turn = now + PAGE;
                     bench.page = (bench.page + 1) % PAGES.len();
                     let page = PAGES[bench.page];
                     cx.defer_in(window, move |shell, window, cx| {
-                        shell.bench_page(page, window, cx);
                         if let Some(bench) = &mut shell.bench {
-                            // The frame drawn next is its first.
-                            bench.last = None;
-                            bench.new = true;
+                            let now = Some(Instant::now());
+                            (bench.asked, bench.reading, bench.new) = (now, now, false);
                         }
+                        shell.bench_page(page, window, cx);
                     });
                 }
                 Of::Pages | Of::Idle => {}
@@ -227,6 +252,7 @@ impl Shell {
         say("Frame interval", bench.intervals);
         say("Element build", bench.renders);
         say("First frame of a page", bench.firsts);
+        say("A page with what was read for it", bench.reads);
         self.quit(cx);
     }
 }

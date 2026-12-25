@@ -14,6 +14,7 @@ that failed too.
 """
 
 import argparse
+import contextlib
 import ctypes
 import ctypes.wintypes as w
 import json
@@ -113,7 +114,18 @@ def spawn(command, printed):
     kernel.CloseHandle(w.HANDLE(output))
     if not made:
         raise RuntimeError(f"cannot start: error {ctypes.get_last_error()}")
+    in_front(w.HANDLE(info.process))
     return info
+
+
+def in_front(process):
+    """Windows keeps a program that shows nothing on the desktop in use to
+    the slow cores of a processor that has two kinds. In use Torflix is in
+    front and gets the fast ones, so this one does too."""
+    # PROCESS_POWER_THROTTLING_STATE: version 1, execution speed, not limited.
+    state = (w.ULONG * 3)(1, 1, 0)
+    if not kernel.SetProcessInformation(process, 4, ctypes.byref(state), ctypes.sizeof(state)):
+        print(f"    still on the slow cores: error {ctypes.get_last_error()}")
 
 
 class App:
@@ -302,7 +314,7 @@ def launch(start, options):
 
 def idle(start, options):
     """Each page left alone, and the window hidden. The clock of processor
-    time ticks every 15.6 ms: over 15 s that is a tenth of a percent."""
+    time ticks every 15.6 ms: over 30 s that is a twentieth of a percent."""
     found = {}
     with start() as app:
         app.window()
@@ -316,11 +328,11 @@ def idle(start, options):
             time.sleep(2)
             if options.shots:
                 app.shot(options.out / f"{page.lower()}.png")
-            found[f"{page} (% of a core)"] = app.load(15)
+            found[f"{page} (% of a core)"] = app.load(30)
         app.key("Home")
         app.hide()
         time.sleep(1)
-        found["hidden (% of a core)"] = app.load(15)
+        found["hidden (% of a core)"] = app.load(30)
         found["private (MB)"], found["most (MB)"] = app.memory()
         return found | app.close()
 
@@ -341,10 +353,14 @@ def scroll(start, _):
     """A shelf sideways, Home and Activity up and down, and one page after
     the other: how evenly frames come."""
     found = {}
-    for of in ["shelf", "home", "activity", "pages"]:
+    names = {
+        "First frame of a page": "page asked for to its first frame",
+        "A page with what was read for it": "page asked for to it being read",
+    }
+    for of in ["shelf", "home", "activity", "activity-tab", "pages"]:
         for line in own(start, of, 8, 40):
-            if timed := re.match(r"(Frame interval|First frame of a page): (.*)", line):
-                name = f"{of}, frame" if timed[1].startswith("Frame") else "first frame of a page"
+            if timed := re.match(rf"(Frame interval|{'|'.join(names)}): (.*)", line):
+                name = names.get(timed[1], f"{of}, frame")
                 for quantile, ms in re.findall(r"(p50|p95|p99|max) ([\d.]+) ms", timed[2]):
                     found[f"{name} {quantile} (ms)"] = float(ms)
     return found
@@ -354,6 +370,20 @@ def redraws(start, _):
     """How often each page is drawn while nothing happens."""
     lines = own(start, "idle", 15, 150)
     return {f"{m[1]} drawn in 15 s": int(m[2]) for line in lines if (m := re.match(r"(\w+): drawn (\d+)", line))}
+
+
+def empty(start, _):
+    """What a window costs with nothing in it: give this the example
+    `empty_window` instead of Torflix."""
+    with start() as app:
+        app.window()
+        time.sleep(5)
+        found = {"empty (% of a core)": app.load(30)}
+        app.hide()
+        time.sleep(1)
+        found["empty and hidden (% of a core)"] = app.load(30)
+        found["private (MB)"], found["most (MB)"] = app.memory()
+        return found | app.close()
 
 
 def play(start, options):
@@ -369,11 +399,12 @@ def play(start, options):
         app.key("Enter")
         picture, _ = app.said(r"First picture (\d+) ms after Play")
         uncovered, _ = app.said(r"Picture uncovered (\d+) ms after Play")
-        time.sleep(3)
+        # What the background looks up after a start is over by then.
+        time.sleep(12)
         return {
             "first picture (ms)": picture,
             "uncovered (ms)": uncovered,
-            "playing (% of a core)": app.load(6),
+            "playing (% of a core)": app.load(10),
             "private (MB)": app.memory()[0],
             **app.close(),
         }
@@ -404,14 +435,7 @@ def quitting(start, options):
     # Nothing of an earlier run is there to be found again.
     media = f"media-{time.time_ns()}"
     address = f"127.0.0.1:{options.port}"
-    seeder = subprocess.Popen(
-        [options.seed.resolve(), options.video.resolve(), "--listen", address, "--rate", "200"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=0x08000000, text=True,
-    )
-    try:
-        # It checks the file first.
-        if "Seeding" not in (said := seeder.stdout.readline()):
-            raise RuntimeError(f"the seeder says {said!r}")
+    with seeding(options, address):
         with start(peer=address, media=media) as app:
             app.window()
             app.said(r"Preparing (\d+) MB", 60)
@@ -430,10 +454,27 @@ def quitting(start, options):
                 again.window(60)
                 _, shown = again.said(r"First frame after (\d+) ms", 60)
                 again.close()
-        return {"quit with a transfer running (ms)": gone, "started again meanwhile, first frame (ms)": shown}
+    shutil.rmtree(options.out / "library-0" / media, ignore_errors=True)
+    return {"quit with a transfer running (ms)": gone, "started again meanwhile, first frame (ms)": shown}
+
+
+@contextlib.contextmanager
+def seeding(options, address):
+    """A seeder of --video at `address`, if --seed names the program."""
+    if not options.seed:
+        yield
+        return
+    seeder = subprocess.Popen(
+        [options.seed.resolve(), options.video.resolve(), "--listen", address, "--rate", "200"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=0x08000000, text=True,
+    )
+    try:
+        # It checks the file first.
+        if "Seeding" not in (said := seeder.stdout.readline()):
+            raise RuntimeError(f"the seeder says {said!r}")
+        yield
     finally:
         seeder.kill()
-        shutil.rmtree(options.out / "library-0" / media, ignore_errors=True)
 
 
 def folder_size(folder):
@@ -457,9 +498,12 @@ def allocated(file):
 
 def session(start, options):
     """An evening of use, over and over for --minutes: Home scrolled, pages
-    and title pages opened, titles searched for, and the video played."""
+    and title pages opened, titles searched for, and the first --films cards
+    of Continue Watching played in turn. With --seed, one of them can come
+    from a seeder on this computer as it plays."""
     held, films = [], 0
-    with start() as app:
+    address = f"127.0.0.1:{options.port}"
+    with seeding(options, address), start(peer=address) as app:
         app.window()
         time.sleep(4)
         until = time.perf_counter() + options.minutes * 60
@@ -487,6 +531,10 @@ def session(start, options):
             if turn % 8 == 0:
                 time.sleep(0.3)
                 app.key("First")
+                # The one played last is first: the last of them is the one
+                # not played for longest.
+                for _ in range(options.films - 1):
+                    app.key("Right")
                 app.key("Enter")
                 app.said(r"First picture (\d+) ms after Play", nth=films)
                 films += 1
@@ -587,7 +635,7 @@ def mpv_shows(mpv, options):
 
 
 WHAT = {
-    "launch": launch, "idle": idle, "redraws": redraws, "scroll": scroll, "play": play,
+    "launch": launch, "idle": idle, "empty": empty, "redraws": redraws, "scroll": scroll, "play": play,
     "drops": drops, "quit": quitting, "session": session,
 }
 
@@ -600,6 +648,7 @@ def main():
     options.add_argument("--runs", type=int, default=5, help="runs of each program that count")
     options.add_argument("--settle", type=float, default=2.5, help="seconds a launch is watched for")
     options.add_argument("--minutes", type=float, default=2, help="how long a session goes on")
+    options.add_argument("--films", type=int, default=1, help="how many cards a session plays in turn")
     options.add_argument("--cold", action="store_true", help="play as after an install: no shaders kept")
     options.add_argument("--video", type=Path, help="the file `mpv` and `drops` show, and `quit` fetches")
     options.add_argument("--seed", type=Path, help="torflix-seed.exe, for `quit`")

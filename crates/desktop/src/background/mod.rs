@@ -52,6 +52,12 @@ const WAKE_GAP_MS: i64 = 3 * 60_000;
 const STARTUP_SPREAD_MS: i64 = 5_000;
 /// Playback waits at most this long for a preparation to let go.
 const YIELD_WAIT: Duration = Duration::from_secs(10);
+/// Quitting waits at most this long for a transfer that was told to stop.
+/// What it had written by then is checked again when it is used next, as
+/// after a crash.
+fn quit_wait() -> Duration {
+    Duration::from_secs(if cfg!(test) { 4 } else { 10 })
+}
 /// How long a search waits for the preparation it stopped to leave the
 /// transfers before it reads the starts of sources. Longer than playback
 /// waits: nobody is watching, a preparation that stops still counts what
@@ -552,7 +558,8 @@ impl Coordinator {
         // The search the checks lane runs, if it is one.
         let mut looking: Option<Job> = None;
         let mut transferring = false;
-        let mut quit: Option<async_channel::Sender<()>> = None;
+        // Who waits for the end, and until when.
+        let mut quit: Option<(async_channel::Sender<()>, Instant)> = None;
         let mut checks_cancel = Cancel::new();
         let mut pending = Pending {
             recover: true,
@@ -562,7 +569,10 @@ impl Coordinator {
         };
         let mut last_tick = now_ms();
         loop {
-            let wait = self.wait(checking, transferring, &pending);
+            let wait = match &quit {
+                Some((_, until)) => until.saturating_duration_since(Instant::now()),
+                None => self.wait(checking, transferring, &pending),
+            };
             let command = match receive.recv_timeout(wait) {
                 Ok(command) => Some(command),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -613,13 +623,18 @@ impl Coordinator {
                 Some(Command::Quit(done)) => {
                     checks_cancel.cancel();
                     self.shared.cancel_transfer();
-                    quit = Some(done);
+                    quit = Some((done, Instant::now() + quit_wait()));
                 }
             }
-            // Quitting waits for the transfer, which writes the cache. A
-            // check left running is released at the next start.
-            if let Some(done) = &quit {
-                if !transferring {
+            // Quitting waits for the transfer, which writes the cache, but
+            // not for good. A check left running is released at the next
+            // start.
+            if let Some((done, until)) = &quit {
+                let late = transferring && Instant::now() >= *until;
+                if late {
+                    log::warn!("A preparation did not stop in time for quitting");
+                }
+                if !transferring || late {
                     log::info!("Background work stopped");
                     let _ = done.try_send(());
                     return;

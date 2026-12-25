@@ -256,3 +256,67 @@ fn a_change_of_profile_ends_with_its_own_home(cx: &mut TestAppContext) {
         check(cx);
     }
 }
+
+/// Live progress is written on a card while its film plays. When it ends
+/// and nothing of it was saved, a reading that finds the same as before
+/// still puts the card right.
+#[gpui::test]
+fn a_card_does_not_keep_the_progress_of_a_film_that_ended(cx: &mut TestAppContext) {
+    let store = memory_store();
+    add(&store, "Harbour");
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.run_until_parked();
+    let (shelf, card) = shell.read_with(cx, |s, _| {
+        let shelf = s.shelves.iter().position(|s| !s.works.is_empty()).unwrap();
+        (shelf, s.shelves[shelf].works[0].id)
+    });
+    let _sent = super::session_on(&shell, cx, shelf, 0);
+    // Back on Home while it plays, where one reading has filled it.
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+    cx.run_until_parked();
+    super::snapshot(&shell, cx, 0., 99., 100.);
+    let played = |cx: &mut gpui::VisualTestContext| {
+        shell.update(cx, |s, _| {
+            s.find(card).map(|(a, b)| s.shelves[a].works[b].played)
+        })
+    };
+    // Also where Home was read once more with the film still on.
+    for read in [false, true] {
+        if read {
+            let _sent = super::session_on(&shell, cx, shelf, 0);
+            shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+            super::snapshot(&shell, cx, 0., 99., 100.);
+            shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(played(cx), Some(99.));
+        shell.update_in(cx, |s, window, cx| {
+            s.session = None;
+            s.refresh(None, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(played(cx), Some(0.), "as it is saved");
+    }
+    // From here on the same reading is no reason to fill Home again.
+    let applied = shell.read_with(cx, |s, _| s.reading.applied);
+    shell.update_in(cx, |s, window, cx| s.refresh(None, window, cx));
+    cx.run_until_parked();
+    assert_eq!(shell.read_with(cx, |s, _| s.reading.applied), applied);
+}
+
+/// Downloads is read once at a time too, and once more for all that was
+/// asked meanwhile.
+#[gpui::test]
+fn one_reading_of_downloads_at_a_time(cx: &mut TestAppContext) {
+    let (shell, cx) = open_store(cx, memory_store(), 0, Some("Ada"));
+    cx.run_until_parked();
+    let before = shell.read_with(cx, |s, _| s.downloads.times);
+    shell.update(cx, |s, cx| (0..20).for_each(|_| s.reload_downloads(cx)));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.downloads.times, before + 2);
+        assert!(!s.downloads.reading);
+    });
+}

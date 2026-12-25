@@ -283,13 +283,13 @@ impl Shell {
         self.sync_media();
     }
 
-    /// Settings that apply when the next session starts.
     /// What a torrent waits for before it opens for the player.
     pub(crate) fn transfers_gone(&self) -> crate::background::Alone {
         let background = self.background.as_ref();
         background.map(|b| b.alone()).unwrap_or_default()
     }
 
+    /// Settings that apply when the next session starts.
     fn options(&self) -> Options {
         Options {
             start: 0.,

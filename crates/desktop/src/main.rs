@@ -41,7 +41,7 @@ const USAGE: &str = "Usage: torflix-desktop [<video file|file.torrent|magnet:...
                      [--profile NAME] [--data-dir DIR] [--play] [--peer ADDR]... [--cache DIR] \
                      [--cache-limit MIB] [--samples N] [--artwork-delay MS] [--no-tray] \
                      [--background] [--hidden] [--bench-scroll SECONDS \
-                     [--bench-of shelf|home|activity|pages|idle]] [--version]";
+                     [--bench-of shelf|home|activity|activity-tab|pages|idle]] [--version]";
 
 /// Where torrents are cached and which peers they use.
 #[derive(Clone)]
@@ -146,7 +146,7 @@ fn args() -> Result<Args, String> {
             "--bench-of" => {
                 parsed.bench_of = value(
                     args.next(),
-                    "--bench-of takes shelf, home, activity, pages or idle",
+                    "--bench-of takes shelf, home, activity, activity-tab, pages or idle",
                 )?
             }
             _ if arg.starts_with("--") => return Err(format!("Unexpected option {arg}")),
@@ -489,8 +489,8 @@ fn main() {
                 });
                 let weak = shell.downgrade();
                 // Closing hides to the tray if the viewer wants that. Otherwise
-                // it quits, after libmpv has torn down its native window and
-                // the last progress is saved.
+                // it quits, hidden too, after libmpv has torn down its native
+                // window and the last progress is saved.
                 window.on_window_should_close(cx, move |window, cx| {
                     let hide = has_tray
                         && weak

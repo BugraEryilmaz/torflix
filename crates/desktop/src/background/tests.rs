@@ -1983,3 +1983,42 @@ fn a_file_does_not_wait_for_a_transfer_to_stop() {
     block_on(background.stop());
     store.close_blocking();
 }
+
+/// A transfer that does not stop when it is told to holds up quitting for
+/// so long and no longer.
+#[test]
+fn quitting_does_not_wait_for_good() {
+    let releases = releases_at(200 << 10);
+    let store = Store::spawn(Db::open(&releases.data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    let providers = Arc::new(Fake {
+        listings: vec![("torznab", vec![releases.slow.0.clone()])],
+        searches: AtomicUsize::new(0),
+    });
+    let notifier = Arc::new(Recorded::default());
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        ..Default::default()
+    };
+    let background = start_on(&store, &providers, &releases.config, &notifier, ada, device);
+    follow_series(&store, ada);
+    background.send(Command::Reconcile);
+    until("something to arrive", || {
+        let plans = store.run_blocking(|r| r.plans()).unwrap();
+        plans.iter().any(|p| p.done > 0)
+    });
+    // It ends by writing down how far it came, which it cannot now.
+    let stuck = super::quit_wait() + Duration::from_secs(6);
+    drop(store.run(move |_| {
+        std::thread::sleep(stuck);
+        Ok(())
+    }));
+    let from = Instant::now();
+    block_on(background.stop());
+    let took = from.elapsed();
+    assert!(took >= super::quit_wait(), "gave up after {took:?}");
+    assert!(took < stuck - Duration::from_secs(2), "waited {took:?}");
+    store.close_blocking();
+}

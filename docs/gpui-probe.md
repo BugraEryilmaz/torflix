@@ -37,7 +37,7 @@ Each argument becomes a playable card at the start of Continue Watching. Every o
 | `--artwork-delay MS` | Longest simulated artwork delay, 1500 by default. Cards show a placeholder until their art arrives. |
 | `--no-tray` | Closing the window quits instead of hiding to the tray |
 | `--bench-scroll SECONDS` | Scroll the largest shelf every frame, print frame pacing and quit |
-| `--bench-of WHAT` | With it: `home` or `activity` scrolls that page up and down, `pages` opens one page after the other, `idle` counts how often each page is drawn while nothing happens |
+| `--bench-of WHAT` | With it: `home` or `activity` scrolls that page up and down, `activity-tab` scrolls Activity once Tab went into it, `pages` opens one page after the other, `idle` counts how often each page is drawn while nothing happens |
 
 Set `TORFLIX_MPV_LOG` to a file path to keep libmpv's log, which records the swapchain and colorspace it chose.
 

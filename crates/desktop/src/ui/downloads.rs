@@ -165,6 +165,11 @@ pub struct DownloadsPage {
     job: Option<Job>,
     /// The library was read at least once.
     pub(crate) loaded: bool,
+    /// It is read now, and again after that if it was asked for meanwhile.
+    pub(crate) reading: bool,
+    again: bool,
+    /// Times it was read, for the tests.
+    pub(crate) times: usize,
     /// A download whose Cancel or Delete would delete what it saved: its
     /// row asks first.
     pub(crate) confirm: Option<i64>,
@@ -194,6 +199,9 @@ impl DownloadsPage {
             replaced: HashSet::new(),
             job: None,
             loaded: false,
+            reading: false,
+            again: false,
+            times: 0,
             confirm: None,
             starts_over: false,
             detail: None,
@@ -320,6 +328,12 @@ impl Shell {
     }
 
     pub(crate) fn reload_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.downloads.reading {
+            self.downloads.again = true;
+            return;
+        }
+        self.downloads.reading = true;
+        self.downloads.times += 1;
         let me = self.profile.as_ref().map(|p| p.id);
         let reply = self.store.run(move |r| {
             let list = r.downloads()?;
@@ -352,6 +366,12 @@ impl Shell {
                     cx.notify();
                 }
                 Err(e) => shell.unread("Downloads could not be read.", &e, cx),
+            });
+            let _ = this.update(cx, |shell, cx| {
+                shell.downloads.reading = false;
+                if std::mem::take(&mut shell.downloads.again) {
+                    shell.reload_downloads(cx);
+                }
             });
         })
         .detach();
