@@ -3,7 +3,7 @@
 //! ```text
 //! torflix-release keygen --id ID --secret-out FILE
 //! torflix-release icons [--svg assets/torflix.svg] [--out assets]
-//! torflix-release bundle --version V --bin DIR --mpv DIR --icon FILE --out DIR
+//! torflix-release bundle --version V --bin DIR --mpv DIR --yt-dlp DIR --icon FILE --out DIR
 //! torflix-release manifest --version V --commit SHA --key-id ID --dir DIR
 //! torflix-release verify --version V --dir DIR --keys ID:HEX[,...]
 //! ```
@@ -55,6 +55,7 @@ fn main() {
             &version(&option("version")),
             Path::new(&option("bin")),
             Path::new(&option("mpv")),
+            Path::new(&option("yt-dlp")),
             Path::new(&option("icon")),
             Path::new(&option("out")),
         )
@@ -156,6 +157,21 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
         .map_err(|e| format!("cannot copy {}: {e}", from.display()))
 }
 
+/// Copy the folder `from`, and all it holds, to `to`.
+fn copy_folder(from: &Path, to: &Path) -> Result<()> {
+    let entries = fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let (path, target) = (entry.path(), to.join(entry.file_name()));
+        if path.is_dir() {
+            copy_folder(&path, &target)?;
+        } else {
+            copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn run(command: &mut Command) -> Result<String> {
     let output = command.output().map_err(|e| format!("{command:?}: {e}"))?;
     if !output.status.success() {
@@ -178,8 +194,15 @@ fn package_name(version: &Version) -> String {
 }
 
 /// Assemble the application folder for this platform from the built
-/// binaries and libmpv, then pack it. Returns the package's path.
-fn bundle(version: &Version, bin: &Path, mpv: &Path, icon: &Path, out: &Path) -> Result<PathBuf> {
+/// binaries, libmpv and yt-dlp, then pack it. Returns the package's path.
+fn bundle(
+    version: &Version,
+    bin: &Path,
+    mpv: &Path,
+    yt_dlp: &Path,
+    icon: &Path,
+    out: &Path,
+) -> Result<PathBuf> {
     let app = out.join(if cfg!(target_os = "macos") {
         "Torflix.app"
     } else {
@@ -217,6 +240,9 @@ fn bundle(version: &Version, bin: &Path, mpv: &Path, icon: &Path, out: &Path) ->
     };
     fs::create_dir_all(licence.parent().expect("a folder")).map_err(|e| e.to_string())?;
     fs::write(&licence, LICENCE).map_err(|e| e.to_string())?;
+    // Beside the licence, with the licences of all it holds inside it.
+    let fetcher = licence.parent().expect("a folder").join("yt-dlp");
+    copy_folder(yt_dlp, &fetcher)?;
     if cfg!(target_os = "macos") {
         let contents = app.join("Contents");
         copy(icon, &contents.join("Resources").join("torflix.icns"))?;

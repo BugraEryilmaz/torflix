@@ -2,7 +2,8 @@
 //! cross-checked against TVmaze. TVmaze is optional: when it fails or does
 //! not know the show, TMDB's episode list stands alone.
 use torflix_core::catalog::{
-    CatalogEpisode, CatalogTitle, ExternalId, ProviderEpisode, TitleKind, ids, merge_schedule,
+    CatalogEpisode, CatalogTitle, ExternalId, ProviderEpisode, TitleKind, Video, ids,
+    merge_schedule,
 };
 
 use crate::tmdb::{self, Hit, Tmdb};
@@ -156,6 +157,15 @@ pub fn season_notes(
     season: u32,
 ) -> Result<Vec<tmdb::EpisodeNote>> {
     Tmdb::new(http, key.to_owned()).season_notes(tmdb_id, season)
+}
+
+/// The trailers and teasers of a saved movie or series.
+pub fn videos(http: &Http, key: &str, kind: TitleKind, tmdb_id: u64) -> Result<Vec<Video>> {
+    let kind = match kind {
+        TitleKind::Movie => Kind::Movie,
+        TitleKind::Series => Kind::Series,
+    };
+    Tmdb::new(http, key.to_owned()).videos(kind, tmdb_id)
 }
 
 /// Titles related to a saved movie or series, best first.

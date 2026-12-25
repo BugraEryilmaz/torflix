@@ -27,6 +27,7 @@ fn catalog(kind: TitleKind, name: &str, tmdb: u64) -> CatalogTitle {
         seasons: vec![1],
         network: None,
         timezone: None,
+        videos: None,
     }
 }
 

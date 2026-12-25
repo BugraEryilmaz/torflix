@@ -2898,6 +2898,7 @@ mod tests {
             seasons: Vec::new(),
             network: None,
             timezone: None,
+            videos: None,
         };
         let enabled = Sources {
             archive: true,
@@ -4471,6 +4472,7 @@ mod tests {
             seasons: vec![1],
             network: None,
             timezone: None,
+            videos: None,
         };
         let episode = CatalogEpisode {
             season: 1,
@@ -4520,6 +4522,7 @@ mod tests {
             seasons: vec![1, 2, 3, 4],
             network: None,
             timezone: None,
+            videos: None,
         };
         let episode = CatalogEpisode {
             season: 4,
@@ -4653,6 +4656,7 @@ mod tests {
             seasons: Vec::new(),
             network: None,
             timezone: None,
+            videos: None,
         }
     }
 

@@ -20,7 +20,8 @@ const ROWS: usize = 50_000;
 const FORGOTTEN: u64 = 20_000;
 
 fn rows(saved: &SavedCatalog) -> usize {
-    1 + saved.episodes.len() + saved.title.credits.len()
+    let videos = saved.title.videos.as_ref().map_or(0, Vec::len);
+    1 + saved.episodes.len() + saved.title.credits.len() + videos
 }
 
 struct Kept {
@@ -178,6 +179,7 @@ mod tests {
                 seasons: Vec::new(),
                 network: None,
                 timezone: None,
+                videos: None,
             },
             episodes: Vec::new(),
             refreshed_ms: 0,

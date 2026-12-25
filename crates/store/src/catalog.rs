@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::catalog::{
     CatalogEpisode, CatalogTitle, Credit, ExternalId, RegionalRelease, ReleaseKind, TitleKind,
-    date_by_next,
+    Video, date_by_next,
 };
 use torflix_core::model::work_title;
 use torflix_core::policy::health::Health;
@@ -121,6 +121,10 @@ fn source(row: &Row) -> rusqlite::Result<SavedSource> {
     })
 }
 
+/// That a title has no trailer is asked about again after this long: one
+/// saved before it came out gets its first later.
+const NO_VIDEOS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 impl Repo<'_> {
     // Catalog
 
@@ -225,6 +229,10 @@ impl Repo<'_> {
                 self.tx.last_insert_rowid()
             }
         };
+        // Not asked for them: what was saved before stays.
+        if let Some(videos) = &title.videos {
+            self.save_videos(id, videos)?;
+        }
         for external in &title.ids {
             self.tx.execute(
                 "INSERT INTO catalog_ids (title_id, provider, value) VALUES (?1, ?2, ?3)
@@ -291,6 +299,16 @@ impl Repo<'_> {
         Ok(id)
     }
 
+    /// Keep the trailers TMDB lists for a saved title.
+    pub fn save_videos(&self, id: CatalogId, videos: &[Video]) -> Result<()> {
+        self.catalogs.outdated(Some(id));
+        self.tx.execute(
+            "UPDATE catalog_titles SET videos = ?1, videos_ms = ?2 WHERE id = ?3",
+            params![json(&videos)?, now_ms(), id],
+        )?;
+        Ok(())
+    }
+
     /// A saved title. Home and background work read the same series again
     /// and again, so what was read is kept until a title is saved.
     pub fn catalog(&self, id: CatalogId) -> Result<Option<Arc<SavedCatalog>>> {
@@ -312,9 +330,10 @@ impl Repo<'_> {
             .tx
             .query_row(
                 "SELECT kind, name, original_name, year, original_language, overview, runtime,
-                        status, genres, poster, network, timezone, seasons, refreshed_ms
+                        status, genres, poster, network, timezone, seasons, refreshed_ms,
+                        CASE WHEN videos = '[]' AND videos_ms < ?2 THEN NULL ELSE videos END
                  FROM catalog_titles WHERE id = ?1",
-                [id],
+                params![id, now_ms() - NO_VIDEOS_MS],
                 |r| {
                     Ok((
                         (
@@ -334,6 +353,7 @@ impl Repo<'_> {
                             r.get::<_, Option<String>>(11)?,
                             r.get::<_, String>(12)?,
                             r.get::<_, i64>(13)?,
+                            r.get::<_, Option<String>>(14)?,
                         ),
                     ))
                 },
@@ -341,7 +361,7 @@ impl Repo<'_> {
             .optional()?;
         let Some((
             (kind, name, original_name, year, original_language, overview, runtime),
-            (status, genres, poster, network, timezone, seasons, refreshed_ms),
+            (status, genres, poster, network, timezone, seasons, refreshed_ms, videos),
         )) = row
         else {
             return Ok(None);
@@ -439,6 +459,7 @@ impl Repo<'_> {
                 seasons: from_json(&seasons),
                 network,
                 timezone,
+                videos: videos.and_then(|v| serde_json::from_str(&v).ok()),
             },
             episodes,
             refreshed_ms,
@@ -806,6 +827,7 @@ mod tests {
             seasons: vec![0, 1, 2],
             network: Some("Netflix".into()),
             timezone: Some("Europe/Berlin".into()),
+            videos: None,
         }
     }
 
@@ -955,6 +977,50 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn trailers_are_kept_and_asked_for_where_they_never_were() {
+        use torflix_core::catalog::VideoKind;
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let plain = title("Dark", &[(ids::TMDB_TV, "70523")]);
+            let id = r.save_catalog(&plain, &[])?;
+            let videos =
+                |r: &Repo| Ok::<_, anyhow::Error>(r.catalog(id)?.unwrap().title.videos.clone());
+            // Saved before they were asked for.
+            assert_eq!(videos(r)?, None);
+            r.save_videos(id, &[])?;
+            assert_eq!(videos(r)?, Some(Vec::new()), "asked: there are none");
+            // A week later there may be one.
+            r.tx.execute(
+                "UPDATE catalog_titles SET videos_ms = videos_ms - ?1",
+                [NO_VIDEOS_MS + 60_000],
+            )?;
+            assert_eq!(videos(r)?, None);
+            let trailer = Video {
+                key: "Way9Dexny3w".into(),
+                kind: VideoKind::Trailer,
+                official: true,
+                language: Some("en".into()),
+                published: "2024-01-01T00:00:00.000Z".into(),
+            };
+            let mut found = plain.clone();
+            found.videos = Some(vec![trailer.clone()]);
+            assert_eq!(r.save_catalog(&found, &[])?, id);
+            // A lookup that did not ask for them leaves them be.
+            r.save_catalog(&plain, &[])?;
+            assert_eq!(videos(r)?, Some(vec![trailer]));
+            Ok(())
+        })
+        .unwrap();
+        // Also those of a title that was read before.
+        let id = db.transaction(|r| r.catalog_by_id(ids::TMDB_TV, "70523"));
+        let id = id.unwrap().unwrap();
+        let read = |r: &Repo| Ok(r.catalog(id)?.unwrap().title.videos.as_ref().map(Vec::len));
+        assert_eq!(db.transaction(read).unwrap(), Some(1));
+        db.transaction(|r| r.save_videos(id, &[])).unwrap();
+        assert_eq!(db.transaction(read).unwrap(), Some(0));
     }
 
     #[test]

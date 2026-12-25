@@ -21,6 +21,8 @@ pub enum Source {
         info_hash: String,
         file: usize,
     },
+    /// The trailer that is this video on YouTube.
+    Trailer(String),
 }
 
 /// Card IDs at or above this are not database works.
@@ -129,6 +131,14 @@ impl Work {
             .as_ref()
             .and_then(|open| Some(Subject::Episode(open.catalog?, open.episode?)));
         episode.unwrap_or(Subject::Card(self.id))
+    }
+
+    /// YouTube's ID of it, when it is a trailer.
+    pub fn trailer(&self) -> Option<String> {
+        match &self.source {
+            Some(Source::Trailer(key)) => Some(key.clone()),
+            _ => None,
+        }
     }
 
     pub fn progress(&self) -> Option<f32> {
@@ -379,6 +389,15 @@ const TITLES: &[&str] = &[
     "Coastline",
     "A Season of Small Hours (Extended Director’s Cut, Remastered in 4K HDR)",
 ];
+
+/// The trailer of the title called `name`, YouTube's video `key`. No shelf
+/// has this card, and it stands for no saved work.
+pub(crate) fn trailer(name: &str, key: String) -> Work {
+    Work {
+        source: Some(Source::Trailer(key)),
+        ..sample(TRANSIENT - 2, &format!("{name} · Trailer"), String::new())
+    }
+}
 
 fn sample(id: u64, title: &str, detail: String) -> Work {
     Work {

@@ -248,6 +248,7 @@ mod tests {
             seasons: vec![2, 3],
             network: None,
             timezone: None,
+            videos: None,
         };
         let episode = |season, number, released| CatalogEpisode {
             season,

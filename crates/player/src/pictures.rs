@@ -135,7 +135,7 @@ impl Pictures {
             interrupt: source.interrupt,
             failed: failed.clone(),
         };
-        let mpv = Mpv::new(input, &settings).map_err(NoPicture::Ever)?;
+        let mpv = Mpv::new(Some(input), &settings).map_err(NoPicture::Ever)?;
         mpv.command(&["loadfile", stream::URI])
             .map_err(NoPicture::Ever)?;
         let mut pictures = Self {

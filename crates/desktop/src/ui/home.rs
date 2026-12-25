@@ -545,6 +545,8 @@ pub(crate) enum Retry {
     SaveTitle,
     /// Read the page and the library again.
     Reload,
+    /// This address, in the viewer's browser.
+    Browser(String),
     /// The TMDB token, in Settings.
     Accounts,
     /// The Downloads page: what holds the download up is told there.
@@ -736,6 +738,8 @@ pub struct Shell {
     pub(crate) browse_catalog: crate::ui::discover::BrowseCatalog,
     /// Reads what a season's episodes are about, for a series' page.
     pub(crate) season_notes: crate::ui::discover::SeasonNotes,
+    /// Reads the trailers of a title that was saved without them.
+    pub(crate) read_videos: crate::ui::trailer::ReadVideos,
     /// Takes a picture for the seek bar.
     pub(crate) take_picture: crate::ui::preview::TakePicture,
     /// Looks for black bars in what plays.
@@ -928,6 +932,7 @@ impl Shell {
             read_indexers: crate::ui::source_settings::read_indexers,
             browse_catalog: crate::ui::discover::browse_catalog,
             season_notes: crate::ui::discover::season_notes,
+            read_videos: crate::ui::trailer::read_videos,
             take_picture: crate::ui::preview::take_picture,
             find_bars: crate::ui::bars::find_bars,
             previews: Default::default(),

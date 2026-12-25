@@ -32,7 +32,7 @@ Every log line passes through the redactor (`platform/redact.rs`), which removes
 
 ## Packaging
 
-Stage 8 builds the [Windows and macOS packages](desktop-updates.md) on the runners and smoke-tests each one before publishing: it is unpacked into an empty folder and started with `--version` with no development libraries reachable. On macOS the test also verifies the ad-hoc signature, checks with `otool` that every non-system library is referenced through `@executable_path/`, and checks that MoltenVK is bundled.
+Stage 8 builds the [Windows and macOS packages](desktop-updates.md) on the runners and smoke-tests each one before publishing: it is unpacked into an empty folder and started with `--version` with no development libraries reachable. On macOS the test also verifies the ad-hoc signature, checks with `otool` that every non-system library is referenced through `@executable_path/`, and checks that MoltenVK is bundled. On both it starts the bundled yt-dlp through the unpacked copy. yt-dlp's libraries are exempt from the check of where macOS loads them from, since they find each other inside its folder, and from the check for the Visual C++ redistributable, since it brings `VCRUNTIME140.dll` along.
 
 ## Licences and redistribution
 
@@ -50,6 +50,17 @@ mpv is built with its default `gpl` option. Both FFmpeg builds are configured wi
 - including the licence texts and copyright notices of mpv, FFmpeg and the other bundled libraries.
 
 Torflix's own code is licensed under the GNU General Public License, version 3 or later ([`LICENSE`](../LICENSE)), which matches the combined binaries. Every crate's manifest says `GPL-3.0-or-later`, and `torflix-release bundle` puts the licence text in each package: `LICENSE.txt` beside `torflix-desktop.exe` on Windows and in `Torflix.app/Contents/Resources` on macOS. The notices and source offer for the bundled libraries are still to do.
+
+### yt-dlp
+
+Both packages carry [yt-dlp](https://github.com/yt-dlp/yt-dlp) as its project publishes it for each platform (`yt-dlp_win.zip` and `yt-dlp_macos.zip`), pinned by version and SHA-256 in [`tools/yt-dlp/pin.json`](../tools/yt-dlp/pin.json) (2026.12.12 now). Torflix starts it as a program of its own and links nothing of it.
+
+- yt-dlp's own code is in the public domain under the Unlicense.
+- The published programs also hold Python 3 (PSF-2.0), OpenSSL (Apache-2.0), SQLite (public domain), curl_cffi and websockets (MIT and BSD), and others, some under the LGPL and GPL. Its project therefore distributes them under the GPL, version 3 or later, which fits Torflix's own licence.
+- All their licence texts are in `_internal/THIRD_PARTY_LICENSES.txt`, which stays in the packages. It says where the source of each is.
+- The source to offer with a release is yt-dlp's at the pinned version, beside that of the native libraries above.
+
+It adds about 24 MB to the Windows package. It has no part that runs YouTube's scripts: the formats Torflix asks for are found without one.
 
 ### Rust crates
 

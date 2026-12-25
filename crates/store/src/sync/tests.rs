@@ -75,6 +75,7 @@ fn title(kind: TitleKind, name: &str, provider: &str, id: &str) -> CatalogTitle 
         seasons: vec![1],
         network: None,
         timezone: None,
+        videos: None,
     }
 }
 

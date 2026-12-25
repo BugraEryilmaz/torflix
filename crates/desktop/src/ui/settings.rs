@@ -1589,6 +1589,16 @@ impl Shell {
                  is sent the series' IMDb ID and the episode's number, and nothing about you. \
                  Nothing is asked when an episode plays from a download.",
             ))
+            .child(setting(
+                "Trailers",
+                note(
+                    "trailers-note",
+                    "Trailer, on the page of a film or series that has one, plays it from \
+                     YouTube. YouTube then sees this computer's address and which trailer it \
+                     is, as it would from a browser. Torflix asks it for nothing until Trailer \
+                     is pressed, and a trailer leaves nothing in the history.",
+                ),
+            ))
             .child(setting("Text size", text))
             .child(note(
                 "text-size-note",

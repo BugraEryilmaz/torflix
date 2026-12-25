@@ -29,6 +29,10 @@ impl Shell {
         if page == self.page {
             return;
         }
+        if self.page == Page::Player && self.trailer_plays() {
+            // It does not play on behind another page.
+            self.send(torflix_player::Action::Quit);
+        }
         // Gone elsewhere while the next episode was being found: it is
         // not started behind the viewer's back. Its own page, opening
         // under the player's Up next to find a source, is not elsewhere.
@@ -125,6 +129,11 @@ impl Shell {
     /// Back: to the page this one was reached from.
     pub(crate) fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        if self.page == Page::Player && self.trailer_plays() {
+            // It stops, and its page comes back once it has.
+            self.perform(torflix_player::Action::Quit, window, cx);
+            return;
+        }
         if self.page == Page::Import
             && let Some(cancel) = self.import.cancel.take()
         {
@@ -707,6 +716,10 @@ impl Shell {
                                 Retry::SaveImport => Some(("Try again", "Try adding it again")),
                                 Retry::SaveTitle => Some(("Try again", "Save the title again")),
                                 Retry::Reload => Some(("Try again", "Read it again")),
+                                Retry::Browser(_) => Some((
+                                    "Open in browser",
+                                    "Open the trailer on YouTube, in your browser",
+                                )),
                                 Retry::Accounts => {
                                     Some(("Open Settings", "Open the TMDB token in Settings"))
                                 }
@@ -893,6 +906,11 @@ impl Shell {
                     Page::Downloads => self.reload_downloads(cx),
                     _ => {}
                 }
+            }
+            Retry::Browser(address) => {
+                cx.open_url(&address);
+                // The button goes, and the page has the keys again.
+                self.restore_focus(window, cx);
             }
             Retry::Accounts => self.connect_catalog(window, cx),
             Retry::Downloads => self.show_downloads(window, cx),

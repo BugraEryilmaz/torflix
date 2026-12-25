@@ -54,6 +54,12 @@ The `.zip` and `.tar.gz` packages are the same app without an installer; Torflix
    - Create a draft release, upload everything, including the installers and the sync server, and check that every file arrived.
    - Only then publish it as the latest stable release. A failed run leaves the previous release in place.
 
+### yt-dlp
+
+[Trailers](catalog-sources.md#trailers) need yt-dlp, and YouTube breaks an old one within weeks or months. [`tools/yt-dlp/pin.json`](../tools/yt-dlp/pin.json) names the version both packages carry, with the SHA-256 of each platform's archive. The Package step downloads it, checks it and puts its folder beside the program on Windows, and in `Contents/Resources` on macOS, where only the arm64 half of its libraries is kept. The smoke test starts it through the installed copy (`torflix-desktop --trailer-program`).
+
+`tools/yt-dlp/renew.ps1` pins the newest release, with the checksums that release publishes. A tagged build refuses to go on while the pin is not the newest. Torflix never fetches a yt-dlp by itself: the only way in is a signed Torflix update. When trailers stop working for everyone, a release with a new pin brings them back.
+
 ### One-time setup
 
 1. Generate the signing key on a trusted computer: `cargo run -p torflix-release -- keygen --id torflix-1 --secret-out torflix-1.key`. It prints the public key as `torflix-1:<hex>`.
@@ -62,7 +68,7 @@ The `.zip` and `.tar.gz` packages are the same app without an installer; Torflix
 
 ### Cutting a release
 
-Bump `version` in `crates/desktop/Cargo.toml`, merge, then tag the merge commit `vX.Y.Z` and push the tag.
+Run `pwsh tools/yt-dlp/renew.ps1` and play a trailer. Bump `version` in `crates/desktop/Cargo.toml`, merge, then tag the merge commit `vX.Y.Z` and push the tag.
 
 ## Tests
 

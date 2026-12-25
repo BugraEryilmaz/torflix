@@ -13,6 +13,17 @@ This is stage 3 of the [roadmap](roadmap.md#3-catalog-source-comparison-and-qual
 
 Each lookup is saved (migration 3, below). If TMDB cannot be reached, the last saved copy opens with a notice. Escape goes back to the results and then Home.
 
+## Trailers
+
+When TMDB lists a trailer for a film or series, its page has **Trailer** (T). It plays in Torflix's window with the player's own controls, except the audio, subtitle and source panels, which a trailer has no use for. Escape, Backspace, Q and the end of it return to the page, with the keys where they were. It does not play on behind another page.
+
+- **Which video.** Trailers and teasers on YouTube count, not clips or featurettes. One in a language the profile speaks or understands, or in the title's original one, goes before any other. Among those, trailers go before teasers, official ones before the rest, then the languages in the profile's order with the original last, then the newest. A series offers its own trailer, not that of the season shown: TMDB would need one more request for every season, and lists few of them.
+- **Asking TMDB.** The list comes with the lookup the page makes anyway and is saved with the title (migration 17). A title saved before that gets it with one request when its page opens. That there is none is asked about again after a week.
+- **From YouTube.** YouTube's pages do not say where a video's files are, so Torflix asks yt-dlp, which ships beside it, and hands libmpv the addresses. libmpv's own YouTube support stays off. The picture is H.264 at up to 1080p, which every computer decodes in hardware and which is never HDR. Picture and sound come as HLS, in pieces: in December 2026 YouTube refused the whole files it names in 7 of 21 answers, and in none of them the pieces.
+- **What YouTube sees.** This computer's address and which trailer it is, as from a browser. Nothing is asked of it before Trailer is pressed. Settings › Home and reading says so.
+- **Not viewing.** A trailer leaves nothing behind: no position, no card on Continue Watching, no watched mark, no question for a rating, nothing towards the offer to follow, nothing for a linked device, no next episode and no preparation. A film playing when Trailer is pressed stops and keeps its place.
+- **When it does not play.** The page says why and offers **Open in browser**. Finding the files may take 30 seconds, and playback that brings nothing for 20 seconds is given up on, so nobody waits at a black player. YouTube changes, and a yt-dlp some weeks or months old then finds nothing: the page says that an update can bring trailers back. [Each release carries the newest one](desktop-updates.md#yt-dlp).
+
 ## Seasons numbered differently
 
 Matched by number, two listings that split a series differently mix up episodes years apart, and a new season hides behind last year's of the same number. `policy/numbering.rs` in `crates/core` matches them by date instead.

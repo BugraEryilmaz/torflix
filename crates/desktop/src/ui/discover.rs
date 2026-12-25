@@ -474,6 +474,10 @@ pub struct DiscoverPage {
     searched: String,
     /// The title asked of TMDB to play, while its answer is waited for.
     pub(crate) looking: Option<Hit>,
+    /// The Trailer button, and whether it had the keys when it was pressed:
+    /// they return to it.
+    pub(crate) trailer_focus: FocusHandle,
+    pub(crate) trailer_pressed: bool,
 }
 
 /// A list row to bring into view once the list is laid out.
@@ -616,6 +620,8 @@ impl DiscoverPage {
             asking: String::new(),
             searched: String::new(),
             looking: None,
+            trailer_focus: cx.focus_handle(),
+            trailer_pressed: false,
             direct: None,
             replace: None,
             early: None,
@@ -1603,6 +1609,7 @@ impl Shell {
         self.load_work(window, cx);
         self.load_following(cx);
         self.load_related(cx);
+        self.want_videos(cx);
         // The wish to choose a source belongs to this page alone. A series
         // waits for its episode to be chosen first.
         let choosing = std::mem::take(&mut self.discover.choosing);
@@ -3413,6 +3420,7 @@ impl Shell {
                 None => self.step_episode(1, window, cx),
             },
             "enter" | "p" => self.play_title(window, cx),
+            "t" => self.play_trailer(window, cx),
             "l" => self.toggle_title_favorite(window, cx),
             "v" => self.toggle_title_watchlist(window, cx),
             "y" => self.rate_selected(window, cx),
@@ -5849,6 +5857,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, w, cx| this.locate_file(w, cx))),
                 )
             })
+            .children(self.trailer_button(cx))
             .children(follow);
         if let Some(title) = torflix_store::TitleRef::of_catalog(t) {
             let liked = self.favorites.contains(&title.key());

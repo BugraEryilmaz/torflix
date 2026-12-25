@@ -1911,6 +1911,7 @@ fn film() -> torflix_core::catalog::CatalogTitle {
         seasons: Vec::new(),
         network: None,
         timezone: None,
+        videos: None,
     }
 }
 
@@ -5196,6 +5197,7 @@ fn a_series_keeps_its_own_track_choice(cx: &mut TestAppContext) {
                 seasons: vec![1],
                 network: None,
                 timezone: None,
+                videos: None,
             };
             r.save_catalog(&title, &[])
         })
@@ -5859,6 +5861,7 @@ mod reading;
 mod seasons;
 mod still;
 mod taste;
+mod trailer;
 mod ways_on;
 
 /// The accessibility tree of every part of Settings, one after another.

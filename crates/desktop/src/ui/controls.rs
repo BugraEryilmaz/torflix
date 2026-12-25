@@ -624,6 +624,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A trailer has one source, and the tracks it came with.
+        if self.trailer_plays() && panel != Panel::Details {
+            self.activity(window, cx);
+            return;
+        }
         self.panel = (self.panel != Some(panel)).then_some(panel);
         self.chrome.panel_on = None;
         // A panel just opened has the arrows for its list.
@@ -1444,6 +1449,8 @@ impl Shell {
                 Icon::Details,
             ),
         ]
+        .into_iter()
+        .filter(|(panel, ..)| !self.trailer_plays() || *panel == Panel::Details)
         .map(|(panel, id, description, key, text, glyph)| {
             let open = self.panel == Some(panel);
             let shown = roomy || (named && panel != Panel::Subtitles);

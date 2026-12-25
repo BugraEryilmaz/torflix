@@ -30,6 +30,7 @@ fn film(tmdb: &str, name: &str) -> CatalogTitle {
         seasons: Vec::new(),
         network: None,
         timezone: None,
+        videos: None,
     }
 }
 

@@ -229,6 +229,7 @@ mod tests {
                     seasons: Vec::new(),
                     network: None,
                     timezone: None,
+                    videos: None,
                 };
                 let id = r.save_catalog(&title, &[])?;
                 let work = r.add_local_file(std::path::Path::new("/films/Film.mkv"), 10)?;

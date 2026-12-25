@@ -108,6 +108,7 @@ fn series_named(name: &str, id: &str, air_ms: i64) -> (CatalogTitle, Vec<Catalog
         seasons: vec![1],
         network: None,
         timezone: None,
+        videos: None,
     };
     let episode = |number: u32, date: &str, stamp_ms: Option<i64>| CatalogEpisode {
         season: 1,
