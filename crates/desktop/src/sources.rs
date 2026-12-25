@@ -31,6 +31,7 @@ use torflix_player::Source;
 use torflix_providers::Http;
 use torflix_providers::matching::{EpisodeWant, episode_mismatch};
 use torflix_providers::search::{Endpoint, FeedSource, Fetched, Request, Sources};
+use torflix_providers::torznab::{IdKind, SeriesId};
 use torflix_store::{NewSource, NewTorrent};
 use torflix_torrent::{Cache, Cancel, Engine, Metainfo};
 
@@ -288,6 +289,18 @@ pub fn request(title: &CatalogTitle, episode: Option<&CatalogEpisode>) -> Reques
         title: title.name.clone(),
         year: title.year,
         imdb: title.id(ids::IMDB).map(str::to_owned),
+        series_ids: IdKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let catalog = match kind {
+                    IdKind::Tvdb => ids::TVDB,
+                    IdKind::Tmdb => ids::TMDB_TV,
+                    IdKind::Imdb => ids::IMDB,
+                    IdKind::TvMaze => ids::TVMAZE,
+                };
+                SeriesId::new(kind, title.id(catalog)?)
+            })
+            .collect(),
         episode: episode.and_then(CatalogEpisode::release_number),
         episode_name: episode.map(|e| e.name.clone()).filter(|n| !n.is_empty()),
         runtime_minutes: title.runtime,
@@ -415,7 +428,8 @@ fn resolve_on<E: std::ops::Deref<Target = Engine>>(
 /// the file its provider named, else the episode's file by its number.
 /// `Ok(None)` leaves the choice to the viewer. A season pack must hold the
 /// episode under a name that passes the checks a release name does, such
-/// as another show's or another episode's title. Otherwise it is not this
+/// as another show's or another episode's title. In a pack that is the
+/// show's by its ID, only the number is checked. Otherwise it is not this
 /// episode's release, and the error says why.
 pub fn video_for(
     candidate: &Candidate,
@@ -433,6 +447,9 @@ pub fn video_for(
     let Some(file) = chosen else {
         return Err(format!("The season pack holds no file named {label}"));
     };
+    if candidate.by_id {
+        return Ok(Some(file));
+    }
     let want = EpisodeWant {
         show: &title.name,
         year: title.year.unwrap_or(0),
@@ -4276,6 +4293,18 @@ mod tests {
         let error = video(&files(&["S04E01 - The Smugglers.mkv"])).unwrap_err();
         assert!(error.contains("different episode title"), "{error}");
 
+        // In a pack that is the show's by its ID, its name and the episode's
+        // can be in another language.
+        let translated = files(&["Kommissar.Bosch.Ermittelt.S04E01.Staub.zu.Staub.mkv"]);
+        assert!(video(&translated).is_err());
+        let known = Candidate {
+            by_id: true,
+            ..pack.clone()
+        };
+        let video = |files: &[TorrentFile]| video_for(&known, files, &title, Some(&episode));
+        assert_eq!(video(&translated), Ok(Some(0)));
+        assert!(video(&files(&["Bosch.S04E02.1080p.mkv"])).is_err());
+
         // A release of the episode alone keeps its usual choice, and a
         // torrent of several videos without one named for it is the
         // viewer's to choose.
@@ -4288,6 +4317,32 @@ mod tests {
         assert_eq!(
             video_for(&alone, &season, &title, Some(&episode)),
             Ok(Some(2))
+        );
+    }
+
+    #[test]
+    fn a_series_is_asked_for_by_the_ids_the_catalog_has() {
+        let id = |provider, value: &str| torflix_core::catalog::ExternalId::new(provider, value);
+        let mut title = film();
+        title.ids = vec![
+            id(ids::IMDB, "tt13315324"),
+            id(ids::TMDB_TV, "110492"),
+            id(ids::TMDB_MOVIE, "7"),
+            id(ids::TVDB, "0"),
+            id(ids::TVMAZE, "50000"),
+        ];
+        let asked: Vec<_> = request(&title, None)
+            .series_ids
+            .into_iter()
+            .map(|id| (id.kind, id.number))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                (IdKind::Tmdb, 110492),
+                (IdKind::Imdb, 13315324),
+                (IdKind::TvMaze, 50000)
+            ]
         );
     }
 

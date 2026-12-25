@@ -20,7 +20,7 @@ use crate::matching::{
     EpisodeWant, contains_title, episode_mismatch, mismatch, season_pack, year_beyond, year_in,
 };
 use crate::peertube::PeerTube;
-use crate::torznab::{self, Item, Query, Torznab};
+use crate::torznab::{self, Item, Query, Series, SeriesId, Torznab};
 use crate::{Error, Failure, Http, Result, Source};
 
 /// A Torznab endpoint the viewer runs or belongs to.
@@ -59,6 +59,8 @@ pub struct Request {
     pub year: Option<i32>,
     /// With the "tt" prefix.
     pub imdb: Option<String>,
+    /// The series' IDs, in the order an indexer is asked by them.
+    pub series_ids: Vec<SeriesId>,
     pub episode: Option<(u32, u32)>,
     pub episode_name: Option<String>,
     pub runtime_minutes: Option<u32>,
@@ -88,13 +90,16 @@ const ARCHIVE_ITEMS: usize = 4;
 const ARCHIVE_FILES: usize = 2;
 /// PeerTube videos whose torrents are fetched per instance, at most.
 const PEERTUBE_VIDEOS: usize = 3;
-/// Each request of a season's search for packs, at most. Its query and
-/// text fallback together stay well inside the app's 75 s search deadline.
+/// Each request of a season's search for packs, at most. Two of them stay
+/// well inside the app's 75 s search deadline.
 const PACK_TIMEOUT: Duration = Duration::from_secs(25);
+/// An indexer is asked in one more way only if that should end by now, or
+/// what it has found already would miss the same deadline.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(70);
 /// A `.torrent` file larger than this is refused.
 const TORRENT_MAX_BYTES: u64 = 16 << 20;
 
-type Job = Box<dyn FnOnce(&Http, &Request) -> Result<Vec<Candidate>> + Send>;
+type Job = Box<dyn FnOnce(&Arc<Http>, &Request) -> Result<Vec<Candidate>> + Send>;
 
 /// Search every provider in `sources` that `skip` does not exclude. Events
 /// arrive as providers answer, then `Done`. A provider still running at the
@@ -110,7 +115,10 @@ pub fn search(
     std::thread::spawn(move || {
         let mut jobs: Vec<(String, Job)> = Vec::new();
         if sources.archive {
-            jobs.push(("archive".into(), Box::new(archive)));
+            jobs.push((
+                "archive".into(),
+                Box::new(|http, request| archive(http, request)),
+            ));
         }
         for host in sources.peertube {
             jobs.push((
@@ -536,16 +544,22 @@ fn from_item(item: &Item, provider: &str, label: &str, request: &Request) -> Opt
     candidate.info_hash = item.info_hash.clone().or(candidate.info_hash);
     candidate.size = item.size;
     candidate.height = item.height;
-    let same_imdb = item.imdb.is_some() && item.imdb == request.imdb;
     candidate.pack = pack(&item.title, request);
-    (candidate.confidence, candidate.doubt) = match confidence(&item.title, request) {
+    (candidate.confidence, candidate.doubt) = judge(item, request);
+    Some(candidate)
+}
+
+/// How likely an item is the requested movie or episode, and why not.
+fn judge(item: &Item, request: &Request) -> (Confidence, Option<String>) {
+    let same_imdb = item.imdb.is_some() && item.imdb == request.imdb;
+    match confidence(&item.title, request) {
         // The indexer's IMDb ID settles a film; an episode still needs
         // its number.
         _ if same_imdb && request.episode.is_none() => (Confidence::High, None),
         // A torrent of the whole season: the episode's file is chosen by
         // its name once the file list arrives, and a pack without one is
         // passed over.
-        _ if candidate.pack => match (
+        _ if pack(&item.title, request) => match (
             year_beyond(&item.title, &request.title, request.year),
             request.year,
         ) {
@@ -555,8 +569,7 @@ fn from_item(item: &Item, provider: &str, label: &str, request: &Request) -> Opt
             _ => (Confidence::High, None),
         },
         c => c,
-    };
-    Some(candidate)
+    }
 }
 
 /// Whether `name` is a pack of the requested episode's season.
@@ -566,32 +579,141 @@ fn pack(name: &str, request: &Request) -> bool {
         .is_some_and(|(season, _)| season_pack(name, &request.title, season))
 }
 
-fn torznab_endpoint(http: &Http, endpoint: &Endpoint, request: &Request) -> Result<Vec<Candidate>> {
+/// The same episode of a series that needs no name: every name holds an
+/// empty title. An item that states the ID the indexer was asked by is of
+/// that series, and only its number is left to check. Its name, its year and
+/// the episode's title may all be in another language or missing.
+fn unnamed(request: &Request) -> Request {
+    Request {
+        kind: request.kind,
+        episode: request.episode,
+        ..Default::default()
+    }
+}
+
+/// An indexer's item, and whether its series is known by its ID.
+type Found = (Item, bool);
+
+/// Ask an indexer for a season, or for one episode of it, by the series' ID
+/// and by its name. `fits` says whether an item is what is wanted, given
+/// whether its ID settles the series.
+///
+/// The ID comes first where the indexer is known to take one, and the name
+/// follows when that did not settle it. An aggregate is asked by name first:
+/// see [`Torznab::aggregate`]. So is an indexer that has not said yet what it
+/// takes: by the time it has answered, it often has.
+fn ask_series(
+    torznab: &Torznab,
+    request: &Request,
+    season: u32,
+    episode: Option<u32>,
+    fits: impl Fn(&Item, bool) -> bool,
+) -> Result<Vec<Found>> {
+    let began = Instant::now();
+    let in_time = |asked: u32| began.elapsed() * (asked + 1) / asked <= ANSWERS_WITHIN;
+    let fitting = |found: &[Found]| found.iter().any(|(item, by_id)| fits(item, *by_id));
+    // What the ID finds, and whether all of it is this series. A parameter
+    // an indexer ignores brings every show's episode of that number, so an
+    // item has to state the ID, or else be named as the show is. One that
+    // does neither is judged by its name like any other, unless it comes from
+    // an aggregate, where most would be of other shows.
+    let by_id = |id: SeriesId| -> Result<(Vec<Found>, bool)> {
+        let items = match torznab.series(Series::Id(id), season, episode) {
+            Ok(items) => items,
+            // This search is broken there; the one by name may not be.
+            Err(Error {
+                failure: Failure::Status(_) | Failure::NotFound | Failure::Parse(_),
+                ..
+            }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut whole = true;
+        let mut own: Vec<Found> = Vec::new();
+        for item in items {
+            let stated = item.ids.contains(&id);
+            let another = !stated && item.ids.iter().any(|i| i.kind == id.kind);
+            let sure = stated || (!another && fits(&item, false));
+            whole &= sure;
+            if sure || !(another || torznab.aggregate()) {
+                own.push((item, stated));
+            }
+        }
+        Ok((own, whole))
+    };
+
+    let mut found = Vec::new();
+    let mut asked = 1;
+    let first = torznab
+        .takes(&request.series_ids)
+        .filter(|_| !torznab.aggregate());
+    if let Some(id) = first {
+        let (own, whole) = by_id(id)?;
+        found = own;
+        if (whole && fitting(&found)) || !(found.is_empty() || in_time(asked)) {
+            return Ok(found);
+        }
+        asked += 1;
+    }
+    let named = match torznab.series(Series::Name(&request.title), season, episode) {
+        Ok(items) => items,
+        Err(_) if !found.is_empty() => return Ok(found),
+        Err(e) => return Err(e),
+    };
+    let nothing = named.is_empty();
+    found.extend(named.into_iter().map(|item| (item, false)));
+    if first.is_none()
+        && !fitting(&found)
+        && (found.is_empty() || in_time(asked))
+        && let Some(id) = torznab.takes(&request.series_ids)
+    {
+        if let Ok((own, _)) = by_id(id) {
+            found.extend(own);
+        }
+        asked += 1;
+    }
+    if nothing && !fitting(&found) && (asked == 1 || in_time(asked)) {
+        let text = torznab::series_text(&request.title, season, episode);
+        match torznab.search_text(&text, true) {
+            Ok(items) => found.extend(items.into_iter().map(|item| (item, false))),
+            Err(_) if !found.is_empty() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+fn torznab_endpoint(
+    http: &Arc<Http>,
+    endpoint: &Endpoint,
+    request: &Request,
+) -> Result<Vec<Candidate>> {
     let torznab = Torznab::new(http, &endpoint.url, endpoint.key.clone());
-    let items = match (request.episode, &request.imdb) {
+    let unnamed = unnamed(request);
+    let of = |by_id: bool| if by_id { &unnamed } else { request };
+    let items: Vec<Found> = match (request.episode, &request.imdb) {
         (Some((season, episode)), _) => {
-            let show = &request.title;
+            if !request.series_ids.is_empty() {
+                Torznab::learn(http, &endpoint.url, endpoint.key.clone());
+            }
+            let is_pack = |item: &Item, by_id: bool| pack(&item.title, of(by_id));
             // The season is asked at the same time, for its packs: an old
             // series is often seeded only as whole seasons. Its requests are
             // kept short so that a slow answer cannot hold the episode's own
             // results past the search's deadline.
             let (episodes, packs) = std::thread::scope(|scope| {
                 let packs = scope.spawn(|| {
-                    Torznab::new(http, &endpoint.url, endpoint.key.clone())
-                        .timeout(PACK_TIMEOUT)
-                        .search(&Query::Season { show, season })
+                    let torznab = Torznab::new(http, &endpoint.url, endpoint.key.clone())
+                        .timeout(PACK_TIMEOUT);
+                    ask_series(&torznab, request, season, None, is_pack)
                 });
-                let episodes = torznab.search(&Query::Episode {
-                    show,
-                    season,
-                    episode,
-                });
+                let fits = |item: &Item, by_id| judge(item, of(by_id)).0 == Confidence::High;
+                let episodes = ask_series(&torznab, request, season, Some(episode), fits);
                 (episodes, packs.join())
             });
-            let packs: Vec<Item> = match packs {
+            let packs: Vec<Found> = match packs {
                 Ok(Ok(items)) => items
                     .into_iter()
-                    .filter(|item| season_pack(&item.title, show, season))
+                    .filter(|(item, by_id)| is_pack(item, *by_id))
                     .collect(),
                 // Packs only add to what the episode's own search finds.
                 _ => Vec::new(),
@@ -605,15 +727,22 @@ fn torznab_endpoint(http: &Http, endpoint: &Endpoint, request: &Request) -> Resu
                 Err(e) => return Err(e),
             }
         }
-        (None, Some(imdb)) => torznab.search(&Query::Movie {
-            imdb,
-            title: &request.title,
-        })?,
-        (None, None) => torznab.search_text(&request.title, false)?,
+        (None, imdb) => {
+            let title = &request.title;
+            let items = match imdb {
+                Some(imdb) => torznab.search(&Query::Movie { imdb, title })?,
+                None => torznab.search_text(title, false)?,
+            };
+            items.into_iter().map(|item| (item, false)).collect()
+        }
     };
     Ok(items
         .iter()
-        .filter_map(|item| from_item(item, "torznab", &endpoint.label, request))
+        .filter_map(|(item, by_id)| {
+            let mut found = from_item(item, "torznab", &endpoint.label, of(*by_id))?;
+            found.by_id = *by_id;
+            Some(found)
+        })
         .collect())
 }
 
@@ -656,31 +785,35 @@ mod tests {
 
     /// Serve requests on a local port until the test ends. `route` sees
     /// the path and the whole request head.
-    fn serve(route: impl Fn(&str, &str) -> Response + Send + 'static) -> String {
+    fn serve(route: impl Fn(&str, &str) -> Response + Send + Sync + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let route = Arc::new(route);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let mut head = Vec::new();
-                let mut byte = [0];
-                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
-                    head.push(byte[0]);
-                }
-                let head = String::from_utf8_lossy(&head).into_owned();
-                let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
-                let (status, headers, body) = route(&path, &head);
-                let mut out = format!("HTTP/1.1 {status} X\r\nConnection: close\r\n");
-                for h in &headers {
-                    out += h;
+                let route = route.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0];
+                    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let (status, headers, body) = route(&path, &head);
+                    let mut out = format!("HTTP/1.1 {status} X\r\nConnection: close\r\n");
+                    for h in &headers {
+                        out += h;
+                        out += "\r\n";
+                    }
+                    if !headers.iter().any(|h| h == "X-No-Length: 1") {
+                        out += &format!("Content-Length: {}\r\n", body.len());
+                    }
                     out += "\r\n";
-                }
-                if !headers.iter().any(|h| h == "X-No-Length: 1") {
-                    out += &format!("Content-Length: {}\r\n", body.len());
-                }
-                out += "\r\n";
-                let _ = stream.write_all(out.as_bytes());
-                let _ = stream.write_all(&body);
+                    let _ = stream.write_all(out.as_bytes());
+                    let _ = stream.write_all(&body);
+                });
             }
         });
         format!("http://{address}")
@@ -1143,7 +1276,7 @@ mod tests {
             episode_name: Some("Ask the Dust".into()),
             ..Default::default()
         };
-        let http = Http::new(None).unwrap();
+        let http = Arc::new(Http::new(None).unwrap());
         let found = torznab_endpoint(&http, &endpoint, &request).unwrap();
         let names: Vec<(&str, bool, Confidence)> = found
             .iter()
@@ -1170,6 +1303,382 @@ mod tests {
         let c = from_item(&item, "torznab", "idx", &request).unwrap();
         assert!(c.pack);
         assert_eq!(c.confidence, Confidence::Low);
+    }
+
+    /// An endpoint whose `t=caps` and searches a test answers. Searches are
+    /// noted by what they asked for, without the address and the key.
+    struct Fake {
+        http: Arc<Http>,
+        endpoint: Endpoint,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// What `t=caps` says of an endpoint whose series search takes `ids`.
+    fn caps(ids: &str) -> Vec<u8> {
+        format!(
+            r#"<caps><searching><tv-search available="yes" supportedParams="q,season,ep{ids}"/></searching></caps>"#
+        )
+        .into_bytes()
+    }
+
+    impl Fake {
+        fn new(
+            path: &str,
+            caps: impl Fn() -> Response + Send + Sync + 'static,
+            answer: impl Fn(&str) -> Response + Send + Sync + 'static,
+        ) -> Self {
+            let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            let log = asked.clone();
+            let base = serve(move |path, _| {
+                let query = path.split_once('?').unwrap().1;
+                let question = query.split("&cat=").next().unwrap().replace('+', " ");
+                let question = question.split("&apikey=").next().unwrap();
+                let question = question.trim_start_matches("apikey=s3cret&").to_owned();
+                log.lock().unwrap().push(question.clone());
+                match question.as_str() {
+                    "t=caps" => caps(),
+                    question => answer(question),
+                }
+            });
+            Self {
+                http: Arc::new(Http::new(None).unwrap()),
+                endpoint: Endpoint {
+                    label: "idx".into(),
+                    url: format!("{base}/{path}"),
+                    key: Some("s3cret".into()),
+                },
+                asked,
+            }
+        }
+
+        /// Wait until what it supports is known.
+        fn learnt(self, request: &Request) -> Self {
+            let (url, key) = (&self.endpoint.url, &self.endpoint.key);
+            Torznab::learn(&self.http, url, key.clone());
+            let torznab = Torznab::new(&self.http, url, None);
+            let began = Instant::now();
+            while torznab.takes(&request.series_ids).is_none() {
+                assert!(began.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.asked.lock().unwrap().clear();
+            self
+        }
+
+        fn search(&self, request: &Request) -> Result<Vec<(String, Confidence)>> {
+            let found = torznab_endpoint(&self.http, &self.endpoint, request)?;
+            Ok(found.into_iter().map(|c| (c.name, c.confidence)).collect())
+        }
+
+        /// The questions about the episode, and those about its season, whose
+        /// order between them is up to the threads.
+        fn questions(&self) -> (Vec<String>, Vec<String>) {
+            let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            asked
+                .into_iter()
+                .filter(|q| q != "t=caps")
+                .partition(|q| q.contains("ep=") || q.contains("E31"))
+        }
+
+        fn asked_caps(&self) -> usize {
+            let asked = self.asked.lock().unwrap();
+            asked.iter().filter(|q| *q == "t=caps").count()
+        }
+    }
+
+    /// A Torznab answer of releases, each with the attributes given for it.
+    fn releases(items: &[(&str, &[(&str, &str)])]) -> Response {
+        let mut xml = String::from("<rss><channel>");
+        for (i, (title, attrs)) in items.iter().enumerate() {
+            // A magnet of its own for each name.
+            let hash = title
+                .bytes()
+                .fold(i as u64, |h, b| h * 31 % 0xffff_fff1 + b as u64);
+            xml += &format!(
+                "<item><title>{title}</title><link>magnet:?xt=urn:btih:{hash:040x}</link>"
+            );
+            for (name, value) in *attrs {
+                xml += &format!(r#"<torznab:attr name="{name}" value="{value}"/>"#);
+            }
+            xml += "</item>";
+        }
+        xml += "</channel></rss>";
+        (200, Vec::new(), xml.into_bytes())
+    }
+
+    /// TMDB's display name for it, which no release has.
+    fn konusanlar() -> Request {
+        use torznab::IdKind;
+        Request {
+            kind: Some(TitleKind::Series),
+            title: "Konuşanlar - Disney+".into(),
+            year: Some(2020),
+            episode: Some((1, 31)),
+            episode_name: Some("Hasan Can Kaya".into()),
+            series_ids: vec![
+                SeriesId::new(IdKind::Tvdb, "393200").unwrap(),
+                SeriesId::new(IdKind::Imdb, "tt13315324").unwrap(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    const BY_NAME: &str = "q=Konu%C5%9Fanlar - Disney%2B&season=1";
+
+    #[test]
+    fn a_series_is_asked_for_by_an_id_the_indexer_takes() {
+        const ID: &[(&str, &str)] = &[("tvdbid", "393200")];
+        let request = konusanlar();
+        let fake = Fake::new(
+            "x",
+            || (200, Vec::new(), caps(",tvdbid,imdbid")),
+            |question| match question {
+                "t=tvsearch&tvdbid=393200&season=1&ep=31" => releases(&[
+                    ("The.Talkers.S01E31.Bolum.Otuz.Bir.1080p.WEB", ID),
+                    // The number is checked however well the series is known.
+                    ("The.Talkers.S01E30.1080p.WEB", ID),
+                    ("The.Talkers.1080p.WEB", ID),
+                ]),
+                "t=tvsearch&tvdbid=393200&season=1" => releases(&[
+                    ("The.Talkers.S01.1080p.WEB", ID),
+                    ("The.Talkers.S02.1080p.WEB", ID),
+                    ("The.Talkers.S01E02.1080p.WEB", ID),
+                ]),
+                other => panic!("asked for {other}"),
+            },
+        )
+        .learnt(&request);
+        let found = torznab_endpoint(&fake.http, &fake.endpoint, &request).unwrap();
+        let judged: Vec<_> = found
+            .iter()
+            .map(|c| (c.name.as_str(), c.confidence, c.pack, c.by_id))
+            .collect();
+        assert_eq!(
+            judged,
+            [
+                (
+                    "The.Talkers.S01E31.Bolum.Otuz.Bir.1080p.WEB",
+                    Confidence::High,
+                    false,
+                    true
+                ),
+                ("The.Talkers.S01E30.1080p.WEB", Confidence::Low, false, true),
+                ("The.Talkers.1080p.WEB", Confidence::Low, false, true),
+                ("The.Talkers.S01.1080p.WEB", Confidence::High, true, true),
+            ]
+        );
+        // One question each, and what it supports is not asked again.
+        assert_eq!(fake.asked_caps(), 0);
+        let (episode, season) = fake.questions();
+        assert_eq!((episode.len(), season.len()), (1, 1));
+
+        // By name the same releases are another title.
+        let mut item = Item::default();
+        item.title = "The.Talkers.S01E31.1080p.WEB".into();
+        assert_eq!(judge(&item, &request).0, Confidence::Medium);
+    }
+
+    #[test]
+    fn a_series_its_id_does_not_find_is_asked_for_by_name() {
+        let request = konusanlar();
+        let named = "Konusanlar - Disney+ S01E31 1080p";
+        for by_id in [
+            || releases(&[]),
+            // The ID search is broken there, or refused.
+            || (500, Vec::new(), Vec::new()),
+            || (400, Vec::new(), Vec::new()),
+            || (200, Vec::new(), b"<html/>".to_vec()),
+        ] {
+            let fake = Fake::new(
+                "x",
+                || (200, Vec::new(), caps(",tvdbid")),
+                move |question| match question {
+                    q if q.contains("tvdbid=") => by_id(),
+                    q if q.contains("ep=31") => releases(&[(named, &[])]),
+                    _ => releases(&[]),
+                },
+            )
+            .learnt(&request);
+            assert_eq!(
+                fake.search(&request).unwrap(),
+                [(named.to_owned(), Confidence::High)]
+            );
+            assert_eq!(
+                fake.questions().0,
+                [
+                    "t=tvsearch&tvdbid=393200&season=1&ep=31".to_owned(),
+                    format!("t=tvsearch&{BY_NAME}&ep=31"),
+                ]
+            );
+        }
+        // A refused key is not asked with again.
+        let fake = Fake::new(
+            "x",
+            || (200, Vec::new(), caps(",tvdbid")),
+            |_| (401, Vec::new(), Vec::new()),
+        )
+        .learnt(&request);
+        let error = fake.search(&request).unwrap_err();
+        assert_eq!(error.failure, Failure::Unauthorized);
+        assert_eq!(fake.questions().0.len(), 1);
+    }
+
+    /// Jackett passes a `tvdbid` on to indexers that do not take one, and
+    /// they answer with that episode of every show.
+    #[test]
+    fn an_ignored_id_settles_no_other_show() {
+        let mut request = konusanlar();
+        let fake = |path: &str| {
+            Fake::new(
+                path,
+                || (200, Vec::new(), caps(",tvdbid,imdbid")),
+                |question| match question {
+                    q if q.contains("tvdbid=") => releases(&[
+                        ("Friends.S01E31.1080p", &[]),
+                        // Another series says so, whatever its name.
+                        ("Konusanlar S01E31 480p", &[("tvdbid", "7")]),
+                        ("Friends.S01.1080p", &[("tvdbid", "0")]),
+                        // An episode can have an IMDb ID of its own.
+                        ("Konusanlar S01E31 720p", &[("imdbid", "tt0000007")]),
+                    ]),
+                    q if q.contains("Disney") => releases(&[]),
+                    q if q.contains("ep=31") => releases(&[("Konusanlar S01E31 2160p", &[])]),
+                    _ => releases(&[]),
+                },
+            )
+        };
+        let listed = |name: &str, confidence| (name.to_owned(), confidence);
+        // Under this name the show is not known: nothing is sure.
+        let one = fake("x").learnt(&request);
+        assert_eq!(
+            one.search(&request).unwrap(),
+            [
+                listed("Friends.S01E31.1080p", Confidence::Medium),
+                listed("Friends.S01.1080p", Confidence::Low),
+                listed("Konusanlar S01E31 720p", Confidence::Medium),
+            ]
+        );
+        let all = fake("api/v2.0/indexers/all/results/torznab").learnt(&request);
+        assert_eq!(all.search(&request).unwrap(), []);
+        // It is under this one, and the name is asked for as well.
+        request.title = "Konuşanlar".into();
+        assert_eq!(
+            one.search(&request).unwrap()[2..],
+            [
+                listed("Konusanlar S01E31 720p", Confidence::High),
+                listed("Konusanlar S01E31 2160p", Confidence::High),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_aggregate_is_asked_by_name_first() {
+        const ID: &[(&str, &str)] = &[("imdbid", "tt13315324")];
+        let mut request = konusanlar();
+        let all = |named: bool| {
+            Fake::new(
+                "api/v2.0/indexers/all/results/torznab",
+                || (200, Vec::new(), caps(",imdbid")),
+                move |question| match question {
+                    q if q.contains("imdbid=") => releases(&[("The.Talkers.S01E31", ID)]),
+                    q if named && q.contains("ep=31") => releases(&[("Konusanlar S01E31", &[])]),
+                    _ => releases(&[]),
+                },
+            )
+        };
+        let fake = all(false).learnt(&request);
+        assert_eq!(
+            fake.search(&request).unwrap(),
+            [("The.Talkers.S01E31".to_owned(), Confidence::High)]
+        );
+        assert_eq!(
+            fake.questions().0,
+            [
+                format!("t=tvsearch&{BY_NAME}&ep=31"),
+                "t=tvsearch&imdbid=13315324&season=1&ep=31".to_owned(),
+            ]
+        );
+        request.title = "Konuşanlar".into();
+        let fake = all(true).learnt(&request);
+        assert_eq!(
+            fake.search(&request).unwrap(),
+            [("Konusanlar S01E31".to_owned(), Confidence::High)]
+        );
+        assert_eq!(fake.questions().0.len(), 1);
+    }
+
+    /// Without an ID both take, the questions are the ones they always were.
+    #[test]
+    fn an_indexer_that_takes_no_id_is_asked_by_name() {
+        let request = konusanlar();
+        let old = [
+            format!("t=tvsearch&{BY_NAME}&ep=31"),
+            "t=search&q=Konu%C5%9Fanlar - Disney%2B S01E31".to_owned(),
+        ];
+        for supported in [caps(""), caps(",tmdbid,rid"), b"<html/>".to_vec()] {
+            let fake = Fake::new(
+                "x",
+                move || (200, Vec::new(), supported.clone()),
+                |_| releases(&[]),
+            );
+            for _ in 0..3 {
+                assert_eq!(fake.search(&request).unwrap(), []);
+            }
+            let began = Instant::now();
+            while fake.asked_caps() == 0 && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // An answer that says nothing is not asked for again at once.
+            assert_eq!(fake.asked_caps(), 1);
+            assert_eq!(fake.questions().0, [&old[..], &old, &old].concat());
+        }
+        // A title without IDs has nothing to ask it for.
+        let fake = Fake::new("x", || panic!("asked"), |_| releases(&[]));
+        let unknown = Request {
+            series_ids: Vec::new(),
+            ..request
+        };
+        assert_eq!(fake.search(&unknown).unwrap(), []);
+        assert_eq!(fake.asked_caps(), 0);
+    }
+
+    #[test]
+    fn a_search_never_waits_for_what_an_indexer_supports() {
+        let fake = Fake::new(
+            "x",
+            || {
+                std::thread::sleep(Duration::from_secs(30));
+                (200, Vec::new(), caps(",tvdbid"))
+            },
+            |question| match question.contains("ep=31") {
+                true => releases(&[("Konusanlar - Disney+ S01E31", &[])]),
+                false => releases(&[]),
+            },
+        );
+        let began = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(fake.search(&konusanlar()).unwrap().len(), 1);
+        }
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(fake.asked_caps() <= 1);
+    }
+
+    #[test]
+    fn what_is_kept_of_an_indexer_holds_no_address() {
+        let request = konusanlar();
+        let leaky = r#"<caps><server url="http://idx.example/?apikey=s3cret"/><searching>
+            <tv-search available="yes" supportedParams="q,tvdbid,http://idx.example/s3cret"/>
+            </searching></caps>"#;
+        let mut fake = Fake::new(
+            "x?apikey=s3cret",
+            move || (200, Vec::new(), leaky.into()),
+            |_| releases(&[]),
+        );
+        fake.endpoint.key = None;
+        let fake = fake.learnt(&request);
+        let kept = format!("{:?}", fake.http.capabilities.lock().unwrap());
+        assert!(kept.contains("Tvdb"), "{kept}");
+        assert!(!kept.contains("s3cret") && !kept.contains("http"), "{kept}");
     }
 
     #[test]

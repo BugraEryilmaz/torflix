@@ -3,9 +3,11 @@
 //! indexer list. A feed is fetched once and matched locally.
 //!
 //! Both answer RSS 2.0. Torznab adds `torznab:attr` elements for seeders,
-//! peers, the info hash and IMDb ID, and reports failures as
-//! `<error code=".." description=".."/>`.
-use std::time::Duration;
+//! peers, the info hash and the title's IDs, and reports failures as
+//! `<error code=".." description=".."/>`. `t=caps` says what an endpoint can
+//! be asked, such as a series by its ID.
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -26,6 +28,68 @@ pub const INDEXER_TIMEOUT: Duration = Duration::from_secs(60);
 const MOVIES: &str = "2000";
 const TV: &str = "5000";
 
+/// How long what an endpoint supports is taken to stay so.
+const CAPS_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long an endpoint that did not say is left before it is asked again.
+const CAPS_RETRY: Duration = Duration::from_secs(30 * 60);
+/// A longer answer to `t=caps` is refused.
+const CAPS_MAX_BYTES: u64 = 1 << 20;
+
+/// A catalog whose IDs name a series, in the order they are asked by: those
+/// that indexers most often state on their releases come first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdKind {
+    Tvdb,
+    Tmdb,
+    /// Some indexers state an episode's own IMDb ID, not its series'.
+    Imdb,
+    TvMaze,
+}
+
+impl IdKind {
+    pub const ALL: [Self; 4] = [Self::Tvdb, Self::Tmdb, Self::Imdb, Self::TvMaze];
+
+    /// The search parameter, and the attribute of an item.
+    fn parameter(self) -> &'static str {
+        match self {
+            Self::Tvdb => "tvdbid",
+            Self::Tmdb => "tmdbid",
+            Self::Imdb => "imdbid",
+            Self::TvMaze => "tvmazeid",
+        }
+    }
+}
+
+/// The ID of a series. IMDb's is kept without its "tt".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeriesId {
+    pub kind: IdKind,
+    pub number: u64,
+}
+
+impl SeriesId {
+    /// None for what is no ID: indexers write 0 for one they do not know.
+    pub fn new(kind: IdKind, value: &str) -> Option<Self> {
+        let number = value.trim().trim_start_matches("tt").parse().ok()?;
+        (number > 0).then_some(Self { kind, number })
+    }
+}
+
+/// What an endpoint says it can be asked. Only what Torflix knows by name is
+/// kept, so nothing else the endpoint sent can be.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    /// The IDs its series search takes.
+    pub series_ids: Vec<IdKind>,
+}
+
+/// What is known of an endpoint's capabilities, and until when.
+#[derive(Debug)]
+pub(crate) struct Learned {
+    caps: Capabilities,
+    until: Instant,
+}
+
 /// One RSS item.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Item {
@@ -43,6 +107,8 @@ pub struct Item {
     pub info_hash: Option<String>,
     /// With the "tt" prefix.
     pub imdb: Option<String>,
+    /// Every ID it states for its title.
+    pub ids: Vec<SeriesId>,
     /// The video height, when the feed states it apart from the title.
     pub height: Option<u32>,
     /// The indexer behind an aggregating endpoint: Jackett's
@@ -108,6 +174,13 @@ pub enum Query<'a> {
     },
 }
 
+/// How a series is asked for.
+#[derive(Debug, Clone, Copy)]
+pub enum Series<'a> {
+    Name(&'a str),
+    Id(SeriesId),
+}
+
 /// The endpoint's address ending in `/api`. A query, which can hold the
 /// key, is kept as given.
 fn endpoint(url: &str) -> String {
@@ -150,54 +223,114 @@ impl<'a> Torznab<'a> {
         self
     }
 
+    /// Whether this is Jackett's `all`, or a filter such as `type:public`:
+    /// many indexers behind one address. It says it supports what any of
+    /// them does, and passes a question by ID on to the others too.
+    pub fn aggregate(&self) -> bool {
+        reqwest::Url::parse(&self.url).is_ok_and(|url| {
+            let mut path = url.path_segments().into_iter().flatten();
+            path.any(|part| part == "indexers")
+                && path.next().is_some_and(|id| {
+                    id == "all" || id.contains([':', '!']) || id.to_lowercase().contains("%3a")
+                })
+        })
+    }
+
+    /// The first of `ids` its series search takes, from what is known now.
+    pub fn takes(&self, ids: &[SeriesId]) -> Option<SeriesId> {
+        let known = self.http.capabilities.lock().unwrap();
+        let caps = &known.get(&self.fingerprint())?.caps;
+        ids.iter()
+            .find(|id| caps.series_ids.contains(&id.kind))
+            .copied()
+    }
+
+    /// What stands for the endpoint where its capabilities are kept: its
+    /// address can hold a key.
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.url.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Ask what the endpoint supports, unless that is known or was asked a
+    /// while ago. Nobody waits for the answer: a search uses what is known
+    /// when it gets to it. What was known stands until there is an answer.
+    pub fn learn(http: &Arc<Http>, url: &str, key: Option<String>) {
+        let print = Torznab::new(http, url, None).fingerprint();
+        {
+            let mut known = http.capabilities.lock().unwrap();
+            let now = Instant::now();
+            let entry = known.entry(print).or_insert(Learned {
+                caps: Capabilities::default(),
+                until: now,
+            });
+            if entry.until > now {
+                return;
+            }
+            entry.until = now + CAPS_RETRY;
+        }
+        let (http, url) = (http.clone(), url.to_owned());
+        std::thread::spawn(move || {
+            if let Ok(caps) = Torznab::new(&http, &url, key).capabilities() {
+                let until = Instant::now() + CAPS_KEPT;
+                http.capabilities
+                    .lock()
+                    .unwrap()
+                    .insert(print, Learned { caps, until });
+            }
+        });
+    }
+
+    /// Ask the endpoint what it supports.
+    pub fn capabilities(&self) -> Result<Capabilities> {
+        let request = self.request(&[("t", "caps".into())], None);
+        parse_caps(&self.http.send_capped(NAME, request, CAPS_MAX_BYTES)?)
+    }
+
+    /// Ask for a series' season, or for one episode of it. Nothing found and
+    /// a search the endpoint lacks are the same answer.
+    pub fn series(&self, series: Series, season: u32, episode: Option<u32>) -> Result<Vec<Item>> {
+        let mut params = vec![
+            ("t", "tvsearch".to_owned()),
+            match series {
+                Series::Name(name) => ("q", name.to_owned()),
+                Series::Id(id) => (id.kind.parameter(), id.number.to_string()),
+            },
+            ("season", season.to_string()),
+        ];
+        params.extend(episode.map(|episode| ("ep", episode.to_string())));
+        or_none(self.get(&params, TV))
+    }
+
     /// Ask by IMDb ID or season and episode first. An endpoint that does not
     /// support that search, or finds nothing, is asked again by text: the
     /// title alone for a film, since many names carry no year.
     pub fn search(&self, query: &Query) -> Result<Vec<Item>> {
-        let (first, text, category): (Vec<(&str, String)>, String, &str) = match query {
-            Query::Movie { imdb, title } => (
-                vec![
-                    ("t", "movie".into()),
-                    ("imdbid", imdb.trim_start_matches("tt").into()),
-                ],
-                title.to_string(),
-                MOVIES,
-            ),
+        let (items, text) = match *query {
+            Query::Movie { imdb, title } => {
+                let digits = imdb.trim_start_matches("tt").to_owned();
+                let asked = [("t", "movie".into()), ("imdbid", digits)];
+                (or_none(self.get(&asked, MOVIES))?, title.to_owned())
+            }
             Query::Episode {
                 show,
                 season,
                 episode,
             } => (
-                vec![
-                    ("t", "tvsearch".into()),
-                    ("q", show.to_string()),
-                    ("season", season.to_string()),
-                    ("ep", episode.to_string()),
-                ],
-                format!("{show} S{season:02}E{episode:02}"),
-                TV,
+                self.series(Series::Name(show), season, Some(episode))?,
+                series_text(show, season, Some(episode)),
             ),
             Query::Season { show, season } => (
-                vec![
-                    ("t", "tvsearch".into()),
-                    ("q", show.to_string()),
-                    ("season", season.to_string()),
-                ],
-                format!("{show} S{season:02}"),
-                TV,
+                self.series(Series::Name(show), season, None)?,
+                series_text(show, season, None),
             ),
         };
-        match self.get(&first, category) {
-            Ok(items) if !items.is_empty() => return Ok(items),
-            Ok(_) => {}
-            // Codes 200 to 203: a search type or parameter it lacks.
-            Err(Error {
-                failure: Failure::Status(400),
-                ..
-            }) => {}
-            Err(e) => return Err(e),
+        if !items.is_empty() {
+            return Ok(items);
         }
-        self.get(&[("t", "search".into()), ("q", text)], category)
+        self.search_text(&text, !matches!(query, Query::Movie { .. }))
     }
 
     /// A plain text search in the movie or TV category, for titles without
@@ -224,22 +357,83 @@ impl<'a> Torznab<'a> {
     }
 
     fn get(&self, params: &[(&str, String)], category: &str) -> Result<Vec<Item>> {
-        parse(NAME, &self.http.send(NAME, self.request(params, category))?)
+        parse(
+            NAME,
+            &self.http.send(NAME, self.request(params, Some(category)))?,
+        )
     }
 
-    fn request(&self, params: &[(&str, String)], category: &str) -> RequestBuilder {
+    fn request(&self, params: &[(&str, String)], category: Option<&str>) -> RequestBuilder {
         let mut request = self
             .http
             .client()
             .get(&self.url)
             .timeout(self.timeout)
-            .query(params)
-            .query(&[("cat", category)]);
+            .query(params);
+        if let Some(category) = category {
+            request = request.query(&[("cat", category)]);
+        }
         if let Some(key) = &self.key {
             request = request.query(&[("apikey", key)]);
         }
         request
     }
+}
+
+/// The words that stand for a season or an episode in a text search.
+pub fn series_text(show: &str, season: u32, episode: Option<u32>) -> String {
+    match episode {
+        Some(episode) => format!("{show} S{season:02}E{episode:02}"),
+        None => format!("{show} S{season:02}"),
+    }
+}
+
+/// Codes 200 to 203, a search type or parameter the endpoint lacks, are no
+/// items.
+fn or_none(answer: Result<Vec<Item>>) -> Result<Vec<Item>> {
+    match answer {
+        Err(Error {
+            failure: Failure::Status(400),
+            ..
+        }) => Ok(Vec::new()),
+        answer => answer,
+    }
+}
+
+/// Read an answer to `t=caps`.
+fn parse_caps(body: &[u8]) -> Result<Capabilities> {
+    // As in `parse`, no excerpt of the body.
+    let fail = |e: String| Error {
+        provider: NAME,
+        failure: Failure::Parse(e),
+        body: String::new(),
+    };
+    let text = std::str::from_utf8(body).map_err(|e| fail(e.to_string()))?;
+    let mut reader = Reader::from_str(text);
+    let mut caps = None;
+    loop {
+        match reader.read_event().map_err(|e| fail(e.to_string()))? {
+            Event::Start(e) | Event::Empty(e) => match local(&e).as_str() {
+                "error" if caps.is_none() => return Err(error(NAME, &e)),
+                "caps" => caps = Some(Capabilities::default()),
+                "tv-search" if attr(&e, "available").as_deref() == Some("yes") => {
+                    let params = attr(&e, "supportedParams").unwrap_or_default();
+                    let has = |kind: &IdKind| {
+                        params
+                            .split(',')
+                            .any(|p| p.trim().eq_ignore_ascii_case(kind.parameter()))
+                    };
+                    if let Some(caps) = &mut caps {
+                        caps.series_ids = IdKind::ALL.into_iter().filter(has).collect();
+                    }
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    caps.ok_or_else(|| fail("not a list of capabilities".into()))
 }
 
 /// Fetch a plain RSS feed. Matching is the caller's job.
@@ -374,7 +568,16 @@ fn tag(it: &mut Item, name: &str, e: &BytesStart) {
         }
         "attr" => {
             let value = attr(e, "value").unwrap_or_default();
-            match attr(e, "name").as_deref() {
+            let name = attr(e, "name");
+            let kind = match name.as_deref() {
+                Some("imdb") => Some(IdKind::Imdb),
+                name => IdKind::ALL
+                    .into_iter()
+                    .find(|kind| name == Some(kind.parameter())),
+            };
+            it.ids
+                .extend(kind.and_then(|kind| SeriesId::new(kind, &value)));
+            match name.as_deref() {
                 Some("seeders") => it.seeders = value.parse().ok(),
                 Some("peers") => it.peers = value.parse().ok(),
                 Some("size") => it.size = value.parse().ok().or(it.size),
@@ -526,7 +729,7 @@ mod tests {
         let http = Http::new(None).unwrap();
         let torznab = Torznab::new(&http, "http://127.0.0.1:9117/x", Some("k".into()));
         let request = torznab
-            .request(&[("t", "search".into())], MOVIES)
+            .request(&[("t", "search".into())], Some(MOVIES))
             .build()
             .unwrap();
         assert_eq!(request.timeout(), Some(&INDEXER_TIMEOUT));
@@ -630,6 +833,81 @@ mod tests {
         </item></channel></rss>"#;
         let items = parse(NAME, body).unwrap();
         assert_eq!(items[0].indexer.as_deref(), Some("1337x"));
+    }
+
+    #[test]
+    fn reads_what_an_endpoint_supports() {
+        let caps = |tv: &str| {
+            let body = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><caps><server title="Jackett" />
+                <searching><search available="yes" supportedParams="q" />{tv}
+                <movie-search available="yes" supportedParams="q,imdbid,tmdbid" /></searching>
+                <categories><category id="5000" name="TV"><subcat id="5040" name="TV/HD" />
+                </category></categories></caps>"#
+            );
+            parse_caps(body.as_bytes()).unwrap().series_ids
+        };
+        assert_eq!(
+            caps(
+                r#"<tv-search available="yes" supportedParams="q,season,ep,imdbid,tvdbid,tvmazeid,tmdbid"/>"#
+            ),
+            IdKind::ALL
+        );
+        assert_eq!(
+            caps(r#"<tv-search available="yes" supportedParams="q, season, ep, TvdbId, rid"/>"#),
+            [IdKind::Tvdb]
+        );
+        // The film search takes IMDb's IDs; that says nothing of series.
+        assert_eq!(
+            caps(r#"<tv-search available="yes" supportedParams="q,season,ep"/>"#),
+            []
+        );
+        assert_eq!(
+            caps(r#"<tv-search available="no" supportedParams="q,tvdbid"/>"#),
+            []
+        );
+        assert_eq!(caps(r#"<tv-search available="yes"/>"#), []);
+        assert_eq!(caps(""), []);
+
+        let error = parse_caps(&fixture("torznab-error.xml")).unwrap_err();
+        assert_eq!(error.failure, Failure::Unauthorized);
+        for other in [&b"<html><body>Sign in</body></html>"[..], b"", b"\xff"] {
+            let error = parse_caps(other).unwrap_err();
+            assert!(matches!(error.failure, Failure::Parse(_)), "{error}");
+            assert_eq!(error.body, "");
+        }
+    }
+
+    #[test]
+    fn reads_the_ids_of_an_item() {
+        let body = br#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+            <title>Show S01E02</title><link>magnet:?xt=urn:btih:x</link>
+            <torznab:attr name="tvdbid" value="81189"/><torznab:attr name="tmdbid" value="0"/>
+            <torznab:attr name="imdb" value="0903747"/><torznab:attr name="tvmazeid" value=""/>
+            </item></channel></rss>"#;
+        let id = |kind, value| SeriesId::new(kind, value).unwrap();
+        assert_eq!(
+            parse(NAME, body).unwrap()[0].ids,
+            [id(IdKind::Tvdb, "81189"), id(IdKind::Imdb, "tt0903747")]
+        );
+    }
+
+    #[test]
+    fn tells_an_aggregate_from_one_indexer() {
+        let http = Http::new(None).unwrap();
+        for (path, aggregate) in [
+            ("api/v2.0/indexers/all/results/torznab/", true),
+            ("api/v2.0/indexers/type:public/results/torznab/api", true),
+            ("api/v2.0/indexers/!status%3Afailing/results/torznab", true),
+            ("api/v2.0/indexers/1337x/results/torznab/", false),
+            ("api/v2.0/indexers/allanime/results/torznab/", false),
+            // Prowlarr has none.
+            ("12/api", false),
+        ] {
+            let url = format!("http://127.0.0.1:9117/{path}");
+            let torznab = Torznab::new(&http, &url, None);
+            assert_eq!(torznab.aggregate(), aggregate, "{path}");
+        }
     }
 
     #[test]

@@ -400,6 +400,9 @@ pub struct Candidate {
     /// A season pack, or several seasons: the episode is one of its files,
     /// and its size is the whole pack's.
     pub pack: bool,
+    /// An indexer asked by the series' ID gave that ID for it, so neither its
+    /// name nor its files' have to be the show's.
+    pub by_id: bool,
     pub provenance: Vec<Provenance>,
     pub confidence: Confidence,
     /// Why matching doubts it, for the source picker.
@@ -445,6 +448,7 @@ impl Candidate {
             language: None,
             web_seeded: false,
             pack: false,
+            by_id: false,
             provenance: vec![provenance],
             confidence: Confidence::Medium,
             doubt: None,
@@ -561,6 +565,7 @@ impl Candidate {
         self.language = self.language.take().or(other.language);
         self.web_seeded |= other.web_seeded;
         self.pack |= other.pack;
+        self.by_id |= other.by_id;
         if other.confidence > self.confidence {
             self.confidence = other.confidence;
             self.doubt = other.doubt;
