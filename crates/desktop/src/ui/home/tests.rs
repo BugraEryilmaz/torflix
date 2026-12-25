@@ -5738,6 +5738,7 @@ mod matching;
 mod motion;
 mod offers;
 mod pictures;
+mod rate;
 mod seasons;
 mod still;
 mod taste;

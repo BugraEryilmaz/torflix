@@ -11,15 +11,21 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::ProfileId;
 use torflix_core::catalog::{TitleKind, ids};
-use torflix_core::policy::follow::{Number, available_from, next_episode};
+use torflix_core::policy::follow::{Number, available_from, ends_season, next_episode};
 use torflix_core::policy::suggest::Key;
 use torflix_core::policy::taste::{Opinion, RATINGS, Watched};
 use torflix_sync_protocol as protocol;
 
 use crate::repo::{Repo, now_ms};
+use crate::{CatalogId, TitleRef};
 
 /// How much of a first episode is a try of its series.
 const TRIED: f32 = 0.25;
+
+/// How long after a title was finished the viewer is asked how it was. What
+/// was never answered does not pile up, and what was finished long ago is
+/// not brought up.
+const ASKED_FOR_MS: i64 = 30 * 86_400_000;
 
 /// What a mark says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -74,6 +80,16 @@ pub struct Mark {
     pub at_ms: i64,
     pub name: Option<String>,
     pub year: Option<i32>,
+}
+
+/// A title the profile finished and has not rated.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unrated {
+    pub catalog: CatalogId,
+    pub title: TitleRef,
+    /// The season whose last episode was finished, of a series. The rating
+    /// is the whole series': none is kept of a season.
+    pub season: Option<u32>,
 }
 
 /// A mark's place: the title, the episode or -1s, and what it says.
@@ -189,6 +205,82 @@ impl Repo<'_> {
             .into_iter()
             .flatten()
             .collect())
+    }
+
+    /// What to ask the profile's opinion of, the one finished last first:
+    /// movies, and series at the end of a season, that it lately played to
+    /// their end here. Marks, imports and other devices leave no `completed`
+    /// event, so they do not count, and neither does what was marked
+    /// unwatched since. A title that has a rating, had one taken back, or
+    /// was answered about in a word is not asked about, nor is one the
+    /// viewer would not rate.
+    pub fn unrated(&self, profile: ProfileId, now: i64) -> Result<Vec<Unrated>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT w.catalog_id, w.season, w.episode, d.season FROM watch_events e
+                 JOIN works w ON w.id = e.work_id
+                 JOIN catalog_titles c ON c.id = w.catalog_id
+                 JOIN progress p ON p.profile_id = e.profile_id AND p.work_id = e.work_id
+                 LEFT JOIN rating_declines d
+                     ON d.profile_id = e.profile_id AND d.catalog_id = w.catalog_id
+             WHERE e.profile_id = ?1 AND e.kind = 'completed' AND e.at_ms > ?2 AND p.watched = 1
+                 AND NOT EXISTS (SELECT 1 FROM title_marks m JOIN catalog_ids i
+                         ON i.title_id = c.id AND i.value = CAST(m.tmdb_id AS TEXT)
+                         AND i.provider = CASE c.kind WHEN 'movie' THEN 'tmdb-movie'
+                                                      ELSE 'tmdb-tv' END
+                     WHERE m.profile_id = ?1 AND m.kind = c.kind AND m.episode = -1
+                         AND (m.what = 'rating' OR m.what = 'opinion' AND m.value > 0))
+             GROUP BY w.id ORDER BY max(e.at_ms) DESC, max(e.id) DESC",
+        )?;
+        let finished = query
+            .query_map(params![profile.0, now - ASKED_FOR_MS], |r| {
+                let number = r.get::<_, Option<u32>>(1)?.zip(r.get(2)?);
+                Ok((r.get(0)?, number, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(CatalogId, Option<Number>, Option<i64>)>>>()?;
+        let mut asked = HashSet::new();
+        let mut unrated = Vec::new();
+        for (id, number, declined) in finished {
+            // Only the end of a later season asks again.
+            let season = number.map(|(season, _)| season);
+            if declined.is_some_and(|d| season.is_none_or(|s| i64::from(s) <= d)) {
+                continue;
+            }
+            let Some(saved) = self.catalog(id)? else {
+                continue;
+            };
+            let ends = match number {
+                Some(number) => ends_season(&saved.episodes, number),
+                None => saved.title.kind == TitleKind::Movie,
+            };
+            if let Some(title) = TitleRef::of_catalog(&saved.title)
+                && ends
+                && asked.insert(id)
+            {
+                unrated.push(Unrated {
+                    catalog: id,
+                    title,
+                    season,
+                });
+            }
+        }
+        Ok(unrated)
+    }
+
+    /// The profile would not rate this title, asked after `season`.
+    pub fn decline_rating(
+        &self,
+        profile: ProfileId,
+        catalog: CatalogId,
+        season: Option<u32>,
+    ) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO rating_declines (profile_id, catalog_id, season, at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO UPDATE SET season = max(season, excluded.season),
+                 at_ms = excluded.at_ms",
+            params![profile.0, catalog, season.map_or(-1, i64::from), now_ms()],
+        )?;
+        Ok(())
     }
 
     // Sync

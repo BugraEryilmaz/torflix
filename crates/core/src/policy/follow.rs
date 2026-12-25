@@ -110,6 +110,12 @@ pub fn episode_after(episodes: &[CatalogEpisode], number: Number) -> Option<Numb
     list.get(at + 1).map(|e| of(e))
 }
 
+/// Whether `number` is the last regular episode listed of its season.
+pub fn ends_season(episodes: &[CatalogEpisode], number: Number) -> bool {
+    let mut season = regular(episodes).into_iter().rev();
+    season.find(|e| e.season == number.0).and_then(|e| e.number) == Some(number.1)
+}
+
 /// Unix milliseconds of 00:00 UTC on a YYYY-MM-DD date.
 pub fn date_ms(date: &str) -> Option<i64> {
     let mut parts = date.split('-').map(|p| p.parse::<i64>().ok());
@@ -319,6 +325,10 @@ mod tests {
         assert_eq!(episode_after(&episodes, (1, 2)), Some((2, 1)));
         assert_eq!(episode_after(&episodes, (2, 2)), None);
         assert_eq!(episode_after(&episodes, (9, 9)), None);
+        // Which of them end a season. Specials do not.
+        let ends = |n| ends_season(&episodes, n);
+        assert!(ends((1, 2)) && ends((2, 2)));
+        assert!(!ends((1, 1)) && !ends((2, 1)) && !ends((0, 1)) && !ends((9, 9)));
     }
 
     #[test]

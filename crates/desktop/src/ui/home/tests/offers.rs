@@ -80,7 +80,7 @@ fn tab_to(cx: &mut VisualTestContext, label: &str) {
 }
 
 /// The label of the node of the tree that has the keys.
-fn focused_label(tree: &serde_json::Value) -> Option<&str> {
+pub(super) fn focused_label(tree: &serde_json::Value) -> Option<&str> {
     let node = tree["nodes"].get(tree["gpui_focus"].as_str()?)?;
     node["aria"]["label"].as_str()
 }

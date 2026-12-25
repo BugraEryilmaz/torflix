@@ -269,6 +269,8 @@ pub struct Saved {
     pub left: std::collections::HashMap<CatalogId, SharedString>,
     /// Series to offer following of, the one played last first.
     pub follow_offers: Vec<(CatalogId, String)>,
+    /// The title finished last that has no rating.
+    pub unrated: Option<torflix_store::Unrated>,
     /// When the next episode of a started or followed series airs.
     pub airs: Option<i64>,
     pub up_next: Vec<Work>,

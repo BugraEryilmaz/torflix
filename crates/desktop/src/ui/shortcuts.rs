@@ -34,6 +34,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Rate the title, or say you have seen or stopped it; then 1 to 9, or 0 for 10",
             ),
             (
+                "1 to 9, 0",
+                "While Home asks how a title was: rate it, 0 for 10",
+            ),
+            (
                 "X",
                 "Turn a suggestion down: not now, seen, hide or dislike",
             ),

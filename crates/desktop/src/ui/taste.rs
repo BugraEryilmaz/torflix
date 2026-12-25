@@ -25,11 +25,12 @@ use crate::recommend;
 use crate::ui::home::{Page, Shell};
 use crate::ui::knowing::View;
 use crate::ui::menu::{Command, MenuItem};
+use crate::ui::questions;
 use crate::ui::settings::{TMDB, choices, fact, note, plain_chip as chip, section, setting};
 use crate::ui::style;
 
 /// Digits choose a rating in the menu, 0 a 10.
-const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+pub(crate) const DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
 /// What was not found of an import is named up to here.
 const MISSED_SHOWN: usize = 12;
 
@@ -550,34 +551,32 @@ impl Shell {
         self.load_taste(cx);
     }
 
-    /// A title played to its end and nothing follows it: say how to rate
-    /// it, unless it is rated.
+    /// A title played to its end and nothing follows it: a page other than
+    /// Home, which has a row for it, says how to rate it.
     pub(crate) fn ask_rating(&mut self, work: WorkId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
         let reply = self.store.run(move |r| {
-            let titles = r.work_titles()?;
-            Ok(titles.get(&work).cloned())
+            let link = r.work_link(work)?;
+            let mut unrated = r.unrated(profile, torflix_store::now_ms())?.into_iter();
+            Ok(unrated.find(|of| link.as_ref().is_some_and(|link| link.id == of.catalog)))
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Some((link, title))) = reply.await else {
+            let Ok(Some(of)) = reply.await else {
                 return;
             };
             let _ = this.update(cx, |shell, cx| {
-                // The last episode ended the series: that is what is rated.
-                let of = Rated {
-                    title,
-                    episode: None,
-                };
                 let busy = shell.session.is_some() || shell.autoplay.is_some();
-                let rated = shell.marks.rating(of.title.key(), None).is_some();
-                if busy || rated || of.title.tmdb_id == 0 || !shell.notice.is_empty() {
+                if busy || shell.page == Page::Home || !shell.notice.is_empty() {
                     return;
                 }
-                let what = match link.episode {
-                    Some(_) => format!("How is “{}”? Press Y to rate it.", of.name()),
-                    None => format!("How was “{}”? Press Y to rate it.", of.name()),
+                shell.notice = format!("{} Press Y to rate it.", questions::ask(&of)).into();
+                let rated = Rated {
+                    title: of.title,
+                    episode: None,
                 };
-                shell.notice = what.into();
-                shell.rating_asked = Some((of, shell.notice.clone()));
+                shell.rating_asked = Some((rated, shell.notice.clone()));
                 cx.notify();
             });
         })

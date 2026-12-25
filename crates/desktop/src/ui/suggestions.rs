@@ -106,6 +106,8 @@ pub(crate) fn load(
         }
     }
     let offers = r.follow_offers(profile)?;
+    let mut unrated = r.unrated(profile, now)?.into_iter();
+    saved.unrated = unrated.find(|of| !stopped.contains(&of.title.key()));
     let mut coming = Vec::new();
     let mut newly = Vec::new();
     let mut up_next: Vec<(u8, Work)> = Vec::new();
