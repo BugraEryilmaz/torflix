@@ -398,7 +398,7 @@ impl Start {
                 None => None,
             };
             let active = match chosen {
-                Some(profile) => Some(load_active(r, profile)?),
+                Some(profile) => Some(load_active(r, profile, false)?),
                 None => None,
             };
             Ok(Self {
@@ -411,9 +411,14 @@ impl Start {
     }
 }
 
-pub(crate) fn load_active(r: &torflix_store::Repo, profile: Profile) -> anyhow::Result<Active> {
+/// With whether a `fullscreen` app holds background transfers now.
+pub(crate) fn load_active(
+    r: &torflix_store::Repo,
+    profile: Profile,
+    fullscreen: bool,
+) -> anyhow::Result<Active> {
     r.use_profile(profile.id)?;
-    let saved = load_saved(r, profile.id)?;
+    let saved = load_saved(r, profile.id, fullscreen)?;
     Ok(Active {
         settings: r.profile_settings(profile.id)?,
         digest: saved.digest(),
@@ -422,7 +427,11 @@ pub(crate) fn load_active(r: &torflix_store::Repo, profile: Profile) -> anyhow::
     })
 }
 
-pub(crate) fn load_saved(r: &torflix_store::Repo, profile: ProfileId) -> anyhow::Result<Saved> {
+pub(crate) fn load_saved(
+    r: &torflix_store::Repo,
+    profile: ProfileId,
+    fullscreen: bool,
+) -> anyhow::Result<Saved> {
     let mut saved = Saved {
         continuing: r.continue_watching(profile, CONTINUING)?,
         library: r.library(profile)?,
@@ -435,6 +444,7 @@ pub(crate) fn load_saved(r: &torflix_store::Repo, profile: ProfileId) -> anyhow:
         profile,
         &settings,
         &mut saved,
+        fullscreen,
         crate::ui::status::now_ms(),
     )?;
     Ok(saved)
@@ -1179,6 +1189,11 @@ impl Shell {
         }
     }
 
+    /// A fullscreen app holds background transfers.
+    pub(crate) fn held_by_fullscreen(&self) -> bool {
+        (self.background.as_ref()).is_some_and(Background::held_by_fullscreen)
+    }
+
     /// Play the card for `work` and quit when it ends, as the earlier
     /// probes did. Exits with status 1 if there is no such card.
     pub fn play_work(&mut self, work: WorkId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1487,8 +1502,9 @@ impl Shell {
         {
             self.reading.times += 1;
         }
+        let fullscreen = self.held_by_fullscreen();
         let reply = self.store.run(move |r| {
-            let saved = load_saved(r, profile)?;
+            let saved = load_saved(r, profile, fullscreen)?;
             Ok((saved.digest(), saved))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1601,7 +1617,8 @@ impl Shell {
         let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() else {
             return;
         };
-        let reply = self.store.run(move |r| load_active(r, profile));
+        let fullscreen = self.held_by_fullscreen();
+        let reply = (self.store).run(move |r| load_active(r, profile, fullscreen));
         let asked = self.reading.asked;
         cx.spawn_in(window, async move |this, cx| {
             let active = reply.await;

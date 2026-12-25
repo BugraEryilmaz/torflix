@@ -145,6 +145,8 @@ jobs:
           # .cargo/config.toml, such as the static C runtime on Windows. The
           # runners inherit their account's environment.
           Remove-Item Env:CARGO_ENCODED_RUSTFLAGS, Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          # The owner uses the Windows desktop meanwhile (docs/ci.md).
+          if ($IsWindows) { (Get-Process -Id $PID).PriorityClass = 'Idle' }
           cargo build --release --locked -p torflix-desktop -p torflix-update -p torflix-release
           if ($LASTEXITCODE) { throw "cargo build failed: $LASTEXITCODE" }
 

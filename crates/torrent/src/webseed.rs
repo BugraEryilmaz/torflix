@@ -69,6 +69,14 @@ impl Layout {
         (start, (start + self.piece_length).min(self.total()))
     }
 
+    /// The pieces that hold bytes `start..end` of file `index`, which is not
+    /// empty.
+    pub fn pieces_of(&self, index: usize, start: u64, end: u64) -> std::ops::Range<u32> {
+        let offset = self.files[index].offset;
+        let first = (offset + start) / self.piece_length;
+        first as u32..((offset + end - 1) / self.piece_length) as u32 + 1
+    }
+
     /// The pieces that hold bytes of file `index`.
     pub fn file_pieces(&self, index: usize) -> std::ops::Range<u32> {
         let f = &self.files[index];
@@ -212,7 +220,7 @@ fn top_level<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 /// Mark a new cache file sparse, so writing a piece far into a large file
 /// does not allocate everything before it. Other systems do this already.
 #[cfg(windows)]
-fn sparse(file: &File) {
+pub(crate) fn sparse(file: &File) {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::IO::DeviceIoControl;
@@ -233,7 +241,7 @@ fn sparse(file: &File) {
 }
 
 #[cfg(not(windows))]
-fn sparse(_: &File) {}
+pub(crate) fn sparse(_: &File) {}
 
 /// Whether an engine may still write below its cache folders. It closes as
 /// the engine stops: a write in progress finishes first, and none starts

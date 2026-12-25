@@ -364,8 +364,9 @@ pub struct ProfileSettings {
     /// Prepare the start of the next episode of followed series in the
     /// background. Off until the viewer opts in. A series can override it.
     pub prepare: bool,
-    /// How much of an episode's start to prepare, in minutes.
-    pub prepare_minutes: u8,
+    /// How much of an episode's start to prepare, in minutes. `None` leaves
+    /// it to how the viewer watches each series (`policy::habit`).
+    pub prepare_minutes: Option<u8>,
     /// Notify when a source for a new episode of a followed series is found.
     pub notify_releases: bool,
     /// Notify when a prepared start is ready to play.
@@ -414,7 +415,7 @@ impl Default for ProfileSettings {
             hdr: HdrChoice::Auto,
             region: None,
             prepare: false,
-            prepare_minutes: 3,
+            prepare_minutes: None,
             notify_releases: true,
             notify_ready: true,
             notify_downloads: true,
@@ -466,7 +467,10 @@ impl ProfileSettings {
         {
             fail("region", "use a two-letter country code such as US");
         }
-        if !(PREPARE_MINUTES_MIN..=PREPARE_MINUTES_MAX).contains(&self.prepare_minutes) {
+        if self
+            .prepare_minutes
+            .is_some_and(|m| !(PREPARE_MINUTES_MIN..=PREPARE_MINUTES_MAX).contains(&m))
+        {
             fail("prepare_minutes", "use 1 to 20 minutes");
         }
         if self.genres.len() > GENRES_MAX
@@ -667,6 +671,9 @@ pub struct DeviceSettings {
     /// Hold preparation while the computer runs on battery, when that can
     /// be detected.
     pub pause_on_battery: bool,
+    /// Hold preparation while a game or another app is fullscreen, on a
+    /// system where that can be detected.
+    pub pause_on_fullscreen: bool,
     /// How new versions of Torflix arrive.
     pub updates: UpdateMode,
 }
@@ -705,6 +712,7 @@ impl Default for DeviceSettings {
             background_paused: false,
             background_limit_mbps: 20,
             pause_on_battery: true,
+            pause_on_fullscreen: false,
             updates: UpdateMode::Automatic,
         }
     }
@@ -1060,17 +1068,18 @@ mod tests {
     fn preparation_is_opt_in_and_bounded() {
         let profile = ProfileSettings::default();
         assert!(!profile.prepare, "preparation starts off");
-        assert_eq!(profile.prepare_minutes, 3);
+        assert_eq!(profile.prepare_minutes, None, "as much as fits the viewer");
         assert!(profile.notify_releases && profile.notify_ready && profile.notify_downloads);
         let (fixed, errors) = ProfileSettings {
-            prepare_minutes: 0,
+            prepare_minutes: Some(0),
             ..Default::default()
         }
         .sanitized();
         assert_eq!(errors[0].field, "prepare_minutes");
-        assert_eq!(fixed.prepare_minutes, 3);
+        assert_eq!(fixed.prepare_minutes, None);
         let device = DeviceSettings::default();
         assert!(!device.background_paused && device.pause_on_battery);
+        assert!(!device.pause_on_fullscreen);
         assert_eq!(device.background_bps(), Some(2_500_000));
         let limited = DeviceSettings {
             download_limit_mbps: 8,

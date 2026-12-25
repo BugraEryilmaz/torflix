@@ -111,6 +111,28 @@ fn numbered_otherwise(shown: &[CatalogEpisode], saved: &[CatalogEpisode]) -> boo
 }
 
 impl Shell {
+    /// The open title's page was opened. A followed series is not left alone
+    /// then, which decides how much of it is prepared.
+    pub(crate) fn touch_series(&mut self, cx: &mut Context<Self>) {
+        let (Some(profile), Some(view)) = (
+            self.profile.as_ref().map(|p| p.id),
+            self.discover.title.as_ref(),
+        ) else {
+            return;
+        };
+        let catalog = view.catalog.id;
+        let kept = self.store.run(move |r| r.open_follow(profile, catalog));
+        cx.spawn(async move |this, cx| {
+            let kept = kept.await;
+            let _ = this.update(cx, |shell, _| match kept {
+                Ok(true) => shell.background(BackgroundCommand::Reconcile),
+                Ok(false) => {}
+                Err(e) => log::warn!("Cannot keep that a series was opened: {e:#}"),
+            });
+        })
+        .detach();
+    }
+
     /// Read the open series' follow and watched episodes.
     pub(crate) fn load_following(&mut self, cx: &mut Context<Self>) {
         let (Some(profile), Some(view)) = (
@@ -125,10 +147,11 @@ impl Shell {
         let catalog = view.catalog.id;
         let device = self.device.clone();
         let allowed = device.torrents_allowed || !self.config.peers.is_empty();
+        let fullscreen = self.held_by_fullscreen();
         let reply = self.store.run(move |r| {
             let follow = r.follow_of(profile, catalog)?;
             let show = match &follow {
-                Some(_) => shows(r, profile, &device, allowed, now_ms())?
+                Some(_) => shows(r, profile, &device, allowed, fullscreen, now_ms())?
                     .into_iter()
                     .find(|s| s.follow.catalog == catalog),
                 None => None,
@@ -643,7 +666,7 @@ impl Shell {
                     .child(
                         note(
                             "follow-choices-note",
-                            "Ready means its first minutes are saved on this computer while \
+                            "Ready means its first minutes, or all of it, are saved on this computer while \
                              Torflix runs.",
                         )
                         .text_xs(),

@@ -11,6 +11,9 @@ use torflix_core::policy::prefetch;
 use torflix_core::{DeviceSettings, ProfileId, WorkId};
 use torflix_store::{CatalogLink, Follow, PlanState, Repo, TitleRef};
 
+/// Why a preparation waits while a fullscreen app holds the transfers.
+const FULLSCREEN: &str = "an app is fullscreen";
+
 /// One followed series for a profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Show {
@@ -40,12 +43,14 @@ pub struct Show {
     pub watched: std::sync::Arc<std::collections::HashSet<Number>>,
 }
 
-/// Every series `profile` follows and its next episode's readiness.
+/// Every series `profile` follows and its next episode's readiness, while a
+/// `fullscreen` app holds background transfers or not.
 pub fn shows(
     r: &Repo,
     profile: ProfileId,
     device: &DeviceSettings,
     transfers_allowed: bool,
+    fullscreen: bool,
     now: i64,
 ) -> anyhow::Result<Vec<Show>> {
     let settings = r.profile_settings(profile)?;
@@ -99,15 +104,8 @@ pub fn shows(
                     None => 0.,
                 };
                 show.resumes = resume > 0.;
-                aired(
-                    r,
-                    &show,
-                    work.map(|w| w.id),
-                    number,
-                    resume,
-                    device,
-                    transfers_allowed,
-                )?
+                let hold = hold(device, transfers_allowed, fullscreen);
+                aired(r, &show, work.map(|w| w.id), number, resume, hold)?
             }
         };
         // With no source that plays, the viewer is told when one is looked
@@ -137,8 +135,7 @@ fn aired(
     work: Option<WorkId>,
     number: Number,
     resume: f64,
-    device: &DeviceSettings,
-    transfers_allowed: bool,
+    hold: &'static str,
 ) -> anyhow::Result<Readiness> {
     let catalog = show.follow.catalog;
     if let Some(work) = work {
@@ -149,25 +146,22 @@ fn aired(
         }
         // Prepared bytes serve every profile, whoever asked for them.
         if let Some(plan) = r.plan_for_work(work)? {
-            let waiting = || {
-                Readiness::Waiting(
-                    plan.error
-                        .clone()
-                        .unwrap_or_else(|| hold(device, transfers_allowed).into()),
-                )
-            };
+            let waiting = || Readiness::Waiting(plan.error.clone().unwrap_or_else(|| hold.into()));
             // A saved start says nothing of the place the viewer goes on
             // from: past what is saved it is a known source like any other,
             // on every page alike.
             let past = |seconds: u32| resume > 0. && resume >= f64::from(seconds);
             return Ok(match plan.state {
-                PlanState::Ready | PlanState::Partial if past(plan.ready_seconds) => {
+                PlanState::Ready | PlanState::Partial
+                    if !plan.whole() && past(plan.ready_seconds) =>
+                {
                     Readiness::Found {
                         release: String::new(),
                     }
                 }
                 PlanState::Ready => Readiness::Ready {
                     seconds: plan.ready_seconds,
+                    whole: plan.whole(),
                 },
                 PlanState::Partial => Readiness::Partial {
                     seconds: plan.ready_seconds,
@@ -183,7 +177,9 @@ fn aired(
                     Readiness::Unavailable(plan.error.unwrap_or_else(|| "it failed".into()))
                 }
                 // Part of it is there and the rest waits for its turn.
-                PlanState::Waiting if plan.error.is_none() && plan.done > 0 => {
+                PlanState::Waiting
+                    if plan.error.is_none() && plan.done > 0 && hold != FULLSCREEN =>
+                {
                     Readiness::Preparing {
                         done: plan.done,
                         total: prefetch::to_play(&plan.plan),
@@ -211,18 +207,13 @@ fn aired(
         Some(find) if show.prepare && work.is_none() => {
             match lookup.filter(|j| j.attempts > 0).and_then(|j| j.last_error) {
                 Some(error) => Readiness::Waiting(format!("retrying: {error}")),
-                None if !transfers_allowed => {
-                    Readiness::Waiting("allow torrent transfers to prepare it".into())
-                }
-                None if device.background_paused => {
-                    Readiness::Waiting("background work is paused".into())
-                }
+                None if hold != "queued" => Readiness::Waiting(hold.into()),
                 None => Readiness::Found {
                     release: find.release,
                 },
             }
         }
-        Some(_) if show.prepare => Readiness::Waiting(hold(device, transfers_allowed).into()),
+        Some(_) if show.prepare => Readiness::Waiting(hold.into()),
         Some(find) => Readiness::Found {
             release: find.release,
         },
@@ -230,11 +221,13 @@ fn aired(
 }
 
 /// Why a wanted preparation has not started.
-fn hold(device: &DeviceSettings, transfers_allowed: bool) -> &'static str {
+fn hold(device: &DeviceSettings, transfers_allowed: bool, fullscreen: bool) -> &'static str {
     if !transfers_allowed {
         "allow torrent transfers to prepare it"
     } else if device.background_paused {
         "background work is paused"
+    } else if fullscreen {
+        FULLSCREEN
     } else {
         "queued"
     }

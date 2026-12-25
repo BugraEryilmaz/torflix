@@ -1310,6 +1310,42 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
 }
 
+/// How much of an episode is prepared is left to Torflix until the viewer
+/// chooses a number, and Settings says what that does: whole episodes are not
+/// to surprise anyone.
+#[gpui::test]
+fn how_much_to_prepare_starts_automatic_and_says_what_that_means(cx: &mut TestAppContext) {
+    let (store, ada, ..) = two_profiles(None);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1280.), px(2400.)));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Following, window, cx)
+    });
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    for said in [
+        "Automatic saves whole episodes: a new one of a series you are up to date with, and the \
+         next three of one you watch several of in a row.",
+        "at most three quarters of the media cache",
+    ] {
+        assert!(tree.contains(said), "{said}: {tree}");
+    }
+    let chosen = |cx: &mut VisualTestContext, id: &'static str| {
+        if !id.is_empty() {
+            click(cx, id);
+        }
+        cx.run_until_parked();
+        store
+            .run_blocking(move |r| r.profile_settings(ada))
+            .unwrap()
+            .prepare_minutes
+    };
+    assert_eq!(chosen(cx, ""), None);
+    assert_eq!(chosen(cx, "prepare-minutes-5"), Some(5));
+    assert_eq!(chosen(cx, "prepare-automatic"), None);
+}
+
 /// A limit takes a value of the viewer's own beside its presets: typed in
 /// its unit, refused with what it takes, Escape leaving it as it was.
 #[gpui::test]
@@ -5874,6 +5910,44 @@ fn settings_start_torflix_with_windows_and_tell_when_windows_does_not(cx: &mut T
     assert!(windows.is_on());
     click(cx, "start-with-windows");
     assert!(!windows.is_on());
+}
+
+/// Background transfers wait for fullscreen apps only once the viewer says
+/// so, from the keyboard and at every text size, and Settings says what that
+/// covers. macOS does not have the setting.
+#[gpui::test]
+fn settings_hold_transfers_while_an_app_is_fullscreen(cx: &mut TestAppContext) {
+    const LABEL: &str = "Not while a game or other app is fullscreen";
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let on = || {
+        let device = store.run_blocking(|r| r.device_settings()).unwrap();
+        device.pause_on_fullscreen
+    };
+    assert!(!on(), "off until the viewer asks for it");
+    for text_size in [100, 175] {
+        cx.simulate_resize(size(px(900.), px(640.)));
+        shell.update_in(cx, |s, window, cx| {
+            s.settings.text_size = text_size;
+            s.show_settings_at(crate::ui::settings::Category::Following, window, cx);
+        });
+        let tree = a11y(cx);
+        assert_eq!(tree.contains(LABEL), cfg!(windows));
+        assert_eq!(tree.contains("a video in a browser too"), cfg!(windows));
+        if !cfg!(windows) {
+            continue;
+        }
+        let bounds = cx.debug_bounds("pause-on-fullscreen").unwrap();
+        assert!(
+            bounds.left() >= px(0.) && bounds.right() <= px(900.),
+            "at {text_size}: {bounds:?}"
+        );
+        offers::tab_to(cx, LABEL);
+        let was = on();
+        motion::press(cx, "space");
+        assert_eq!(on(), !was, "at {text_size}");
+    }
 }
 
 #[gpui::test]

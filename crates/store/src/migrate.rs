@@ -21,7 +21,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0013_release_numbers.sql"),
     include_str!("../migrations/0014_follow_offers.sql"),
     include_str!("../migrations/0015_rating_declines.sql"),
-    include_str!("../migrations/0016_pick_rounds.sql"),
+    include_str!("../migrations/0016_automatic_preparation.sql"),
+    include_str!("../migrations/0017_pick_rounds.sql"),
 ];
 
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
@@ -282,6 +283,60 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(declined, [(1, 7), (2, 71)]);
+    }
+
+    /// Every profile starts from the automatic amount, whatever number an
+    /// older version saved. A number chosen afterwards stays.
+    #[test]
+    fn the_preparation_migration_moves_profiles_to_automatic_once() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        apply(&mut conn, None, &MIGRATIONS[..15]).unwrap();
+        // As version 15 wrote them, with preparation on and off.
+        conn.execute_batch(
+            r#"INSERT INTO profiles (id, name, created_ms)
+                   VALUES (1, 'Ada', 0), (2, 'Bo', 0), (3, 'Cy', 0);
+               INSERT INTO profile_settings VALUES
+                   (1, '{"volume":40,"prepare":true,"prepare_minutes":10,"notify_ready":false}'),
+                   (2, '{"prepare":false,"prepare_minutes":3}'),
+                   (3, 'not json');
+               INSERT INTO catalog_titles (id, kind, name, refreshed_ms)
+                   VALUES (7, 'series', 'Dark', 0);
+               INSERT INTO follows (profile_id, catalog_id, prepare, added_ms)
+                   VALUES (1, 7, 1, 5);"#,
+        )
+        .unwrap();
+        run(&mut conn, None).unwrap();
+        let json = |conn: &Connection, id: i64| -> String {
+            conn.query_row(
+                "SELECT json FROM profile_settings WHERE profile_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            json(&conn, 1),
+            r#"{"volume":40,"prepare":true,"notify_ready":false}"#
+        );
+        assert_eq!(json(&conn, 2), r#"{"prepare":false}"#);
+        assert_eq!(json(&conn, 3), "not json");
+        let follow: (i64, Option<i64>) = conn
+            .query_row("SELECT added_ms, opened_ms FROM follows", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(follow, (5, None));
+
+        // As this version saves a number the viewer chose.
+        let chosen = r#"{"prepare":true,"prepare_minutes":5}"#;
+        conn.execute(
+            "UPDATE profile_settings SET json = ?1 WHERE profile_id = 1",
+            [chosen],
+        )
+        .unwrap();
+        run(&mut conn, None).unwrap();
+        assert_eq!(json(&conn, 1), chosen);
     }
 
     #[test]

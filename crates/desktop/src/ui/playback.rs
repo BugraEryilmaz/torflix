@@ -590,7 +590,7 @@ impl Shell {
             // Stop every transfer, release the cache entries, then return
             // idle usage to the target. What was made ready of the next
             // episode stays.
-            let ready = ahead.map(Ahead::stop);
+            let ready = ahead.map(|ahead| ahead.stop(&store));
             sources::release(&keep);
             if let Some(ready) = ready {
                 ready.settle(&store);

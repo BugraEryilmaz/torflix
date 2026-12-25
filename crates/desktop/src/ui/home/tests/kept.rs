@@ -165,7 +165,10 @@ fn activity_never_plays_another_episode_than_the_keys_were_on(cx: &mut TestAppCo
         s.activity.shows[0].next = Some((1, 1));
         s.activity.shows[0].episode = "Pilot".into();
         s.activity.shows[0].work = Some(first);
-        s.activity.shows[0].readiness = Readiness::Ready { seconds: 180 };
+        s.activity.shows[0].readiness = Readiness::Ready {
+            seconds: 180,
+            whole: false,
+        };
         cx.notify();
     });
     let reach = |label: &str, cx: &mut VisualTestContext| {

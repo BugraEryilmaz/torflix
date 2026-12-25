@@ -34,12 +34,14 @@ pub struct QueueRow {
     pub error: Option<String>,
 }
 
-/// One prepared start, described for the page.
+/// One prepared episode, described for the page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanRow {
     pub title: String,
     pub state: PlanState,
     pub bytes: u64,
+    /// All of the episode is planned, and not its start alone.
+    pub whole: bool,
     pub error: Option<String>,
 }
 
@@ -50,7 +52,7 @@ pub struct Usage {
     pub idle: u64,
     /// Cache entries in use by playback or a preparation.
     pub active: u64,
-    /// Space prepared starts hold in the cache.
+    /// Space prepared episodes hold in the cache.
     pub prepared: u64,
     /// Downloads, kept apart from the cache.
     pub downloads: u64,
@@ -315,6 +317,7 @@ impl Shell {
         loading.times += 1;
         let device = self.device.clone();
         let allowed = device.torrents_allowed || !self.config.peers.is_empty();
+        let fullscreen = self.held_by_fullscreen();
         // Read while the page is open: what it lists is in front of the
         // viewer. The batch it opened with stays listed.
         let here = opened || self.page == Page::Activity;
@@ -333,6 +336,7 @@ impl Shell {
                     title: r.work(plan.work)?.map(|w| w.title).unwrap_or_default(),
                     state: plan.state,
                     bytes: plan.plan.bytes,
+                    whole: plan.plan.whole(),
                     error: plan.error,
                 });
             }
@@ -359,7 +363,7 @@ impl Shell {
                             .and_then(|p| r.work(p.work).ok().flatten())
                             .map(|w| w.title)
                             .unwrap_or_default();
-                        format!("Prepare the start of {title}")
+                        format!("Prepare {title}")
                     }
                 };
                 queue.push(QueueRow {
@@ -384,7 +388,7 @@ impl Shell {
             }
             Ok(Read {
                 told_of,
-                shows: shows(r, profile, &device, allowed, now_ms())?,
+                shows: shows(r, profile, &device, allowed, fullscreen, now_ms())?,
                 plans,
                 queue,
                 notifications,
@@ -524,7 +528,7 @@ impl Shell {
                     Ok((bytes, left)) => {
                         shell.activity.usage.idle = left;
                         shell.notice = format!(
-                            "Cleared {} from the media cache. Saved starts are saved again later.",
+                            "Cleared {} from the media cache. Episodes are saved ahead again later.",
                             style::size(bytes)
                         )
                         .into();
@@ -1451,7 +1455,7 @@ impl Shell {
                 "usage-cache".into(),
                 match usage.measured {
                     true => format!(
-                        "Media cache: {} of {}. Saved starts hold {} of it.",
+                        "Media cache: {} of {}. Episodes saved ahead hold {} of it.",
                         style::size(total),
                         style::size(target),
                         style::size(usage.prepared.min(total))
@@ -1497,8 +1501,8 @@ impl Shell {
                     style::size(idle)
                 ),
                 _ => format!(
-                    "Delete {} of cached video, {} of it saved starts? Episodes that are ready to \
-                     play load from their sources until their starts are saved again.",
+                    "Delete {} of cached video, {} of it saved ahead? Those episodes load from \
+                     their sources until they are saved again.",
                     style::size(idle),
                     style::size(prepared)
                 ),
@@ -1564,7 +1568,7 @@ impl Shell {
             div().flex().child(
                 button(
                     "activity-clear",
-                    "Clear the media cache, saved starts included",
+                    "Clear the media cache, episodes saved ahead included",
                     "Clear media cache",
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1594,7 +1598,8 @@ impl Shell {
                     PlanState::Failed => "failed",
                 };
                 let mut line = format!(
-                    "Start of {} · {state} · {}",
+                    "{} of {} · {state} · {}",
+                    if plan.whole { "All" } else { "Start" },
                     plan.title,
                     style::size(plan.bytes)
                 );
@@ -1816,7 +1821,12 @@ mod tests {
         };
         assert!(group(&preparing) == Group::Preparing);
         assert!(group(&Readiness::Waiting("queued".into())) == Group::Preparing);
-        assert!(group(&Readiness::Ready { seconds: 60 }) == Group::Ready);
+        assert!(
+            group(&Readiness::Ready {
+                seconds: 60,
+                whole: false
+            }) == Group::Ready
+        );
         // A source that is known and not saved ahead is not called ready.
         let found = Readiness::Found {
             release: String::new(),

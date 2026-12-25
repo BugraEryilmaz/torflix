@@ -573,9 +573,10 @@ impl Shell {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
+        let fullscreen = self.held_by_fullscreen();
         let reply = self
             .store
-            .run(move |r| crate::ui::home::load_saved(r, profile));
+            .run(move |r| crate::ui::home::load_saved(r, profile, fullscreen));
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| {

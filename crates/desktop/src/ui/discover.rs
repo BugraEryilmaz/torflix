@@ -1594,6 +1594,7 @@ impl Shell {
                 // Opened, so not passed over. Home said before that it was shown.
                 drop(self.store.run(move |r| r.opened(profile, title.key())));
             }
+            self.touch_series(cx);
             self.discover.focus.focus(window, cx);
         }
         self.discover
@@ -3240,9 +3241,10 @@ impl Shell {
         self.discover.loading_saved = true;
         let epoch = self.discover.play_epoch;
         let link = self.discover.title.as_ref().map(|t| t.link());
+        let fullscreen = self.held_by_fullscreen();
         let reply = self
             .store
-            .run(move |r| crate::ui::home::load_saved(r, profile));
+            .run(move |r| crate::ui::home::load_saved(r, profile, fullscreen));
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| {

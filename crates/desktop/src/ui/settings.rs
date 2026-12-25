@@ -1736,18 +1736,16 @@ impl Shell {
         .on_click(
             cx.listener(|this, _, w, cx| this.change_profile(|s| s.prepare = !s.prepare, w, cx)),
         );
-        let mut minutes = choices();
-        for m in PREPARE_MINUTES {
-            minutes = minutes.child(
-                chip(
-                    format!("prepare-minutes-{m}"),
-                    format!("{m} min"),
-                    Role::RadioButton,
-                    s.prepare_minutes == *m,
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.change_profile(|s| s.prepare_minutes = *m, w, cx)
-                })),
+        let mut amount = choices();
+        for m in std::iter::once(None).chain(PREPARE_MINUTES.iter().copied().map(Some)) {
+            let (id, text) = match m {
+                None => ("prepare-automatic".to_owned(), "Automatic".to_owned()),
+                Some(m) => (format!("prepare-minutes-{m}"), format!("{m} min")),
+            };
+            amount = amount.child(
+                chip(id, text, Role::RadioButton, s.prepare_minutes == m).on_click(cx.listener(
+                    move |this, _, w, cx| this.change_profile(|s| s.prepare_minutes = m, w, cx),
+                )),
             );
         }
         let notify = choices()
@@ -1810,24 +1808,55 @@ impl Shell {
                         this.change_device(|d| d.pause_on_battery = !d.pause_on_battery, w, cx)
                     }),
                 ),
-            );
+            )
+            // Only Windows is asked: see `platform::fullscreen`.
+            .when(cfg!(windows), |background| {
+                background.child(
+                    check(
+                        "pause-on-fullscreen",
+                        "Not while a game or other app is fullscreen",
+                        d.pause_on_fullscreen,
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.change_device(
+                            |d| d.pause_on_fullscreen = !d.pause_on_fullscreen,
+                            w,
+                            cx,
+                        )
+                    })),
+                )
+            });
         section("Following")
             .child(note(
                 "following-note",
                 "Follow a series from its page in Discover. While Torflix runs, even hidden in \
-                 the tray, it checks schedules and feeds, looks for aired episodes and can fetch \
-                 the first minutes of the next one into the media cache. Nothing runs while it \
-                 is closed.",
+                 the tray, it checks schedules and feeds, looks for aired episodes and can save \
+                 the next one ahead in the media cache. Nothing runs while it is closed.",
             ))
             .child(setting("Preparation", choices().child(prepare)))
-            .child(setting("Minutes to prepare", minutes))
+            .child(setting("How much of it", amount))
+            .child(note(
+                "prepare-note",
+                "Automatic saves whole episodes: a new one of a series you are up to date with, \
+                 and the next three of one you watch several of in a row. Of other series it \
+                 saves the first 10 minutes, or 5 when you have left one alone for two months.",
+            ))
             .child(setting("Notify me of", notify))
             .child(setting("Background work", background))
+            .when(cfg!(windows), |section| {
+                section.child(note(
+                    "fullscreen-note",
+                    "While a game, or anything else but Torflix, fills a screen, a video in a \
+                     browser too, episodes can wait to be saved ahead. They go on by themselves \
+                     afterwards. Downloads you ask for do not wait.",
+                ))
+            })
             .child(setting("Background transfers", limit))
             .child(note(
                 "background-note",
-                "Preparations use at most half of the media cache, run one at a time, and give \
-                 way to playback and downloads. Shared by every profile on this computer.",
+                "Episodes saved ahead use at most three quarters of the media cache, and when room \
+                 is short, those of series you have left alone go first. They are saved one at a \
+                 time, after playback and downloads. Shared by every profile on this computer.",
             ))
     }
 

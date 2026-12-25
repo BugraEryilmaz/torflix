@@ -223,62 +223,107 @@ fn keep_have(folder: &Path, have: &[u8]) {
     }
 }
 
-/// Drop what the cache entry in `folder` holds of its torrent, apart from
-/// file `index`: the episodes of a season pack that were watched, while the
-/// start of the next one stays. No engine may have the entry open. The
-/// pieces the file shares with its neighbours stay whole, so nothing of it
-/// is fetched again.
-pub fn keep_file(folder: &Path, metainfo: &[u8], index: usize) -> anyhow::Result<()> {
+/// The pieces on record for the cache entry in `folder`: none while an
+/// engine has it open.
+fn recorded(folder: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(folder.join(HAVE)).ok()?;
+    bytes.strip_prefix(HAVE_MAGIC).map(<[u8]>::to_vec)
+}
+
+/// Whether the pieces of the cache entry in `folder` are on record.
+pub fn is_recorded(folder: &Path) -> bool {
+    folder.join(HAVE).is_file()
+}
+
+/// Whether `piece` is set in a record.
+fn has_bit(have: &[u8], piece: u32) -> bool {
+    have.get(piece as usize / 8)
+        .is_some_and(|byte| byte & (0x80 >> (piece % 8)) != 0)
+}
+
+/// Keep of the cache entry in `folder` only what `wanted` names, byte ranges
+/// by file, and give the disk space of the rest back: the episodes of a
+/// season pack that were watched, or most of one that only a start is wanted
+/// of. No engine may have the entry open. Pieces stay whole, so nothing that
+/// is wanted is fetched again.
+pub fn keep_only_parts(
+    folder: &Path,
+    metainfo: &[u8],
+    wanted: &[(usize, Vec<(u64, u64)>)],
+) -> anyhow::Result<()> {
     let layout = parse(metainfo)?;
-    layout.path_in(folder, index)?;
+    let total = layout.hashes.len();
+    let mut needed = vec![false; total];
+    for (index, ranges) in wanted {
+        layout.path_in(folder, *index)?;
+        for (start, end) in ranges {
+            let end = layout.files[*index].len.min(*end);
+            if *start < end {
+                for piece in layout.pieces_of(*index, *start, end) {
+                    needed[piece as usize] = true;
+                }
+            }
+        }
+    }
     // Away until the files match it again: a crash meanwhile leaves none,
     // and everything is checked at the next open.
-    let record = folder.join(HAVE);
-    let have = std::fs::read(&record)
-        .ok()
-        .and_then(|bytes| bytes.strip_prefix(HAVE_MAGIC).map(<[u8]>::to_vec));
-    let _ = std::fs::remove_file(&record);
-    let pieces = layout.file_pieces(index);
-    let mut shared = Vec::new();
-    let mut tree = webseed::Tree::new(folder, false);
-    for piece in [pieces.start, pieces.end.saturating_sub(1)] {
-        if pieces.contains(&piece)
-            && !shared.iter().any(|(at, _)| *at == piece)
-            && let Some(data) = tree.read_piece(&layout, piece)?
-            && download::matches_hash(&layout, piece, &data)
-        {
-            shared.push((piece, data));
-        }
-    }
-    drop(tree);
-    for (other, file) in layout.files.iter().enumerate() {
-        if other == index || file.padding {
+    let have = recorded(folder);
+    let _ = std::fs::remove_file(folder.join(HAVE));
+    for (index, file) in layout.files.iter().enumerate() {
+        if file.padding || file.len == 0 {
             continue;
         }
-        match std::fs::remove_file(layout.path_in(folder, other)?) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+        let path = layout.path_in(folder, index)?;
+        let mut pieces = layout.file_pieces(index);
+        let missing = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+        if !pieces.clone().any(|piece| needed[piece as usize]) {
+            match std::fs::remove_file(&path) {
+                Err(e) if !missing(&e) => return Err(e.into()),
+                _ => continue,
+            }
         }
-    }
-    let mut tree = webseed::Tree::new(folder, true);
-    for (piece, data) in &shared {
-        tree.write_piece(&layout, *piece, data, None)?;
+        let on_disk = match std::fs::File::options().write(true).open(&path) {
+            Ok(on_disk) => on_disk,
+            Err(e) if missing(&e) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        webseed::sparse(&on_disk);
+        let length = on_disk.metadata()?.len().min(file.len);
+        while let Some(first) = pieces.find(|piece| !needed[*piece as usize]) {
+            let last = pieces
+                .by_ref()
+                .find(|piece| needed[*piece as usize])
+                .unwrap_or(pieces.end);
+            let within = |at: u64| at.saturating_sub(file.offset).min(length);
+            let start = within(layout.piece_range(first).0);
+            let end = within(layout.piece_range(last - 1).1);
+            if start < end {
+                space::punch(&on_disk, start, end)?;
+            }
+        }
     }
     if let Some(mut have) = have {
         for piece in 0..have.len() as u32 * 8 {
-            // The first and the last piece hold bytes of other files.
-            let edge = piece == pieces.start || piece + 1 == pieces.end;
-            let kept = match edge {
-                true => shared.iter().any(|(at, _)| *at == piece),
-                false => pieces.contains(&piece),
-            };
-            if !kept {
+            if !needed.get(piece as usize).is_some_and(|needed| *needed) {
                 have[piece as usize / 8] &= !(0x80 >> (piece % 8));
             }
         }
         keep_have(folder, &have);
     }
     Ok(())
+}
+
+/// The disk space each file of a torrent takes in the cache entry `folder`.
+pub fn on_disk(folder: &Path, metainfo: &[u8]) -> anyhow::Result<Vec<u64>> {
+    let layout = parse(metainfo)?;
+    let size = |index| -> io::Result<u64> {
+        match cache::allocated(&layout.path_in(folder, index)?, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            size => size,
+        }
+    };
+    let sizes = (0..layout.files.len()).map(size);
+    Ok(sizes.collect::<io::Result<_>>()?)
 }
 
 /// How long a stopping engine waits for its runtime to end once nothing of
@@ -414,11 +459,8 @@ impl Engine {
         if kept.contains_key(&key) {
             return;
         }
-        let file = folder.join(HAVE);
-        let have = std::fs::read(&file)
-            .ok()
-            .and_then(|bytes| bytes.strip_prefix(HAVE_MAGIC).map(<[u8]>::to_vec));
-        let _ = std::fs::remove_file(&file);
+        let have = recorded(folder);
+        let _ = std::fs::remove_file(folder.join(HAVE));
         if let Some(have) = &have {
             self.have.offer(info_hash.into(), have.clone());
         }
@@ -696,6 +738,19 @@ impl Engine {
                 state: opened.state,
             })
         })
+    }
+
+    /// How many bytes of each of `ranges` of file `index` of `info_hash` are
+    /// here and checked. None when this engine does not stream that file.
+    pub fn verified(
+        &self,
+        info_hash: &str,
+        index: usize,
+        ranges: &[(u64, u64)],
+    ) -> Option<Vec<u64>> {
+        let streamed = self.streamed.lock().unwrap();
+        let of = streamed.get(&(info_hash.to_owned(), index))?;
+        download::bytes_in(&of.layout, index, ranges, |piece| Ok(of.pieces.has(piece))).ok()
     }
 
     /// What is on disk of file `index` of `info_hash`, which this engine
@@ -1960,10 +2015,11 @@ mod tests {
         }
         let order = saved(&metainfo).unwrap().files;
         let middle = order.iter().position(|f| f.path.contains("E2")).unwrap();
-        let entry = cache.hold(&saved(&metainfo).unwrap().info_hash).unwrap();
+        let entry = Cache::hold(dir.path(), &saved(&metainfo).unwrap().info_hash).unwrap();
         let before = entry.size().unwrap();
         assert!(before >= 3 * LEN as u64, "{before}: every episode is here");
-        keep_file(entry.path(), &metainfo, middle).unwrap();
+        let len = LEN as u64;
+        keep_only_parts(entry.path(), &metainfo, &[(middle, vec![(0, len)])]).unwrap();
         assert!(entry.path().join(HAVE).is_file(), "it is on record");
         let after = entry.size().unwrap();
         // The episode, and of its neighbours what shares a piece with it.
@@ -1971,8 +2027,29 @@ mod tests {
         assert!(after <= most, "{after} of {before}, at most {most}");
         // Nobody shares it any more.
         drop(seeder);
-        let kept = read(middle, &[]).unwrap();
-        assert!(kept == std::fs::read(folder.join(&order[middle].path)).unwrap());
+        let whole = std::fs::read(folder.join(&order[middle].path)).unwrap();
+        assert!(read(middle, &[]).unwrap() == whole);
+
+        // Of the episode itself a start and its end can be kept.
+        let ranges = vec![(0, 5 << 20), (len - (1 << 20), len)];
+        keep_only_parts(entry.path(), &metainfo, &[(middle, ranges.clone())]).unwrap();
+        let after = entry.size().unwrap();
+        let most = (6 << 20) + 4 * u64::from(PIECE);
+        assert!(after <= most, "{after}, at most {most}");
+        let sizes = on_disk(entry.path(), &metainfo).unwrap();
+        assert!((6 << 20..=most).contains(&sizes[middle]), "{sizes:?}");
+        let counted = |record: bool| {
+            if !record {
+                std::fs::remove_file(entry.path().join(HAVE)).unwrap();
+            }
+            let mut asked = ranges.clone();
+            asked.push((0, len));
+            cached_bytes(entry.path(), &metainfo, middle, &asked).unwrap()
+        };
+        let recorded = counted(true);
+        assert_eq!(recorded[..2], [5 << 20, 1 << 20]);
+        assert!(recorded[2] < 9 << 20, "{recorded:?}");
+        assert_eq!(counted(false), recorded, "the record says what is there");
     }
 
     /// A piece a reader is stopped at that a slow peer was handed is shared

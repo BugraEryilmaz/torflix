@@ -234,7 +234,7 @@ The catalog is read from TVmaze and Wikidata as a whole, the same for everyone. 
 
 **What you said** in Settings saves everything kept of the profile's taste to a JSON file, or forgets it. Forgetting takes back ratings, answers, favorites and what was hidden, here and on linked devices; what was played, the watchlist and what is followed stay. Which suggestions stood on Home and how lists were compared never leave the device.
 
-## Migration 16
+## Migration 17
 
 Adds `pick_rounds`: for each profile, what the shelves in `picks` were last made from. A start that finds nothing changed leaves them as they are and reads neither the model nor the catalog. It stays on the device.
 

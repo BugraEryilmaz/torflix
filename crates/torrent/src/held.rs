@@ -19,7 +19,7 @@ pub(crate) enum Pieces {
 }
 
 impl Pieces {
-    fn has(&self, piece: u32) -> bool {
+    pub fn has(&self, piece: u32) -> bool {
         match self {
             Self::Swarm(torrent) => torrent.upgrade().is_some_and(|t| t.has_piece(piece)),
             Self::Web(seed) => seed.upgrade().is_some_and(|s| s.has(piece)),

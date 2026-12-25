@@ -395,6 +395,7 @@ fn main() {
                 device: device.clone(),
                 profile: start.active.as_ref().map(|a| a.profile.id),
                 battery: platform::power::on_battery,
+                fullscreen: platform::fullscreen::running,
             });
             (Some(background), Some(live))
         } else {

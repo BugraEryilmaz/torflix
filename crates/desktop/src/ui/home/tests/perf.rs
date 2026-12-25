@@ -373,13 +373,13 @@ fn a_large_library(cx: &mut TestAppContext) {
         r.set_mark(p, &mark).unwrap();
     };
     read("Read: Home, nothing changed", |r, p| {
-        drop(load_saved(r, p).unwrap())
+        drop(load_saved(r, p, false).unwrap())
     });
     timed("Read: Home, after a change", 15, || {
         store
             .run_blocking(move |r| {
                 change(r, ada);
-                load_saved(r, ada)
+                load_saved(r, ada, false)
             })
             .unwrap()
     });
@@ -409,7 +409,7 @@ fn a_large_library(cx: &mut TestAppContext) {
     });
     read("Read: followed series", |r, p| {
         let device = r.device_settings().unwrap();
-        let shows = crate::background::readiness::shows(r, p, &device, true, now_ms());
+        let shows = crate::background::readiness::shows(r, p, &device, true, false, now_ms());
         drop(shows.unwrap())
     });
     timed("Start: profile and Home", 5, || {
@@ -418,7 +418,9 @@ fn a_large_library(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_resize(size(px(1280.), px(860.)));
     cx.run_until_parked();
-    let saved = store.run_blocking(move |r| load_saved(r, ada)).unwrap();
+    let saved = store
+        .run_blocking(move |r| load_saved(r, ada, false))
+        .unwrap();
     timed("Interface: new Home applied", 15, || {
         shell.update_in(cx, |s, window, cx| s.apply_saved(&saved, None, window, cx));
     });
@@ -601,7 +603,9 @@ fn more_series_than_are_kept() {
             })
             .unwrap();
         let took = timed(&format!("Read: Home, {count} series begun"), 9, || {
-            store.run_blocking(move |r| load_saved(r, ada)).unwrap()
+            store
+                .run_blocking(move |r| load_saved(r, ada, false))
+                .unwrap()
         });
         if let Some((fewer, less)) = before.filter(|(fewer, _)| *fewer > MANY[0]) {
             let each = took.saturating_sub(less).as_secs_f64() / (count - fewer) as f64;
