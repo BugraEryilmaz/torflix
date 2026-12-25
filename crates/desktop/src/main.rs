@@ -29,13 +29,14 @@ mod updates;
 
 use platform::credentials::Credentials;
 use platform::paths::Paths;
+use platform::startup::Startup;
 use platform::{instance, tray};
 use ui::home::{Services, Shell, Start};
 
 const USAGE: &str = "Usage: torflix-desktop [<video file|file.torrent|magnet:...>]... \
                      [--profile NAME] [--data-dir DIR] [--play] [--peer ADDR]... [--cache DIR] \
                      [--cache-limit MIB] [--samples N] [--artwork-delay MS] [--no-tray] \
-                     [--background] [--bench-scroll SECONDS] [--version]";
+                     [--background] [--hidden] [--bench-scroll SECONDS] [--version]";
 
 /// Where torrents are cached and which peers they use.
 #[derive(Clone)]
@@ -69,6 +70,9 @@ struct Args {
     tray: bool,
     /// Open without activating the app or taking keyboard focus.
     background: bool,
+    /// Open no window until the tray icon is clicked: how Windows starts
+    /// Torflix at sign-in.
+    hidden: bool,
     bench: Option<f64>,
 }
 
@@ -88,6 +92,7 @@ fn args() -> Result<Args, String> {
         artwork_delay: Duration::from_millis(1500),
         tray: true,
         background: false,
+        hidden: false,
         bench: None,
     };
     fn value<T: std::str::FromStr>(arg: Option<String>, error: &str) -> Result<T, String> {
@@ -122,6 +127,8 @@ fn args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "--background" => parsed.background = true,
+            #[cfg(windows)]
+            "--hidden" => (parsed.background, parsed.hidden) = (true, true),
             "--bench-scroll" => {
                 let seconds: f64 = value(args.next(), "--bench-scroll takes seconds")?;
                 if !(seconds.is_finite() && seconds > 0.) {
@@ -311,7 +318,7 @@ fn main() {
     // A new version counts its starts until it is confirmed below, and is
     // rolled back if it keeps failing.
     let relaunch = updates::relaunch_args(data_root.as_deref());
-    let on_trial = updates::startup(&paths, &relaunch);
+    let on_trial = updates::startup(&paths, &relaunch, args.hidden);
     let db = Db::open(&paths.database()).unwrap_or_else(|e| {
         log::error!("{e:#}");
         updates::recover_after_failure(&paths, &relaunch);
@@ -381,9 +388,19 @@ fn main() {
         Err("Not checked in timed runs".into())
     };
     let data_dir = paths.data.clone();
+    // Windows starts Torflix without options, so a run with a data folder of
+    // its own has nothing to register.
+    let startup = match data_root {
+        Some(_) => None,
+        None => Startup::installed(),
+    };
+    if let Some(startup) = &startup {
+        startup.follow();
+    }
     let services = Services {
         syncer,
         updater,
+        startup,
         store,
         credentials,
         paths,
@@ -394,7 +411,8 @@ fn main() {
         background,
         live,
     };
-    let (bench, background, want_tray) = (args.bench, args.background, args.tray);
+    let (bench, background, hidden, want_tray) =
+        (args.bench, args.background, args.hidden, args.tray);
 
     let has_background = services.background.is_some();
     let (send, commands) = async_channel::unbounded();
@@ -422,6 +440,8 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(ui::home::MIN_WINDOW),
                 focus: !background,
+                // Without the tray nothing on screen could open it.
+                show: !(hidden && has_tray),
                 // GPUI draws above libmpv's child window on Windows (see
                 // vendor/README.md), so the window stays transparent wherever
                 // the player leaves the video uncovered.

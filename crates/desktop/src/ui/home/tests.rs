@@ -34,6 +34,7 @@ fn services(store: Store, samples: usize) -> Services {
         live: None,
         syncer: None,
         updater: Err("Not in tests".into()),
+        startup: None,
     }
 }
 
@@ -5749,6 +5750,47 @@ fn every_settings_tree(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Str
         tree.push_str(&a11y(cx));
     }
     tree
+}
+
+#[cfg(windows)]
+#[gpui::test]
+fn settings_start_torflix_with_windows_and_tell_when_windows_does_not(cx: &mut TestAppContext) {
+    let scratch = crate::platform::startup::Scratch::new("settings");
+    let (shell, cx) = open(cx, 0);
+    cx.simulate_accessibility_activation();
+    let open_device = |cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| {
+            s.show_home(window, cx);
+            s.show_settings_at(crate::ui::settings::Category::Device, window, cx)
+        });
+        cx.run_until_parked();
+        a11y(cx)
+    };
+    // A development build, or a run with a data folder of its own.
+    assert!(!open_device(cx).contains("Start with Windows"));
+
+    let exe = r"C:\Torflix\torflix-desktop.exe";
+    let windows = scratch.startup(exe);
+    shell.update(cx, |s, _| s.startup = Some(scratch.startup(exe)));
+    let shown_on = |cx: &mut VisualTestContext| {
+        let tree: serde_json::Value = serde_json::from_str(&open_device(cx)).unwrap();
+        let mut nodes = tree["nodes"].as_object().unwrap().values();
+        let label = "Start with Windows, in the tray";
+        let node = nodes.find(|n| n["aria"]["label"] == label).expect(label);
+        node["aria"]["toggled"] == "True"
+    };
+    // Off until the viewer asks for it.
+    assert!(!shown_on(cx) && !windows.is_on());
+    click(cx, "start-with-windows");
+    assert!(shown_on(cx) && windows.is_on());
+
+    // Switched off in Task Manager.
+    scratch.switch(false);
+    assert!(!shown_on(cx));
+    click(cx, "start-with-windows");
+    assert!(windows.is_on());
+    click(cx, "start-with-windows");
+    assert!(!windows.is_on());
 }
 
 #[gpui::test]

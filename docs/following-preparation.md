@@ -2,7 +2,7 @@
 
 This is stage 5 of the [roadmap](roadmap.md#5-following-notifications-and-preparation). A profile can now follow a series. While Torflix runs, with its window open, minimized or hidden in the tray, it keeps followed schedules fresh, looks for each next episode once it airs, says when one has a source, and can fetch the first minutes of it into the media cache so it starts at once. The Activity page shows where each series stands and where the disk space goes. It builds on the [stage 3 catalog and sources](catalog-sources.md) and the [stage 4 downloads](languages-downloads.md#downloads).
 
-Nothing runs while Torflix is closed. There is no service, launch agent or scheduled task.
+Nothing runs while Torflix is closed. There is no service, launch agent or scheduled task. On Windows, Torflix can [start in the tray at sign-in](desktop.md#starting-with-windows).
 
 ## Following a series
 

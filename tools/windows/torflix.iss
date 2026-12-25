@@ -47,6 +47,12 @@ Source: "{#Source}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cre
 Name: "{autoprograms}\Torflix"; Filename: "{app}\torflix-desktop.exe"
 Name: "{autodesktop}\Torflix"; Filename: "{app}\torflix-desktop.exe"; Tasks: desktopicon
 
+[Registry]
+; Torflix registers its own start at sign-in, when the viewer asks for it in
+; Settings. Uninstalling removes that.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Torflix"; Flags: dontcreatekey uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "Torflix"; Flags: dontcreatekey uninsdeletevalue
+
 [Run]
 Filename: "{app}\torflix-desktop.exe"; Description: "Start Torflix"; Flags: nowait postinstall skipifsilent
 
