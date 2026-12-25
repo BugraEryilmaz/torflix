@@ -48,7 +48,11 @@ One worker thread owns the connection. Each request runs in a transaction, and a
 
 ## One instance
 
-At startup Torflix locks `torflix.lock` in the data folder. A second launch with the same data folder logs that Torflix is already running and exits with status 3. The operating system releases the lock when the process ends, including after a crash. The second launch does not yet bring the first window forward.
+At startup Torflix locks `torflix.lock` in the data folder. The operating system releases the lock when the process ends, including after a crash.
+
+A second launch with the same data folder makes the running Torflix show its window, as **Show Torflix** in the tray menu does: out of the tray, restored if minimized, in front and focused. It logs that Torflix is already running and exits with status 0. With `--background` it leaves the window as it is. It does not hand over files or torrents named on its command line: the window still comes forward, but the second launch logs that they were not opened and exits with status 3. It also exits with status 3 if it could not ask the running Torflix.
+
+On Windows the request is a named event, called after the lock file's identity on its volume, so it reaches only the process that holds that data folder. The second launch passes on its right to take the foreground first. On macOS it is a connection to `torflix.sock` in the data folder. Opening the app bundle again does not get that far, because macOS activates the running app itself.
 
 ## Logs
 

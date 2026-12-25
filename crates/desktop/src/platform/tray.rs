@@ -1,6 +1,6 @@
 //! The tray icon, and hiding the window to it.
 
-use gpui::{App, Window};
+use gpui::{AnyWindowHandle, App, AsyncApp, Window};
 
 pub enum Command {
     Show,
@@ -119,21 +119,26 @@ pub fn hide(window: &mut Window, cx: &mut App) {
     let _ = (window, cx);
 }
 
-pub fn show(window: &mut Window, cx: &mut App) {
+/// Call from a task, not from inside an update: Windows calls GPUI's window
+/// procedure while the window is shown, and during an update that loses the
+/// frame and the input it brings.
+pub fn show(window: AnyWindowHandle, cx: &mut AsyncApp) -> anyhow::Result<()> {
     #[cfg(windows)]
-    if let Some(hwnd) = hwnd(window) {
+    if let Some(hwnd) = window.update(cx, |_, window, _| hwnd(window))? {
         use windows::Win32::UI::WindowsAndMessaging::{
             IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
         };
-        // As above. A tray click allows this process to take the foreground.
+        // As above. A tray click allows this process to take the foreground,
+        // and so does a second launch.
         unsafe {
             let minimized = IsIconic(hwnd).as_bool();
             let _ = ShowWindow(hwnd, if minimized { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(hwnd);
         }
     }
-    #[cfg(target_os = "macos")]
-    cx.activate(true);
-    let _ = cx;
-    window.activate_window();
+    window.update(cx, |_, window, _cx| {
+        #[cfg(target_os = "macos")]
+        _cx.activate(true);
+        window.activate_window();
+    })
 }

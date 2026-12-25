@@ -233,6 +233,31 @@ fn fail(message: impl std::fmt::Display, code: i32) -> ! {
     std::process::exit(code);
 }
 
+/// End this launch in favour of the one that holds the data folder, which
+/// shows its window unless this one was to stay in the background.
+fn already_running(args: &Args, paths: &Paths) -> ! {
+    if !args.background
+        && let Err(e) = instance::show_running(&paths.data)
+    {
+        fail(
+            format!(
+                "Torflix is already running but could not be asked to show its window ({e}). \
+                 Open it from the taskbar, dock or tray."
+            ),
+            3,
+        );
+    }
+    if !args.inputs.is_empty() {
+        fail(
+            "Torflix is already running, so what the command line named was not opened.",
+            3,
+        );
+    }
+    log::info!("Torflix is already running");
+    log::logger().flush();
+    std::process::exit(0);
+}
+
 /// A packaged Mac app carries its own Vulkan driver, MoltenVK. Point the
 /// Vulkan loader at it alone, so a copy from Homebrew is not loaded too.
 #[cfg(target_os = "macos")]
@@ -278,12 +303,9 @@ fn main() {
     log::info!("Torflix {} starting", env!("CARGO_PKG_VERSION"));
     // Held until main returns. GPUI drops the run closure after startup, so
     // the lock must not move into it.
-    let _instance = match instance::acquire(&paths.data) {
+    let mut instance = match instance::acquire(&paths.data) {
         Ok(instance) => instance,
-        Err(instance::Error::AlreadyRunning) => fail(
-            "Torflix is already running. Open it from the taskbar, dock or tray.",
-            3,
-        ),
+        Err(instance::Error::AlreadyRunning) => already_running(&args, &paths),
         Err(e) => fail(e, 1),
     };
     // A new version counts its starts until it is confirmed below, and is
@@ -375,11 +397,13 @@ fn main() {
     let (bench, background, want_tray) = (args.bench, args.background, args.tray);
 
     let has_background = services.background.is_some();
+    let (send, commands) = async_channel::unbounded();
+    let second_launch = send.clone();
+    instance.on_show(move || second_launch.try_send(tray::Command::Show).is_ok());
     gpui_platform::application().run(move |cx: &mut App| {
         ui::home::bind_keys(cx);
         // A scrolling measurement moves the shelves itself.
         cx.set_reduce_motion(bench.is_some() || platform::motion::reduced());
-        let (send, commands) = async_channel::unbounded();
         // A timed --play run has nothing to return to, so it skips the tray.
         let tray = if want_tray && play.is_none() {
             let paused = has_background.then_some(device.background_paused);
@@ -451,14 +475,14 @@ fn main() {
         );
         cx.spawn(async move |cx| {
             let window = window.await?;
-            // Keep the icon alive. Without one, the channel is already closed.
+            // Keep the icon alive.
             let _tray = tray;
             while let Ok(command) = commands.recv().await {
+                if matches!(command, tray::Command::Show) {
+                    tray::show(window.into(), cx)?;
+                }
                 window.update(cx, |shell, window, cx| match command {
-                    tray::Command::Show => {
-                        tray::show(window, cx);
-                        shell.restore_focus(window, cx);
-                    }
+                    tray::Command::Show => shell.restore_focus(window, cx),
                     tray::Command::TogglePause => {
                         let paused = !shell.device.background_paused;
                         shell.change_device(|d| d.background_paused = paused, window, cx);
