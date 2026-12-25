@@ -217,6 +217,11 @@ pub struct TorrentStateLive {
 }
 
 impl TorrentStateLive {
+    /// Torflix: see `ManagedTorrent::set_download_limit`.
+    pub(crate) fn set_download_limit(&self, bytes_per_second: Option<NonZeroU32>) {
+        self.ratelimits.set_download_bps(bytes_per_second);
+    }
+
     fn max_request_window(&self) -> usize {
         self.shared
             .options

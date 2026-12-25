@@ -93,7 +93,7 @@ impl Engine {
             std::fs::create_dir_all(partial)
                 .with_context(|| format!("cannot create {}", partial.display()))?;
             let opened = self
-                .open_in(&listing, index, peers, partial, true, cancel)
+                .open_in(&listing, index, peers, partial, true, None, cancel)
                 .await;
             let web = matches!(&opened, Ok(o) if matches!(o.source, Source::Web { .. }));
             let result = match opened {
@@ -321,7 +321,7 @@ pub fn cached_bytes(
     Ok(counts)
 }
 
-fn matches_hash(layout: &Layout, piece: u32, data: &[u8]) -> bool {
+pub(crate) fn matches_hash(layout: &Layout, piece: u32, data: &[u8]) -> bool {
     sha1_smol::Sha1::from(data).digest().bytes() == layout.hashes[piece as usize]
 }
 

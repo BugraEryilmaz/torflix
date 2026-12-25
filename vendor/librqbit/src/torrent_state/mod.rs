@@ -269,6 +269,17 @@ impl ManagedTorrent {
         })
     }
 
+    /// Torflix: limit what this torrent alone takes from its peers from now
+    /// on, in bytes a second, while it runs. Pausing it goes back to the
+    /// limit it was added with.
+    pub fn set_download_limit(&self, bytes_per_second: Option<std::num::NonZeroU32>) {
+        self.with_state(|state| {
+            if let ManagedTorrentState::Live(live) = state {
+                live.set_download_limit(bytes_per_second);
+            }
+        });
+    }
+
     /// Torflix: whether `piece` is here, written and checked. False when
     /// the torrent is neither running nor paused.
     pub fn has_piece(&self, piece: u32) -> bool {

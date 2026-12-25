@@ -4,8 +4,10 @@
 //! whether two encodes can be switched between, how two listings number the
 //! same episodes, which episode of a followed
 //! series comes next, where its intro and credits are, how background jobs
-//! retry and what to prepare.
+//! retry, what to prepare and when to do so for the episode after the one
+//! that plays.
 
+pub mod ahead;
 pub mod availability;
 pub mod download;
 pub mod follow;

@@ -61,12 +61,37 @@ Identical bytes are fetched once. Two profiles whose next episode is the same fi
 Preparation gives way:
 
 - **Quota.** Prepared starts together use at most half of the media cache target. A plan that does not fit waits an hour and says why.
-- **Foreground.** Playback and downloads hold a guard. Taking it stops a running preparation, which keeps what arrived, within 10 seconds, and no new one starts until they finish.
+- **Foreground.** Playback and downloads hold a guard. Taking it stops a running preparation, which keeps what arrived, within 10 seconds, and no new one starts until they finish. The one exception is [the next episode](#the-next-episode-while-one-plays) while an episode plays.
 - **Bandwidth.** Settings › Following › Background transfers limits preparations to 5, 10, 20 or 50 Mbit/s, 20 by default, and never above the download limit. It holds for everything after the part that makes an episode play at once, which is read like a search: about a minute of video for each episode. Like the download limit, it applies to peers in the swarm but not yet to HTTP web seeds.
 - **Battery.** By default nothing is prepared on battery, and a preparation running when the charger is unplugged stops within 30 seconds. Schedule, feed and source checks still run.
 - **Pause.** **Pause background work**, in the tray menu, on the Activity page or in Settings, stops all of it until resumed: a running preparation stops at once, and a running check stops before it announces anything or fetches a torrent. Withdrawing torrent permission does the same.
 
 Prepared starts are checked again against the cache when playback or a download ends, at start, on waking and after **Clear media cache**. One whose pieces were evicted becomes **cleared from the cache** and is prepared again at the next schedule check, about 6 hours later. A plan nobody wants any more, because its profiles watched the episode, stopped following, turned preparation off or the episode was downloaded, is dropped, and its pieces become ordinary cache entries. Quitting stops the running preparation, and the next start continues it. Quitting does not wait for a running search, which the next start runs again.
+
+## The next episode while one plays
+
+While an episode plays, Torflix finds a source for the episode after it and, when the line has room, fetches its start, so that the [Up next card](home-recommendations.md#the-next-episode) and the countdown go on to it without a wait. It does this for the one episode the card names, also across a season's end, for any series matched to the catalog, followed or not. An episode that has not aired, or that does not exist, is left alone.
+
+**When.** It begins once half of the episode is behind the viewer and they have watched 3 minutes in this sitting, or half of what was left when they began, if that is less. So opening an episode for a look, resuming it for a minute or skipping through it starts nothing, and a 22 minute episode leaves about 10 minutes for work that takes one or two on a usual line (`policy::ahead::Sitting`).
+
+**The source.** What is at hand comes first:
+
+1. The next episode's library title, when it has one: found or prepared before, or added by the viewer. One that could not be prepared gives way to another, as always.
+2. The torrent that plays, when it is a season pack that names a file for the next episode. Nothing is searched.
+3. A search, as for a followed series: the confident matches are asked for their torrents, and the first that answers becomes the episode's library title. Nothing of it is read, since playback has the transfers.
+
+A search that found nothing a while ago is tried once more now.
+
+**The start.** It is the same start as any other: the same minutes, quota and checks. It is fetched only while the player is comfortably ahead of the picture: with 45 seconds buffered, a full buffer (a heavy file fills it with less), or the whole rest of the episode. It stops within a second when the buffer falls below 20 seconds, or below half of what it was, when playback waits for data, and when a download, a switch of source or a search for sources needs the line. It goes on from there once the player is ahead again (`policy::ahead::Spare`). An episode that plays from a file or a download needs no line, so there it always may run.
+
+- **Order.** The header and the end of the file, which a player reads before its first picture, come before the rest of the first minute. So a start that is only partly there when the episode ends still helps.
+- **Limits.** All of it is held to the background limit, its first minute too, and it goes through the engine that plays, so the download limit holds for both together. For a season pack and a web seed, whose rate cannot be limited apart, the reading waits until the average is within the limit.
+- **Judgement.** A swarm that sends nothing is given up and replaced, as always. A slow one is not: beside an episode that plays, its rate says as much of the line as of the swarm.
+- **Settings.** The start is fetched when the profile prepares episodes, or when the series says so itself: **Prepare the next episode** goes before the profile's default. With preparation off only the source is found. On battery that is so too, while preparation is held there. While background work is paused, or without leave for torrent transfers, nothing happens.
+- **Room.** It counts towards the half of the cache that prepared starts may use, but the start of the episode that plays no longer does. When there is no room for it, only the source is ready.
+- **Telling.** The viewer is not notified of the source or the start in the middle of the episode before it. Others who follow the series are, as always.
+
+**Afterwards.** When the episode ends or the viewer leaves, the transfer and a search still running for it stop. What arrived stays in the cache for at least 2 minutes, whatever the cache trims, so the next episode begins from it. Of a season pack that is over the cache target by itself, only the next episode's start is kept and the watched episode goes. After that it is a prepared start like any other if the profile follows and prepares the series and this is its next episode, and otherwise an ordinary cache entry. The source stays the episode's library title.
 
 ## Activity
 
@@ -104,6 +129,8 @@ Settings › Following holds, for the profile: preparation on or off, minutes to
 - The stage's pass criterion runs headless: `crates/desktop/src/background/tests.rs` starts the background runner with no window on a database file. A series has an episode announced 3 seconds ahead, two profiles follow it with preparation on, and two fake providers list the same release as a `.torrent` seeded by a local engine. Nothing is searched before it airs. It is then found by one search, saved as one library title and prepared by one transfer into one cache entry, owned by both profiles, and both read "3 min ready". Each profile gets one new-episode and one ready notification, the one not on screen in generic words. Unfollowing removes a profile from the plan, deleting the cache entry turns it stale, turning preparation off drops it, turning it on prepares it again without new notifications, and quitting leaves nothing marked running. A restart prepares it again from the queue.
 - Window tests watch episodes in a row and find [the offer to follow](#the-offer-to-follow) once the next episode is no longer offered, answer it from the keyboard, restart, and check that it fits at every text size. Store tests cover what counts and what is a no.
 - Window tests follow a series from its page, mark episodes and see the next one move, set per-series preparation and notifications, read the Activity page and pause background work.
+- `crates/desktop/src/background/tests/ahead.rs` plays an episode through a real engine and says what the player would: nothing happens in the first half, the source is found by one search, the start comes only while the player is ahead, gives way within a second to a short buffer, a wait and a download, keeps to the background limit, comes from a season pack through the engine that plays it, and plays from the cache with every seeder gone.
+- The app played two made-up episodes in a row from local seeders, with an indexer that takes 10 seconds. From the end of the first to the first picture of the second took 10.9 s before the next episode was made ready while one plays and 0.4 s after, and 11.0 s and 0.6 s from a season pack. On a line of 4.6 Mbit/s for episodes of 4 Mbit/s it took 19.8 s and 0.4 s, and the first episode never stalled, before or after.
 - Core tests cover the next-episode order, readiness labels, plans, the quota, the readiness slack, job keys and backoff. Store tests cover follows, marks, finds, job claiming, leases, recovery, notification de-duplication and plans. The test of the pass criterion found that a file smaller than two pieces counted as prepared with nothing cached. That is fixed.
 - Not yet checked: the new pages and real notifications on a display, macOS at all, including battery detection and notification center permissions, a public swarm, and a real sleep and wake.
 - Windows shows toasts from an unpackaged build under a generic application identity, and metered connections are not detected. Web seeds are not held to the background limit, as they are not to the download limit. Home's Up Next, Newly Available and Coming Soon shelves are in the [stage 6 guide](home-recommendations.md).

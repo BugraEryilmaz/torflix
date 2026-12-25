@@ -13,7 +13,7 @@ use torflix_core::policy::jobs::Job;
 use torflix_core::policy::names::words;
 use torflix_core::policy::release::{Candidate, Locator, Provenance};
 use torflix_core::policy::torrent::{named, videos};
-use torflix_core::{ProfileId, WorkId, WorkKind};
+use torflix_core::{ProfileId, Work, WorkId, WorkKind};
 use torflix_store::{CatalogLink, NewSource, NewTorrent, Repo, SavedCatalog, SavedSource, now_ms};
 use torflix_torrent::Metainfo;
 
@@ -127,6 +127,26 @@ fn source_of(r: &Repo, saved: &SavedCatalog, packs: &[Pack], number: Number) -> 
         }
     }
     Ok(Found::Nowhere)
+}
+
+/// The library title of an episode that the torrent `playing` plays from
+/// holds as well: the next one of a season pack. None when it holds no file
+/// that is surely that episode.
+pub fn from_playing(
+    r: &Repo,
+    saved: &SavedCatalog,
+    number: Number,
+    playing: WorkId,
+) -> Result<Option<Work>> {
+    let Some(WorkKind::Torrent { info_hash, .. }) = r.work(playing)?.map(|w| w.kind) else {
+        return Ok(None);
+    };
+    let mut packs = packs(r, saved.id)?;
+    packs.retain(|pack| pack.source.info_hash.eq_ignore_ascii_case(&info_hash));
+    match source_of(r, saved, &packs, number)? {
+        Found::Work(work) => r.work(work),
+        Found::Here | Found::Nowhere => Ok(None),
+    }
 }
 
 /// Download `numbers` of a series for `profile` into `root`: at once where a

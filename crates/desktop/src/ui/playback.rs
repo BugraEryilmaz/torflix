@@ -19,6 +19,7 @@ use torflix_player::{Action, Options, Snapshot};
 use torflix_store::{Applied, Store};
 use torflix_torrent::Cancel;
 
+use crate::background::Ahead;
 use crate::platform::redact::Sensitive;
 use crate::sources::{self, Origin};
 use crate::subtitles;
@@ -447,7 +448,8 @@ impl Shell {
         thread::spawn(move || {
             // A background preparation gives way first, so two engines
             // never fill the same cache entry.
-            let foreground = background.as_ref().map(|b| b.foreground());
+            let mut foreground = background.as_ref().map(|b| b.foreground());
+            let mut ahead: Option<Ahead> = None;
             if let Some((profile, work)) = saving {
                 match store.run_blocking(move |r| r.start_playback(profile, work)) {
                     Ok(progress) => {
@@ -544,6 +546,12 @@ impl Shell {
                     let _ = send.send_blocking(Event::Prepared(Box::new(prepared)));
                 }
                 options.subtitle_files = subtitle_files;
+                // From here on the episode after it can be seen to.
+                if let Some((profile, work)) = saving {
+                    ahead = foreground
+                        .take()
+                        .map(|held| Ahead::new(held, profile, work, keep.clone()));
+                }
                 let _ = send.send_blocking(Event::Opened(origin));
                 // SAFETY: The host surface belongs to `Shell`, which lives as long
                 // as the window. Quitting waits for this session to end first.
@@ -555,6 +563,9 @@ impl Shell {
                         receive,
                         switch_requests,
                         |state| {
+                            if let Some(ahead) = &mut ahead {
+                                ahead.observe(&state);
+                            }
                             let _ = send.try_send(Event::Snapshot(Box::new(state)));
                         },
                     )
@@ -567,8 +578,13 @@ impl Shell {
             });
             let gave_up = watch.and_then(sources::StartWatch::finish);
             // Stop every transfer, release the cache entries, then return
-            // idle usage to the target.
+            // idle usage to the target. What was made ready of the next
+            // episode stays.
+            let ready = ahead.map(Ahead::stop);
             sources::release(&keep);
+            if let Some(ready) = ready {
+                ready.settle(&store);
+            }
             drop(foreground);
             let result = match (result, gave_up) {
                 // Stopping while it opened is a stop, not a failure.

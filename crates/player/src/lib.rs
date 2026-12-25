@@ -210,6 +210,9 @@ pub struct Snapshot {
     pub duration: Option<f64>,
     /// How far what is read ahead reaches: up to here it plays at once.
     pub buffered: Option<f64>,
+    /// It reads no further ahead for now: its buffer is full, or holds the
+    /// rest of the file.
+    pub buffer_full: bool,
     pub transfer: String,
     /// What the viewer waits on, in plain words: see [`Progress::summary`].
     pub summary: String,
@@ -351,6 +354,7 @@ fn sample(
         time: get("time-pos").parse().ok(),
         duration: get("duration").parse().ok(),
         buffered: get("demuxer-cache-time").parse().ok(),
+        buffer_full: get("demuxer-cache-idle") == "yes",
         transfer: {
             let mut line = transfer;
             if let Ok(ahead) = get("demuxer-cache-duration").parse::<f64>() {
