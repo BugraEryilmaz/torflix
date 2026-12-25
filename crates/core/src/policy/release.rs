@@ -180,7 +180,31 @@ fn traits_of(name: &str, title: &str) -> Traits {
     // Separators split terms: "WEB-DL", "web_dl" and "Web.Rip" become two
     // words.
     let pair = |a: &str, b: &str| w.windows(2).any(|x| x[0] == a && x[1] == b);
-    let origin = if has("remux") || has("bdremux") {
+    // These mean nothing else, whatever stands beside them: a recording is
+    // spread as a "WEBRip" too.
+    const CINEMA: &[&str] = &[
+        "camrip",
+        "hqcam",
+        "hdcam",
+        "hdcamrip",
+        "telesync",
+        "hdtelesync",
+        "hdts",
+        "hdtsrip",
+        "tsrip",
+        "telecine",
+        "hdtc",
+        "predvd",
+        "predvdrip",
+    ];
+    // "HD-TS" and "Pre-DVDRip" are the same tags in two words.
+    let split = |tag: &str| {
+        w.windows(2)
+            .any(|x| tag.strip_prefix(x[0].as_str()) == Some(x[1].as_str()))
+    };
+    let origin = if CINEMA.iter().any(|tag| has(tag) || split(tag)) {
+        Some(Origin::Camera)
+    } else if has("remux") || has("bdremux") {
         Some(Origin::Remux)
     } else if has("bluray")
         || pair("blu", "ray")
@@ -208,14 +232,7 @@ fn traits_of(name: &str, title: &str) -> Traits {
         || has("dvdr")
     {
         Some(Origin::Dvd)
-    } else if has("cam")
-        || has("hdcam")
-        || has("ts")
-        || has("telesync")
-        || has("hdts")
-        || has("scr")
-        || has("screener")
-        || has("dvdscr")
+    } else if has("cam") || has("ts") || has("tc") || has("scr") || has("screener") || has("dvdscr")
     {
         Some(Origin::Camera)
     } else if has("web") || has("amzn") || has("nf") || has("dsnp") {
@@ -478,6 +495,20 @@ impl Candidate {
             }
         }
         traits
+    }
+
+    /// Whether the name of its torrent, or the file at `path` in it, says that
+    /// it was recorded in a cinema, which the listing may have kept to itself.
+    pub fn filmed(&self, torrent: &str, path: &str) -> bool {
+        // A video's extension is no tag: ".ts" would be one. A torrent of one
+        // file is named like it.
+        let file = path.rsplit_once('.').map_or(path, |(name, _)| name);
+        let torrent = (torrent != path).then_some(torrent);
+        // Each by itself: what one says of its source does not hide the other.
+        torrent
+            .into_iter()
+            .chain(file.split('/'))
+            .any(|name| traits_of(name, &self.title).origin == Some(Origin::Camera))
     }
 
     /// The most seeders any provider reports.
@@ -1369,7 +1400,36 @@ mod tests {
             Some(Hdr::Hdr10),
             "a DV release with an HDR10 base"
         );
-        assert_eq!(traits("Film.2023.HDCAM.x264").origin, Some(Origin::Camera));
+        for tag in [
+            "HDCAM",
+            "CAMRip",
+            "HQCAM",
+            "HDTC",
+            "TELECINE",
+            "TC",
+            "TS",
+            "TSRip",
+            "HDTSRip",
+            "HDCAMRip",
+            "HDTelesync",
+            "PreDVDRip",
+            "HDCAM.WEBRip",
+            "WEB-DL.HDTS",
+            "Pre-DVD",
+            "Pre-DVDRip",
+            "HD-TS.WEBRip",
+            "Tele-Sync",
+        ] {
+            let name = format!("Film.2023.1080p.{tag}.x264");
+            assert_eq!(traits(&name).origin, Some(Origin::Camera), "{name}");
+        }
+        let vague = listing("t", "Film 2023 1080p", magnet('1'));
+        assert!(vague.filmed("Film (2023)", "Film.2023.1080p.HDTS.x264.mkv"));
+        assert!(vague.filmed("Film.2023.1080p.TS", "film.mkv"));
+        assert!(vague.filmed("Film.2023.TC", "Film.2023.BluRay/film.mkv"));
+        let transport = "Film.2023.1080p.WEB-DL.ts";
+        assert!(!vague.filmed(transport, transport));
+        assert!(!vague.filmed("Film (2023)", transport));
         assert_eq!(
             traits("Film Directors Cut 1080p").edition.as_deref(),
             Some("director's cut")

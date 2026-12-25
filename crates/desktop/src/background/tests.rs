@@ -669,6 +669,171 @@ fn a_wanted_season_is_downloaded_from_one_pack() {
     block_on(background.stop());
 }
 
+/// Catalog and sources of a film: the catalog says the day it is out only
+/// once it is asked again, and a search finds what was `listed`.
+struct Cinema {
+    home: String,
+    listed: Vec<Candidate>,
+    searches: AtomicUsize,
+}
+
+impl Providers for Cinema {
+    fn lookup(&self, saved: &SavedCatalog) -> Result<(CatalogTitle, Vec<CatalogEpisode>), String> {
+        let mut title = saved.title.clone();
+        for release in &mut title.releases {
+            release.date = self.home.clone();
+        }
+        Ok((title, Vec::new()))
+    }
+
+    fn search(&self, request: &Request, _: &[String]) -> Vec<SearchEvent> {
+        assert_eq!((request.title.as_str(), request.episode), ("Harbour", None));
+        self.searches.fetch_add(1, Ordering::SeqCst);
+        vec![SearchEvent::Results {
+            provider: "torznab".into(),
+            candidates: self.listed.clone(),
+            elapsed: Duration::from_millis(1),
+        }]
+    }
+
+    fn feeds(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn feed(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Option<(Vec<String>, Option<String>, Option<String>)>, String> {
+        Ok(None)
+    }
+}
+
+/// A film asked for before it is out. Nothing is searched until its date,
+/// which is read again, has come. Then recordings made in a cinema are passed
+/// over, also one that only its file owns up to, and the film is saved,
+/// queued and downloaded.
+#[test]
+fn a_wanted_film_is_downloaded_once_it_is_out() {
+    use torflix_core::catalog::{RegionalRelease, ReleaseKind};
+    use torflix_core::policy::download::State;
+    use torflix_core::policy::follow::FILM;
+    use torflix_core::policy::jobs::Job;
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../player/tests/fixtures/languages.mkv");
+    let seeds = tempfile::tempdir().unwrap();
+    let seeder = Engine::new(seeds.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let listed: Vec<Candidate> = [
+        ("Harbour 2160p HDCAM", "Harbour.2160p.HDCAM.mkv"),
+        ("Harbour 1080p BluRay", "Harbour.1080p.HDTS.x264.mkv"),
+        ("Harbour 720p WEB", "Harbour.720p.WEB.mkv"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, (name, file))| {
+        let seeded = seeds.path().join(file);
+        let mut video = std::fs::read(&fixture).unwrap();
+        video.extend(std::iter::repeat_n(n as u8, 1000));
+        std::fs::write(&seeded, video).unwrap();
+        let metainfo = seeder.seed(&seeded).unwrap();
+        let torrent = data.path().join(format!("{n}.torrent"));
+        std::fs::write(&torrent, &metainfo).unwrap();
+        listing(
+            name,
+            Locator::File(torrent.to_string_lossy().into_owned()),
+            "torznab",
+            Some(&torflix_torrent::saved(&metainfo).unwrap().info_hash),
+        )
+    })
+    .collect();
+    let film = listed[2].info_hash.clone().unwrap();
+    let config = Config {
+        peers: vec![seeder.listen_addr().unwrap()],
+        cache: Some(data.path().join("media")),
+        limit: None,
+    };
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        download_folder: Some(data.path().join("downloads")),
+        ..Default::default()
+    };
+    let store = Store::spawn(Db::open(&data.path().join("torflix.db")).unwrap());
+    let root = data.path().join("downloads");
+    let (ada, catalog) = store
+        .run_blocking(move |r| {
+            let (mut title, _) = series_named("Harbour", "7", 0);
+            title.kind = TitleKind::Movie;
+            title.releases = vec![RegionalRelease {
+                country: "US".into(),
+                kind: ReleaseKind::Digital,
+                date: "2999-01-01".into(),
+                note: String::new(),
+            }];
+            let catalog = r.save_catalog(&title, &[])?;
+            let ada = r.create_profile("Ada")?.id;
+            crate::seasons::ask(r, ada, catalog, &[FILM], &root)?;
+            Ok((ada, catalog))
+        })
+        .unwrap();
+    let providers = Arc::new(Cinema {
+        home: "2020-01-01".into(),
+        listed,
+        searches: AtomicUsize::new(0),
+    });
+    let background = Background::start(Setup {
+        store: store.clone(),
+        providers: providers.clone(),
+        notifier: Arc::new(Recorded::default()),
+        http: Arc::new(Http::new(None).unwrap()),
+        config: config.clone(),
+        device: device.clone(),
+        profile: Some(ada),
+        battery: || Some(true),
+        fullscreen: || panic!("looked for a fullscreen app"),
+    });
+    let queued = |job: Job| {
+        store
+            .run_blocking(move |r| Ok(r.queued_job(&job)?.map(|q| q.next_ms)))
+            .unwrap()
+    };
+    until("its dates to be planned", || {
+        queued(Job::Schedule(catalog)).is_some()
+    });
+    let day = 24 * 3_600_000;
+    let dates = queued(Job::Schedule(catalog)).unwrap();
+    assert!((dates - now_ms() - day).abs() < 120_000, "read once a day");
+    assert!(queued(crate::seasons::lookup(catalog, FILM)).unwrap() > now_ms() + day);
+    assert_eq!(providers.searches.load(Ordering::SeqCst), 0);
+
+    // A day later it is listed as out.
+    store
+        .run_blocking(move |r| r.enqueue(&Job::Schedule(catalog), now_ms(), 0))
+        .unwrap();
+    background.send(Command::Wake);
+    until("the film to be queued", || {
+        !store.run_blocking(|r| r.downloads()).unwrap().is_empty()
+    });
+    assert_eq!(providers.searches.load(Ordering::SeqCst), 1);
+    let (downloads, wanted) = store
+        .run_blocking(|r| Ok((r.downloads()?, r.wanted_downloads()?)))
+        .unwrap();
+    assert!(wanted.is_empty());
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0].info_hash, film, "no recording of a cinema");
+    assert_eq!(downloads[0].title, "Harbour (2020)");
+    let cancel = torflix_torrent::Cancel::new();
+    let done =
+        crate::downloads::run(&store, &config, &device, &downloads[0], &cancel, |_| {}).unwrap();
+    assert_eq!(done.state, State::Complete);
+    assert_eq!(
+        std::fs::read(done.video()).unwrap(),
+        std::fs::read(seeds.path().join("Harbour.720p.WEB.mkv")).unwrap()
+    );
+    block_on(background.stop());
+}
+
 /// A followed episode that aired long ago, reached by catching up. The
 /// releases ranked first never answer: their torrents can no longer be
 /// fetched. They are asked beside the one that is still shared, so the

@@ -1392,7 +1392,8 @@ impl Shell {
                     .child(div().text_color(rgb(MUTED)).child(
                         "Downloads play without a connection. On Home, open a title's ⋯ menu \
                          and choose Download for offline, or select it and press W. On a \
-                         series' page, W downloads the season shown.",
+                         film's page W downloads the film, and on a series' page the season \
+                         shown.",
                     ))
                     .child(
                         div()
