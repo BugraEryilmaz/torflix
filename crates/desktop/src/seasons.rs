@@ -2,13 +2,15 @@
 //! with a source is downloaded at once, and one that a torrent already saved
 //! for the series holds gets its source from there: a season pack is found
 //! once. The rest are written down as wanted. The background searches for
-//! each of them (see `background::follow`) and starts its download.
+//! each of them (see `background::follow`) and starts its download. A film is
+//! asked for the same way, by the number [`FILM`].
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
-use torflix_core::policy::follow::{Number, find};
+use torflix_core::catalog::TitleKind;
+use torflix_core::policy::follow::{FILM, Number, film_from, find};
 use torflix_core::policy::jobs::Job;
 use torflix_core::policy::names::words;
 use torflix_core::policy::release::{Candidate, Locator, Provenance};
@@ -59,13 +61,18 @@ fn packs(r: &Repo, catalog: i64) -> Result<Vec<Pack>> {
     Ok(packs)
 }
 
+/// The library title of `number`: that of the film itself for [`FILM`].
+pub fn link(catalog: i64, number: Number) -> CatalogLink {
+    CatalogLink {
+        id: catalog,
+        episode: Some(number).filter(|number| *number != FILM),
+    }
+}
+
 /// The library title of an episode, made from a saved pack when there is
 /// none yet and a pack holds the episode.
 fn source_of(r: &Repo, saved: &SavedCatalog, packs: &[Pack], number: Number) -> Result<Found> {
-    let link = CatalogLink {
-        id: saved.id,
-        episode: Some(number),
-    };
+    let link = link(saved.id, number);
     if let Some(work) = r.work_for(&link)? {
         return Ok(match work.kind {
             WorkKind::Torrent { .. } => Found::Work(work.id),
@@ -149,8 +156,8 @@ pub fn from_playing(
     }
 }
 
-/// Download `numbers` of a series for `profile` into `root`: at once where a
-/// source is known, and once one is found for the others.
+/// Download `numbers` of a series, or a film, for `profile` into `root`: at
+/// once where a source is known, and once one is found for the others.
 pub fn ask(
     r: &Repo,
     profile: ProfileId,
@@ -160,7 +167,7 @@ pub fn ask(
 ) -> Result<Asked> {
     let saved = r
         .catalog(catalog)?
-        .ok_or_else(|| anyhow!("The series is no longer saved"))?;
+        .ok_or_else(|| anyhow!("That title is no longer saved"))?;
     let packs = packs(r, catalog)?;
     let mut asked = Asked::default();
     for &number in numbers {
@@ -176,7 +183,9 @@ pub fn ask(
             Found::Nowhere => {
                 r.want_download(profile, catalog, number)?;
                 // Now, also when the background would look again much later.
-                r.enqueue(&lookup(catalog, number), now_ms(), 0)?;
+                if let Some(at) = due(&saved, now_ms()) {
+                    r.enqueue(&lookup(catalog, number), at, 0)?;
+                }
                 asked.searching += 1;
             }
         }
@@ -210,7 +219,16 @@ pub fn held(r: &Repo, profile: ProfileId, catalog: i64) -> Result<HashSet<Number
     Ok(held)
 }
 
-/// The search for a source of an episode.
+/// When what a viewer asked to download of a title is searched for: at once,
+/// or a film once it is out at home. None while a film has no date.
+pub fn due(saved: &SavedCatalog, now: i64) -> Option<i64> {
+    match saved.title.kind {
+        TitleKind::Series => Some(now),
+        TitleKind::Movie => film_from(&saved.title).map(|at| at.max(now)),
+    }
+}
+
+/// The search for a source of an episode, or a film.
 pub fn lookup(catalog: i64, number: Number) -> Job {
     Job::Lookup {
         catalog,
@@ -231,14 +249,15 @@ pub fn save_found(
     let wanted = r.wanted_downloads()?;
     if !wanted
         .iter()
-        .any(|w| (w.catalog, Some(w.episode)) == (link.id, link.episode))
+        .any(|w| (w.catalog, w.episode) == (link.id, link.episode.unwrap_or(FILM)))
     {
         return Ok(None);
     }
     Ok(Some(r.add_catalog_torrent(link, title, source)?.work().id))
 }
 
-/// Start the downloads of the wanted episodes that have a source by now.
+/// Start the downloads of the wanted episodes and films that have a source by
+/// now.
 /// Returns how many were settled.
 pub fn settle(r: &Repo, root: &Path) -> Result<usize> {
     let wanted = r.wanted_downloads()?;
@@ -439,6 +458,97 @@ mod tests {
             r.want_download(grace, catalog, (1, 4))?;
             assert_eq!(settle(r, &root)?, 1);
             assert_eq!(state()?, State::Queued);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A film goes the same way: at once with a source, and otherwise wanted
+    /// by each profile until it has one, then gone from the list. One that is
+    /// not out is not looked for before it is.
+    #[test]
+    fn a_film_is_downloaded_or_waited_for() {
+        use torflix_core::catalog::{ExternalId, RegionalRelease, ReleaseKind, ids};
+        use torflix_core::policy::download::State;
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let ada = r.create_profile("Ada")?.id;
+            let grace = r.create_profile("Grace")?.id;
+            let root = std::env::temp_dir().join("torflix-no-such-root");
+            let mut title = r.catalog(save(r)?)?.unwrap().title.clone();
+            title.kind = TitleKind::Movie;
+            title.name = "Harbour".into();
+            title.ids = vec![ExternalId::new(ids::TMDB_MOVIE, "7")];
+            title.seasons = Vec::new();
+            title.releases = vec![RegionalRelease {
+                country: "US".into(),
+                kind: ReleaseKind::Digital,
+                date: "2999-01-01".into(),
+                note: String::new(),
+            }];
+            let film = r.save_catalog(&title, &[])?;
+            let job = lookup(film, FILM);
+            let next = || Ok::<_, anyhow::Error>(r.queued_job(&job)?.map(|q| q.next_ms));
+
+            let asked = ask(r, ada, film, &[FILM], &root)?;
+            assert_eq!((asked.started, asked.searching), (0, 1));
+            assert_eq!(next()?, film_from(&title), "not before it is out");
+            r.drop_job(&job)?;
+            title.releases.clear();
+            title.status = "In Production".into();
+            r.save_catalog(&title, &[])?;
+            ask(r, grace, film, &[FILM], &root)?;
+            assert_eq!(next()?, None, "there is no day to look from");
+            title.status = "Released".into();
+            r.save_catalog(&title, &[])?;
+            ask(r, ada, film, &[FILM], &root)?;
+            assert!(next()?.is_some_and(|at| at <= now_ms()));
+            let wanted = r.wanted_downloads()?;
+            assert_eq!(wanted.len(), 2, "each profile once: {wanted:?}");
+            assert!(held(r, ada, film)?.contains(&FILM));
+            assert_eq!(settle(r, &root)?, 0);
+
+            // One stops looking. The other's download starts with the source
+            // that is found.
+            r.forget_wanted(grace, film, FILM)?;
+            let read = torflix_torrent::saved(&torrent(
+                "Harbour.2020.1080p",
+                &["Harbour.2020.1080p.mkv", "Harbour.2020.1080p.srt"],
+            ))?;
+            let source = NewSource {
+                torrent: NewTorrent {
+                    info_hash: read.info_hash,
+                    name: read.name,
+                    metainfo: read.bytes,
+                    file: 0,
+                    path: read.files[0].path.clone(),
+                    size: read.files[0].size,
+                },
+                quality: "1080p".into(),
+                height: Some(1080),
+                hdr: None,
+                edition: None,
+                provenance: "torznab".into(),
+                verified: None,
+            };
+            let title = sources::work_title(&title, None);
+            let work = save_found(r, &link(film, FILM), &title, &source)?.unwrap();
+            assert_eq!(settle(r, &root)?, 1);
+            assert!(r.wanted_downloads()?.is_empty());
+            let download = || Ok::<_, anyhow::Error>(r.download_for_work(work)?.unwrap());
+            assert_eq!(download()?.owners, [ada]);
+            assert_eq!(download()?.title, "Harbour (2020)");
+
+            // With a source it is queued at once, and shared.
+            let asked = ask(r, grace, film, &[FILM], &root)?;
+            assert_eq!((asked.here, asked.searching), (1, 0));
+            assert_eq!(download()?.owners, [ada, grace]);
+            // Its files are gone: asked for again, it starts over for both.
+            r.set_download_state(download()?.id, State::Missing, None)?;
+            let asked = ask(r, ada, film, &[FILM], &root)?;
+            assert_eq!((asked.started, asked.size), (1, 1000));
+            assert_eq!(download()?.state, State::Queued);
+            assert_eq!(download()?.owners, [ada, grace]);
             Ok(())
         })
         .unwrap();

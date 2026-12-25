@@ -9,7 +9,8 @@ use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
     SharedString, Window, div, prelude::*, px, rgb,
 };
-use torflix_core::policy::follow::Readiness;
+use torflix_core::catalog::TitleKind;
+use torflix_core::policy::follow::{FILM, Readiness};
 use torflix_core::policy::jobs::Job;
 use torflix_store::{Notification, PlanState};
 use torflix_torrent::Cache;
@@ -297,7 +298,11 @@ impl Shell {
             // Up Next, Newly Available and Coming Soon follow schedules and finds.
             Page::Home => self.refresh(None, window, cx),
             Page::Activity => self.reload_activity(false, cx),
-            Page::Title => self.load_following(cx),
+            Page::Title => {
+                self.load_following(cx);
+                // A film that waited may be in the library now.
+                self.load_film(window, cx);
+            }
             Page::Downloads => self.wanted_changed(cx),
             _ => {}
         }
@@ -349,7 +354,18 @@ impl Shell {
                 };
                 let mut work = None;
                 let what = match &queued.job {
+                    Job::Schedule(catalog)
+                        if r.catalog(*catalog)?
+                            .is_some_and(|c| c.title.kind == TitleKind::Movie) =>
+                    {
+                        format!("Check when {} comes out", name(*catalog)?)
+                    }
                     Job::Schedule(catalog) => format!("Check {}'s schedule", name(*catalog)?),
+                    Job::Lookup {
+                        catalog,
+                        season,
+                        number,
+                    } if (*season, *number) == FILM => format!("Look for {}", name(*catalog)?),
                     Job::Lookup {
                         catalog,
                         season,

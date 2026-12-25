@@ -645,6 +645,7 @@ impl Shell {
             switcher.generation = state.generation;
             session.watch.seeked();
             switcher.recorded = false;
+            session.bars = Default::default();
         }
         let ours = |label: &str| switcher.pending.as_ref().is_some_and(|p| p.token == label);
         match &state.switch {

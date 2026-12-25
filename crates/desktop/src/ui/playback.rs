@@ -113,6 +113,8 @@ pub struct Session {
     /// The viewer is seeing to a wait for data, or paused: the source is not
     /// given up over it.
     pub held: Arc<AtomicBool>,
+    /// The search for black bars in the picture.
+    pub bars: crate::ui::bars::Search,
 }
 
 /// A press of Play still being answered.
@@ -165,6 +167,7 @@ impl Session {
             starved_at: None,
             opened: false,
             held: Arc::default(),
+            bars: Default::default(),
         }
     }
 }
@@ -642,6 +645,7 @@ impl Shell {
             starved_at: None,
             opened: false,
             held,
+            bars: Default::default(),
         });
         self.begun(window, cx);
         if let Some(updater) = &self.updater {

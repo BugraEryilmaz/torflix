@@ -1,3 +1,6 @@
+mod bars;
+#[cfg(all(test, windows))]
+mod colours;
 #[cfg(windows)]
 mod dxgi;
 mod ffi;
@@ -10,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+pub use bars::{Bars, find_bars};
 use ffi::{END_EOF, Mpv, Update};
-pub use framing::{Action, Edge, Framing};
+pub use framing::{Action, Edge, Framing, SHAPES, shape_name};
 pub use pictures::{NoPicture, Picture, Pictures};
 use shaders::Shaders;
 use stream::{Input, ReadFailure};
@@ -19,6 +23,11 @@ pub use stream::{Progress, ReadSeek, Source};
 use torflix_core::policy::switch::{self, Compat, Handoff};
 pub use torflix_core::policy::tracks::{Track, TrackKind};
 pub use torflix_core::policy::watch::End;
+
+/// Why a file in Dolby Vision only is not shown: its frames came without the
+/// metadata that its colours need, or with metadata that cannot be read.
+pub const COLOURS_LOST: &str = "The release is in Dolby Vision only, and the data that its \
+                                colours need is missing or damaged";
 
 /// How a session starts, from the profile's and device's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -236,6 +245,8 @@ pub struct Snapshot {
     /// Video size in pixels, once known.
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// The shape of the picture as it is cut now, width to height.
+    pub shape: Option<f64>,
     /// The subtitle delay in milliseconds. Positive shows them later.
     pub subtitle_delay_ms: i64,
     /// The file is loaded and its subtitle files were tried.
@@ -262,6 +273,20 @@ fn mapping(source: &str, target: &str) -> &'static str {
         (s, t) if sdr(s) && sdr(t) => "SDR source → SDR target",
         _ => "Color mapping unknown",
     }
+}
+
+/// Whether only Dolby Vision's metadata gives this track's picture its
+/// colours: it has no ordinary HDR or SDR version to fall back on.
+fn dolby_vision_only(mpv: &Mpv, track: &str) -> bool {
+    mpv.get(&format!("{track}/dolby-vision-profile")) == "5"
+}
+
+/// Whether such a picture has that metadata, for the frame decoded last,
+/// which is a little ahead of the one shown. None before the first. FFmpeg
+/// goes on with the last metadata for a frame that has none of its own.
+fn has_its_colours(mpv: &Mpv) -> Option<bool> {
+    let matrix = mpv.get("video-dec-params/colormatrix");
+    (matrix != "—").then(|| matrix == "dolbyvision")
 }
 
 fn tracks(mpv: &Mpv) -> Vec<Track> {
@@ -327,13 +352,17 @@ fn sample(
     Snapshot {
         clock,
         source: format!(
-            "{} × {}   {}   {} fps   {} / {}",
+            "{} × {}   {}   {} fps   {} / {}{}",
             get("width"),
             get("height"),
             get("video-format"),
             number("container-fps", 3),
             get("video-params/primaries"),
-            source
+            source,
+            match has_its_colours(mpv) {
+                Some(true) => "   Dolby Vision",
+                _ => "",
+            }
         ),
         renderer: format!(
             "{}   {}   {} / {}",
@@ -386,6 +415,7 @@ fn sample(
         generation: 0,
         width: get("width").parse().ok(),
         height: get("height").parse().ok(),
+        shape: dims(mpv).and_then(|size| framing.shape(size, pixel(mpv))),
         subtitle_delay_ms: get("sub-delay")
             .parse::<f64>()
             .map(|d| (d * 1000.).round() as i64)
@@ -477,6 +507,12 @@ fn set_volume(mpv: &Mpv, percent: f64) -> Result<(), String> {
     mpv.command(&["set", "mute", "no"])
 }
 
+/// Show black in place of the picture, or the picture again. What is drawn
+/// over it stays.
+fn cover(mpv: &Mpv, on: bool) -> Result<(), String> {
+    mpv.command(&["set", "contrast", if on { "-100" } else { "0" }])
+}
+
 /// Apply crop, fill, zoom, pan and subtitle position for a frame of
 /// `width` × `height`.
 fn apply_framing(mpv: &Mpv, framing: &Framing, width: u32, height: u32) -> Result<(), String> {
@@ -528,23 +564,31 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
         Action::VolumeTo(percent) => set_volume(mpv, f64::from(percent)),
         Action::Mute => mpv.command(&["cycle", "mute"]),
         // The host window owns fullscreen. The video follows its element.
-        Action::Fullscreen | Action::Windowed => Ok(()),
+        // It looks for black bars too, and answers with a cut.
+        Action::Fullscreen | Action::Windowed | Action::Bars => Ok(()),
         Action::Quit => unreachable!(),
         _ => {
             let dimension = |key| mpv.get(key).parse::<u32>().map_err(|_| "Waiting for video");
             let (width, height) = (dimension("width")?, dimension("height")?);
+            let action = match action {
+                Action::Shape(w, h) => {
+                    let shape = f64::from(w) / f64::from(h);
+                    let edges = framing::cut_to(shape, (width, height), pixel(mpv));
+                    Action::Cut(edges, (width, height))
+                }
+                action => action,
+            };
             let mut next = *framing;
             next.adjust(action, width, height)?;
             apply_framing(mpv, &next, width, height)?;
             *framing = next;
             let status = format!(
-                "{}   {:.2}×   •   Crop {}   •   Subtitle lift {}%",
+                "{}   {:.2}×   •   {}   •   Subtitle lift {}%",
                 if next.fill { "Fill" } else { "Fit" },
                 next.scale(),
-                if next.edges == [0; 4] {
-                    "off".into()
-                } else {
-                    next.crop(width, height)
+                match next.shape((width, height), pixel(mpv)) {
+                    Some(shape) if next.edges != [0; 4] => format!("Cut to {}", shape_name(shape)),
+                    _ => "Not cut".into(),
                 },
                 next.subtitle_lift,
             );
@@ -665,6 +709,43 @@ fn dims(mpv: &Mpv) -> Option<(u32, u32)> {
     ))
 }
 
+/// How wide the video's pixels are for their height.
+fn pixel(mpv: &Mpv) -> f64 {
+    mpv.get("video-params/par")
+        .parse()
+        .ok()
+        .filter(|par| *par > 0.)
+        .unwrap_or(1.)
+}
+
+/// How libmpv decodes and shows the picture.
+fn video_output(hardware_decoding: bool) -> Vec<(&'static str, &'static str)> {
+    let hwdec = |native| if hardware_decoding { native } else { "no" };
+    vec![
+        ("vo", "gpu-next"),
+        #[cfg(windows)]
+        ("target-colorspace-hint", "auto"),
+        #[cfg(windows)]
+        ("gpu-context", "d3d11"),
+        #[cfg(windows)]
+        ("hwdec", hwdec("d3d11va")),
+        // macvk doesn't report a target transfer to gpu-next. Ask the
+        // swapchain to follow each source so SDR stays SDR.
+        #[cfg(target_os = "macos")]
+        ("target-colorspace-hint", "yes"),
+        #[cfg(target_os = "macos")]
+        ("target-colorspace-hint-mode", "source"),
+        #[cfg(target_os = "macos")]
+        ("gpu-context", "macvk"),
+        // An unpatched libmpv opens its own window, which must not take
+        // focus from the app.
+        #[cfg(target_os = "macos")]
+        ("focus-on", "never"),
+        #[cfg(target_os = "macos")]
+        ("hwdec", hwdec("videotoolbox")),
+    ]
+}
+
 /// Run on a worker while GPUI services the native event loop on the main thread.
 /// libmpv presents into `host`, a native view inside the app window: an HWND
 /// on Windows, an `NSView` on macOS. Playback begins `start` seconds in.
@@ -699,13 +780,6 @@ pub unsafe fn play(
     let sub_scale = sub_scale(options.subtitle_size);
     let alang = options.audio_languages.join(",");
     let cache = if options.read_ahead { "yes" } else { "auto" };
-    let hwdec = |native| {
-        if options.hardware_decoding {
-            native
-        } else {
-            "no"
-        }
-    };
     let mut settings: Vec<(&str, &str)> = vec![
         ("config", "no"),
         ("load-scripts", "no"),
@@ -745,30 +819,8 @@ pub unsafe fn play(
     if options.headless {
         settings.extend([("vo", "null"), ("ao", "null")]);
     } else {
-        settings.extend([
-            ("wid", host.as_str()),
-            ("vo", "gpu-next"),
-            #[cfg(windows)]
-            ("target-colorspace-hint", "auto"),
-            #[cfg(windows)]
-            ("gpu-context", "d3d11"),
-            #[cfg(windows)]
-            ("hwdec", hwdec("d3d11va")),
-            // macvk doesn't report a target transfer to gpu-next. Ask the
-            // swapchain to follow each source so SDR stays SDR.
-            #[cfg(target_os = "macos")]
-            ("target-colorspace-hint", "yes"),
-            #[cfg(target_os = "macos")]
-            ("target-colorspace-hint-mode", "source"),
-            #[cfg(target_os = "macos")]
-            ("gpu-context", "macvk"),
-            // An unpatched libmpv opens its own window, which must not take
-            // focus from the app.
-            #[cfg(target_os = "macos")]
-            ("focus-on", "never"),
-            #[cfg(target_os = "macos")]
-            ("hwdec", hwdec("videotoolbox")),
-        ]);
+        settings.push(("wid", &host));
+        settings.extend(video_output(options.hardware_decoding));
     }
     // Tidied once the player below is gone.
     let shaders = Shaders::keep(options.shaders.as_deref().filter(|_| !options.headless));
@@ -787,6 +839,7 @@ pub unsafe fn play(
         },
         &settings,
     )?;
+    mpv.hold_files()?;
     mpv.command(&["set", "start", &format!("{:.3}", options.start.max(0.))])?;
     // Added once each file is open: libmpv drops them with every load.
     let mut externals: Vec<AddSubtitle> = options
@@ -816,6 +869,10 @@ pub unsafe fn play(
     let mut current: Option<i64> = None;
     let mut retired: Vec<i64> = Vec::new();
     let mut loaded = false;
+    // The file is in Dolby Vision only. Its picture is black from before a
+    // frame of it is decoded until one with its metadata is out.
+    let mut dolby_vision = false;
+    let mut covered = false;
     // The player says so once a file's first frame is out.
     let mut presented = false;
     let mut loads: u64 = 0;
@@ -835,9 +892,19 @@ pub unsafe fn play(
                 current = Some(entry);
                 loaded = false;
                 presented = false;
+                dolby_vision = false;
+            }
+            Update::Held(id) => {
+                let count = mpv.get("track-list/count").parse().unwrap_or(0);
+                if (0..count).any(|n| dolby_vision_only(&mpv, &format!("track-list/{n}"))) {
+                    covered = true;
+                    cover(&mpv, true)?;
+                }
+                mpv.go_on(id)?;
             }
             Update::Loaded => {
                 loaded = true;
+                dolby_vision = dolby_vision_only(&mpv, "current-tracks/video");
                 for add in &externals {
                     if let Err(e) = add_subtitle(&mpv, add) {
                         notice = format!("Cannot load a subtitle file: {e}");
@@ -890,6 +957,24 @@ pub unsafe fn play(
                 }
             }
             _ => {}
+        }
+
+        // At any time: the data can be lost half way.
+        if dolby_vision && has_its_colours(&mpv) == Some(false) {
+            // Nothing more of this file counts.
+            (loaded, presented, dolby_vision) = (false, false, false);
+            covered = true;
+            let _ = cover(&mpv, true);
+            if pending.is_none() {
+                return Err(COLOURS_LOST.into());
+            }
+            failure.get_or_insert_with(|| COLOURS_LOST.into());
+        }
+        // Not before the file's own frame is out: until then libmpv shows
+        // the last one of the file before it, which may be in wrong colours.
+        if covered && presented {
+            covered = false;
+            cover(&mpv, false)?;
         }
 
         match actions.try_recv() {

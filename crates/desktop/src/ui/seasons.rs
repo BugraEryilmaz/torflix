@@ -1,14 +1,15 @@
-//! Downloading a season, or one episode, from a series' page, and what the
-//! Downloads page says of the episodes no source is known of yet. See
-//! `crate::seasons` for what asking for them does.
+//! Downloading a season, or one episode, from a series' page, or a film from
+//! its own, and what the Downloads page says of the ones no source is known of
+//! yet. See `crate::seasons` for what asking for them does.
 
 use std::collections::BTreeMap;
 
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, px, rgb};
-use torflix_core::ProfileId;
-use torflix_core::catalog::{CatalogEpisode, TitleKind, ids};
-use torflix_core::policy::follow::{Number, available_from};
+use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
+use torflix_core::policy::download::State;
+use torflix_core::policy::follow::{FILM, Number, available_from, film_from};
 use torflix_core::policy::jobs::Job;
+use torflix_core::{ProfileId, WorkKind};
 use torflix_store::{Repo, TitleRef, now_ms};
 
 use crate::background::Command as BackgroundCommand;
@@ -18,7 +19,8 @@ use crate::ui::card::MUTED;
 use crate::ui::following::Following;
 use crate::ui::home::{Page, Retry, Shell};
 use crate::ui::library::Open;
-use crate::ui::status::clock;
+use crate::ui::menu::{Command, MenuItem};
+use crate::ui::status::{ahead, air_day, clock, today};
 use crate::ui::style;
 
 /// What a season's page offers to download of it.
@@ -102,6 +104,91 @@ pub(crate) fn can_download(episode: &CatalogEpisode, now: i64) -> bool {
         && available_from(episode).is_some_and(|at| at <= now)
 }
 
+/// What a film's page says of downloading it. All but the first two are said
+/// of a download that is there, and lead to its row, which can stop it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilmOffer {
+    Download,
+    /// It was downloaded, and its files are gone.
+    Again,
+    Queued(i64),
+    Downloading(i64),
+    /// Paused, failed or done.
+    Here(i64),
+    /// No source is known yet.
+    Waiting,
+    /// It is not out at home yet.
+    Unreleased,
+}
+
+impl FilmOffer {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Download => "Download",
+            Self::Again => "Download again",
+            Self::Queued(_) => "Queued to download",
+            Self::Downloading(_) => "Downloading",
+            Self::Here(_) => "In Downloads",
+            Self::Waiting => "Waiting for a source",
+            Self::Unreleased => "Waiting for its release",
+        }
+    }
+
+    /// The same for who does not see the page around it, with what a press
+    /// does.
+    fn of(self, name: &str) -> String {
+        match self {
+            Self::Download => format!("Download “{name}” for offline viewing"),
+            Self::Again => format!("Download “{name}” again: its files are gone"),
+            Self::Here(_) => format!("“{name}” is in Downloads. Show it there"),
+            _ => format!("“{name}”: {}. Show or stop it in Downloads", self.text()),
+        }
+    }
+}
+
+/// What a film that is not out yet waits for, or nothing for one that is
+/// looked for.
+fn unreleased(film: &CatalogTitle, now: i64) -> Option<String> {
+    match film_from(film) {
+        Some(at) if at <= now => None,
+        Some(at) => {
+            let day = air_day(at, true);
+            let when =
+                ahead(day, today(now)).unwrap_or_else(|| day.strftime("on %-d %b %Y").to_string());
+            Some(format!(
+                "It is not out at home yet. The search for a source starts {when}."
+            ))
+        }
+        None => Some(
+            "It is not out yet and has no release date. Torflix asks for one every day.".into(),
+        ),
+    }
+}
+
+/// What asking for the film `name` did.
+fn film_said(name: &str, film: &CatalogTitle, asked: Asked, paused: bool) -> String {
+    if asked.started > 0 {
+        return format!(
+            "Downloading “{name}” ({}). Downloads (G) shows the progress",
+            style::size(asked.size)
+        );
+    }
+    if asked.searching == 0 {
+        return format!("“{name}” is already in Downloads");
+    }
+    let looks = match paused {
+        true => " Background work is paused: it looks once you resume it.",
+        false => "",
+    };
+    match unreleased(film, now_ms()) {
+        Some(waits) => format!("“{name}”: {waits}{looks} Downloads (G) shows it"),
+        None => format!(
+            "Looking for a source of “{name}”. It is downloaded once one is found.{looks} \
+             Downloads (G) shows it"
+        ),
+    }
+}
+
 /// What asking for `what` did, in a sentence or two.
 fn said(what: &str, asked: Asked, paused: bool) -> String {
     let episodes = |n: usize| match n {
@@ -133,15 +220,18 @@ fn said(what: &str, asked: Asked, paused: bool) -> String {
     }
 }
 
-/// Episodes of one season that wait for a source.
+/// Episodes of one season, or a film, that wait for a source.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WantedSeason {
     /// Who asked for them.
     pub profile: ProfileId,
     pub title: TitleRef,
     pub catalog: i64,
+    /// A film's season and episode are those of [`FILM`].
     pub season: u32,
     pub episodes: Vec<u32>,
+    /// What a film that is not out yet waits for.
+    pub unreleased: Option<String>,
     /// One of them is being looked for now.
     pub looking: bool,
     /// How the last search went, and when the next one is.
@@ -152,6 +242,7 @@ pub(crate) struct WantedSeason {
 impl WantedSeason {
     fn name(&self) -> String {
         match self.episodes.as_slice() {
+            _ if self.title.kind == TitleKind::Movie => self.title.name.clone(),
             [one] => format!("{} · S{} E{one}", self.title.name, self.season),
             _ => format!("{} · Season {}", self.title.name, self.season),
         }
@@ -193,11 +284,20 @@ impl WantedSeason {
             );
         }
         if paused {
+            let them = match self.title.kind {
+                TitleKind::Movie => "a source",
+                TitleKind::Series => "them",
+            };
             return (
-                "Background work is paused. It looks for them once you resume it, in Activity."
-                    .into(),
+                format!(
+                    "Background work is paused. It looks for {them} once you resume it, in \
+                     Activity."
+                ),
                 true,
             );
+        }
+        if let Some(waits) = &self.unreleased {
+            return (waits.clone(), false);
         }
         if self.looking {
             return ("Asking the indexers now.".into(), false);
@@ -216,7 +316,8 @@ impl WantedSeason {
     }
 }
 
-/// The seasons `profile` waits for a source of, asked for first first.
+/// The seasons and films `profile` waits for a source of, asked for first
+/// first.
 pub(crate) fn wanted(r: &Repo, profile: ProfileId) -> anyhow::Result<Vec<WantedSeason>> {
     let mut jobs = BTreeMap::new();
     let mut seasons: Vec<WantedSeason> = Vec::new();
@@ -242,13 +343,15 @@ pub(crate) fn wanted(r: &Repo, profile: ProfileId) -> anyhow::Result<Vec<WantedS
                 let Some(saved) = r.catalog(want.catalog)? else {
                     continue;
                 };
+                let film = saved.title.kind == TitleKind::Movie;
                 seasons.push(WantedSeason {
                     profile,
+                    unreleased: film.then(|| unreleased(&saved.title, now_ms())).flatten(),
                     title: TitleRef {
-                        kind: TitleKind::Series,
+                        kind: saved.title.kind,
                         tmdb_id: saved
                             .title
-                            .id(ids::TMDB_TV)
+                            .id(ids::tmdb(saved.title.kind))
                             .and_then(|id| id.parse().ok())
                             .unwrap_or(0),
                         name: saved.title.name.clone(),
@@ -323,9 +426,113 @@ impl Shell {
         match offer {
             Offer::Here => self.show_downloads(window, cx),
             Offer::Season(some) | Offer::Unwatched(some) | Offer::Rest(some) => {
-                self.download_episodes(some, format!("season {season}"), window, cx)
+                let what = self.of_series(format!("season {season}"));
+                self.ask_downloads(some, what, window, cx)
             }
         }
+    }
+
+    fn of_series(&self, what: String) -> String {
+        match &self.discover.title {
+            Some(view) => format!("{what} of {}", view.catalog.title.name),
+            None => what,
+        }
+    }
+
+    /// What the open film's page says of downloading it. Nothing for one that
+    /// is a file of the viewer's own.
+    pub(crate) fn film_offer(&self) -> Option<FilmOffer> {
+        let view = self.discover.title.as_ref()?;
+        if view.catalog.title.kind != TitleKind::Movie {
+            return None;
+        }
+        let me = self.profile.as_ref()?.id;
+        let kept = match &view.work {
+            Some(work) if matches!(work.kind, WorkKind::LocalFile { .. }) => return None,
+            // One that is there goes before one whose files are gone.
+            Some(work) => self
+                .downloads
+                .list
+                .iter()
+                .filter(|d| d.work == Some(work.id) && d.kept_by(me))
+                .min_by_key(|d| d.state == State::Missing),
+            None => None,
+        };
+        if let Some(d) = kept {
+            return Some(match d.state {
+                State::Missing => FilmOffer::Again,
+                State::Queued => FilmOffer::Queued(d.id),
+                State::Running | State::Verifying => FilmOffer::Downloading(d.id),
+                State::Paused | State::Failed | State::Complete => FilmOffer::Here(d.id),
+            });
+        }
+        let mut wanted = self.downloads.wanted.iter();
+        Some(
+            match wanted.find(|w| w.profile == me && w.catalog == view.catalog.id) {
+                Some(w) if w.unreleased.is_some() => FilmOffer::Unreleased,
+                Some(_) => FilmOffer::Waiting,
+                None => FilmOffer::Download,
+            },
+        )
+    }
+
+    /// The button among the open film's others.
+    pub(crate) fn film_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let offer = self.film_offer()?;
+        let name = &self.discover.title.as_ref()?.catalog.title.name;
+        Some(
+            style::quiet("film-download", offer.text())
+                .debug_selector(|| "film-download".into())
+                .aria_label(SharedString::from(offer.of(name)))
+                .aria_keyshortcuts("W")
+                .on_click(cx.listener(|this, _, w, cx| this.download_film(w, cx)))
+                .into_any_element(),
+        )
+    }
+
+    /// Download the open film, or show where it is downloaded or waits.
+    pub(crate) fn download_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.discover.title.as_ref() else {
+            return;
+        };
+        let name = view.catalog.title.name.clone();
+        match self.film_offer() {
+            None => {
+                self.notice = format!("“{name}” is a file on this computer already").into();
+                cx.notify();
+            }
+            Some(FilmOffer::Download | FilmOffer::Again) => {
+                self.ask_downloads(vec![FILM], name, window, cx)
+            }
+            Some(FilmOffer::Waiting | FilmOffer::Unreleased) => self.show_downloads(window, cx),
+            Some(FilmOffer::Queued(id) | FilmOffer::Downloading(id) | FilmOffer::Here(id)) => {
+                self.show_download(id, window, cx)
+            }
+        }
+    }
+
+    /// The menu of the open film, at `position`.
+    pub(crate) fn film_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = vec![MenuItem::new("Play", Some("Enter"), Command::PlayTitle)];
+        items.extend(self.film_offer().map(|offer| {
+            let text = match offer {
+                FilmOffer::Download => "Download for offline",
+                FilmOffer::Again => "Download again",
+                _ => "Show in Downloads",
+            };
+            MenuItem::new(text, Some("W"), Command::DownloadFilm)
+        }));
+        items.push(MenuItem::new(
+            "Choose a source…",
+            Some("S"),
+            Command::ChooseTitleSource,
+        ));
+        self.open_menu(position, items, window, cx);
     }
 
     /// Download episode `index` of the open series.
@@ -343,11 +550,12 @@ impl Shell {
             .and_then(|e| Some((e.season, e.number?)));
         if let Some(number) = number {
             let what = format!("S{} E{}", number.0, number.1);
-            self.download_episodes(vec![number], what, window, cx);
+            self.ask_downloads(vec![number], self.of_series(what), window, cx);
         }
     }
 
-    fn download_episodes(
+    /// Download `numbers` of the open title, which are `what`.
+    fn ask_downloads(
         &mut self,
         numbers: Vec<Number>,
         what: String,
@@ -370,7 +578,8 @@ impl Shell {
             return;
         }
         let catalog = view.catalog.id;
-        let what = format!("{what} of {}", view.catalog.title.name);
+        let film =
+            (view.catalog.title.kind == TitleKind::Movie).then(|| view.catalog.title.clone());
         let root = downloads::root(&self.device);
         let reply = self
             .store
@@ -380,7 +589,12 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| {
                 match asked {
                     Ok(asked) => {
-                        shell.notice = said(&what, asked, shell.device.background_paused).into();
+                        let paused = shell.device.background_paused;
+                        shell.notice = match &film {
+                            Some(film) => film_said(&what, film, asked, paused),
+                            None => said(&what, asked, paused),
+                        }
+                        .into();
                         if asked.searching > 0 {
                             shell.background(BackgroundCommand::Reconcile);
                         }
@@ -429,7 +643,8 @@ impl Shell {
         .detach();
     }
 
-    /// A season on the Downloads page whose episodes wait for a source.
+    /// A season on the Downloads page whose episodes wait for a source, or a
+    /// film that does.
     pub(crate) fn wanted_row(
         &self,
         wanted: &WantedSeason,
@@ -458,7 +673,11 @@ impl Shell {
         let open = Open {
             title: wanted.title.clone(),
             catalog: Some(wanted.catalog),
-            episode: wanted.episodes.first().map(|n| (wanted.season, *n)),
+            episode: wanted
+                .episodes
+                .first()
+                .map(|n| (wanted.season, *n))
+                .filter(|number| *number != FILM),
         };
         let stop = button("stop", "Stop looking", format!("Stop looking for {name}")).on_click({
             let wanted = wanted.clone();
@@ -524,7 +743,10 @@ impl Shell {
                             .text_sm()
                             .text_color(rgb(MUTED))
                             .child(style::pill(
-                                "Looking for a source",
+                                match wanted.unreleased {
+                                    Some(_) => "Waiting for its release",
+                                    None => "Looking for a source",
+                                },
                                 match wanted.looking && !trouble {
                                     true => style::Tone::Accent,
                                     false => style::Tone::Quiet,
@@ -620,6 +842,7 @@ mod tests {
             catalog: 1,
             season: 2,
             episodes: vec![1, 2, 3, 5, 7, 8],
+            unreleased: None,
             looking: false,
             error: None,
             again_ms: None,

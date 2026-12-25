@@ -1,9 +1,10 @@
-//! Downloading a season from its series' page.
+//! Downloading a season from its series' page, and a film from its own.
 
 use std::sync::Arc;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use torflix_core::catalog::CatalogEpisode;
+use torflix_core::catalog::{CatalogEpisode, CatalogTitle};
+use torflix_core::policy::follow::FILM;
 use torflix_store::{SavedCatalog, Store};
 
 use super::journey::{ada_store, episode, series};
@@ -207,4 +208,291 @@ fn a_season_needs_torrents_allowed(cx: &mut TestAppContext) {
     assert!(wanted(&store).is_empty());
     let said = notice(&shell, cx);
     assert!(said.starts_with(crate::torrents::NOT_ALLOWED), "{said}");
+}
+
+/// A film with these releases, open on its page.
+fn harbour<'a>(
+    cx: &'a mut TestAppContext,
+    releases: &[(torflix_core::catalog::ReleaseKind, &str)],
+) -> (
+    Entity<Shell>,
+    &'a mut VisualTestContext,
+    Store,
+    Arc<SavedCatalog>,
+) {
+    let (store, _ada) = ada_store(false);
+    let releases = releases
+        .iter()
+        .map(|(kind, date)| torflix_core::catalog::RegionalRelease {
+            country: "US".into(),
+            kind: *kind,
+            date: (*date).into(),
+            note: String::new(),
+        })
+        .collect();
+    let film = CatalogTitle {
+        name: "Harbour".into(),
+        releases,
+        ..super::film()
+    };
+    let saved = store
+        .run_blocking(move |r| {
+            let id = r.save_catalog(&film, &[])?;
+            Ok(r.catalog(id)?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    // Downloads stay queued: one would run on a thread of its own.
+    shell.update(cx, |s, _| s.quitting = true);
+    show(&shell, cx, saved.clone(), true);
+    (shell, cx, store, saved)
+}
+
+/// The library title of the film, with a source.
+fn add_source(store: &Store, film: &SavedCatalog) -> torflix_core::WorkId {
+    use torflix_core::policy::release::Confidence;
+    let link = crate::seasons::link(film.id, FILM);
+    store
+        .run_blocking(move |r| {
+            let name = "Harbour.2021.1080p.WEB";
+            let found = super::candidate(name, 'c', "torznab", 10, Confidence::High);
+            let files = super::metainfo('c', &[("Harbour.2021.1080p.WEB.mkv", 900_000_000)]);
+            let source = crate::sources::new_source(&found, &files, 0).unwrap();
+            let added = r.add_catalog_torrent(&link, "Harbour (2021)", &source)?;
+            Ok(added.work().id)
+        })
+        .unwrap()
+}
+
+fn button(cx: &mut VisualTestContext) -> String {
+    let tree: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();
+    fn find(tree: &serde_json::Value) -> Option<String> {
+        match tree {
+            serde_json::Value::Object(node) => {
+                let label = node.get("label").and_then(|l| l.as_str());
+                let ours = node.get("role").and_then(|r| r.as_str()) == Some("Button")
+                    && label.is_some_and(|l| l.contains("“Harbour”") && !l.starts_with("Play"));
+                match ours {
+                    true => label.map(str::to_owned),
+                    false => node.values().find_map(find),
+                }
+            }
+            serde_json::Value::Array(nodes) => nodes.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(&tree).unwrap_or_default()
+}
+
+/// Asked for with no source, a film waits as a season does: its page says so
+/// and leads to its row, which lets it go. Once it is found, the page says
+/// that instead.
+#[gpui::test]
+fn a_film_without_a_source_is_waited_for(cx: &mut TestAppContext) {
+    use torflix_core::catalog::ReleaseKind::Digital;
+    let (shell, cx, store, _) = harbour(cx, &[(Digital, "2021-10-29")]);
+    assert_eq!(button(cx), "Download “Harbour” for offline viewing");
+    // Reached with Tab and pressed with a key: a button acts on its release.
+    let label = Some("Download “Harbour” for offline viewing");
+    let reached = (0..40).any(|_| {
+        cx.simulate_keystrokes("tab");
+        let tree = serde_json::from_str(&a11y(cx)).unwrap();
+        super::offers::focused_label(&tree) == label
+    });
+    assert!(reached, "Tab reaches it");
+    let space = gpui::Keystroke::parse("space").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: space.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: space });
+    cx.run_until_parked();
+    assert_eq!(wanted(&store), [FILM]);
+    let said = notice(&shell, cx);
+    assert!(
+        said.starts_with("Looking for a source of “Harbour”."),
+        "{said}"
+    );
+    assert_eq!(
+        button(cx),
+        "“Harbour”: Waiting for a source. Show or stop it in Downloads"
+    );
+
+    // W leads to its row.
+    shell.update_in(cx, |s, window, cx| s.discover.focus.focus(window, cx));
+    cx.simulate_keystrokes("w");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("Harbour. The search starts by itself."),
+        "{tree}"
+    );
+    assert!(tree.contains("Open Harbour to choose a source yourself"));
+    let row = shell.read_with(cx, |s, _| s.downloads.wanted[0].clone());
+    shell.update_in(cx, |s, window, cx| {
+        s.downloads.focus.focus(window, cx);
+        s.stop_wanting(&row, cx)
+    });
+    cx.run_until_parked();
+    assert!(wanted(&store).is_empty());
+    shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+    cx.run_until_parked();
+    assert_eq!(button(cx), "Download “Harbour” for offline viewing");
+}
+
+/// The page says that a film was found whether it was open meanwhile or
+/// behind the Downloads page it led to.
+#[gpui::test]
+fn a_films_page_says_that_it_was_found(cx: &mut TestAppContext) {
+    for behind in [false, true] {
+        let (shell, cx, store, saved) = harbour(cx, &[]);
+        cx.simulate_keystrokes("w");
+        cx.run_until_parked();
+        if behind {
+            cx.simulate_keystrokes("w");
+            cx.run_until_parked();
+            shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
+        }
+        add_source(&store, &saved);
+        let root = std::env::temp_dir().join("torflix-no-such-root");
+        store
+            .run_blocking(move |r| crate::seasons::settle(r, &root))
+            .unwrap();
+        shell.update_in(cx, |s, window, cx| s.background_changed(window, cx));
+        cx.run_until_parked();
+        if behind {
+            shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            button(cx),
+            "“Harbour”: Queued to download. Show or stop it in Downloads",
+            "behind: {behind}"
+        );
+    }
+}
+
+/// With a source it is queued at once. The page follows the download, and
+/// offers it again once its files are gone.
+#[gpui::test]
+fn a_film_with_a_source_is_queued_at_once(cx: &mut TestAppContext) {
+    use torflix_core::policy::download::State;
+    let (shell, cx, store, saved) = harbour(cx, &[]);
+    let work = add_source(&store, &saved);
+    show(&shell, cx, saved, true);
+    let menu = |cx: &mut VisualTestContext| {
+        shell.update_in(cx, |s, window, cx| s.menu_for_selection(window, cx));
+        let items = shell.read_with(cx, |s, _| {
+            let menu = s.menu.as_ref().unwrap();
+            menu.items.iter().map(|i| i.label.to_string()).collect()
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        items
+    };
+    let items: Vec<String> = menu(cx);
+    assert_eq!(items, ["Play", "Download for offline", "Choose a source…"]);
+    // A right click on the poster opens it too, and gives it the keys.
+    let poster = shell.read_with(cx, |s, _| {
+        s.card_bounds.borrow()[&crate::ui::menu::FILM_KEY].center()
+    });
+    let right = gpui::MouseButton::Right;
+    cx.simulate_mouse_down(poster, right, gpui::Modifiers::default());
+    cx.simulate_mouse_up(poster, right, gpui::Modifiers::default());
+    shell.read_with(cx, |s, _| assert!(s.menu.is_some()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.menu.is_none());
+        assert_eq!(s.page, Page::Title, "Escape closes the menu alone");
+    });
+    shell.update_in(cx, |s, window, cx| s.menu_for_selection(window, cx));
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(wanted(&store).is_empty());
+    let said = notice(&shell, cx);
+    assert!(said.starts_with("Downloading “Harbour” ("), "{said}");
+    let download = store
+        .run_blocking(move |r| Ok(r.download_for_work(work)?.unwrap()))
+        .unwrap();
+    assert_eq!(download.state, State::Queued);
+    let items: Vec<String> = menu(cx);
+    assert_eq!(items[1], "Show in Downloads");
+
+    for (state, said) in [
+        (
+            State::Running,
+            "“Harbour”: Downloading. Show or stop it in Downloads",
+        ),
+        (State::Failed, "“Harbour” is in Downloads. Show it there"),
+        (
+            State::Missing,
+            "Download “Harbour” again: its files are gone",
+        ),
+    ] {
+        store
+            .run_blocking(move |r| r.set_download_state(download.id, state, None))
+            .unwrap();
+        shell.update(cx, |s, cx| s.reload_downloads(cx));
+        cx.run_until_parked();
+        assert_eq!(button(cx), said);
+    }
+    shell.update_in(cx, |s, window, cx| s.discover.focus.focus(window, cx));
+    cx.simulate_keystrokes("w");
+    cx.run_until_parked();
+    let again = store
+        .run_blocking(move |r| Ok(r.download_for_work(work)?.unwrap()))
+        .unwrap();
+    assert_eq!(again.state, State::Queued);
+
+    // Another profile does not keep it.
+    shell.update_in(cx, |s, _, _| s.profile.as_mut().unwrap().id.0 += 1);
+    assert_eq!(button(cx), "Download “Harbour” for offline viewing");
+}
+
+/// One that is not out says what it waits for, and the button fits.
+#[gpui::test]
+fn a_film_that_is_not_out_says_when_it_is_looked_for(cx: &mut TestAppContext) {
+    use torflix_core::catalog::ReleaseKind::{Digital, Theatrical};
+    let dates = [(Theatrical, "2998-12-01"), (Digital, "2999-01-09")];
+    let (shell, cx, _store, _) = harbour(cx, &dates);
+    cx.simulate_keystrokes("w");
+    cx.run_until_parked();
+    let said = notice(&shell, cx);
+    let waits = "It is not out at home yet. The search for a source starts on 9 Jan 2999.";
+    assert!(said.contains(waits), "{said}");
+    assert!(button(cx).contains("Waiting for its release"));
+    for width in [420., 900., 1280.] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(640.)));
+        for text in [100, 175] {
+            shell.update(cx, |s, cx| {
+                s.settings.text_size = text;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let at = format!("{width}, {text}%");
+            let button = cx.debug_bounds("film-download").expect(&at);
+            assert!(
+                button.left() >= gpui::px(0.) && button.right() <= gpui::px(width),
+                "{button:?} at {at}"
+            );
+            for other in [
+                "title-play",
+                "watchlist",
+                "favorite",
+                "rate",
+                "title-sources",
+            ] {
+                let other = cx.debug_bounds(other).expect(other);
+                assert!(!button.intersects(&other), "{at}");
+            }
+        }
+    }
+    cx.simulate_keystrokes("w");
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains(&format!("Harbour. {waits}")), "{tree}");
 }

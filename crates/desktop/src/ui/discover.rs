@@ -1838,6 +1838,14 @@ impl Shell {
         .detach();
     }
 
+    /// Read whether the open film is in the library by now.
+    pub(crate) fn load_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.discover.title.as_ref();
+        if view.is_some_and(|v| v.catalog.title.kind == TitleKind::Movie && v.work.is_none()) {
+            self.load_work(window, cx);
+        }
+    }
+
     /// Playing on activation, once the library was asked: a title in it
     /// plays its saved source, anything else searches for the best one.
     fn continue_autoplay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3409,6 +3417,7 @@ impl Shell {
             "v" => self.toggle_title_watchlist(window, cx),
             "y" => self.rate_selected(window, cx),
             "w" if series => self.download_season(window, cx),
+            "w" => self.download_film(window, cx),
             "m" if series => {
                 if let Some(index) = view.episode {
                     let watched = view
@@ -5732,6 +5741,20 @@ impl Shell {
             .bg(rgb(SURFACE))
             .overflow_hidden()
             .shadow_lg()
+            // An episode's row has the menu of a series.
+            .when(!series, |poster| {
+                poster
+                    .relative()
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, w, cx| {
+                            // The page would take the keys from the menu.
+                            cx.stop_propagation();
+                            this.film_menu(event.position, w, cx)
+                        }),
+                    )
+                    .child(style::record(&self.card_bounds, crate::ui::menu::FILM_KEY))
+            })
             .child(match view.poster.clone() {
                 Some(path) => motion::fade(
                     SharedString::from(format!("title-poster-{}", view.catalog.id)),
@@ -5897,6 +5920,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, w, cx| this.rate_selected(w, cx))),
             );
         }
+        actions = actions.children(self.film_button(cx));
         // Offered once: while the banner above says Play did not start,
         // it is the banner's own next step. S chooses a source either way.
         let troubled = view.trouble.is_some() && !self.play_starting();

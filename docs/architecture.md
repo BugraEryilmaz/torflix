@@ -139,15 +139,29 @@ Start with libmpv managing a native video surface in the same process. Use a ded
 
 The [mpv output options](https://mpv.io/manual/master/#options-target-colorspace-hint) describe platform-dependent color signaling. Prove the complete path on hardware. If a linked player cannot deliver HDR reliably, evaluate a Rust-controlled FFmpeg and libplacebo presentation adapter for that platform before freezing the player contract. This is a substantial contingency, including audio sync, subtitle composition and frame pacing.
 
-In Auto, prefer hardware decoding and preserve HDR on verified capable outputs. Otherwise tone-map to SDR and show the reason. Distinguish HDR source, verified HDR output, SDR tone mapping and unknown output in playback info. Check source and output independently when ranking releases. A 2160p source remains selectable on a lower-resolution screen. Treat Dolby Vision as optional and profile-dependent. Use a compatible base layer only if verified, otherwise suggest an HDR10 alternative.
+In Auto, prefer hardware decoding and preserve HDR on verified capable outputs. Otherwise tone-map to SDR and show the reason. Distinguish HDR source, verified HDR output, SDR tone mapping and unknown output in playback info. Check source and output independently when ranking releases. A 2160p source remains selectable on a lower-resolution screen. Show Dolby Vision through its HDR10 version where it has one. A release without one plays through its metadata, [as measured](playback-probe.md#dolby-vision-only), and a file that lacks it is given up rather than shown in the wrong colours.
 
 ### Removing double letterboxing
 
-Provide Fit, Fill, Crop encoded bars, adjustable zoom, pan and one-step Reset. Preserve aspect ratio. Fit shows the entire frame. Fill can trim real image content, so make it explicit. For manual crop, expose four edges and a centered preview. Use the video output's [crop and zoom controls](https://mpv.io/manual/master/#options-video-crop) to retain hardware decoding. Apply crop in source pixels before fitting to the viewport. Apply user zoom relative to that fit.
+Provide Fit, Fill, a cut for encoded bars, adjustable zoom, pan and one-step Reset. Preserve aspect ratio. Fit shows the entire frame. Fill can trim real image content, so make it explicit. For manual crop, expose four edges and a centered preview. Use the video output's [crop and zoom controls](https://mpv.io/manual/master/#options-video-crop) to retain hardware decoding. Apply crop in source pixels before fitting to the viewport. Apply user zoom relative to that fit.
 
 For example, a 3840×2160 file with 276 black rows above and below has a 3840×1608 picture. Fitting the whole file on 3440×1440 shows only 2560×1072 of picture. Cropping those rows first fits the picture at about 3439×1440 with no distortion. A roughly 1.34× manual zoom gives a similar result for this specific encode.
 
-Keep manual controls available even if automatic detection fails. Optional detection samples multiple non-dark scenes at low frequency, excludes player overlays and proposes a stable crop. Avoid per-frame resizing, changing-aspect films, burned-in text and expensive GPU readback. Render selectable subtitles inside the visible safe area where possible. Allow vertical subtitle adjustment and instant reset. Revalidate saved crop on a different encode or screen.
+The Details panel (I) holds this under Fit, Fill and Reset. **Cut black bars** opens buttons for the shapes films and series come in (4:3, 16:9, 1.85:1, 2:1, 2.20:1, 2.35:1 and 2.39:1), each cut from the middle of the whole frame, and **Find and cut black bars**, which is also the B key. The panel says what is cut, for example "Cut to 2.39:1: 276 px off the top and bottom". Reset (R) undoes any of them. **Crop, zoom and move** has the four edges for a cut by hand, and stays the way out when the search cannot tell.
+
+#### Finding the bars
+
+The search (`crates/player/src/bars.rs`) looks at decoded pictures, never at the file's stated size. They come from a second libmpv without a window, the one behind the [seek bar's pictures](desktop.md), at the frame's full size, so the player that plays is not touched: its decoder, colours and HDR output stay as they are, and the cut is the video output's own crop.
+
+- **Where it looks.** At what plays now and at 30 places from 3% to 93% of the film, which leaves out the first logos and the end credits. In a stream most of these may not have arrived. Reads of a missing part fail at once and nothing is fetched. With fewer than 12 pictures it looks at 12 more places, 15 seconds apart, around the place that plays. It stops as soon as something shows at every edge, and after 20 seconds answers from what it has seen. For a 4K HDR film on the Windows desktop that takes 4 to 8 seconds, and longer where Windows keeps the app on the efficiency cores.
+- **What it cuts.** The least black any of the pictures has at each edge, so the largest picture seen stays whole. A film with a few taller sequences keeps room for them, unless the search met none of them.
+- **When it cuts.** Only an edge at which at least four pictures, and a quarter of them, end at the same line, no further in than a quarter of the frame. One edge in doubt leaves all four uncut: a film's pictures reach the edges that have no bar, a title on black does not. Night scenes, fades and logos are black to the edge too, but end anywhere. A picture that is all black says nothing. Bars thinner than 1% of the frame are left alone. Files in Dolby Vision only are looked at in the wrong colours, in which black is still black.
+- **What sits inside the bars**, such as burned-in subtitles or a channel's logo, counts as picture where the search meets it and stays in view. The panel then says so, and a shape button cuts it off.
+- **What it says.** No bars, too little has arrived, or too dark to tell. It cuts nothing then.
+
+libmpv lays subtitles out in what is left after a cut. Text subtitles, styled ones and Blu-ray's pictures, those placed in the lower bar included, stay in view with Fit and with Fill, in a wide and in a narrow window. Shift+Up and Shift+Down still move them.
+
+Nothing remembers a cut: see [Framing](home-recommendations.md#framing).
 
 ## Catalog, discovery and identity
 

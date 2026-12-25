@@ -84,7 +84,12 @@ When an episode plays to its end, the page it was played from (Home, a title pag
 
 ## Framing
 
-A crop or zoom set for one picture shape is removed when the decoded frame size changes, for example when a broadcast switches between 4:3 and 16:9. The player says "The picture changed to W × H, so the crop was removed". A crop that would leave nothing to show is ignored rather than applied.
+A cut (the shape buttons, the bars found with B, or edges cut by hand) belongs to the frame size it was made for. It is removed when the decoded frame size changes, for example when a broadcast switches between 4:3 and 16:9. The player says "The picture changed to W × H, so the crop was removed". A cut that would leave nothing to show is ignored rather than applied. Fit or Fill, zoom and pan stay.
+
+Framing lasts as long as the title plays:
+
+- Switching to another source keeps the cut when its frame has the same size, and removes it otherwise. A search for bars that was still going ends.
+- The next episode, and the same title played again, start from the profile's Fit or Fill and subtitle position, without a cut, zoom or pan. Press B again there.
 
 ## Migration 6
 

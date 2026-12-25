@@ -70,10 +70,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("F", "Fullscreen"),
             ("Escape", "Leave fullscreen, close a panel, or go back"),
             ("1, 2", "Fit or Fill"),
-            ("B", "Remove bars baked into a 3840 × 2160 encode"),
+            ("B", "Find black bars in the picture and cut them away"),
             ("= and −", "Zoom in or out"),
             ("W, A, S, D", "Pan"),
-            ("R", "Reset framing"),
+            ("R", "Reset framing: the whole picture, fitted"),
             (
                 "Up, Down",
                 "Volume up or down; with a panel open, move in it",
@@ -124,7 +124,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("L", "Add to Favorites, or remove"),
             ("V", "Add to the watchlist, or remove"),
             ("Y", "Rate the title, or say you have seen or stopped it"),
-            ("W", "Download the season shown for offline viewing"),
+            (
+                "W",
+                "Download the film, or the season shown, for offline viewing",
+            ),
             (
                 "R",
                 "To the titles like this one: Left, Right, then Enter opens one",
@@ -169,7 +172,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Escape", "Back"),
             (
                 "Shift+F10 or the Menu key",
-                "Actions for the chosen card, result or episode",
+                "Actions for the chosen card, result or episode, or the open film",
             ),
         ],
     ),

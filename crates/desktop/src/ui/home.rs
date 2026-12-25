@@ -738,6 +738,8 @@ pub struct Shell {
     pub(crate) season_notes: crate::ui::discover::SeasonNotes,
     /// Takes a picture for the seek bar.
     pub(crate) take_picture: crate::ui::preview::TakePicture,
+    /// Looks for black bars in what plays.
+    pub(crate) find_bars: crate::ui::bars::FindBars,
     /// The pictures it has of what plays.
     pub(crate) previews: crate::ui::preview::Previews,
     /// Suggestions are being made.
@@ -927,6 +929,7 @@ impl Shell {
             browse_catalog: crate::ui::discover::browse_catalog,
             season_notes: crate::ui::discover::season_notes,
             take_picture: crate::ui::preview::take_picture,
+            find_bars: crate::ui::bars::find_bars,
             previews: Default::default(),
             suggesting: false,
             suggest_again: false,
