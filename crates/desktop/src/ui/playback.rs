@@ -293,6 +293,12 @@ impl Shell {
         self.sync_media();
     }
 
+    /// What a torrent waits for before it opens for the player.
+    pub(crate) fn transfers_gone(&self) -> crate::background::Alone {
+        let background = self.background.as_ref();
+        background.map(|b| b.alone()).unwrap_or_default()
+    }
+
     /// Settings that apply when the next session starts.
     fn options(&self) -> Options {
         Options {
@@ -306,6 +312,7 @@ impl Shell {
             hardware_decoding: self.device.hardware_decoding,
             subtitle_files: Vec::new(),
             read_ahead: false,
+            shaders: Some(self.paths.cache.join("shaders")),
             headless: false,
         }
     }
@@ -453,6 +460,7 @@ impl Shell {
         let settings = self.settings.clone();
         let subtitle_cache = self.paths.cache.join("subtitles");
         let background = self.background.clone();
+        let alone = self.transfers_gone();
         let held = Arc::<AtomicBool>::default();
         let watch_held = held.clone();
         let trailer = work.trailer();
@@ -479,9 +487,9 @@ impl Shell {
                 let _ = send.send_blocking(Event::Ended(ended));
                 return;
             }
-            // A background preparation gives way first, so two engines
-            // never fill the same cache entry.
-            let mut foreground = background.as_ref().map(|b| b.foreground());
+            // Background transfers give way. A file on the disk need not
+            // wait until they have.
+            let mut foreground = background.as_ref().map(|b| b.hold());
             let mut ahead: Option<Ahead> = None;
             if let Some((profile, work)) = saving {
                 match store.run_blocking(move |r| r.start_playback(profile, work)) {
@@ -532,6 +540,8 @@ impl Shell {
                 }
                 Source::Torrent { info_hash, file } => {
                     notice("Connecting to people who share it, and checking what is saved");
+                    // Two engines never fill the same cache entry.
+                    alone.wait();
                     let hash = info_hash.clone();
                     store
                         .run_blocking(move |r| r.metainfo(&hash))
@@ -715,6 +725,27 @@ impl Shell {
         self.find_next(window, cx);
     }
 
+    /// Quit without the player, which did not end in time. How far it came is
+    /// saved as at any end.
+    pub(crate) fn leave_player(&mut self, cx: &mut Context<Self>) {
+        let last = self
+            .session
+            .as_mut()
+            .and_then(|s| s.watch.finish(End::Stopped))
+            .and_then(|checkpoint| self.save(checkpoint, cx));
+        // Whatever still comes from it is of a session that is over.
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        log::warn!("The player did not end in time for quitting");
+        session.cancel.cancel();
+        // The store writes it before it closes.
+        if let Some(saved) = last {
+            saved.detach();
+        }
+        self.shutdown(cx);
+    }
+
     /// Queue a checkpoint. The store applies writes in order, so the last one
     /// queued before closing is the last one saved.
     fn save(&self, checkpoint: Checkpoint, cx: &mut Context<Self>) -> Option<gpui::Task<()>> {
@@ -885,6 +916,19 @@ impl Shell {
                         work.duration = state.duration;
                     }
                 }
+                if pictured(&state) && self.session.as_ref().is_some_and(|s| !s.opened) {
+                    let waited = self.opening_wait(cx) * 1000.;
+                    log::info!("First picture {waited:.0} ms after Play");
+                    // The opening card is gone from the next frame, and that
+                    // one was presented by the time another is drawn.
+                    let from = std::time::Instant::now();
+                    window.on_next_frame(move |window, _| {
+                        window.on_next_frame(move |_, _| {
+                            let shown = waited + from.elapsed().as_secs_f64() * 1000.;
+                            log::info!("Picture uncovered {shown:.0} ms after Play");
+                        })
+                    });
+                }
                 self.choose_tracks(&state);
                 // First, so the captions are kept for the file that plays now.
                 self.follow_switch(&state, window, cx);
@@ -1004,7 +1048,8 @@ impl Shell {
                 let asks = self.next_asks.is_some();
                 // Leave fullscreen and hand focus back to the card. The next
                 // episode keeps the screen this one was watched on.
-                if window.is_fullscreen() && !onward(after) && !asks {
+                // One that quits is out of sight, and stays so.
+                if window.is_fullscreen() && !onward(after) && !asks && !self.quitting {
                     window.toggle_fullscreen();
                 }
                 // Where the viewer left the volume is where the next title

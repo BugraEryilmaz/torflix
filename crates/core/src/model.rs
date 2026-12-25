@@ -34,7 +34,7 @@ pub fn profile_name(name: &str) -> Result<String, &'static str> {
     Ok(name.to_owned())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WorkKind {
     /// A file on a local volume, identified by its path until the catalog
     /// can match it to a movie or episode.
@@ -53,7 +53,7 @@ pub enum WorkKind {
 }
 
 /// One movie or episode. Shared by every profile on the installation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Work {
     pub id: WorkId,
     pub title: String,
@@ -82,7 +82,7 @@ pub fn work_title(title: &str) -> Result<String, &'static str> {
 }
 
 /// One profile's history for one work. Positions are in milliseconds.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Progress {
     /// Where playback resumes. Zero after completion or a reset.
     pub position_ms: u64,

@@ -169,6 +169,36 @@ const JOB_COLUMNS: &str =
 const PLAYS: &str = "EXISTS (SELECT 1 FROM prefetch_plans p
      WHERE p.state = 'ready' AND 'prepare:' || p.info_hash || ':' || p.file_index = jobs.key)";
 
+// CROSS JOIN: from the series' titles to their progress. The other way round
+// goes through everything the profile ever played, for each series, which
+// SQLite chooses without statistics.
+const WATCHED: &str = "SELECT w.season, w.episode FROM works w
+     CROSS JOIN progress p ON p.work_id = w.id AND p.profile_id = ?1
+     WHERE w.catalog_id = ?2 AND w.season IS NOT NULL AND w.episode IS NOT NULL
+     AND p.watched = 1
+     UNION
+     SELECT season, number FROM episode_marks
+     WHERE profile_id = ?1 AND catalog_id = ?2 AND watched = 1";
+const LAST_PLAYED: &str =
+    "SELECT max(p.last_played_ms) FROM works w CROSS JOIN progress p ON p.work_id = w.id
+     WHERE p.profile_id = ?1 AND w.catalog_id = ?2";
+const LAST_TOUCHED: &str = "SELECT max(at) FROM (
+         SELECT max(ifnull(p.last_played_ms, 0), ifnull(p.watched_ms, 0)) AS at
+         FROM works w CROSS JOIN progress p ON p.work_id = w.id
+         WHERE p.profile_id = ?1 AND w.catalog_id = ?2
+         UNION ALL
+         SELECT marked_ms FROM episode_marks
+         WHERE profile_id = ?1 AND catalog_id = ?2
+         UNION ALL
+         SELECT max(added_ms, ifnull(opened_ms, 0)) FROM follows
+         WHERE profile_id = ?1 AND catalog_id = ?2)";
+const LAST_FINISHED: &str =
+    "SELECT max(p.last_played_ms) AS at FROM works w CROSS JOIN progress p ON p.work_id = w.id
+     WHERE p.profile_id = ?1 AND w.catalog_id = ?2 AND p.watched = 1
+         AND p.last_played_ms IS NOT NULL AND w.episode IS NOT NULL
+         AND NOT (w.season IS ?3 AND w.episode IS ?4)
+     GROUP BY w.season, w.episode ORDER BY at DESC LIMIT 2";
+
 impl Repo<'_> {
     // Follows
 
@@ -297,15 +327,7 @@ impl Repo<'_> {
         profile: ProfileId,
         catalog: CatalogId,
     ) -> Result<HashSet<Number>> {
-        let mut query = self.tx.prepare_cached(
-            "SELECT w.season, w.episode FROM works w
-                 JOIN progress p ON p.work_id = w.id AND p.profile_id = ?1
-             WHERE w.catalog_id = ?2 AND w.season IS NOT NULL AND w.episode IS NOT NULL
-                 AND p.watched = 1
-             UNION
-             SELECT season, number FROM episode_marks
-             WHERE profile_id = ?1 AND catalog_id = ?2 AND watched = 1",
-        )?;
+        let mut query = self.tx.prepare_cached(WATCHED)?;
         Ok(query
             .query_map(params![profile.0, catalog], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
@@ -364,12 +386,9 @@ impl Repo<'_> {
 
     /// When this profile last played any episode of a series.
     pub fn last_played(&self, profile: ProfileId, catalog: CatalogId) -> Result<Option<i64>> {
-        Ok(self.tx.query_row(
-            "SELECT max(p.last_played_ms) FROM progress p JOIN works w ON w.id = p.work_id
-             WHERE p.profile_id = ?1 AND w.catalog_id = ?2",
-            params![profile.0, catalog],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .tx
+            .query_row(LAST_PLAYED, params![profile.0, catalog], |r| r.get(0))?)
     }
 
     /// The profile opened a series' page. Returns whether it follows it: only
@@ -386,20 +405,9 @@ impl Repo<'_> {
     /// marked an episode, followed it or opened its page. What it did on
     /// another device counts, as far as that is shared.
     pub fn last_touched(&self, profile: ProfileId, catalog: CatalogId) -> Result<Option<i64>> {
-        Ok(self.tx.query_row(
-            "SELECT max(at) FROM (
-                 SELECT max(ifnull(p.last_played_ms, 0), ifnull(p.watched_ms, 0)) AS at
-                 FROM progress p JOIN works w ON w.id = p.work_id
-                 WHERE p.profile_id = ?1 AND w.catalog_id = ?2
-                 UNION ALL
-                 SELECT marked_ms FROM episode_marks
-                 WHERE profile_id = ?1 AND catalog_id = ?2
-                 UNION ALL
-                 SELECT max(added_ms, ifnull(opened_ms, 0)) FROM follows
-                 WHERE profile_id = ?1 AND catalog_id = ?2)",
-            params![profile.0, catalog],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .tx
+            .query_row(LAST_TOUCHED, params![profile.0, catalog], |r| r.get(0))?)
     }
 
     /// When each of the last two episodes that this profile played to their
@@ -411,13 +419,7 @@ impl Repo<'_> {
         but: Option<Number>,
     ) -> Result<Vec<i64>> {
         let (season, number) = but.unzip();
-        let mut query = self.tx.prepare_cached(
-            "SELECT max(p.last_played_ms) AS at FROM progress p JOIN works w ON w.id = p.work_id
-             WHERE p.profile_id = ?1 AND w.catalog_id = ?2 AND p.watched = 1
-                 AND p.last_played_ms IS NOT NULL AND w.episode IS NOT NULL
-                 AND NOT (w.season IS ?3 AND w.episode IS ?4)
-             GROUP BY w.season, w.episode ORDER BY at DESC LIMIT 2",
-        )?;
+        let mut query = self.tx.prepare_cached(LAST_FINISHED)?;
         Ok(query
             .query_map(params![profile.0, catalog, season, number], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -723,7 +725,7 @@ impl Repo<'_> {
         )?;
         let overdue: Vec<String> = self
             .tx
-            .prepare("SELECT key FROM jobs WHERE next_ms <= ?1")?
+            .prepare_cached("SELECT key FROM jobs WHERE next_ms <= ?1")?
             .query_map([now], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for key in &overdue {
@@ -788,9 +790,9 @@ impl Repo<'_> {
     /// Mark the notifications `ids` of `profile` read: the ones a page has
     /// put in front of the viewer, and no others.
     pub fn read_listed_notifications(&self, profile: ProfileId, ids: &[i64]) -> Result<()> {
-        let mut update = self
-            .tx
-            .prepare("UPDATE notifications SET read = 1 WHERE profile_id = ?1 AND id = ?2")?;
+        let mut update = self.tx.prepare_cached(
+            "UPDATE notifications SET read = 1 WHERE profile_id = ?1 AND id = ?2",
+        )?;
         for id in ids {
             update.execute(rusqlite::params![profile.0, id])?;
         }
@@ -927,7 +929,7 @@ impl Repo<'_> {
     ) -> Result<Vec<PrefetchPlan>> {
         let rows: Vec<_> = self
             .tx
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT info_hash, file_index, work_id, ranges, bytes, seconds, state, done,
                         ready_seconds, error, updated_ms, rank
                  FROM prefetch_plans {filter} ORDER BY updated_ms, info_hash, file_index"
@@ -1048,6 +1050,28 @@ mod tests {
 
     use super::*;
     use crate::{Db, NewSource, NewTorrent};
+
+    /// What one series asks of the database grows with its episodes, not with
+    /// everything the profile played.
+    #[test]
+    fn a_series_is_read_without_going_through_the_whole_history() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            for sql in [WATCHED, LAST_PLAYED, LAST_TOUCHED, LAST_FINISHED] {
+                let mut query = r.tx.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let steps = query.raw_query().mapped(|r| r.get::<_, String>(3));
+                let plan: Vec<String> = steps.collect::<rusqlite::Result<_>>()?;
+                let progress = plan.iter().find(|step| step.contains(" p "));
+                let progress = progress.expect("it reads the progress");
+                assert!(
+                    progress.contains("profile_id=? AND work_id=?"),
+                    "one title's at a time: {plan:#?}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     fn series(db: &mut Db, dates: [&str; 3]) -> CatalogId {
         let title = CatalogTitle {

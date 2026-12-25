@@ -513,3 +513,310 @@ fn a_title_page_stays_put_as_its_top_grows(cx: &mut TestAppContext) {
         assert!(on_screen(s).abs() < 1., "{}", on_screen(s));
     });
 }
+
+/// Rows of Activity far out of view are not made, and nothing tells: the
+/// page is as long, and Tab and screen readers find them all.
+#[gpui::test]
+fn activity_makes_the_rows_in_view(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    followed(&store, ada, 60);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    settle(&store, cx);
+    let draw = |cx: &mut VisualTestContext| {
+        shell.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            let scroll = &s.activity.scroll;
+            (s.activity.rows_built, scroll.max_offset().y)
+        })
+    };
+    // Every row was laid out once to know how high it is.
+    let (rows, length) = draw(cx);
+    assert!((1..25).contains(&rows), "{rows} rows made");
+
+    // Further down there are rows too, and the page stays as long.
+    for part in [0.5, 1.] {
+        shell.update(cx, |s, cx| {
+            let to = s.activity.scroll.max_offset().y * part;
+            s.activity.scroll.set_offset(point(px(0.), -to));
+            cx.notify();
+        });
+        let (rows, now) = draw(cx);
+        assert!((1..25).contains(&rows), "{rows} rows made");
+        assert_eq!(now, length);
+    }
+
+    // The keys go into the page: all of it is there for them.
+    shell.update_in(cx, |_, window, cx| window.focus_next(cx));
+    assert_eq!(draw(cx).0, 60);
+    shell.update_in(cx, |s, window, cx| s.activity.focus.focus(window, cx));
+    assert!(draw(cx).0 < 25);
+    // And for a screen reader, with what each says and does.
+    cx.simulate_accessibility_activation();
+    assert_eq!(draw(cx).0, 60);
+}
+
+/// The same of what was told, once there is more than fits on the page.
+#[gpui::test]
+fn activity_makes_the_news_in_view(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    store
+        .run_blocking(move |r| {
+            (0..150).try_for_each(|i| {
+                let (key, title) = (format!("release:{i}:1:2"), format!("Series {i}"));
+                r.notify(ada, &key, "release", &title, "S1 E2 is out.")?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    settle(&store, cx);
+    let page = |s: &Shell| (s.activity.scroll.clone(), s.activity.hold.clone());
+    leaves_out_what_is_far(&shell, cx, 150, page);
+}
+
+/// `page` gives the scroller of a page with `rows` in its list. They are
+/// made as they come near and not before, none in view is missing, and Tab
+/// and screen readers find all of them.
+fn leaves_out_what_is_far(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    rows: usize,
+    page: fn(&Shell) -> (gpui::ScrollHandle, crate::ui::hold::Hold),
+) {
+    let draw = |cx: &mut VisualTestContext| {
+        shell.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let (scroll, hold) = shell.read_with(cx, |s, _| page(s));
+        assert_eq!(hold.in_view_and_empty(&scroll), 0);
+        hold.made()
+    };
+    assert!(draw(cx) < 70, "of a list never seen only its start is made");
+    for part in [0.4, 0.8, 1., 0.1] {
+        let (scroll, _) = shell.read_with(cx, |s, _| page(s));
+        scroll.set_offset(point(px(0.), scroll.max_offset().y * -part));
+        let made = draw(cx);
+        assert!((3..45).contains(&made), "{made} rows made at {part}");
+    }
+    cx.simulate_accessibility_activation();
+    assert!(draw(cx) >= rows, "a screen reader goes through all");
+}
+
+/// Hundreds of downloads are as quick to draw as a few. Once Tab is among
+/// them, all of them are there for it.
+#[gpui::test]
+fn downloads_make_the_rows_in_view(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    store
+        .run_blocking(move |r| {
+            (0..150).try_for_each(|i| {
+                let torrent = torflix_store::NewTorrent {
+                    info_hash: format!("{i:040}"),
+                    name: format!("Film {i}"),
+                    metainfo: vec![1; 64],
+                    file: 0,
+                    path: format!("Film {i}.mkv"),
+                    size: 4 << 20,
+                };
+                let work = r.add_torrent(&torrent, &torrent.name, false)?.work().id;
+                let root = std::env::temp_dir().join("torflix-no-such-root");
+                let id = r.start_download(ada, work, &root)?.0.id;
+                r.set_download_state(id, torflix_core::policy::download::State::Paused, None)
+            })
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| s.show_downloads(window, cx));
+    shell.update(cx, |s, cx| s.reload_downloads(cx));
+    settle(&store, cx);
+    let page = |s: &Shell| (s.downloads.scroll.clone(), s.downloads.hold.clone());
+    shell.update_in(cx, |_, window, cx| window.focus_next(cx));
+    cx.run_until_parked();
+    assert_eq!(shell.read_with(cx, |s, _| s.downloads.hold.made()), 150);
+    shell.update_in(cx, |s, window, cx| s.downloads.focus.focus(window, cx));
+    cx.run_until_parked();
+    leaves_out_what_is_far(&shell, cx, 150, page);
+}
+
+/// A season of hundreds of episodes: the keys go to the one after the next,
+/// which comes into view whole though those before it were never made.
+#[gpui::test]
+fn a_long_season_makes_the_rows_in_view(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    let saved = store
+        .run_blocking(move |r| {
+            let episodes: Vec<_> = (1..=400)
+                .map(|n| episode(n, "Lies", Some("2020-01-01"), None))
+                .collect();
+            let id = r.save_catalog(&series("Coastline", "100"), &episodes)?;
+            let watched: Vec<_> = (1..=300).map(|n| (1, n)).collect();
+            r.mark_episodes(ada, id, &watched, true)?;
+            Ok(r.catalog(id)?.expect("saved"))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    settle(&store, cx);
+    let chosen = |s: &Shell| s.discover.title.as_ref().unwrap().episode;
+    shell.update_in(cx, |s, window, cx| s.select_episode(300, window, cx));
+    for (key, at) in [("down", 301), ("up", 300), ("down", 301), ("down", 302)] {
+        cx.simulate_keystrokes(key);
+        for _ in 0..60 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+        }
+        assert_eq!(shell.read_with(cx, |s, _| chosen(s)), Some(at));
+        let row = cx
+            .debug_bounds(format!("episode-more-{at}").leak())
+            .unwrap();
+        let (view, hold) = shell.read_with(cx, |s, _| {
+            (
+                s.discover.title_scroll.clone(),
+                s.discover.title_hold.clone(),
+            )
+        });
+        assert_eq!(hold.in_view_and_empty(&view), 0);
+        let view = view.bounds();
+        assert!(
+            row.top() >= view.top() && row.bottom() <= view.bottom(),
+            "{row:?}"
+        );
+    }
+    let page = |s: &Shell| {
+        (
+            s.discover.title_scroll.clone(),
+            s.discover.title_hold.clone(),
+        )
+    };
+    leaves_out_what_is_far(&shell, cx, 400, page);
+}
+
+/// Hundreds of results have their cards as they come near, by the wheel and
+/// by the keys, and the page is as long all the while.
+#[gpui::test]
+fn discover_makes_the_cards_in_view(cx: &mut TestAppContext) {
+    let (store, _) = ada_store(false);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| {
+        let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.browse_catalog = |_, _, _, _, _| {
+            let hit = |id| torflix_providers::tmdb::Hit {
+                id,
+                kind: torflix_providers::Kind::Movie,
+                name: format!("Night {id}"),
+                year: None,
+                overview: String::new(),
+                poster: None,
+            };
+            Ok((1..=400).map(hit).collect::<Vec<_>>().into())
+        };
+        s.show_discover(window, cx);
+        s.choose_genre(Some("Drama".into()), window, cx);
+    });
+    cx.run_until_parked();
+    let long = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.discover.results_scroll.max_offset().y)
+    };
+    let whole = long(cx);
+    // Which are there now, and that each place in view has its card.
+    let draw = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.card_bounds.borrow_mut().clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(long(cx), whole);
+        shell.read_with(cx, |s, _| {
+            let made = s.card_bounds.borrow();
+            let view = s.discover.results_scroll.bounds();
+            let is = |i: &usize| made.get(&crate::ui::menu::result_key(*i)).copied();
+            let all: Vec<_> = (0..400).filter(|i| is(i).is_some()).collect();
+            let seen = |i: &usize| {
+                let at = is(i).unwrap();
+                at.bottom() > view.top() && at.top() < view.bottom()
+            };
+            let seen: Vec<_> = all.iter().copied().filter(seen).collect();
+            // No hole in what is in view, and it reaches past both ends or
+            // to the end of the list.
+            let (first, last) = (seen[0], seen[seen.len() - 1]);
+            assert_eq!(seen.len(), last - first + 1, "{seen:?}");
+            let top = is(&first).unwrap().top();
+            assert!(
+                first == 0 || top <= view.top() + px(40.),
+                "{first} at {top:?}"
+            );
+            let bottom = is(&last).unwrap().bottom();
+            assert!(last == 399 || bottom >= view.bottom() - px(40.), "{last}");
+            (all.len(), first)
+        })
+    };
+    assert_eq!(draw(cx).1, 0);
+    for part in [0.3, 0.7, 1., 0.05] {
+        shell.update(cx, |s, _| {
+            let scroll = &s.discover.results_scroll;
+            scroll.set_offset(point(px(0.), scroll.max_offset().y * -part));
+        });
+        let (made, first) = draw(cx);
+        assert!(made < 60 && first > 0, "{made} from {first}");
+    }
+    cx.simulate_accessibility_activation();
+    assert_eq!(draw(cx).0, 400, "a screen reader goes through all");
+}
+
+/// What comes into view on Activity is there in what is drawn last, with
+/// nothing else that asks for another drawing: a row that goes to the top
+/// of the page as its episode can be watched, and those a larger window
+/// makes room for.
+#[gpui::test]
+fn activity_leaves_no_gap_in_view(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    followed(&store, ada, 60);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    settle(&store, cx);
+    let gaps = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let scroll = &s.activity.scroll;
+            s.activity.hold.in_view_and_empty(scroll)
+        })
+    };
+    assert_eq!(gaps(cx), 0);
+    // All were laid out once. From the next drawing on most are left out.
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.activity.rows_built) < 25);
+
+    // The last of them has a source now, and is first on the page.
+    let last = shell.read_with(cx, |s, _| s.activity.shows.last().unwrap().follow.catalog);
+    let key = format!("show-{last}");
+    let start = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.activity.hold.start(&key).unwrap())
+    };
+    let before = start(cx);
+    found(&store, last);
+    shell.update_in(cx, |s, _, cx| s.reload_activity(false, cx));
+    settle(&store, cx);
+    assert!(start(cx) < before / 10., "it went up the page");
+    assert_eq!(gaps(cx), 0);
+
+    for height in [900., 1400., 2000., 700.] {
+        cx.simulate_resize(size(px(1000.), px(height)));
+        cx.run_until_parked();
+        assert_eq!(gaps(cx), 0, "{height} high");
+    }
+    // Straight to the end, as the End key goes.
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert_eq!(gaps(cx), 0);
+    assert!(shell.read_with(cx, |s, _| s.activity.rows_built) < 40);
+}

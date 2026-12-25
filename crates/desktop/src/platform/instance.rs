@@ -2,9 +2,21 @@
 //! asks the first to show its window and exits, so two schedulers never write
 //! the same database or cache. The operating system releases the lock when
 //! the process ends, including after a crash.
+//!
+//! One that is quitting has no window any more, and may still wait for a
+//! transfer to stop. It says so beside the lock, and a launch then waits for
+//! it instead of asking for a window that is on its way out.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// How long a launch waits for one that is quitting. That one has ended by
+/// itself long before: see [`end_within`].
+const PATIENCE: Duration = Duration::from_secs(60);
+/// The longest a quit takes, whatever holds it.
+pub const LONGEST_QUIT: Duration = Duration::from_secs(30);
+const QUITTING: &str = "torflix.quitting";
 
 pub struct Instance {
     _lock: File,
@@ -26,6 +38,56 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// This process is on its way out: whoever starts Torflix next waits.
+pub fn quitting(data: &Path) {
+    let _ = File::create(data.join(QUITTING));
+}
+
+/// End the program by then if it has not ended itself. A quit waits for no
+/// part of Torflix longer than that part is given, but a graphics driver or a
+/// drive that stops answering can hold the window's own thread, and a Torflix
+/// without a window could not be closed. The database takes no harm from it,
+/// as from a crash.
+pub fn end_within(limit: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        log::error!("Quitting took more than {} s: ended", limit.as_secs());
+        log::logger().flush();
+        // Not `exit`, which first has every library clean up, and waits for
+        // the one that hangs.
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = TerminateProcess(GetCurrentProcess(), 1);
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            unsafe extern "C" {
+                fn _exit(status: i32) -> !;
+            }
+            _exit(1)
+        }
+    });
+}
+
+pub fn acquire(data: &Path) -> Result<Instance, Error> {
+    let until = Instant::now() + PATIENCE;
+    loop {
+        match lock(data) {
+            Err(Error::AlreadyRunning)
+                if data.join(QUITTING).exists() && Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(instance) => {
+                let _ = std::fs::remove_file(data.join(QUITTING));
+                return Ok(instance);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn open_lock(data: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -34,7 +96,7 @@ fn open_lock(data: &Path) -> std::io::Result<File> {
         .open(data.join("torflix.lock"))
 }
 
-pub fn acquire(data: &Path) -> Result<Instance, Error> {
+fn lock(data: &Path) -> Result<Instance, Error> {
     let file = open_lock(data).map_err(Error::Io)?;
     match file.try_lock() {
         Ok(()) => {
@@ -194,5 +256,57 @@ mod tests {
         show_running(dir.path()).unwrap();
         assert_eq!(shown.recv_timeout(wait), Ok("first"));
         assert!(shown.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    /// This test starts itself again, as a program that never ends its quit.
+    #[test]
+    fn a_quit_that_hangs_ends_by_itself() {
+        const HANGS: &str = "TORFLIX_TEST_HANGS";
+        if std::env::var_os(HANGS).is_some() {
+            end_within(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_secs(120));
+        }
+        let mut hung = std::process::Command::new(std::env::current_exe().unwrap());
+        hung.args([
+            "--exact",
+            "platform::instance::tests::a_quit_that_hangs_ends_by_itself",
+        ])
+        .env(HANGS, "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            hung.creation_flags(CREATE_NO_WINDOW.0);
+        }
+        let from = Instant::now();
+        let ended = hung.status().unwrap();
+        assert_eq!(ended.code(), Some(1));
+        assert!(from.elapsed() < Duration::from_secs(60));
+    }
+
+    /// Started again while the last one quits, Torflix opens once it has.
+    #[test]
+    fn a_launch_waits_for_one_that_is_quitting() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = acquire(dir.path()).unwrap();
+        quitting(dir.path());
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(first);
+        });
+        let from = Instant::now();
+        let second = acquire(dir.path()).unwrap();
+        assert!(from.elapsed() >= Duration::from_millis(250));
+        ending.join().unwrap();
+        // The new one is not quitting: another is refused at once.
+        let from = Instant::now();
+        assert!(matches!(acquire(dir.path()), Err(Error::AlreadyRunning)));
+        assert!(from.elapsed() < Duration::from_secs(5));
+        // Nothing is left to wait for after a crash in the middle of it.
+        quitting(dir.path());
+        drop(second);
+        assert!(acquire(dir.path()).is_ok());
     }
 }

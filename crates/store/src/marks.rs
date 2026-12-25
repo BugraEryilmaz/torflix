@@ -83,7 +83,7 @@ pub struct Mark {
 }
 
 /// A title the profile finished and has not rated.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Unrated {
     pub catalog: CatalogId,
     pub title: TitleRef,
@@ -409,6 +409,16 @@ impl Repo<'_> {
     /// Every title the profile has watched, rated, marked or follows, here
     /// or elsewhere, each once.
     pub fn history(&self, profile: ProfileId, now: i64) -> Result<Vec<Watched>> {
+        let changes = self.tx.total_changes();
+        if let Some(kept) = self.last.get(profile, changes, now) {
+            return Ok(kept);
+        }
+        let history = self.read_history(profile, now)?;
+        self.last.keep(profile, changes, now, &history);
+        Ok(history)
+    }
+
+    fn read_history(&self, profile: ProfileId, now: i64) -> Result<Vec<Watched>> {
         let mut titles: HashMap<Key, Watched> = HashMap::new();
         let mut of = |key: Key, name: Option<&str>, year: Option<i32>| {
             let title = titles
@@ -635,7 +645,9 @@ impl Repo<'_> {
             if title.name.is_empty() {
                 let number = title.key.1.to_string();
                 let known = match self.catalog_by_id(ids::tmdb(title.key.0), &number)? {
-                    Some(id) => self.catalog(id)?.map(|c| (c.title.name, c.title.year)),
+                    Some(id) => self
+                        .catalog(id)?
+                        .map(|c| (c.title.name.clone(), c.title.year)),
                     None => self.suggested_title(title.key)?.map(|t| (t.name, t.year)),
                 };
                 if let Some((name, year)) = known {

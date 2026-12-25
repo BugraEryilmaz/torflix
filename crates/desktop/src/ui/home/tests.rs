@@ -48,7 +48,9 @@ fn open_store<'a>(
     cx.update(bind_keys);
     // Tests read where things end up. Those about motion turn it on.
     cx.update(|cx| cx.set_reduce_motion(true));
-    let start = Start::load(&store, profile.map(str::to_owned)).unwrap();
+    let start = Start::load(&store, profile.map(str::to_owned))
+        .wait()
+        .unwrap();
     let services = services(store, samples);
     cx.add_window_view(move |window, cx| Shell::new(services, start, window, cx))
 }
@@ -1457,6 +1459,52 @@ fn quitting_saves_the_position_then_closes_the_database(cx: &mut TestAppContext)
     assert_eq!(settings.volume, 40);
 }
 
+/// libmpv may wait for a drive or a driver that never answers. Quitting goes
+/// on without it: how far the film came is saved, and the database closed.
+#[gpui::test]
+fn a_player_that_never_ends_does_not_hold_a_quit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("torflix.db");
+    let (store, ada, _, work) = two_profiles(Some(&path));
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = session_on(&shell, cx, 0, 0);
+    play_through(&shell, cx, &mut 0., 0., 47.);
+    let id = shell.read_with(cx, |s, _| s.session.as_ref().unwrap().id);
+    shell.update(cx, |s, cx| s.quit(cx));
+    let wait = crate::background::quit_wait();
+    cx.executor()
+        .advance_clock(wait - Duration::from_millis(10));
+    cx.run_until_parked();
+    assert!(store.run_blocking(|r| r.profiles()).is_ok(), "it has time");
+    cx.executor().advance_clock(Duration::from_millis(20));
+    cx.run_until_parked();
+    assert!(store.run_blocking(|r| r.profiles()).is_err(), "closed");
+    // It ends after all: that is of no interest any more.
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.session.is_none());
+        s.handle_from(id, Event::Ended(Ok(End::Natural)), window, cx)
+    });
+    cx.run_until_parked();
+    let store = Store::inline(Db::open(&path).unwrap());
+    let progress = store.run_blocking(move |r| r.progress(ada, work)).unwrap();
+    assert_eq!((progress.position_ms, progress.watched), (47_000, false));
+}
+
+/// The window is out of sight once Torflix quits. Leaving the whole screen
+/// would show it again on macOS.
+#[gpui::test]
+fn quitting_a_film_on_the_whole_screen_leaves_the_window_alone(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let _sent = fake_session(&shell, cx);
+    cx.update(|window, _| window.toggle_fullscreen());
+    shell.update(cx, |s, cx| s.quit(cx));
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| window.is_fullscreen()));
+}
+
 #[gpui::test]
 fn playback_ending_behind_settings_keeps_settings_open(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 50);
@@ -1791,6 +1839,32 @@ fn stopping_while_a_torrent_opens_cancels_the_open(cx: &mut TestAppContext) {
     assert_eq!(sent.try_recv(), Ok(Action::Quit));
 }
 
+/// Quitting is done once, however often it is asked for, and says beside
+/// the lock that a start may wait for it: not when an update is put in place
+/// next, which starts Torflix itself.
+#[gpui::test]
+fn quitting_is_said_once_and_not_for_an_update(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let folder = tempfile::tempdir().unwrap();
+    let said = |restart: bool, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, _| {
+            s.paths = Paths::under(folder.path());
+            std::fs::create_dir_all(&s.paths.data).unwrap();
+            (s.quitting, s.restart_after_quit) = (false, restart);
+        });
+        let sent = fake_session(&shell, cx);
+        shell.update(cx, |s, cx| {
+            s.quit(cx);
+            s.quit(cx);
+        });
+        assert_eq!(sent.try_iter().filter(|a| *a == Action::Quit).count(), 1);
+        let marker = shell.read_with(cx, |s, _| s.paths.data.join("torflix.quitting"));
+        std::fs::remove_file(marker).is_ok()
+    };
+    assert!(said(false, cx));
+    assert!(!said(true, cx));
+}
+
 fn film() -> torflix_core::catalog::CatalogTitle {
     use torflix_core::catalog::*;
     CatalogTitle {
@@ -1847,7 +1921,7 @@ fn catalog_store(
     title: torflix_core::catalog::CatalogTitle,
     episodes: Vec<torflix_core::catalog::CatalogEpisode>,
     region: Option<&str>,
-) -> (Store, torflix_store::SavedCatalog) {
+) -> (Store, Arc<torflix_store::SavedCatalog>) {
     let store = memory_store();
     let region = region.map(str::to_owned);
     let saved = store
@@ -2390,8 +2464,9 @@ fn a_failure_stays_with_its_title(cx: &mut TestAppContext) {
 
     // Home, then another title: as a click on a card does.
     let mut other = saved.clone();
-    other.id += 1;
-    other.title.name = "Wing It".into();
+    let changed = Arc::make_mut(&mut other);
+    changed.id += 1;
+    changed.title.name = "Wing It".into();
     shell.update_in(cx, |s, window, cx| {
         s.show_home(window, cx);
         s.show_title(other, None, false, window, cx);
@@ -5778,9 +5853,11 @@ mod marks;
 mod matching;
 mod motion;
 mod offers;
+mod perf;
 mod pictures;
 mod programs;
 mod rate;
+mod reading;
 mod seasons;
 mod still;
 mod taste;

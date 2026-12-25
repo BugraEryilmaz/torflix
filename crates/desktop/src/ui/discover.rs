@@ -281,7 +281,7 @@ impl SourceSearch {
 }
 
 pub struct TitleView {
-    pub catalog: SavedCatalog,
+    pub catalog: Arc<SavedCatalog>,
     pub poster: Option<PathBuf>,
     pub season: Option<u32>,
     /// Index into the catalog's episodes.
@@ -1521,7 +1521,7 @@ impl Shell {
     /// source as soon as one is found; a series waits for an episode.
     pub fn show_title(
         &mut self,
-        catalog: SavedCatalog,
+        catalog: Arc<SavedCatalog>,
         poster: Option<PathBuf>,
         play: bool,
         window: &mut Window,
@@ -3709,17 +3709,21 @@ impl Shell {
                 shell.notice = text;
             }
         };
-        let (path, size) = match crate::local_media(&path) {
-            Ok(found) => found,
-            Err(e) => {
-                say(self, format!("{e}.").into());
-                cx.notify();
-                return;
-            }
-        };
-        let reply = self.store.run(move |r| r.move_local_file(id, &path, size));
+        // Its drive may take a while to answer.
+        let looked = cx.background_spawn(async move { crate::local_media(&path) });
+        let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let moved = reply.await;
+            let (path, size) = match looked.await {
+                Ok(found) => found,
+                Err(e) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        say(shell, format!("{e}.").into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let moved = store.run(move |r| r.move_local_file(id, &path, size)).await;
             let _ = this.update_in(cx, |shell, window, cx| {
                 match moved {
                     Ok(work) => {
@@ -4094,7 +4098,7 @@ impl Shell {
             self.discover.status = SharedString::default();
             return;
         }
-        if self.credentials.get(TMDB).is_none() {
+        if !self.credentials.has(TMDB) {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
@@ -4192,9 +4196,15 @@ impl Shell {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn result_cards(&self) -> Vec<crate::ui::library::Work> {
+        self.result_cards_at(0..self.results_count())
+    }
+
+    /// What the results from one place to another show.
+    fn result_cards_at(&self, places: std::ops::Range<usize>) -> Vec<crate::ui::library::Work> {
         if !self.showing_hits() {
-            return self.suggested.clone();
+            return self.suggested[places].to_vec();
         }
         let owned: std::collections::HashSet<(TitleKind, u64)> = self
             .shelves
@@ -4204,8 +4214,7 @@ impl Shell {
             .filter_map(|work| work.open.as_ref())
             .map(|open| (open.title.kind, open.title.tmdb_id))
             .collect();
-        self.discover
-            .hits
+        self.discover.hits[places]
             .iter()
             .map(|hit| {
                 let kind = match hit.kind {
@@ -4275,10 +4284,7 @@ impl Shell {
                 this.discover.query.focus.focus(window, cx);
                 cx.notify();
             }));
-        let connected = self
-            .credentials
-            .get(crate::ui::settings::TMDB)
-            .is_some_and(|k| !k.trim().is_empty());
+        let connected = self.credentials.has(TMDB);
         let mut search = div()
             .flex()
             .flex_wrap()
@@ -4300,9 +4306,8 @@ impl Shell {
                 .aria_label("Search")
                 .on_click(cx.listener(|this, _, w, cx| this.search_titles(w, cx))),
             );
-        let cards = self.result_cards();
         let suggesting = !self.showing_hits();
-        let count = cards.len();
+        let count = self.results_count();
         let focused = self.discover.focus.is_focused(window);
         let scale = window.scale_factor();
         // The cards share the row out between them, so the grid ends where
@@ -4360,7 +4365,32 @@ impl Shell {
             .flex_wrap()
             .gap(px(crate::ui::card::GAP))
             .w_full();
-        for (i, card) in cards.into_iter().enumerate() {
+        // The cards far above and below what is in view are not made, unless a
+        // screen reader goes through them. Every row is as high as the next,
+        // and what is above them is lower than the window.
+        let height = crate::ui::card::card_height(card_width, window.rem_size(), false);
+        let row = height + px(crate::ui::card::GAP);
+        let per_row = (room + crate::ui::card::GAP) / (card_width + crate::ui::card::GAP);
+        let per_row = (per_row.floor() as usize).max(1);
+        let view = window.viewport_size().height * 1.5;
+        let at = -self.discover.results_scroll.offset().y;
+        let rows = |y: gpui::Pixels| (y.max(px(0.)) / row) as usize * per_row;
+        let near = match window.is_a11y_active() {
+            true => 0..count,
+            false => rows(at - view).min(count)..(rows(at + view) + per_row).min(count),
+        };
+        let mut cards = self.result_cards_at(near.clone()).into_iter();
+        for i in 0..count {
+            let card = match near.contains(&i) {
+                true => cards.next(),
+                // The keys are on the chosen one.
+                false if i == selected => self.result_cards_at(i..i + 1).pop(),
+                false => None,
+            };
+            let Some(card) = card else {
+                grid = grid.child(div().w(px(card_width)).h(height));
+                continue;
+            };
             let poster = self
                 .posters
                 .get(card.id, card.artwork.as_deref(), poster_w, poster_h, cx);
@@ -6090,15 +6120,23 @@ impl Shell {
         let Some(key) = self.notes_key() else {
             return;
         };
-        let Some(token) = self.credentials.get(TMDB).filter(|k| !k.trim().is_empty()) else {
-            return;
-        };
-        if !self.discover.notes_asked.insert(key) {
+        if !self.credentials.has(TMDB) || !self.discover.notes_asked.insert(key) {
             return;
         }
-        let (http, read) = (self.http.clone(), self.season_notes);
-        let asking = cx.background_spawn(async move { read(&http, &token, key.0, key.1) });
+        // Once the page is drawn: the store may take a while to answer.
         cx.spawn(async move |this, cx| {
+            let asking = this.update(cx, |shell, cx| {
+                let Some(token) = shell.credentials.get(TMDB) else {
+                    // The store may answer the next time.
+                    shell.discover.notes_asked.remove(&key);
+                    return None;
+                };
+                let (http, read) = (shell.http.clone(), shell.season_notes);
+                Some(cx.background_spawn(async move { read(&http, &token, key.0, key.1) }))
+            });
+            let Ok(Some(asking)) = asking else {
+                return;
+            };
             let found = asking.await;
             let _ = this.update(cx, |shell, cx| match found {
                 Ok(notes) => {
@@ -6120,8 +6158,7 @@ impl Shell {
         let notes = self
             .notes_key()
             .and_then(|key| self.discover.notes.get(&key))
-            .cloned()
-            .unwrap_or_default();
+            .map_or(&[][..], Vec::as_slice);
         let rows = self.discover.episode_rows.record();
         let hold = self.discover.title_hold.clone();
         let laid = self.card_bounds.clone();
@@ -6174,8 +6211,21 @@ impl Shell {
             .gap_1();
         let now = now_ms();
         let play_starting = self.play_starting();
-        for (i, e) in view.catalog.episodes.iter().enumerate() {
-            if Some(e.season) != view.season {
+        // Of the rows only the chosen one is a stop for Tab.
+        let far = hold.far(&self.discover.title_scroll, !_window.is_a11y_active());
+        let usual = _window.rem_size() * 4.;
+        let title = view.catalog.id;
+        let shown = view.catalog.episodes.iter().enumerate();
+        let shown = shown.filter(|(_, e)| Some(e.season) == view.season);
+        for (at, (i, e)) in shown.enumerate() {
+            let which = match e.number {
+                Some(n) => format!("episode-{title}-{}-{n}", e.season),
+                None => format!("episode-{title}-{i}"),
+            };
+            if view.episode != Some(i)
+                && let Some(height) = far.gap(&which, at, usual)
+            {
+                list = list.child(hold.gap(which, height));
                 continue;
             }
             let number = e.number.map(|n| (e.season, n));
@@ -6390,11 +6440,6 @@ impl Shell {
                         .child("⋯"),
                 )
                 .child(style::record(&laid, crate::ui::menu::episode_key(i)));
-            let title = view.catalog.id;
-            let which = match e.number {
-                Some(n) => format!("episode-{title}-{}-{n}", e.season),
-                None => format!("episode-{title}-{i}"),
-            };
             list = list.child(hold.part(which, row));
         }
         // The rows play on a click, as their play marks say, and each has

@@ -121,7 +121,7 @@ fn watched_seasons_stay_watched_and_the_new_one_is_new() {
                     numbers(again).into_iter().filter(|n| n.0 < 9).collect();
                 assert_eq!(watched, seasons);
                 // TMDB has no date for that one: it aired by the next.
-                let saved = r.catalog(id)?.unwrap().episodes;
+                let saved = r.catalog(id)?.unwrap().episodes.clone();
                 assert_eq!(next_episode(&saved, &watched), Some((9, 1)));
                 // What is left is the new season as well, and not the old.
                 let left = left(&saved, &watched, i64::MAX).unwrap();
@@ -189,7 +189,7 @@ fn release_numbers_outlast_a_schedule_that_does_not_answer() {
             for list in &lists {
                 id = r.save_catalog(&series(), list)?;
             }
-            let saved = r.catalog(id)?.unwrap().episodes;
+            let saved = r.catalog(id)?.unwrap().episodes.clone();
             for (own, released) in [((8, 2), (9, 2)), ((9, 10), (10, 10)), ((4, 1), (4, 1))] {
                 assert_eq!(find(&saved, own).unwrap().release_number(), Some(released));
             }

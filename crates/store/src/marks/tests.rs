@@ -532,3 +532,61 @@ fn a_rating_is_asked_of_what_was_finished_here() {
     })
     .unwrap();
 }
+
+/// The history is kept between readings, and never when something in it
+/// changed, was rolled back, or aired since.
+#[test]
+fn a_history_read_before_is_the_history_now() {
+    const DAY: i64 = 86_400_000;
+    let mut db = Db::open_in_memory().unwrap();
+    let film = (TitleKind::Movie, 603);
+    let (ada, grace, now) = db
+        .transaction(|r| {
+            let ada = r.create_profile("Ada")?.id;
+            let grace = r.create_profile("Grace")?.id;
+            r.set_mark(ada, &rating(film, None, 7, 1_000))?;
+            Ok((ada, grace, crate::now_ms()))
+        })
+        .unwrap();
+    let given = |db: &mut Db, of, now| {
+        let history = db.transaction(|r| r.history(of, now)).unwrap();
+        history.first().and_then(|t| t.rating)
+    };
+    assert_eq!(given(&mut db, ada, now), Some(7.));
+    assert_eq!(given(&mut db, ada, now), Some(7.));
+    assert_eq!(given(&mut db, grace, now), None, "each has their own");
+    assert_eq!(given(&mut db, ada, now), Some(7.));
+
+    // Read where it is changed, and then rolled back.
+    let undone = db.transaction(|r| {
+        r.set_mark(ada, &rating(film, None, 2, 2_000))?;
+        assert_eq!(r.history(ada, now)?[0].rating, Some(2.));
+        assert_eq!(r.history(ada, now)?[0].rating, Some(2.));
+        anyhow::bail!("not after all") as Result<()>
+    });
+    assert!(undone.is_err());
+    assert_eq!(given(&mut db, ada, now), Some(7.));
+
+    db.transaction(|r| r.set_mark(ada, &rating(film, None, 9, 3_000)))
+        .unwrap();
+    assert_eq!(given(&mut db, ada, now), Some(9.));
+
+    // Nothing is saved, and an episode airs.
+    let show = db
+        .transaction(|r| {
+            let id = r.save_catalog(&catalog(TitleKind::Series, "Coastline", 100), &episodes(2))?;
+            r.follow(ada, id)?;
+            r.mark_episodes(ada, id, &[(1, 1), (1, 2)], true)?;
+            Ok(id)
+        })
+        .unwrap();
+    let aired = |db: &mut Db, now| {
+        let history = db.transaction(|r| r.history(ada, now)).unwrap();
+        of(&history, (TitleKind::Series, 100)).aired
+    };
+    assert!(show > 0);
+    let long_ago = -100_000 * DAY;
+    assert_eq!(aired(&mut db, long_ago), None);
+    assert_eq!(aired(&mut db, now), Some(2));
+    assert_eq!(aired(&mut db, long_ago), None);
+}

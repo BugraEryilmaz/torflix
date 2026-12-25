@@ -275,7 +275,7 @@ impl SettingsPage {
             order_rows: Default::default(),
             parts: Default::default(),
             tmdb: Field::new(cx.focus_handle(), 1024, true),
-            tmdb_saved: credentials.get(TMDB).is_some(),
+            tmdb_saved: credentials.has(TMDB),
             key_status: SharedString::default(),
             key_unchecked: false,
             key_checking: false,
@@ -283,10 +283,10 @@ impl SettingsPage {
             connect_from: None,
             connected: false,
             subdl: Field::new(cx.focus_handle(), 256, true),
-            subdl_saved: credentials.get(SUBDL).is_some(),
+            subdl_saved: credentials.has(SUBDL),
             os_user: Field::new(cx.focus_handle(), 128, false),
             os_password: Field::new(cx.focus_handle(), 256, true),
-            os_saved: credentials.get(OPENSUBTITLES_LOGIN).is_some(),
+            os_saved: credentials.has(OPENSUBTITLES_LOGIN),
             subtitle_status: SharedString::default(),
             sources: SourceFields::new(cx),
             sync: crate::ui::sync_settings::SyncPanel::new(cx),
@@ -909,7 +909,7 @@ impl Shell {
                     .into()
             }
         };
-        self.settings_page.tmdb_saved = self.credentials.get(TMDB).is_some();
+        self.settings_page.tmdb_saved = self.credentials.has(TMDB);
         self.settings_page.connected = false;
         if !self.settings_page.tmdb_saved {
             self.posters.set_fetch(None);
@@ -1152,8 +1152,8 @@ impl Shell {
                     .into()
             }
         };
-        self.settings_page.subdl_saved = self.credentials.get(SUBDL).is_some();
-        self.settings_page.os_saved = self.credentials.get(OPENSUBTITLES_LOGIN).is_some();
+        self.settings_page.subdl_saved = self.credentials.has(SUBDL);
+        self.settings_page.os_saved = self.credentials.has(OPENSUBTITLES_LOGIN);
         cx.notify();
     }
 

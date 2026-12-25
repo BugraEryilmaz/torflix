@@ -120,27 +120,32 @@ impl Repo<'_> {
     /// A title that was suggested, as Home shows it: from its card, or from
     /// a list it was on.
     pub fn suggested_title(&self, key: Key) -> Result<Option<TitleRef>> {
-        if let Some(card) = self.card(key)? {
-            return Ok(Some(card.title));
-        }
-        Ok(self
-            .tx
-            .prepare_cached(
-                "SELECT name, year, overview, poster, genres FROM suggestions
-                 WHERE kind = ?1 AND tmdb_id = ?2 LIMIT 1",
-            )?
-            .query_row(params![key.0.as_str(), key.1 as i64], |r| {
-                Ok(TitleRef {
-                    kind: key.0,
-                    tmdb_id: key.1,
-                    name: r.get(0)?,
-                    year: r.get(1)?,
-                    overview: r.get(2)?,
-                    poster: r.get(3)?,
-                    genres: home::genres(&r.get::<_, String>(4)?),
+        // Without the people on the card, which nobody looks at here.
+        for sql in [
+            "SELECT name, year, overview, poster, genres FROM title_cards
+             WHERE kind = ?1 AND tmdb_id = ?2",
+            "SELECT name, year, overview, poster, genres FROM suggestions
+             WHERE kind = ?1 AND tmdb_id = ?2 LIMIT 1",
+        ] {
+            let found = self
+                .tx
+                .query_row(sql, params![key.0.as_str(), key.1 as i64], |r| {
+                    Ok(TitleRef {
+                        kind: key.0,
+                        tmdb_id: key.1,
+                        name: r.get(0)?,
+                        year: r.get(1)?,
+                        overview: r.get(2)?,
+                        poster: r.get(3)?,
+                        genres: home::genres(&r.get::<_, String>(4)?),
+                    })
                 })
-            })
-            .optional()?)
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
     }
 
     /// Titles with a card.
@@ -239,6 +244,31 @@ impl Repo<'_> {
             .tx
             .query_row(query, params![profile.0, shelf], |r| r.get(0))
             .optional()?)
+    }
+
+    /// What the picks were last made from, as [`Self::save_round`] was told.
+    pub fn round(&self, profile: ProfileId) -> Result<Option<String>> {
+        let query = "SELECT round FROM pick_rounds WHERE profile_id = ?1";
+        Ok(self
+            .tx
+            .query_row(query, [profile.0], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Belongs in the transaction that saves the picks. `None` has them made
+    /// anew at the next start.
+    pub fn save_round(&self, profile: ProfileId, round: Option<&str>) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM pick_rounds WHERE profile_id = ?1",
+            params![profile.0],
+        )?;
+        if let Some(round) = round {
+            self.tx.execute(
+                "INSERT INTO pick_rounds VALUES (?1, ?2)",
+                params![profile.0, round],
+            )?;
+        }
+        Ok(())
     }
 
     /// These stood on Home today. Days long past are forgotten.

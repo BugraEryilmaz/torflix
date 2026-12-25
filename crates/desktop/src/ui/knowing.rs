@@ -88,7 +88,7 @@ pub(crate) struct KnowingPage {
     /// What was said of titles before.
     before: Vec<(Key, Opinion)>,
     /// Suggestions are to be made again.
-    changed: bool,
+    pub(crate) changed: bool,
     index: Option<Arc<Index>>,
     /// Titles of a history to be told apart, and the profile it is for.
     pub found: Option<(ProfileId, Found)>,
@@ -310,8 +310,10 @@ impl Shell {
     pub(crate) fn leave_knowing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.knowing.index = None;
         if std::mem::take(&mut self.knowing.changed) {
-            // What stands on Home is made anew, so it is seen from its start.
+            // What stands on Home is made anew, so it is seen from its start,
+            // also when the next reading finds nothing new.
             self.shelves.clear();
+            self.reading.shown = None;
             self.history_changed(window, cx);
         }
     }

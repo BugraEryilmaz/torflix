@@ -41,7 +41,7 @@ The other options are listed in the [GPUI probe](gpui-probe.md#build-and-run).
 | Windows | `%APPDATA%\Torflix\data` | `%LOCALAPPDATA%\Torflix\cache` | `%LOCALAPPDATA%\Torflix\logs` |
 | macOS | `~/Library/Application Support/Torflix` | `~/Library/Caches/Torflix` | `~/Library/Logs/Torflix` |
 
-The database is `torflix.db` in the first folder, outside the cache, so clearing disposable data never removes history or settings. Torrent pieces go to `media` in the cache folder. The [series catalog](catalog.md) and the recommendation model, both optional, are `catalog` and `recommender.safetensors` beside the database. Settings lists these folders.
+The database is `torflix.db` in the first folder, outside the cache, so clearing disposable data never removes history or settings. Torrent pieces go to `media` in the cache folder, and the shaders libmpv compiled for the video to `shaders`. The [series catalog](catalog.md) and the recommendation model, both optional, are `catalog` and `recommender.safetensors` beside the database. Settings lists these folders.
 
 The database uses WAL and foreign keys. Migrations are numbered SQL files in `crates/store/migrations`, applied in order, each in its own transaction, with the version in SQLite's `user_version`. Before upgrading a database that already has data, Torflix copies it to `torflix.db.vN.bak` with `VACUUM INTO`. A database from a newer Torflix is refused with a message to update.
 
@@ -54,6 +54,8 @@ At startup Torflix locks `torflix.lock` in the data folder. The operating system
 A second launch with the same data folder makes the running Torflix show its window, as **Show Torflix** in the tray menu does: out of the tray, restored if minimized, in front and focused. It logs that Torflix is already running and exits with status 0. With `--background` or `--hidden` it leaves the window as it is. It does not hand over files or torrents named on its command line: the window still comes forward, but the second launch logs that they were not opened and exits with status 3. It also exits with status 3 if it could not ask the running Torflix.
 
 On Windows the request is a named event, called after the lock file's identity on its volume, so it reaches only the process that holds that data folder. The second launch passes on its right to take the foreground first. On macOS it is a connection to `torflix.sock` in the data folder. Opening the app bundle again does not get that far, because macOS activates the running app itself.
+
+A Torflix that is quitting hides its window at once and may take a moment to end a film or stop a transfer. It waits ten seconds at most for them, and ends itself after thirty whatever holds it: how far the film came is saved, and what a transfer had written is checked again when it is used next. It leaves `torflix.quitting` beside the lock meanwhile, and a launch that finds it waits up to a minute for the lock and opens, instead of asking for a window that is on its way out. Not while it restarts to update: then it comes back by itself. On macOS that is for a launch of the program itself: opening the bundle again activates the one that is quitting, and it has to be opened once more when that is gone, as a rule within half a second.
 
 ## Starting with Windows
 

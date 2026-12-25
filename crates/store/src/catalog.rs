@@ -1,6 +1,8 @@
 //! The catalog, work links, a work's several sources, provider health and
 //! feed cursors.
 
+use std::sync::Arc;
+
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::catalog::{
@@ -17,7 +19,7 @@ use crate::repo::{NewTorrent, Repo, now_ms};
 pub type CatalogId = i64;
 
 /// The catalog movie, or episode of a series, a work plays.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CatalogLink {
     pub id: CatalogId,
     /// Season and episode, for a series.
@@ -158,6 +160,7 @@ impl Repo<'_> {
                 names[1]
             );
         }
+        self.catalogs.outdated(known.first().copied());
         let values = params![
             title.kind.as_str(),
             title.name,
@@ -298,6 +301,7 @@ impl Repo<'_> {
 
     /// Keep the trailers TMDB lists for a saved title.
     pub fn save_videos(&self, id: CatalogId, videos: &[Video]) -> Result<()> {
+        self.catalogs.outdated(Some(id));
         self.tx.execute(
             "UPDATE catalog_titles SET videos = ?1, videos_ms = ?2 WHERE id = ?3",
             params![json(&videos)?, now_ms(), id],
@@ -305,12 +309,19 @@ impl Repo<'_> {
         Ok(())
     }
 
-    pub fn catalog(&self, id: CatalogId) -> Result<Option<SavedCatalog>> {
-        let mut saved = self.catalog_as_given(id)?;
-        if let Some(saved) = &mut saved {
-            date_by_next(&mut saved.episodes);
+    /// A saved title. Home and background work read the same series again
+    /// and again, so what was read is kept until a title is saved.
+    pub fn catalog(&self, id: CatalogId) -> Result<Option<Arc<SavedCatalog>>> {
+        if let Some(known) = self.catalogs.get(id) {
+            return Ok(Some(known));
         }
-        Ok(saved)
+        let Some(mut saved) = self.catalog_as_given(id)? else {
+            return Ok(None);
+        };
+        date_by_next(&mut saved.episodes);
+        let saved = Arc::new(saved);
+        self.catalogs.keep(&saved);
+        Ok(Some(saved))
     }
 
     /// A saved title with only the dates its providers gave.
@@ -857,6 +868,75 @@ mod tests {
         }
     }
 
+    /// A title read again is the one read before, until it is saved anew;
+    /// a save that is rolled back leaves what was there.
+    #[test]
+    fn a_title_is_read_once_until_it_is_saved_anew() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut dark = title("Dark", &[(ids::TMDB_TV, "70523")]);
+        let secrets = [episode(1, Some(1), "Secrets")];
+        let id = db.transaction(|r| r.save_catalog(&dark, &secrets)).unwrap();
+        let other = title("1899", &[(ids::TMDB_TV, "90669")]);
+        let other = db.transaction(|r| r.save_catalog(&other, &[])).unwrap();
+        let mut read = |id| db.transaction(|r| Ok(r.catalog(id)?.unwrap())).unwrap();
+        let (first, beside) = (read(id), read(other));
+        assert!(Arc::ptr_eq(&first, &read(id)));
+
+        dark.overview = "Never kept.".into();
+        let failed: Result<()> = db.transaction(|r| {
+            r.save_catalog(&dark, &[])?;
+            assert_eq!(r.catalog(id)?.unwrap().title.overview, "Never kept.");
+            bail!("the transaction fails")
+        });
+        assert!(failed.is_err());
+        let mut read = |id| db.transaction(|r| Ok(r.catalog(id)?.unwrap())).unwrap();
+        assert_eq!(read(id), first);
+
+        dark.overview = "Kept.".into();
+        db.transaction(|r| {
+            // Read before it is saved in the same transaction.
+            r.catalog(id)?;
+            r.save_catalog(&dark, &secrets)
+        })
+        .unwrap();
+        let mut read = |id| db.transaction(|r| Ok(r.catalog(id)?.unwrap())).unwrap();
+        assert_eq!(read(id).title.overview, "Kept.");
+        assert!(
+            Arc::ptr_eq(&beside, &read(other)),
+            "another title stays read"
+        );
+    }
+
+    /// Nothing else writes while Torflix runs, but nothing stops it either.
+    #[test]
+    fn what_another_program_wrote_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torflix.db");
+        let mut db = Db::open(&path).unwrap();
+        let dark = title("Dark", &[(ids::TMDB_TV, "70523")]);
+        let id = db.transaction(|r| r.save_catalog(&dark, &[])).unwrap();
+        let name = |db: &mut Db| {
+            let read = |r: &Repo| Ok(r.catalog(id)?.unwrap().title.name.clone());
+            db.transaction(read).unwrap()
+        };
+        assert_eq!(name(&mut db), "Dark");
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .execute("UPDATE catalog_titles SET name = '1899'", [])
+            .unwrap();
+        assert_eq!(name(&mut db), "1899");
+
+        // A write waits for one of the other program's to end.
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let write = |r: &Repo| Ok(r.tx.execute("DELETE FROM catalog_titles", [])?);
+        assert_eq!(db.transaction(write).unwrap(), 1);
+        ends.join().unwrap();
+    }
+
     #[test]
     fn catalog_titles_keep_their_id_across_refreshes() {
         let mut db = Db::open_in_memory().unwrap();
@@ -906,7 +986,8 @@ mod tests {
         db.transaction(|r| {
             let plain = title("Dark", &[(ids::TMDB_TV, "70523")]);
             let id = r.save_catalog(&plain, &[])?;
-            let videos = |r: &Repo| Ok::<_, anyhow::Error>(r.catalog(id)?.unwrap().title.videos);
+            let videos =
+                |r: &Repo| Ok::<_, anyhow::Error>(r.catalog(id)?.unwrap().title.videos.clone());
             // Saved before they were asked for.
             assert_eq!(videos(r)?, None);
             r.save_videos(id, &[])?;
@@ -933,6 +1014,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        // Also those of a title that was read before.
+        let id = db.transaction(|r| r.catalog_by_id(ids::TMDB_TV, "70523"));
+        let id = id.unwrap().unwrap();
+        let read = |r: &Repo| Ok(r.catalog(id)?.unwrap().title.videos.as_ref().map(Vec::len));
+        assert_eq!(db.transaction(read).unwrap(), Some(1));
+        db.transaction(|r| r.save_videos(id, &[])).unwrap();
+        assert_eq!(db.transaction(read).unwrap(), Some(0));
     }
 
     #[test]

@@ -3,12 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{OptionalExtension, Params, Row, Transaction, params};
 use torflix_core::model::{profile_name, title_from_path, work_title};
 use torflix_core::policy::watch::{Checkpoint, Reason};
 use torflix_core::{
     DeviceSettings, Profile, ProfileId, ProfileSettings, Progress, Work, WorkId, WorkKind,
 };
+
+use crate::cache::{Catalogs, LastHistory};
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -26,7 +28,36 @@ pub enum Applied {
 }
 
 pub struct Repo<'a> {
-    pub(crate) tx: &'a Transaction<'a>,
+    pub(crate) tx: Tx<'a>,
+    pub(crate) catalogs: &'a Catalogs,
+    pub(crate) last: &'a LastHistory,
+}
+
+/// A transaction that keeps every statement it prepares for the next time.
+#[derive(Clone, Copy)]
+pub(crate) struct Tx<'a>(&'a Transaction<'a>);
+
+impl<'a> std::ops::Deref for Tx<'a> {
+    type Target = Transaction<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl Tx<'_> {
+    pub fn execute(&self, sql: &str, params: impl Params) -> rusqlite::Result<usize> {
+        self.0.prepare_cached(sql)?.execute(params)
+    }
+
+    pub fn query_row<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        read: impl FnOnce(&Row) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.0.prepare_cached(sql)?.query_row(params, read)
+    }
 }
 
 /// Every work has a row in exactly one of `local_files` and `torrent_files`.
@@ -108,8 +139,16 @@ fn positive(value: Option<u64>) -> Option<i64> {
 }
 
 impl<'a> Repo<'a> {
-    pub(crate) fn new(tx: &'a Transaction<'a>) -> Self {
-        Self { tx }
+    pub(crate) fn new(
+        tx: &'a Transaction<'a>,
+        catalogs: &'a Catalogs,
+        last: &'a LastHistory,
+    ) -> Self {
+        Self {
+            tx: Tx(tx),
+            catalogs,
+            last,
+        }
     }
 
     // Profiles

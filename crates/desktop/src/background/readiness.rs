@@ -39,6 +39,8 @@ pub struct Show {
     /// When the search for a source of the next episode runs again, while
     /// it has none that plays.
     pub again_ms: Option<i64>,
+    /// The episodes this viewer watched.
+    pub watched: std::sync::Arc<std::collections::HashSet<Number>>,
 }
 
 /// Every series `profile` follows and its next episode's readiness, while a
@@ -73,6 +75,7 @@ pub fn shows(
             replaced: false,
             resumes: false,
             again_ms: None,
+            watched: watched.into(),
             follow,
         };
         let (Some(number), Some(episode)) = (next, episode) else {

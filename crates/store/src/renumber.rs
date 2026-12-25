@@ -246,7 +246,7 @@ impl Repo<'_> {
             });
         let works: Vec<(i64, String, Number)> = self
             .tx
-            .prepare(
+            .prepare_cached(
                 "SELECT id, title, season, episode FROM works
                  WHERE catalog_id = ?1 AND season > 0 AND season < ?2",
             )?
@@ -277,7 +277,7 @@ impl Repo<'_> {
     fn move_notifications(&self, catalog: CatalogId, moves: &Moves) -> Result<()> {
         let rows: Vec<(i64, String)> = self
             .tx
-            .prepare(
+            .prepare_cached(
                 "SELECT id, key FROM notifications
                  WHERE key LIKE 'release:' || ?1 || ':%' OR key LIKE 'ready:' || ?1 || ':%'",
             )?

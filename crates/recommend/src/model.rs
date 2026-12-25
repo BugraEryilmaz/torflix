@@ -7,13 +7,18 @@
 //! a title is suggested. `tools/recommender` trains both and writes the file,
 //! in the safetensors layout, with every table in 8 bits.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use safetensors::{Dtype, SafeTensors};
+use safetensors::Dtype;
+use safetensors::tensor::Metadata;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use torflix_core::catalog::TitleKind;
 use torflix_core::policy::suggest::Key;
 use torflix_core::policy::taste::{Part, Says, weigh};
@@ -91,21 +96,84 @@ impl Table {
     }
 }
 
-/// The file's tensors, read with their sizes checked.
-pub(crate) struct Reader<'a>(pub(crate) SafeTensors<'a>);
+/// A file of tensors in the safetensors layout. Each is read when it is asked
+/// for, straight to where it stays, so the file is never held beside what
+/// was made of it.
+pub(crate) struct Reader<'a> {
+    from: RefCell<Box<dyn Source + 'a>>,
+    /// Where the tensors begin, after the header.
+    start: u64,
+    header: Metadata,
+}
 
-impl Reader<'_> {
-    pub(crate) fn bytes(&self, name: &str, kind: Dtype) -> Result<&[u8]> {
+trait Source: Read + Seek {}
+impl<T: Read + Seek> Source for T {}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(mut from: impl Read + Seek + 'a) -> Result<Self> {
+        let size = from.seek(SeekFrom::End(0))?;
+        from.rewind()?;
+        let mut length = [0; 8];
+        from.read_exact(&mut length)?;
+        let length = u64::from_le_bytes(length);
+        ensure!(length <= size.saturating_sub(8), "The file is cut short");
+        let mut header = vec![0; length as usize];
+        from.read_exact(&mut header)?;
+        // It checks that the tensors follow each other without a gap.
+        let header: Metadata = serde_json::from_slice(&header)?;
+        let start = 8 + length;
+        ensure!(
+            start.checked_add(header.data_len() as u64) == Some(size),
+            "The file is not as long as it says"
+        );
+        Ok(Self {
+            from: RefCell::new(Box::new(from)),
+            start,
+            header,
+        })
+    }
+
+    /// What the file says of itself, or nothing.
+    pub(crate) fn fact(&self, name: &str) -> &str {
+        let facts = self.header.metadata().as_ref();
+        facts
+            .and_then(|f| f.get(name))
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    /// Go to a tensor: how long it is.
+    fn find(&self, name: &str, kind: Dtype) -> Result<usize> {
         let tensor = self
-            .0
-            .tensor(name)
+            .header
+            .info(name)
             .with_context(|| format!("The file has no {name}"))?;
-        ensure!(tensor.dtype() == kind, "{name} is of the wrong type");
-        Ok(tensor.data())
+        ensure!(tensor.dtype == kind, "{name} is of the wrong type");
+        let (from, to) = tensor.data_offsets;
+        let at = SeekFrom::Start(self.start + from as u64);
+        self.from.borrow_mut().seek(at)?;
+        Ok(to - from)
+    }
+
+    pub(crate) fn bytes(&self, name: &str, kind: Dtype) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; self.find(name, kind)?];
+        let mut file = self.from.borrow_mut();
+        file.read_exact(&mut bytes)
+            .with_context(|| format!("Cannot read {name}"))?;
+        Ok(bytes)
+    }
+
+    /// What a tensor of JSON says, made as it is read.
+    pub(crate) fn json<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
+        let length = self.find(name, Dtype::U8)?;
+        let mut file = self.from.borrow_mut();
+        let text = BufReader::with_capacity(1 << 18, (&mut **file).take(length as u64));
+        Ok(serde_json::from_reader(text)?)
     }
 
     pub(crate) fn floats(&self, name: &str, count: usize) -> Result<Vec<f32>> {
-        let (words, _) = self.bytes(name, Dtype::F32)?.as_chunks::<4>();
+        let bytes = self.bytes(name, Dtype::F32)?;
+        let (words, _) = bytes.as_chunks::<4>();
         let values: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
         ensure!(values.len() == count, "{name} is of the wrong size");
         ensure!(
@@ -116,24 +184,31 @@ impl Reader<'_> {
     }
 
     fn numbers(&self, name: &str) -> Result<Vec<u32>> {
-        let (words, _) = self.bytes(name, Dtype::U32)?.as_chunks::<4>();
+        let bytes = self.bytes(name, Dtype::U32)?;
+        let (words, _) = bytes.as_chunks::<4>();
         Ok(words.iter().map(|b| u32::from_le_bytes(*b)).collect())
     }
 
+    /// Collected in place: the bytes read are the numbers kept.
+    fn signed(&self, name: &str) -> Result<Vec<i8>> {
+        let bytes = self.bytes(name, Dtype::I8)?;
+        Ok(bytes.into_iter().map(|b| b as i8).collect())
+    }
+
     pub(crate) fn table(&self, name: &str, rows: usize, width: usize) -> Result<Table> {
-        let value = self.bytes(name, Dtype::I8)?;
+        let value = self.signed(name)?;
         ensure!(value.len() == rows * width, "{name} is of the wrong size");
         Ok(Table {
             width,
             scale: self.floats(&format!("{name}.scale"), rows)?,
-            value: value.iter().map(|b| *b as i8).collect(),
+            value,
         })
     }
 
     /// Texts, one after the other, with where each starts.
     fn texts(&self, name: &str, count: usize) -> Result<Vec<String>> {
-        let all = std::str::from_utf8(self.bytes(name, Dtype::U8)?)
-            .with_context(|| format!("{name} is not text"))?;
+        let bytes = self.bytes(name, Dtype::U8)?;
+        let all = std::str::from_utf8(&bytes).with_context(|| format!("{name} is not text"))?;
         // Counted before any is copied: a damaged file may have millions.
         ensure!(
             all.split('\n').count() == count,
@@ -350,15 +425,13 @@ impl Model {
             .with_context(|| format!("Cannot read {}", path.display()))?
             .len();
         ensure!(size < LARGEST, "This file is too large to be a model");
-        let bytes = std::fs::read(path).context("Cannot read the model")?;
-        Self::read(&bytes)
+        Self::read(File::open(path).context("Cannot read the model")?)
     }
 
-    fn read(bytes: &[u8]) -> Result<Self> {
+    fn read(from: impl Read + Seek) -> Result<Self> {
         const OTHER: &str = "This file is not a Torflix recommendation model";
-        let (_, header) = SafeTensors::read_metadata(bytes).context(OTHER)?;
-        let facts = header.metadata().clone().unwrap_or_default();
-        let fact = |name: &str| facts.get(name).map(String::as_str).unwrap_or_default();
+        let r = Reader::new(from).context(OTHER)?;
+        let fact = |name: &str| r.fact(name);
         match fact("format") {
             FORMAT => {}
             other if other.starts_with("torflix-recommender-") => {
@@ -370,7 +443,6 @@ impl Model {
             let value = fact(name).parse::<usize>().ok().filter(|n| *n <= 1 << 20);
             value.with_context(|| format!("The model does not say its {name}"))
         };
-        let r = Reader(SafeTensors::deserialize(bytes).context(OTHER)?);
         let sizes = Sizes {
             width: number("width")?,
             hidden: number("hidden")?,
@@ -410,13 +482,10 @@ impl Model {
         }
 
         let speaks = r.numbers("linear.at")?;
-        let (pairs, _) = r.bytes("linear.target", Dtype::U16)?.as_chunks::<2>();
+        let pairs = r.bytes("linear.target", Dtype::U16)?;
+        let (pairs, _) = pairs.as_chunks::<2>();
         let target: Vec<u16> = pairs.iter().map(|b| u16::from_le_bytes(*b)).collect();
-        let value: Vec<i8> = r
-            .bytes("linear.value", Dtype::I8)?
-            .iter()
-            .map(|b| *b as i8)
-            .collect();
+        let value = r.signed("linear.value")?;
         ensure!(
             speaks.len() == 2 * count + 1
                 && speaks.is_sorted()
@@ -776,6 +845,8 @@ fn genre(name: &str) -> Vec<&'static str> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::io::Cursor;
+
     use torflix_core::policy::taste::Verdict;
 
     use super::*;
@@ -818,7 +889,7 @@ pub(crate) mod tests {
     }
 
     pub fn tiny() -> Model {
-        Model::read(TINY).unwrap()
+        Model::read(Cursor::new(TINY)).unwrap()
     }
 
     #[test]
@@ -905,7 +976,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_that_is_no_model_is_refused() {
-        let why = |bytes: &[u8]| Model::read(bytes).err().unwrap().to_string();
+        let why = |bytes: &[u8]| Model::read(Cursor::new(bytes)).err().unwrap().to_string();
         assert!(why(b"").contains("not a Torflix recommendation model"));
         assert!(why(&[7; 4000]).contains("not a Torflix recommendation model"));
         assert!(why(&TINY[..TINY.len() / 2]).contains("not a Torflix"));
@@ -919,11 +990,11 @@ pub(crate) mod tests {
 
     #[test]
     fn numbers_that_are_none_are_refused() {
-        let (start, header) = SafeTensors::read_metadata(TINY).unwrap();
+        let (start, header) = safetensors::SafeTensors::read_metadata(TINY).unwrap();
         let at = 8 + start + header.info("title.people").unwrap().data_offsets.0;
         let mut bytes = TINY.to_vec();
         bytes[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-        let why = Model::read(&bytes).err().unwrap().to_string();
+        let why = Model::read(Cursor::new(&bytes)).err().unwrap().to_string();
         assert!(why.contains("not made of numbers"), "{why}");
     }
 }

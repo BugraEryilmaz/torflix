@@ -55,6 +55,12 @@ const WAKE_GAP_MS: i64 = 3 * 60_000;
 const STARTUP_SPREAD_MS: i64 = 5_000;
 /// Playback waits at most this long for a preparation to let go.
 const YIELD_WAIT: Duration = Duration::from_secs(10);
+/// Quitting waits at most this long for a transfer that was told to stop, and
+/// for a film. What a transfer had written by then is checked again when it
+/// is used next, as after a crash.
+pub fn quit_wait() -> Duration {
+    Duration::from_secs(if cfg!(test) { 4 } else { 10 })
+}
 /// How long a search waits for the preparation it stopped to leave the
 /// transfers before it reads the starts of sources. Longer than playback
 /// waits: nobody is watching, a preparation that stops still counts what
@@ -404,6 +410,40 @@ pub struct Foreground {
     commands: mpsc::Sender<Command>,
 }
 
+impl Shared {
+    /// Wait, for at most a few seconds, until a running preparation, or a
+    /// search reading the starts of sources, has stopped, so that two
+    /// engines never write the same cache entry. Blocks: call it on a
+    /// worker.
+    fn alone(&self) {
+        let mut gate = self.gate.lock().unwrap();
+        let until = Instant::now() + YIELD_WAIT;
+        while gate.transfer.is_some() || gate.measuring.is_some() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                log::warn!("A preparation did not stop in time for playback");
+                break;
+            }
+            gate = self.changed.wait_timeout(gate, left).unwrap().0;
+        }
+    }
+}
+
+/// Waits until the transfers a [`Foreground`] holds have stopped. Whoever
+/// opens a torrent for playback calls it first, however long the session
+/// has gone on: it may have begun with a file.
+#[derive(Clone, Default)]
+pub struct Alone(Option<Arc<Shared>>);
+
+impl Alone {
+    /// Blocks: call it on a worker.
+    pub fn wait(&self) {
+        if let Some(shared) = &self.0 {
+            shared.alone();
+        }
+    }
+}
+
 impl Drop for Foreground {
     fn drop(&mut self) {
         let mut gate = self.shared.gate.lock().unwrap();
@@ -512,24 +552,26 @@ impl Background {
         let _ = self.commands.send(command);
     }
 
-    /// Hold background transfers for playback or a download. A running
-    /// preparation, and a search reading the starts of sources, stop
-    /// first, for at most a few seconds, so two engines never write the
-    /// same cache entry. Blocks: call it on a worker.
+    /// Hold background transfers for playback or a download, and wait for
+    /// the ones that run: two engines never write the same cache entry.
     pub fn foreground(&self) -> Foreground {
+        let held = self.hold();
+        self.shared.alone();
+        held
+    }
+
+    /// See [`Alone`].
+    pub fn alone(&self) -> Alone {
+        Alone(Some(self.shared.clone()))
+    }
+
+    /// Hold background transfers. A running one is told to stop, and may go
+    /// on for a moment.
+    pub fn hold(&self) -> Foreground {
         let mut gate = self.shared.gate.lock().unwrap();
         gate.foreground += 1;
         for cancel in gate.transfer.iter().chain(&gate.measuring) {
             cancel.cancel();
-        }
-        let until = Instant::now() + YIELD_WAIT;
-        while gate.transfer.is_some() || gate.measuring.is_some() {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                log::warn!("A preparation did not stop in time for playback");
-                break;
-            }
-            gate = self.shared.changed.wait_timeout(gate, left).unwrap().0;
         }
         Foreground {
             shared: self.shared.clone(),
@@ -581,7 +623,8 @@ impl Coordinator {
         // The search the checks lane runs, if it is one.
         let mut looking: Option<Job> = None;
         let mut transferring = false;
-        let mut quit: Option<async_channel::Sender<()>> = None;
+        // Who waits for the end, and until when.
+        let mut quit: Option<(async_channel::Sender<()>, Instant)> = None;
         let mut checks_cancel = Cancel::new();
         let mut pending = Pending {
             recover: true,
@@ -591,7 +634,10 @@ impl Coordinator {
         };
         let mut last_tick = now_ms();
         loop {
-            let wait = self.wait(checking, transferring, &pending);
+            let wait = match &quit {
+                Some((_, until)) => until.saturating_duration_since(Instant::now()),
+                None => self.wait(checking, transferring, &pending),
+            };
             let command = match receive.recv_timeout(wait) {
                 Ok(command) => Some(command),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -642,13 +688,18 @@ impl Coordinator {
                 Some(Command::Quit(done)) => {
                     checks_cancel.cancel();
                     self.shared.cancel_transfer();
-                    quit = Some(done);
+                    quit = Some((done, Instant::now() + quit_wait()));
                 }
             }
-            // Quitting waits for the transfer, which writes the cache. A
-            // check left running is released at the next start.
-            if let Some(done) = &quit {
-                if !transferring {
+            // Quitting waits for the transfer, which writes the cache, but
+            // not for good. A check left running is released at the next
+            // start.
+            if let Some((done, until)) = &quit {
+                let late = transferring && Instant::now() >= *until;
+                if late {
+                    log::warn!("A preparation did not stop in time for quitting");
+                }
+                if !transferring || late {
                     log::info!("Background work stopped");
                     let _ = done.try_send(());
                     return;

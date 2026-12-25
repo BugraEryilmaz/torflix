@@ -476,7 +476,7 @@ mod tests {
             let ada = r.create_profile("Ada")?.id;
             let grace = r.create_profile("Grace")?.id;
             let root = std::env::temp_dir().join("torflix-no-such-root");
-            let mut title = r.catalog(save(r)?)?.unwrap().title;
+            let mut title = r.catalog(save(r)?)?.unwrap().title.clone();
             title.kind = TitleKind::Movie;
             title.name = "Harbour".into();
             title.ids = vec![ExternalId::new(ids::TMDB_MOVIE, "7")];

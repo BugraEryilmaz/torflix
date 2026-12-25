@@ -291,10 +291,11 @@ impl Cache {
     }
 
     /// One line for the controls panel. `active` is what the playing torrent
-    /// holds, which may exceed the target until playback stops.
-    pub fn status(&self, active: u64) -> String {
+    /// holds, which may exceed the target until playback stops, and `idle`
+    /// what [`Self::idle_usage`] found.
+    pub fn status(&self, idle: Option<u64>, active: u64) -> String {
         const MIB: u64 = 1 << 20;
-        let Ok(idle) = self.idle_usage() else {
+        let Some(idle) = idle else {
             return "Cache usage unknown".into();
         };
         let used = idle + active;

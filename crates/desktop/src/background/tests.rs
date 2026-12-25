@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, ExternalId, TitleKind};
@@ -15,7 +15,7 @@ use torflix_core::{DeviceSettings, ProfileId, ProfileSettings};
 use torflix_providers::Http;
 use torflix_providers::search::{Event as SearchEvent, Request};
 use torflix_store::{Db, PlanState, SavedCatalog, Store, now_ms};
-use torflix_torrent::Engine;
+use torflix_torrent::{Cancel, Engine};
 
 use super::readiness::{Show, shows};
 use super::{Background, Command, Event, Providers, Setup};
@@ -2114,4 +2114,90 @@ fn live_following_report() {
     for (key, _) in failed.iter().filter(|(key, _)| !tried.contains(key)) {
         println!("  not tried again: {key}");
     }
+}
+
+/// Playback of a file on the disk holds transfers and starts at once. What
+/// plays from the cache waits until the one that ran has stopped.
+#[test]
+fn a_file_does_not_wait_for_a_transfer_to_stop() {
+    let store = Store::spawn(Db::open_in_memory().unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let config = Config {
+        peers: Vec::new(),
+        cache: Some(folder.path().join("media")),
+        limit: None,
+    };
+    let providers = Arc::new(Fake {
+        listings: Vec::new(),
+        searches: AtomicUsize::new(0),
+    });
+    let notifier = Arc::new(Recorded::default());
+    let device = DeviceSettings::default();
+    let background = start_on(&store, &providers, &config, &notifier, ada, device);
+    let transfer = Cancel::new();
+    let shared = background.shared.clone();
+    shared.gate.lock().unwrap().transfer = Some(transfer.clone());
+
+    let from = Instant::now();
+    let held = background.hold();
+    assert!(from.elapsed() < Duration::from_millis(500), "it waited");
+    assert!(transfer.is_cancelled(), "told to stop");
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stops = stopped.clone();
+    let stopping = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        stops.store(true, Ordering::SeqCst);
+        shared.gate.lock().unwrap().transfer = None;
+        shared.changed.notify_all();
+    });
+    // Such as a switch to a torrent while the file plays.
+    background.alone().wait();
+    assert!(stopped.load(Ordering::SeqCst), "two would fill one entry");
+    stopping.join().unwrap();
+    drop(held);
+    block_on(background.stop());
+    store.close_blocking();
+}
+
+/// A transfer that does not stop when it is told to holds up quitting for
+/// so long and no longer.
+#[test]
+fn quitting_does_not_wait_for_good() {
+    let releases = releases_at(200 << 10);
+    let store = Store::spawn(Db::open(&releases.data.path().join("torflix.db")).unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    let providers = Arc::new(Fake {
+        listings: vec![("torznab", vec![releases.slow.0.clone()])],
+        searches: AtomicUsize::new(0),
+    });
+    let notifier = Arc::new(Recorded::default());
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        ..Default::default()
+    };
+    let background = start_on(&store, &providers, &releases.config, &notifier, ada, device);
+    follow_series(&store, ada);
+    background.send(Command::Reconcile);
+    until("something to arrive", || {
+        let plans = store.run_blocking(|r| r.plans()).unwrap();
+        plans.iter().any(|p| p.done > 0)
+    });
+    // It ends by writing down how far it came, which it cannot now.
+    let stuck = super::quit_wait() + Duration::from_secs(6);
+    drop(store.run(move |_| {
+        std::thread::sleep(stuck);
+        Ok(())
+    }));
+    let from = Instant::now();
+    block_on(background.stop());
+    let took = from.elapsed();
+    assert!(took >= super::quit_wait(), "gave up after {took:?}");
+    assert!(took < stuck - Duration::from_secs(2), "waited {took:?}");
+    store.close_blocking();
 }

@@ -10,19 +10,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnimationExt, App, Context, FocusHandle, FontWeight, KeyBinding, Orientation,
-    PathPromptOptions, Role, ScrollHandle, SharedString, Task, Window, actions, canvas, div, point,
-    prelude::*, px, rgb,
+    AnimationExt, App, Bounds, Context, FocusHandle, FontWeight, KeyBinding, Orientation,
+    PathPromptOptions, Pixels, Role, ScrollHandle, SharedString, Task, Window, actions, canvas,
+    div, point, prelude::*, px, rgb,
 };
 use torflix_core::policy::health::Health;
 use torflix_core::{DeviceSettings, Profile, ProfileId, ProfileSettings, WorkId};
 use torflix_providers::Http;
-use torflix_store::Store;
+use torflix_store::{Reply, Store};
 
 use crate::Config;
 use crate::background::{Background, Command as BackgroundCommand, Event as BackgroundEvent, Live};
 use crate::platform::credentials::Credentials;
 use crate::platform::paths::Paths;
+use crate::ui::bench::Bench;
 use crate::ui::card::{ACCENT, GAP, MUTED, PosterCard, SURFACE};
 use crate::ui::discover::DiscoverPage;
 use crate::ui::downloads::DownloadsPage;
@@ -162,6 +163,12 @@ impl Shelf {
         self.card.get() + GAP
     }
 
+    /// How high its cards are, by the highest.
+    fn height(&self, rem: Pixels) -> Pixels {
+        let left = self.works.iter().any(|w| w.left_of_series.is_some());
+        crate::ui::card::card_height(self.card.get(), rem, left)
+    }
+
     /// How long the row is, from the first card to the end of the last.
     fn length(&self) -> f32 {
         (self.works.len() as f32 * self.stride() - GAP).max(0.)
@@ -240,7 +247,7 @@ impl Shelf {
     }
 
     /// At once, without gliding there.
-    fn jump_to(&self, left: f32) {
+    pub(crate) fn jump_to(&self, left: f32) {
         self.glide.stop();
         self.scroll.set_offset(self.offset_for(left));
     }
@@ -352,6 +359,8 @@ pub struct Active {
     pub profile: Profile,
     pub settings: ProfileSettings,
     pub saved: Saved,
+    /// What `saved` shows, to tell the next reading from it.
+    pub digest: u64,
 }
 
 /// What the window opens with, read before it appears.
@@ -366,8 +375,8 @@ pub struct Start {
 impl Start {
     /// Load the profiles, choosing one if `preferred` names it (creating it
     /// if needed) or if only one exists. Otherwise the picker opens.
-    pub fn load(store: &Store, preferred: Option<String>) -> anyhow::Result<Self> {
-        store.run_blocking(move |r| {
+    pub fn load(store: &Store, preferred: Option<String>) -> Reply<Self> {
+        store.run(move |r| {
             let mut profiles = r.profiles()?;
             let chosen = match preferred {
                 Some(name) => {
@@ -409,9 +418,11 @@ pub(crate) fn load_active(
     fullscreen: bool,
 ) -> anyhow::Result<Active> {
     r.use_profile(profile.id)?;
+    let saved = load_saved(r, profile.id, fullscreen)?;
     Ok(Active {
         settings: r.profile_settings(profile.id)?,
-        saved: load_saved(r, profile.id, fullscreen)?,
+        digest: saved.digest(),
+        saved,
         profile,
     })
 }
@@ -439,18 +450,6 @@ pub(crate) fn load_saved(
     Ok(saved)
 }
 
-/// Scrolls the large shelf every frame and reports frame pacing.
-struct Bench {
-    /// The shelf it scrolls. Focus decides `current`, so keep it here.
-    shelf: usize,
-    /// Pixels scrolled, to show the bench moved the shelf.
-    scrolled: f32,
-    until: Instant,
-    last: Option<Instant>,
-    intervals: Vec<f32>,
-    renders: Vec<f32>,
-}
-
 impl Page {
     /// The next episode's offer has a place here, when an episode started
     /// from this page ends.
@@ -461,6 +460,42 @@ impl Page {
         )
     }
 }
+
+/// One reading of Home at a time: whatever is asked during it is answered
+/// by one more after it.
+#[derive(Default)]
+pub(crate) struct Reading {
+    pub(crate) on: bool,
+    #[cfg(test)]
+    times: usize,
+    /// How often the shelves were filled from one.
+    #[cfg(test)]
+    applied: usize,
+    again: bool,
+    /// How often Home was asked to be read.
+    asked: u64,
+    /// The card to select after the next one, for the profile that asked.
+    select: Option<(ProfileId, u64)>,
+    /// What the shelves show, by its digest, and whether its cards were held
+    /// in their places. None once something else filled the shelves.
+    pub(crate) shown: Option<(u64, bool)>,
+}
+
+/// Background work tells of each thing it did, dozens at once after a start.
+/// The first is shown at once, and those within [`NEWS`] of it together.
+#[derive(Default)]
+pub(crate) struct News {
+    pub settling: bool,
+    pub more: bool,
+    /// Some of it is of the library, which other pages play from too: it is
+    /// read again whatever page is up when the news is shown.
+    pub library: bool,
+    /// Some is of downloads, which are started from the list as it is read.
+    pub downloads: bool,
+}
+
+/// How long news from the background is gathered.
+pub(crate) const NEWS: Duration = Duration::from_millis(400);
 
 /// What to do once the running session has saved its last checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -581,6 +616,10 @@ pub struct Shell {
     /// Home was opened from its tab and nothing was chosen on it since: once
     /// its cards are in order, the first of each shelf is the chosen one.
     fresh_visit: bool,
+    /// Home being read again, and what was asked meanwhile.
+    pub(crate) reading: Reading,
+    /// News from background work that is still coming in.
+    pub(crate) news: News,
     /// The page shown last, the title it was of, and how many times either
     /// changed: each change eases the new page in.
     page_shown: (Page, Option<torflix_store::CatalogId>, usize),
@@ -606,6 +645,8 @@ pub struct Shell {
     pub(crate) downloads: DownloadsPage,
     pub(crate) after_stop: AfterStop,
     pub(crate) quitting: bool,
+    /// Background work coming to its end, once Torflix quits.
+    stopping: Option<Task<()>>,
     /// Quit when this session ends: the probe's timed runs use it.
     pub(crate) quit_after_play: bool,
     /// Fullscreen kept with no player while the next episode's page finds
@@ -650,7 +691,9 @@ pub struct Shell {
     pub(crate) digit_rated: Option<Instant>,
     /// Follow, and the no of either question Home asks.
     pub(crate) question_buttons: [FocusHandle; 2],
-    bench: Option<Bench>,
+    pub(crate) bench: Option<Bench>,
+    /// How often the window was drawn.
+    pub(crate) drawn: u64,
     /// The card being played starts from its beginning, not where it was
     /// left. Read, and forgotten, as its session starts.
     pub(crate) from_start: bool,
@@ -783,7 +826,7 @@ impl Shell {
                 let mut posters = Posters::new(artwork_delay)
                     .with_artwork(paths.cache.join("artwork"))
                     .painting(samples > 0);
-                if credentials.get(crate::ui::settings::TMDB).is_some() {
+                if credentials.has(crate::ui::settings::TMDB) {
                     posters.set_fetch(Some(http.clone()));
                 }
                 posters
@@ -817,6 +860,8 @@ impl Shell {
             page_hold: Default::default(),
             arranged: false,
             fresh_visit: false,
+            reading: Reading::default(),
+            news: News::default(),
             page_shown: (Page::Home, None, 0),
             header_bottom: Default::default(),
             store,
@@ -842,6 +887,7 @@ impl Shell {
             downloads: DownloadsPage::new(cx),
             after_stop: AfterStop::Return,
             quitting: false,
+            stopping: None,
             quit_after_play: false,
             next_fullscreen: false,
             handoff: false,
@@ -861,6 +907,7 @@ impl Shell {
             digit_rated: None,
             question_buttons: [(); 2].map(|_| cx.focus_handle().tab_stop(true)),
             bench: None,
+            drawn: 0,
             follows_motion: false,
             from_start: false,
             play_after: None,
@@ -1113,13 +1160,13 @@ impl Shell {
                 let applied = this.update_in(cx, |shell, window, cx| match event {
                     BackgroundEvent::Changed => shell.background_changed(window, cx),
                     BackgroundEvent::Library(_) => {
-                        // Home refreshes as part of the change.
-                        if shell.page != Page::Home {
-                            shell.refresh(None, window, cx);
-                        }
+                        shell.news.library = true;
                         shell.background_changed(window, cx);
                     }
-                    BackgroundEvent::Downloads => shell.reload_downloads(cx),
+                    BackgroundEvent::Downloads => {
+                        shell.news.downloads = true;
+                        shell.background_changed(window, cx);
+                    }
                     BackgroundEvent::Progress {
                         info_hash,
                         file,
@@ -1155,22 +1202,6 @@ impl Shell {
         (self.background.as_ref()).is_some_and(Background::held_by_fullscreen)
     }
 
-    pub fn bench(&mut self, seconds: f64) {
-        if self.shelves.is_empty() {
-            return;
-        }
-        self.current = self.shelves.len() - 1;
-        self.page_scroll.scroll_to_item(self.current);
-        self.bench = Some(Bench {
-            shelf: self.current,
-            scrolled: 0.,
-            until: Instant::now() + Duration::from_secs_f64(seconds),
-            last: None,
-            intervals: Vec::new(),
-            renders: Vec::new(),
-        });
-    }
-
     /// Play the card for `work` and quit when it ends, as the earlier
     /// probes did. Exits with status 1 if there is no such card.
     pub fn play_work(&mut self, work: WorkId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1197,11 +1228,9 @@ impl Shell {
         // News from the background, with the keys on a tab or a button: they
         // stay there, and the shelves only take their new places.
         let elsewhere = select.is_none() && self.off_shelves(window, cx);
-        // Cards do not change places under the viewer. They take their own
-        // order when Home comes up, or while another window is in front.
-        let looking = self.page == Page::Home && self.arranged && window.is_window_active();
-        let keep = select.is_none() && looking;
+        let keep = select.is_none() && self.holds_places(window);
         self.arranged = self.page == Page::Home;
+        self.reading.shown = None;
         let fresh = std::mem::take(&mut self.fresh_visit);
         let titles: Vec<&'static str> = self.shelves.iter().map(|s| s.title).collect();
         // A refresh while the viewer chooses genres leaves the keys there, and
@@ -1283,8 +1312,12 @@ impl Shell {
         })
     }
 
+    /// A card to change where it is, such as by live progress. Home no
+    /// longer shows what was read, so the next reading fills it, also one
+    /// that finds nothing new.
     pub(crate) fn card_mut(&mut self, card: u64) -> Option<&mut Work> {
         let (shelf, item) = self.find(card)?;
+        self.reading.shown = None;
         Some(&mut self.shelves[shelf].works[item])
     }
 
@@ -1366,6 +1399,8 @@ impl Shell {
             self.page_glide.stop();
             self.page_scroll.set_offset(gpui::Point::default());
             self.turned_down.clear();
+            // Its suggestions are found as they were left, as at a start.
+            self.taste.stamp = None;
             self.knowing.reset();
             self.autoplay = None;
             // Another profile's genre choice and title page are not this one's.
@@ -1380,6 +1415,7 @@ impl Shell {
             self.settings_page.taste.reset();
         }
         self.apply_saved(&active.saved, select, window, cx);
+        self.shows(active.digest, false);
         self.focus_shelf(window, cx);
         if self.welcome.is_some() {
             self.focus_welcome(window, cx);
@@ -1398,6 +1434,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        {
+            self.reading.applied += 1;
+        }
         // A title leaves the watchlist by itself once it is watched.
         self.watchlist = saved
             .watchlist
@@ -1459,20 +1499,75 @@ impl Shell {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
+        self.reading.asked += 1;
+        if self.reading.on {
+            self.reading.again = true;
+            if let Some(card) = card {
+                self.reading.select = Some((profile, card));
+            }
+            return;
+        }
+        self.reading.on = true;
+        #[cfg(test)]
+        {
+            self.reading.times += 1;
+        }
         let fullscreen = self.held_by_fullscreen();
-        let reply = (self.store).run(move |r| load_saved(r, profile, fullscreen));
+        let reply = self.store.run(move |r| {
+            let saved = load_saved(r, profile, fullscreen)?;
+            Ok((saved.digest(), saved))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
-            let _ = this.update_in(cx, |shell, window, cx| match saved {
-                // The profile may have changed while this was loading.
-                Ok(saved) if shell.profile.as_ref().map(|p| p.id) == Some(profile) => {
-                    shell.apply_saved(&saved, card, window, cx);
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.reading.on = false;
+                let current = shell.profile.as_ref().map(|p| p.id);
+                match saved {
+                    // The profile may have changed while this was loading.
+                    Ok((digest, saved)) if current == Some(profile) => {
+                        // Also where nothing shown changed: the minute's look
+                        // takes the time once it passed.
+                        shell.airs = saved.airs;
+                        if card.is_some() || !shell.shows_already(digest, window) {
+                            let held = card.is_none() && shell.holds_places(window);
+                            shell.apply_saved(&saved, card, window, cx);
+                            shell.shows(digest, held);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => shell.unread("The library could not be read.", &e, cx),
                 }
-                Ok(_) => {}
-                Err(e) => shell.unread("The library could not be read.", &e, cx),
+                if std::mem::take(&mut shell.reading.again) {
+                    let select = shell.reading.select.take();
+                    let select = select.filter(|(p, _)| current == Some(*p));
+                    shell.refresh(select.map(|(_, card)| card), window, cx);
+                }
             });
         })
         .detach();
+    }
+
+    /// Cards do not change places under the viewer. They take their own
+    /// order when Home comes up, or while another window is in front.
+    fn holds_places(&self, window: &Window) -> bool {
+        self.page == Page::Home && self.arranged && window.is_window_active()
+    }
+
+    /// Home was filled from the reading of this digest. While a film plays
+    /// its card shows live progress instead, which the next one puts right.
+    fn shows(&mut self, digest: u64, held: bool) {
+        self.reading.shown = self.session.is_none().then_some((digest, held));
+    }
+
+    /// Home shows what was read already, each card where it would go now.
+    fn shows_already(&self, digest: u64, window: &Window) -> bool {
+        let Some((_, held)) = self.reading.shown.filter(|(shown, _)| *shown == digest) else {
+            return false;
+        };
+        // Behind another page the order does not matter: the cards take
+        // their own as Home comes up, which reads it again.
+        self.page != Page::Home
+            || self.arranged && !self.fresh_visit && (!held || self.holds_places(window))
     }
 
     /// Something saved on this computer could not be read: said plainly,
@@ -1534,12 +1629,19 @@ impl Shell {
         };
         let fullscreen = self.held_by_fullscreen();
         let reply = (self.store).run(move |r| load_active(r, profile, fullscreen));
+        let asked = self.reading.asked;
         cx.spawn_in(window, async move |this, cx| {
             let active = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match active {
                 Ok(active) => {
                     shell.notice = SharedString::default();
+                    let changed = shell.reading.asked != asked;
                     shell.apply_active(active, None, window, cx);
+                    // Something changed since this was read, and was read
+                    // for the profile before it.
+                    if changed {
+                        shell.refresh(None, window, cx);
+                    }
                 }
                 Err(e) => shell.report(format!("Cannot open that profile: {e:#}"), cx),
             });
@@ -1803,12 +1905,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let reply = self.store.run(move |r| {
-            let mut added = Vec::new();
+        // A drive that sleeps, or one on the network, may take its time:
+        // neither the window nor the database waits for it.
+        let looked = cx.background_spawn(async move {
+            let mut found = Vec::new();
             let mut skipped = Vec::new();
             for path in paths {
                 match crate::local_media(&path) {
-                    Ok((path, size)) => added.push(r.add_local_file(&path, size)?.id),
+                    Ok(media) => found.push(media),
                     Err(why) => skipped.push((
                         path.file_name()
                             .map(|n| n.to_string_lossy().into_owned())
@@ -1817,13 +1921,22 @@ impl Shell {
                     )),
                 }
             }
-            let show = crate::matching::unmatched_show(r, &added)?;
-            Ok((added, skipped, show))
+            (found, skipped)
         });
+        let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let added = reply.await;
+            let (found, skipped) = looked.await;
+            let added = store.run(move |r| {
+                let mut added = Vec::new();
+                for (path, size) in found {
+                    added.push(r.add_local_file(&path, size)?.id);
+                }
+                let show = crate::matching::unmatched_show(r, &added)?;
+                Ok((added, show))
+            });
+            let added = added.await;
             let _ = this.update_in(cx, |shell, window, cx| match added {
-                Ok((added, skipped, show)) => {
+                Ok((added, show)) => {
                     let mut said = skipped_notice(added.len(), &skipped);
                     if let Some(show) = show {
                         said.push_str(&format!(
@@ -1928,7 +2041,21 @@ impl Shell {
 
     /// Quit once playback has stopped and its progress is saved.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        self.quitting = true;
+        // Asked again, as the tray can while a transfer stops: once is all.
+        if std::mem::replace(&mut self.quitting, true) {
+            return;
+        }
+        // Torflix started from here on waits until this one is gone. Not
+        // while an update is put in its place, which starts it again itself.
+        if !self.restart_after_quit {
+            crate::platform::instance::quitting(&self.paths.data);
+        }
+        if !cfg!(test) {
+            use crate::platform::instance;
+            instance::end_within(instance::LONGEST_QUIT);
+        }
+        Self::put_away(cx);
+        self.stop_background(cx);
         if self.page == Page::Home {
             self.note_shown();
         }
@@ -1943,15 +2070,47 @@ impl Shell {
         if self.session.is_some() {
             self.after_stop = AfterStop::Quit;
             self.send(torflix_player::Action::Quit);
+            // libmpv may wait for a drive or a graphics driver that does not
+            // answer. Nobody sees the window any more to do something about it.
+            cx.spawn(async move |this, cx| {
+                let wait = crate::background::quit_wait();
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |shell, cx| shell.leave_player(cx));
+            })
+            .detach();
         } else {
             self.shutdown(cx);
         }
     }
 
+    fn stop_background(&mut self, cx: &mut Context<Self>) {
+        if self.stopping.is_none() {
+            let stopped = self.background.as_ref().map(Background::stop);
+            self.stopping = stopped.map(|stopped| cx.background_spawn(stopped));
+        }
+    }
+
+    /// The viewer is done with the window. What follows may take a moment:
+    /// libmpv lets go of a large film, and a transfer stops. Windows of tests
+    /// are not there to hide.
+    fn put_away(cx: &mut Context<Self>) {
+        #[cfg(not(test))]
+        cx.defer(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, cx| {
+                    crate::platform::tray::hide(window, cx);
+                });
+            }
+        });
+        let _ = cx;
+    }
+
     /// Stop background work, close the database after its queued writes,
     /// then end the app.
     pub(crate) fn shutdown(&mut self, cx: &mut Context<Self>) {
-        let stopped = self.background.as_ref().map(Background::stop);
+        Self::put_away(cx);
+        self.stop_background(cx);
+        let stopped = self.stopping.take();
         // Unsent changes stay queued for the next launch; a request in
         // flight is not waited for.
         if let Some(syncer) = &self.syncer {
@@ -2006,9 +2165,14 @@ impl Shell {
         let used = shelf.viewport();
         let (left, width) = used;
         let width = if width > 0. { width } else { viewport_fallback };
-        // Render only the cards in view, plus two on each side.
+        // Render only the cards in view, plus two on each side, and none of a
+        // shelf far above or below: its row keeps its place without them.
+        let near = self.near(index, window);
         let first = ((left / stride).floor() as usize).saturating_sub(2);
-        let last = (((left + width) / stride).ceil() as usize + 2).min(count);
+        let last = match near {
+            true => (((left + width) / stride).ceil() as usize + 2).min(count),
+            false => first,
+        };
         let (poster_w, poster_h) = crate::ui::card::poster_size(card, scale);
         let mut cards = Vec::with_capacity(last.saturating_sub(first));
         for item in first..last {
@@ -2129,11 +2293,7 @@ impl Shell {
                     .aria_orientation(Orientation::Horizontal)
                     .relative()
                     .w_full()
-                    .h(crate::ui::card::card_height(
-                        card,
-                        window.rem_size(),
-                        shelf.works.iter().any(|w| w.left_of_series.is_some()),
-                    ))
+                    .h(shelf.height(window.rem_size()))
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&shelf.scroll)
@@ -2149,10 +2309,17 @@ impl Shell {
                             // when the window widens at the end of a shelf.
                             .child({
                                 let scroll = shelf.scroll.clone();
+                                let page = self.page_scroll.clone();
                                 canvas(
-                                    move |_, window, _| {
+                                    move |bounds, window, _| {
                                         let (left, width) = viewport(&scroll);
-                                        if (left - used.0).abs() > 0.5
+                                        // A shelf may have come near as others
+                                        // above it went.
+                                        let view = page.bounds();
+                                        let (top, bottom) = (bounds.top(), bounds.bottom());
+                                        let came = !near && close(top, bottom, view);
+                                        if came
+                                            || (left - used.0).abs() > 0.5
                                             || (width - used.1).abs() > 0.5
                                         {
                                             window.request_animation_frame();
@@ -2161,10 +2328,35 @@ impl Shell {
                                     |_, _, _, _| {},
                                 )
                                 .absolute()
-                                .size_0()
+                                .top_0()
+                                .left_0()
+                                .w_0()
+                                .h_full()
                             }),
                     ),
             )
+    }
+
+    /// Whether a shelf is in view or so close that its cards are made ready.
+    fn near(&self, index: usize, window: &Window) -> bool {
+        // The keys are on it, and move the page to it. A screen reader goes
+        // through all of them.
+        if index == self.current || window.is_a11y_active() {
+            return true;
+        }
+        let view = self.page_scroll.bounds();
+        let place = self.page_scroll.bounds_for_item(self.shelf_place(index));
+        match place.filter(|_| view.size.height > px(0.)) {
+            Some(place) => {
+                let offset = self.page_scroll.offset().y;
+                close(place.top() + offset, place.bottom() + offset, view)
+            }
+            // Not laid out yet: every row is about as high as its cards.
+            None => {
+                let row = self.shelves[index].height(window.rem_size());
+                row * index as f32 <= window.viewport_size().height
+            }
+        }
     }
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2372,62 +2564,19 @@ impl Shell {
                 ),
             )
     }
+}
 
-    fn bench_frame(&mut self, rendered: Instant, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bench) = &mut self.bench else {
-            return;
-        };
-        let now = Instant::now();
-        if let Some(last) = bench.last {
-            bench.intervals.push((now - last).as_secs_f32() * 1000.);
-            bench.renders.push((now - rendered).as_secs_f32() * 1000.);
-        }
-        bench.last = Some(now);
-        if now < bench.until {
-            // About 15 cards a second at 120 Hz, wrapping at the end.
-            let shelf = &self.shelves[bench.shelf];
-            let (left, width) = shelf.viewport();
-            let end = shelf.works.len() as f32 * shelf.stride() - width;
-            shelf.jump_to(if left + 24. >= end { 0. } else { left + 24. });
-            bench.scrolled += (shelf.viewport().0 - left).abs();
-            window.request_animation_frame();
-            return;
-        }
-        let stats = |name: &str, values: &mut Vec<f32>| {
-            values.sort_by(f32::total_cmp);
-            let at = |q: f32| values[((values.len() - 1) as f32 * q) as usize];
-            println!(
-                "{name}: p50 {:.2} ms  p95 {:.2} ms  p99 {:.2} ms  max {:.2} ms",
-                at(0.5),
-                at(0.95),
-                at(0.99),
-                at(1.)
-            );
-        };
-        let mut bench = self.bench.take().unwrap();
-        println!(
-            "Scroll bench: {} frames over {:.0} px of {} ({} cards), {} posters decoded",
-            bench.intervals.len(),
-            bench.scrolled,
-            self.shelves[bench.shelf].title,
-            self.shelves[bench.shelf].works.len(),
-            self.posters.loaded()
-        );
-        if !bench.intervals.is_empty() {
-            stats("Frame interval", &mut bench.intervals);
-            stats("Element build", &mut bench.renders);
-        }
-        println!(
-            "Working set after scrolling: {} posters kept",
-            self.posters.loaded()
-        );
-        self.quit(cx);
-    }
+/// Whether part of what lies from `top` to `bottom` is in view, or at most
+/// half a view away.
+fn close(top: Pixels, bottom: Pixels, view: Bounds<Pixels>) -> bool {
+    let beyond = view.size.height / 2.;
+    bottom >= view.top() - beyond && top <= view.bottom() + beyond
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rendered = Instant::now();
+        self.drawn += 1;
         self.read_reduced_motion(cx);
         // Tab moves focus between shelves. Follow it.
         if let Some(i) = self.shelves.iter().position(|s| s.focus.is_focused(window)) {

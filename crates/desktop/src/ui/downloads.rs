@@ -15,6 +15,7 @@ use torflix_store::{Download, Released};
 use torflix_torrent::{Cancel, Downloaded};
 
 use crate::downloads::{self, Stopped};
+use crate::ui::activity::take;
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell};
 use crate::ui::poster::Poster;
@@ -165,6 +166,11 @@ pub struct DownloadsPage {
     job: Option<Job>,
     /// The library was read at least once.
     pub(crate) loaded: bool,
+    /// It is read now, and again after that if it was asked for meanwhile.
+    pub(crate) reading: bool,
+    again: bool,
+    /// Times it was read, for the tests.
+    pub(crate) times: usize,
     /// A download whose Cancel or Delete would delete what it saved: its
     /// row asks first.
     pub(crate) confirm: Option<i64>,
@@ -194,6 +200,9 @@ impl DownloadsPage {
             replaced: HashSet::new(),
             job: None,
             loaded: false,
+            reading: false,
+            again: false,
+            times: 0,
             confirm: None,
             starts_over: false,
             detail: None,
@@ -320,6 +329,12 @@ impl Shell {
     }
 
     pub(crate) fn reload_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.downloads.reading {
+            self.downloads.again = true;
+            return;
+        }
+        self.downloads.reading = true;
+        self.downloads.times += 1;
         let me = self.profile.as_ref().map(|p| p.id);
         let reply = self.store.run(move |r| {
             let list = r.downloads()?;
@@ -344,14 +359,23 @@ impl Shell {
             let read = reply.await;
             let _ = this.update(cx, |shell, cx| match read {
                 Ok((list, replaced, wanted)) => {
-                    shell.downloads.list = list;
-                    shell.downloads.wanted = wanted;
-                    shell.downloads.replaced = replaced;
-                    shell.downloads.loaded = true;
+                    let page = &mut shell.downloads;
+                    let changed = !std::mem::replace(&mut page.loaded, true)
+                        | take(&mut page.list, list)
+                        | take(&mut page.wanted, wanted)
+                        | take(&mut page.replaced, replaced);
                     shell.pump_downloads(cx);
-                    cx.notify();
+                    if changed {
+                        cx.notify();
+                    }
                 }
                 Err(e) => shell.unread("Downloads could not be read.", &e, cx),
+            });
+            let _ = this.update(cx, |shell, cx| {
+                shell.downloads.reading = false;
+                if std::mem::take(&mut shell.downloads.again) {
+                    shell.reload_downloads(cx);
+                }
             });
         })
         .detach();
@@ -1317,7 +1341,17 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_3();
-        for d in &shown {
+        // The buttons of rows out of view are Tab's to find once it is among
+        // them.
+        let seen = self.downloads.focus.is_focused(window) && !window.is_a11y_active();
+        let far = hold.far(&self.downloads.scroll, seen);
+        let usual = window.rem_size() * 7.;
+        for (at, d) in shown.iter().enumerate() {
+            let which = format!("download-{}", d.id);
+            if let Some(height) = far.gap(&which, at, usual) {
+                rows = rows.child(hold.gap(which, height));
+                continue;
+            }
             // Its title's poster, from the card the library has for it.
             let artwork = d
                 .work
@@ -1342,7 +1376,7 @@ impl Shell {
                 }
             });
             let row = self.download_row(d, art, copy, cx);
-            rows = rows.child(hold.part(format!("download-{}", d.id), row));
+            rows = rows.child(hold.part(which, row));
         }
         if !shown.is_empty() {
             list = list.child(rows);
@@ -1355,7 +1389,12 @@ impl Shell {
             .filter(|w| Some(w.profile) == me)
             .cloned()
             .collect();
-        for season in &waiting {
+        for (at, season) in waiting.iter().enumerate() {
+            let which = format!("wanted-{}-{}", season.catalog, season.season);
+            if let Some(height) = far.gap(&which, at, usual) {
+                list = list.child(hold.gap(which, height));
+                continue;
+            }
             let art = self.posters.get(
                 THUMB | WANTED | season.catalog as u64,
                 season.title.poster.as_deref(),
@@ -1364,7 +1403,6 @@ impl Shell {
                 cx,
             );
             let row = self.wanted_row(season, art, (THUMB_WIDTH, THUMB_HEIGHT), cx);
-            let which = format!("wanted-{}-{}", season.catalog, season.season);
             list = list.child(hold.part(which, row));
         }
         if shown.is_empty() && waiting.is_empty() && self.downloads.loaded {

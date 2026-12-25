@@ -3,6 +3,8 @@
 //! notifications, and where the disk space goes, with controls to pause
 //! background work and clear the media cache.
 
+use std::time::Duration;
+
 use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, ScrollHandle,
     SharedString, Window, div, prelude::*, px, rgb,
@@ -16,7 +18,7 @@ use torflix_torrent::Cache;
 use crate::background::Command as BackgroundCommand;
 use crate::background::readiness::{Show, shows};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
-use crate::ui::home::{Page, Shell};
+use crate::ui::home::{NEWS, Page, Shell};
 use crate::ui::library::Open;
 use crate::ui::status::{ago, air_day, now_ms, of};
 use crate::ui::style;
@@ -57,6 +59,37 @@ pub struct Usage {
     pub downloads: u64,
     /// The cache was measured: on a slow disk that takes a while.
     pub measured: bool,
+}
+
+/// The cache is measured by reading its whole folder: at most this often.
+pub(crate) const MEASURED_EVERY: Duration = Duration::from_secs(5);
+
+/// One reading of the page at a time, and one more after it if it was asked
+/// for meanwhile.
+#[derive(Default)]
+pub(crate) struct Loading {
+    pub(crate) on: bool,
+    /// Asked for again, and whether by opening the page.
+    again: Option<bool>,
+    /// Times it was read, for the tests.
+    pub times: usize,
+}
+
+/// One measure of the cache at a time, and one more after it if something
+/// changed meanwhile.
+#[derive(Default)]
+pub(crate) struct Measuring {
+    running: bool,
+    again: bool,
+    /// Times it was measured, for the tests.
+    pub times: usize,
+}
+
+/// Takes in what was read, and says whether it is another than before.
+pub(crate) fn take<T: PartialEq>(shown: &mut T, read: T) -> bool {
+    let other = *shown != read;
+    *shown = read;
+    other
 }
 
 /// The episode a notification is about, "12:1:3", when it is about one.
@@ -105,6 +138,13 @@ pub struct ActivityPage {
     /// The series its notifications are about, followed still or not.
     pub told_of: std::collections::HashMap<i64, torflix_store::TitleRef>,
     pub usage: Usage,
+    pub(crate) measuring: Measuring,
+    pub(crate) loading: Loading,
+    /// The minute it was read in last, since 1970.
+    minute: i64,
+    /// Rows made in the last frame.
+    #[cfg(test)]
+    pub(crate) rows_built: usize,
     /// The running preparation: info hash, done, total and rate.
     pub live: Option<(String, u64, u64, u64)>,
     pub loaded: bool,
@@ -133,6 +173,11 @@ impl ActivityPage {
             notifications: Vec::new(),
             told_of: Default::default(),
             usage: Usage::default(),
+            measuring: Measuring::default(),
+            loading: Loading::default(),
+            minute: 0,
+            #[cfg(test)]
+            rows_built: 0,
             live: None,
             loaded: false,
             unread: 0,
@@ -227,7 +272,28 @@ impl Shell {
 
     /// Background work changed something.
     pub(crate) fn background_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.news.settling {
+            self.news.more = true;
+            return;
+        }
+        self.news.settling = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(NEWS).await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.news.settling = false;
+                if std::mem::take(&mut shell.news.more) {
+                    shell.background_changed(window, cx);
+                }
+            });
+        })
+        .detach();
         self.count_unread(cx);
+        if std::mem::take(&mut self.news.downloads) {
+            self.reload_downloads(cx);
+        }
+        if std::mem::take(&mut self.news.library) && self.page != Page::Home {
+            self.refresh(None, window, cx);
+        }
         match self.page {
             // Up Next, Newly Available and Coming Soon follow schedules and finds.
             Page::Home => self.refresh(None, window, cx),
@@ -247,6 +313,13 @@ impl Shell {
         let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
+        let loading = &mut self.activity.loading;
+        if loading.on {
+            loading.again = Some(opened || loading.again == Some(true));
+            return;
+        }
+        loading.on = true;
+        loading.times += 1;
         let device = self.device.clone();
         let allowed = device.torrents_allowed || !self.config.peers.is_empty();
         let fullscreen = self.held_by_fullscreen();
@@ -276,7 +349,7 @@ impl Shell {
             for queued in r.jobs()? {
                 let name = |catalog: i64| -> anyhow::Result<String> {
                     Ok(r.catalog(catalog)?
-                        .map(|c| c.title.name)
+                        .map(|c| c.title.name.clone())
                         .unwrap_or_else(|| "a removed title".into()))
                 };
                 let mut work = None;
@@ -339,12 +412,8 @@ impl Shell {
                 downloads: r.download_usage()?,
             })
         });
-        let folder = self.config.folder();
-        let measured = cx
-            .background_executor()
-            .spawn(async move { Cache::usage_at(&folder) });
+        self.measure_cache(cx);
         cx.spawn(async move |this, cx| {
-            // The news first: how full the disk is comes when it is counted.
             let read = reply.await;
             let _ = this.update(cx, |shell, cx| match read {
                 Ok(read) if shell.profile.as_ref().map(|p| p.id) == Some(profile) => {
@@ -354,13 +423,17 @@ impl Shell {
                         shell.count_unread(cx);
                     }
                     let page = &mut shell.activity;
-                    page.shows = read.shows;
-                    page.plans = read.plans;
-                    page.told_of = read.told_of;
+                    // The page says how long ago things were, by the minute.
+                    let minute = now_ms() / 60_000;
+                    let mut changed = !std::mem::replace(&mut page.loaded, true)
+                        | take(&mut page.minute, minute)
+                        | take(&mut page.shows, read.shows)
+                        | take(&mut page.plans, read.plans)
+                        | take(&mut page.told_of, read.told_of);
                     if !read.queue.iter().any(|q| q.running) {
-                        page.live = None;
+                        changed |= page.live.take().is_some();
                     }
-                    page.queue = read.queue;
+                    changed |= take(&mut page.queue, read.queue);
                     let mut notifications = read.notifications;
                     // Marked read once they are on the page in front of the
                     // viewer: left before, they stay unread.
@@ -390,28 +463,66 @@ impl Shell {
                     // page marked read stays listed until it is left.
                     let listed: std::collections::HashSet<i64> =
                         notifications.iter().map(|n| n.id).collect();
-                    let kept = std::mem::take(&mut page.notifications)
-                        .into_iter()
-                        .filter(|n| page.fresh.contains(&n.id) && !listed.contains(&n.id));
+                    let kept = page.notifications.iter();
+                    let kept = kept
+                        .filter(|n| page.fresh.contains(&n.id) && !listed.contains(&n.id))
+                        .cloned();
                     notifications.extend(kept);
                     notifications.sort_by_key(|n| std::cmp::Reverse((n.created_ms, n.id)));
-                    page.notifications = notifications;
-                    page.usage.prepared = read.prepared;
-                    page.usage.downloads = read.downloads;
-                    page.loaded = true;
-                    cx.notify();
+                    changed |= take(&mut page.notifications, notifications)
+                        | take(&mut page.usage.prepared, read.prepared)
+                        | take(&mut page.usage.downloads, read.downloads);
+                    if changed {
+                        cx.notify();
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => shell.unread("Activity could not be read.", &e, cx),
             });
+            let _ = this.update(cx, |shell, cx| {
+                shell.activity.loading.on = false;
+                if let Some(opened) = shell.activity.loading.again.take() {
+                    shell.reload_activity(opened && shell.page == Page::Activity, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Count how full the disk is. The rest of the page does not wait for it.
+    fn measure_cache(&mut self, cx: &mut Context<Self>) {
+        let measuring = &mut self.activity.measuring;
+        if measuring.running {
+            measuring.again = true;
+            return;
+        }
+        measuring.running = true;
+        measuring.times += 1;
+        let folder = self.config.folder();
+        let measured = cx
+            .background_executor()
+            .spawn(async move { Cache::usage_at(&folder) });
+        cx.spawn(async move |this, cx| {
             let (idle, active) = measured.await.unwrap_or_else(|e| {
                 log::warn!("Cannot measure the media cache: {e}");
                 (0, 0)
             });
             let _ = this.update(cx, |shell, cx| {
                 let usage = &mut shell.activity.usage;
+                let known = (usage.idle, usage.active, usage.measured);
                 (usage.idle, usage.active, usage.measured) = (idle, active, true);
-                cx.notify();
+                if known != (idle, active, true) {
+                    cx.notify();
+                }
+            });
+            cx.background_executor().timer(MEASURED_EVERY).await;
+            let _ = this.update(cx, |shell, cx| {
+                let measuring = &mut shell.activity.measuring;
+                measuring.running = false;
+                // Left meanwhile: the page measures as it opens.
+                if std::mem::take(&mut measuring.again) && shell.page == Page::Activity {
+                    shell.measure_cache(cx);
+                }
             });
         })
         .detach();
@@ -424,13 +535,14 @@ impl Shell {
             let (before, _) = Cache::usage_at(&folder)?;
             Cache::open(&folder, 0)?;
             let (after, _) = Cache::usage_at(&folder)?;
-            std::io::Result::Ok(before.saturating_sub(after))
+            std::io::Result::Ok((before.saturating_sub(after), after))
         });
         cx.spawn(async move |this, cx| {
             let cleared = cleared.await;
             let _ = this.update(cx, |shell, cx| {
                 match cleared {
-                    Ok(bytes) => {
+                    Ok((bytes, left)) => {
+                        shell.activity.usage.idle = left;
                         shell.notice = format!(
                             "Cleared {} from the media cache. Episodes are saved ahead again later.",
                             style::size(bytes)
@@ -896,14 +1008,14 @@ impl Shell {
 
         // Followed series, by what the viewer can do with each: watch it
         // now, wait for a source, wait for it to air.
-        let shows = self.activity.shows.clone();
+        let shows = std::mem::take(&mut self.activity.shows);
+        let mut names: std::collections::HashMap<&str, usize> = Default::default();
+        for show in &shows {
+            *names.entry(&show.follow.name).or_default() += 1;
+        }
         let hold = self.activity.hold.clone();
         let named = |show: &Show| {
-            let twice = shows
-                .iter()
-                .filter(|other| other.follow.name == show.follow.name)
-                .count()
-                > 1;
+            let twice = names[show.follow.name.as_str()] > 1;
             match show.title.as_ref().and_then(|t| t.year).filter(|_| twice) {
                 // Two series of one name are told apart by their year.
                 Some(year) => format!("{} ({year})", show.follow.name),
@@ -961,10 +1073,20 @@ impl Shell {
             .live
             .as_ref()
             .map(|(_, _, _, rate)| style::rate(*rate));
+        // Rows far out of view are not made, unless something other than eyes
+        // goes through them: Tab, once the keys are on something in the
+        // page, or a screen reader.
+        let seen = self.activity.focus.is_focused(window) && !window.is_a11y_active();
+        let far = hold.far(&self.activity.scroll, seen);
+        let rem = window.rem_size();
+        #[cfg(test)]
+        {
+            self.activity.rows_built = 0;
+        }
         let mut in_a_row = false;
         let mut last = None;
         let mut done = Vec::new();
-        for i in order {
+        for (at, i) in order.into_iter().enumerate() {
             let show = &shows[i];
             let part = group(&show.readiness);
             if part == Group::Done {
@@ -1012,8 +1134,16 @@ impl Shell {
                 }),
             };
             in_a_row |= fetched;
-            let row = self.show_row(i, show, named(show), live, window, cx);
             let which = format!("show-{}", show.follow.catalog);
+            if let Some(height) = far.gap(&which, at, rem * 5.) {
+                followed = followed.child(hold.gap(which, height));
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.activity.rows_built += 1;
+            }
+            let row = self.show_row(i, show, named(show), live, window, cx);
             followed = followed.child(hold.part(which, row));
         }
         if !done.is_empty() {
@@ -1051,6 +1181,8 @@ impl Shell {
                     .children(shows),
             );
         }
+        drop(names);
+        self.activity.shows = shows;
         let page = &self.activity;
         if page.shows.is_empty() && page.loaded {
             followed = followed.child(muted(
@@ -1152,12 +1284,23 @@ impl Shell {
         }
         // An episode with anything unread is new, its older news with it.
         let (mut fresh, mut earlier) = (false, false);
-        for (i, n, before) in rows {
+        for (at, (i, n, before)) in rows.into_iter().enumerate() {
             let n = &n;
             let read = n.read && before.iter().all(|e| e.read);
             match read {
                 true => earlier = true,
                 false => fresh = true,
+            }
+            // By what it is about, not its place: newer news moves it down.
+            let which = about(&n.key).unwrap_or_else(|| n.key.clone());
+            let what = format!("notification-{which}");
+            if let Some(height) = far.gap(&what, at, rem * 3.5) {
+                let gap = hold.gap(what, height);
+                match read {
+                    true => older = older.child(gap),
+                    false => notifications = notifications.child(gap),
+                }
+                continue;
             }
             let before = before
                 .iter()
@@ -1173,9 +1316,6 @@ impl Shell {
             let body = self.notice_body(n);
             // The rest of the row leads to the episode's page.
             let page = self.news_page(n);
-            // By what it is about, not its place: newer news moves it down.
-            let which = about(&n.key).unwrap_or_else(|| n.key.clone());
-            let what = format!("notification-{which}");
             let new = if read { "" } else { "New · " };
             let text = format!(
                 "{new}{} · {}{}{}{}",

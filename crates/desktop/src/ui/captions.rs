@@ -199,6 +199,26 @@ fn next_size(size: u8, larger: bool) -> Option<u8> {
     }
 }
 
+/// The subtitles in a file of the viewer's, if that is what it holds.
+fn read_local(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    std::fs::metadata(path)
+        .map_err(|_| "Cannot find that file".to_owned())
+        .and_then(|m| {
+            if m.len() > MAX_LOCAL {
+                Err("That file is too large for subtitles".to_owned())
+            } else {
+                std::fs::read(path).map_err(|e| {
+                    log::warn!("Cannot read the subtitle file: {e}");
+                    "It could not be read".to_owned()
+                })
+            }
+        })
+        .and_then(|bytes| {
+            let hint = path.extension().and_then(|e| e.to_str());
+            validate(&bytes, hint).map(|(_, text)| text.into_bytes())
+        })
+}
+
 impl Shell {
     pub(crate) fn prepared(&mut self, prepared: Prepared) {
         let Some(session) = &mut self.session else {
@@ -436,22 +456,28 @@ impl Shell {
     }
 
     pub(crate) fn add_subtitle_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let read = std::fs::metadata(&path)
-            .map_err(|_| "Cannot find that file".to_owned())
-            .and_then(|m| {
-                if m.len() > MAX_LOCAL {
-                    Err("That file is too large for subtitles".to_owned())
-                } else {
-                    std::fs::read(&path).map_err(|e| {
-                        log::warn!("Cannot read the subtitle file: {e}");
-                        "It could not be read".to_owned()
-                    })
+        let id = self.session.as_ref().map(|s| s.id);
+        let from = path.clone();
+        // The window does not wait for its drive.
+        let read = cx.background_spawn(async move { read_local(&from) });
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                // For the film it was chosen for, if that still plays.
+                if shell.session.as_ref().map(|s| s.id) == id {
+                    shell.local_subtitles(path, read, cx);
                 }
-            })
-            .and_then(|bytes| {
-                let hint = path.extension().and_then(|e| e.to_str());
-                validate(&bytes, hint).map(|(_, text)| text.into_bytes())
             });
+        })
+        .detach();
+    }
+
+    fn local_subtitles(
+        &mut self,
+        path: PathBuf,
+        read: Result<Vec<u8>, String>,
+        cx: &mut Context<Self>,
+    ) {
         let bytes = match read {
             Ok(bytes) => bytes,
             Err(e) => {

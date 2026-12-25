@@ -339,11 +339,12 @@ fn save(env: &Env, plan: &PrefetchPlan, state: PlanState, done: u64, seconds: u3
             Some(watching) => watching.upcoming(r, now_ms())?,
             None => None,
         };
-        let episodes = r.catalog(link.id)?.map(|c| c.episodes).unwrap_or_default();
+        let catalog = r.catalog(link.id)?;
+        let episodes = catalog.as_ref().map_or(&[][..], |c| &c.episodes);
         for owner in owners {
             // One that comes after the episode they watch next is no news.
             let watched = r.watched_episodes(owner, link.id)?;
-            if next_episode(&episodes, &watched) != Some(number) {
+            if next_episode(episodes, &watched) != Some(number) {
                 continue;
             }
             // Not in the middle of the episode before it: the player offers

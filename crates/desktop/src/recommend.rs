@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gpui::BackgroundExecutor;
+use serde::{Deserialize, Serialize};
 use torflix_core::ProfileId;
 use torflix_core::catalog::{TitleKind, ids};
 use torflix_core::policy::suggest::{Candidate, Key, Past, Taste};
@@ -24,6 +25,8 @@ use torflix_store::{
     Because, Card, Comparison, POPULAR, Picked, Repo, Shown, Side, Store, TitleRef, Vote, seed_key,
     seed_name,
 };
+
+use crate::updates::VERSION;
 
 pub use torflix_recommend::shelves::{
     DIFFERENT, FOR_YOU, INTERESTS, LESSER_KNOWN, NEW, SHOWN, SHOWN_NEW,
@@ -105,7 +108,7 @@ fn describe(r: &Repo, key: Key) -> Result<Option<Described>> {
         return Ok(None);
     };
     Ok(r.catalog(id)?.map(|saved| {
-        let title = saved.title;
+        let title = &saved.title;
         let job = match key.0 {
             TitleKind::Movie => "Director",
             TitleKind::Series => "Creator",
@@ -117,9 +120,9 @@ fn describe(r: &Repo, key: Key) -> Result<Option<Described>> {
         Described {
             makers: names(&|c| !c.cast && c.role == job),
             cast: names(&|c| c.cast),
-            overview: title.overview,
-            genres: title.genres,
-            language: title.original_language.unwrap_or_default(),
+            overview: title.overview.clone(),
+            genres: title.genres.clone(),
+            language: title.original_language.clone().unwrap_or_default(),
             year: title.year,
         }
     }))
@@ -304,6 +307,42 @@ fn saved(shelves: Vec<Shelf>) -> Vec<Kept> {
         .collect()
 }
 
+/// What the shelves in the database were made from, kept beside them so
+/// that a start finds them as they were left. Another version of Torflix may
+/// choose otherwise from the same things, and makes its own.
+#[derive(Serialize, Deserialize)]
+struct Round {
+    app: String,
+    stamp: u64,
+    /// As [`seed_name`] writes them.
+    unknown: Vec<String>,
+    numberless: Vec<u32>,
+    model: bool,
+    index: Option<IndexAbout>,
+}
+
+impl Round {
+    /// The one the shelves of `profile` are from. One that cannot be read
+    /// is no round.
+    fn saved(r: &Repo, profile: ProfileId) -> Result<Option<Self>> {
+        let round = r.round(profile)?;
+        let round = round.and_then(|text| serde_json::from_str::<Self>(&text).ok());
+        Ok(round.filter(|round| round.app == VERSION))
+    }
+
+    fn made(self) -> Made {
+        Made {
+            stamp: self.stamp,
+            changed: false,
+            unknown: self.unknown.iter().filter_map(|s| seed_key(s)).collect(),
+            numberless: self.numberless,
+            model: self.model,
+            index: self.index,
+            failed: None,
+        }
+    }
+}
+
 /// What one round came to.
 pub struct Made {
     /// What it was made from: see [`make`].
@@ -420,8 +459,15 @@ struct Gathered {
     failed: Option<String>,
 }
 
-/// Read all of it, unless it is the very same as last time, as `last` says.
-/// `lists` asks for TMDB's lists even where a model does without them.
+/// Read, or known from before.
+enum Found {
+    Same(Option<Round>),
+    New(Box<Gathered>),
+}
+
+/// Read all of it, unless it is the very same as last time, as `last` says,
+/// or without one the round the shelves were left by. `lists` asks for
+/// TMDB's lists even where a model does without them.
 async fn gather(
     store: &Store,
     executor: &BackgroundExecutor,
@@ -429,22 +475,31 @@ async fn gather(
     profile: ProfileId,
     last: Option<u64>,
     lists: bool,
-) -> Result<Option<Gathered>> {
+) -> Result<Found> {
     let wants_lists = lists;
     let now = torflix_store::now_ms();
     let (file, index) = (model_file(&data), catalog_folder(&data).in_use());
     let marks = [mark(&file), index.as_deref().and_then(mark)];
-    let (input, lists) = store
+    let fresh = last.is_none() && !wants_lists;
+    let (input, lists, left) = store
         .run(move |r| {
             r.forget_cards(now - CARDS_KEPT_MS)?;
             r.forget_imdb_links(now - CARDS_KEPT_MS)?;
-            Ok((Input::read(r, profile, now)?, r.suggestions_changed()?))
+            let left = match fresh {
+                true => Round::saved(r, profile)?,
+                false => None,
+            };
+            let input = Input::read(r, profile, now)?;
+            Ok((input, r.suggestions_changed()?, left))
         })
         .await?;
     // The lists matter with a model too: it may turn out to be damaged.
     let stamp = input.stamp(profile, &marks, lists);
     if last == Some(stamp) {
-        return Ok(None);
+        return Ok(Found::Same(None));
+    }
+    if let Some(left) = left.filter(|left| left.stamp == stamp) {
+        return Ok(Found::Same(Some(left)));
     }
     let had = marks[0].is_some();
     let (model, index) = executor
@@ -496,7 +551,7 @@ async fn gather(
         unknown.clear();
     }
     told.extend(more);
-    Ok(Some(Gathered {
+    Ok(Found::New(Box::new(Gathered {
         tools: Tools {
             input,
             model,
@@ -507,11 +562,12 @@ async fn gather(
         stamp,
         unknown,
         failed: (!failed.is_empty()).then(|| failed.join("; ")),
-    }))
+    })))
 }
 
 /// Make a profile's suggestions and save them, unless they were made from
-/// the very same things last time, as `last` says.
+/// the very same things last time, as `last` says. Without one, those in the
+/// database stay if they were.
 pub async fn make(
     store: &Store,
     executor: &BackgroundExecutor,
@@ -519,15 +575,14 @@ pub async fn make(
     profile: ProfileId,
     last: Option<u64>,
 ) -> Result<Option<Made>> {
-    let gathered = gather(store, executor, data, profile, last, false).await?;
-    let Some(Gathered {
+    let Gathered {
         tools,
         stamp,
         unknown,
         failed,
-    }) = gathered
-    else {
-        return Ok(None);
+    } = match gather(store, executor, data, profile, last, false).await? {
+        Found::New(gathered) => *gathered,
+        Found::Same(left) => return Ok(left.map(Round::made)),
     };
     let about = tools.index.as_ref().map(|i| i.about().clone());
     let alone = tools.model.is_none();
@@ -537,8 +592,22 @@ pub async fn make(
             (saved(made), numberless)
         })
         .await;
+    let round = Round {
+        app: VERSION.into(),
+        stamp,
+        unknown: unknown.into_iter().map(seed_name).collect(),
+        numberless,
+        model: !alone,
+        index: about,
+    };
+    // A file that could not be read is tried again, and said to be so.
+    let kept = failed
+        .is_none()
+        .then(|| serde_json::to_string(&round))
+        .transpose()?;
     let changed = store
         .run(move |r| {
+            r.save_round(profile, kept.as_deref())?;
             let mut changed = false;
             for (shelf, _) in SHELVES {
                 let made = shelves.iter().find(|(id, ..)| *id == shelf);
@@ -550,13 +619,9 @@ pub async fn make(
         })
         .await?;
     Ok(Some(Made {
-        stamp,
         changed,
-        unknown,
-        numberless,
-        model: !alone,
-        index: about,
         failed,
+        ..round.made()
     }))
 }
 
@@ -617,8 +682,10 @@ pub async fn pair(
     turn: usize,
     swap: bool,
 ) -> Result<Option<(Side, Side)>> {
-    let gathered = gather(store, executor, data, profile, None, true).await?;
-    let tools = gathered.context("Nothing to compare")?.tools;
+    let Found::New(gathered) = gather(store, executor, data, profile, None, true).await? else {
+        anyhow::bail!("Nothing to compare");
+    };
+    let tools = gathered.tools;
     let made = executor.spawn(async move {
         let mut tools = tools;
         // One way knows series far better than films: only like is set
@@ -1063,5 +1130,96 @@ pub fn reason(because: &Because, most: usize) -> String {
         ([one], 0) => format!("Like {one}"),
         ([all @ .., last], 0) => format!("Like {} and {last}", all.join(", ")),
         (names, more) => format!("Like {} and {more} more", names.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+    use torflix_store::Db;
+
+    use super::*;
+
+    fn listed(tmdb_id: u64) -> TitleRef {
+        TitleRef {
+            kind: TitleKind::Movie,
+            tmdb_id,
+            name: format!("Film {tmdb_id}"),
+            year: Some(2020),
+            overview: String::new(),
+            poster: None,
+            genres: vec!["Drama".into()],
+        }
+    }
+
+    /// A start finds the shelves as they were left, and makes them anew only
+    /// when something they are made from changed.
+    #[gpui::test]
+    async fn a_start_leaves_the_shelves_as_they_are(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let data = tempfile::tempdir().unwrap();
+        let folder = data.path().to_path_buf();
+        let store = Store::spawn(Db::open_in_memory().unwrap());
+        let list = |ids: std::ops::Range<u64>| {
+            let titles: Vec<TitleRef> = ids.map(listed).collect();
+            store
+                .run_blocking(move |r| r.save_suggestions(POPULAR, &titles))
+                .unwrap();
+        };
+        list(1..9);
+        let ada = store
+            .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+            .unwrap();
+        let executor = cx.background_executor.clone();
+        let picks = || {
+            store
+                .run_blocking(move |r| r.picks(ada, FOR_YOU))
+                .unwrap()
+                .len()
+        };
+        let start = async || {
+            make(&store, &executor, folder.clone(), ada, None)
+                .await
+                .unwrap()
+                .expect("what the shelves were made with")
+        };
+
+        let first = start().await;
+        assert!(first.changed);
+        assert_eq!(picks(), 8);
+        // Taken away behind its back: a round that is not made again does
+        // not bring them back.
+        store
+            .run_blocking(move |r| r.save_picks(ada, FOR_YOU, &[]))
+            .unwrap();
+        let second = start().await;
+        assert!(!second.changed);
+        assert_eq!((second.stamp, picks()), (first.stamp, 0));
+        assert!(second.unknown == first.unknown && second.numberless == first.numberless);
+
+        // Another list, and they are made.
+        list(1..7);
+        let third = start().await;
+        assert!(third.changed);
+        assert_eq!(picks(), 6);
+        // The same by a model that cannot be read. It is tried at each
+        // start, and the page can say why each time.
+        std::fs::write(model_file(&folder), b"no model").unwrap();
+        for _ in 0..2 {
+            assert!(start().await.failed.is_some());
+        }
+        std::fs::remove_file(model_file(&folder)).unwrap();
+        assert!(start().await.failed.is_none());
+
+        // Another version of Torflix makes its own.
+        store
+            .run_blocking(move |r| {
+                let round = r.round(ada)?.unwrap();
+                r.save_picks(ada, FOR_YOU, &[])?;
+                r.save_round(ada, Some(&round.replace(VERSION, "0.0.1")))
+            })
+            .unwrap();
+        assert!(start().await.changed);
+        assert_eq!(picks(), 6);
     }
 }

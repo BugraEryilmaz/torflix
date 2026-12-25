@@ -129,10 +129,17 @@ pub(crate) fn load(
         if offers.contains(&id) {
             saved.follow_offers.push((id, title.name.clone()));
         }
-        let watched = r.watched_episodes(profile, id)?;
-        let next = next_episode(&catalog.episodes, &watched);
-        let left: Option<SharedString> =
-            left(&catalog.episodes, &watched, now).map(|left| left.label().into());
+        // What is followed was gone through just above.
+        let (watched, next, left) = match followed.get(&id) {
+            Some(show) => (show.watched.clone(), show.next, show.left),
+            None => {
+                let watched = r.watched_episodes(profile, id)?;
+                let next = next_episode(&catalog.episodes, &watched);
+                let left = left(&catalog.episodes, &watched, now);
+                (watched.into(), next, left)
+            }
+        };
+        let left: Option<SharedString> = left.map(|left| left.label().into());
         if let Some(left) = &left {
             saved.left.insert(id, left.clone());
         }
@@ -663,7 +670,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.credentials.get(TMDB).is_none() {
+        if !self.credentials.has(TMDB) {
             self.end_handoff(window, cx);
             self.report(
                 format!(

@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use torflix_core::WorkId;
@@ -35,12 +35,14 @@ use platform::credentials::Credentials;
 use platform::paths::Paths;
 use platform::startup::Startup;
 use platform::{instance, tray};
+use ui::bench::Of;
 use ui::home::{Services, Shell, Start};
 
 const USAGE: &str = "Usage: torflix-desktop [<video file|file.torrent|magnet:...>]... \
                      [--profile NAME] [--data-dir DIR] [--play] [--peer ADDR]... [--cache DIR] \
                      [--cache-limit MIB] [--samples N] [--artwork-delay MS] [--no-tray] \
-                     [--background] [--hidden] [--bench-scroll SECONDS] [--version] \
+                     [--background] [--hidden] [--bench-scroll SECONDS \
+                     [--bench-of shelf|home|activity|activity-tab|pages|idle]] [--version] \
                      [--trailer-program]";
 
 /// Where torrents are cached and which peers they use.
@@ -79,6 +81,7 @@ struct Args {
     /// Torflix at sign-in.
     hidden: bool,
     bench: Option<f64>,
+    bench_of: Of,
 }
 
 fn args() -> Result<Args, String> {
@@ -99,6 +102,7 @@ fn args() -> Result<Args, String> {
         background: false,
         hidden: false,
         bench: None,
+        bench_of: Of::default(),
     };
     fn value<T: std::str::FromStr>(arg: Option<String>, error: &str) -> Result<T, String> {
         arg.and_then(|a| a.parse().ok())
@@ -148,6 +152,12 @@ fn args() -> Result<Args, String> {
                     return Err("--bench-scroll takes a positive number of seconds".into());
                 }
                 parsed.bench = Some(seconds)
+            }
+            "--bench-of" => {
+                parsed.bench_of = value(
+                    args.next(),
+                    "--bench-of takes shelf, home, activity, activity-tab, pages or idle",
+                )?
             }
             _ if arg.starts_with("--") => return Err(format!("Unexpected option {arg}")),
             _ => parsed.inputs.push(arg),
@@ -299,6 +309,7 @@ fn use_bundled_vulkan_driver() {
 }
 
 fn main() {
+    let launched = Instant::now();
     #[cfg(target_os = "macos")]
     use_bundled_vulkan_driver();
     let args = args().unwrap_or_else(|error| {
@@ -362,80 +373,86 @@ fn main() {
         };
         play.get_or_insert(work);
     }
-    let start =
-        Start::load(&store, args.profile.clone()).unwrap_or_else(|e| fail(format!("{e:#}"), 1));
-    if args.play && start.active.is_none() {
-        fail("--play needs a profile: add --profile NAME", 2);
-    }
+    // Home is read, and the credential store reached, while the graphics
+    // start: none waits for the other.
+    let start = Start::load(&store, args.profile.clone());
+    std::thread::spawn(platform::credentials::reach);
     let play = play.filter(|_| args.play);
+    // Following and preparation run while the app does, but not in timed
+    // probe runs, which measure playback or drawing alone.
+    let timed = play.is_some() || (args.bench.is_some() && args.bench_of != Of::Idle);
     let http = torflix_providers::Http::new(None)
         .unwrap_or_else(|e| fail(format!("Cannot start the HTTP client: {e:#}"), 1));
     let http = std::sync::Arc::new(http);
-    let credentials = Credentials::os();
-    // Following and preparation run while the app does, but not in timed
-    // probe runs, which measure playback alone.
-    let (background, live) = if play.is_none() && args.bench.is_none() {
-        let live = std::sync::Arc::new(background::Live::new(http.clone(), &credentials, &device));
-        let background = background::Background::start(background::Setup {
-            store: store.clone(),
-            providers: live.clone(),
-            notifier: std::sync::Arc::new(platform::notify::Os),
-            http: http.clone(),
-            config: config.clone(),
-            device: device.clone(),
-            profile: start.active.as_ref().map(|a| a.profile.id),
-            battery: platform::power::on_battery,
-            fullscreen: platform::fullscreen::running,
-        });
-        (Some(background), Some(live))
-    } else {
-        (None, None)
-    };
-    // Watch sync runs only for profiles the viewer linked, and not in timed
-    // probe runs.
-    let syncer =
-        (play.is_none() && args.bench.is_none()).then(|| sync::Syncer::start(store.clone()));
-    // Timed probe runs measure playback alone.
-    let updater = if play.is_none() && args.bench.is_none() {
-        updates::Updater::start(&paths, device.updates, relaunch)
-    } else {
-        Err("Not checked in timed runs".into())
-    };
-    let data_dir = paths.data.clone();
-    // Windows starts Torflix without options, so a run with a data folder of
-    // its own has nothing to register.
-    let startup = match data_root {
-        Some(_) => None,
-        None => Startup::installed(),
-    };
-    if let Some(startup) = &startup {
-        startup.follow();
-    }
-    let services = Services {
-        syncer,
-        updater,
-        startup,
-        store,
-        credentials,
-        paths,
-        config,
-        http,
-        samples: args.samples,
-        artwork_delay: args.artwork_delay,
-        background,
-        live,
-    };
-    let (bench, background, hidden, want_tray) =
-        (args.bench, args.background, args.hidden, args.tray);
-
-    let has_background = services.background.is_some();
     let (send, commands) = async_channel::unbounded();
     let second_launch = send.clone();
     instance.on_show(move || second_launch.try_send(tray::Command::Show).is_ok());
     gpui_platform::application().run(move |cx: &mut App| {
+        let start = start.wait().unwrap_or_else(|e| fail(format!("{e:#}"), 1));
+        if args.play && start.active.is_none() {
+            fail("--play needs a profile: add --profile NAME", 2);
+        }
+        let credentials = Credentials::os();
+        let (background, live) = if !timed {
+            let live =
+                std::sync::Arc::new(background::Live::new(http.clone(), &credentials, &device));
+            let background = background::Background::start(background::Setup {
+                store: store.clone(),
+                providers: live.clone(),
+                notifier: std::sync::Arc::new(platform::notify::Os),
+                http: http.clone(),
+                config: config.clone(),
+                device: device.clone(),
+                profile: start.active.as_ref().map(|a| a.profile.id),
+                battery: platform::power::on_battery,
+                fullscreen: platform::fullscreen::running,
+            });
+            (Some(background), Some(live))
+        } else {
+            (None, None)
+        };
+        // Watch sync runs only for profiles the viewer linked, and not in timed
+        // probe runs.
+        let syncer = (!timed).then(|| sync::Syncer::start(store.clone()));
+        // Timed probe runs measure playback alone.
+        let updater = if !timed {
+            updates::Updater::start(&paths, device.updates, relaunch)
+        } else {
+            Err("Not checked in timed runs".into())
+        };
+        let data_dir = paths.data.clone();
+        // Windows starts Torflix without options, so a run with a data folder
+        // of its own has nothing to register.
+        let startup = match data_root {
+            Some(_) => None,
+            None => Startup::installed(),
+        };
+        if let Some(startup) = &startup {
+            startup.follow();
+        }
+        let services = Services {
+            syncer,
+            updater,
+            startup,
+            store,
+            credentials,
+            paths,
+            config,
+            http,
+            samples: args.samples,
+            artwork_delay: args.artwork_delay,
+            background,
+            live,
+        };
+        let (bench, background, hidden, want_tray) =
+            (args.bench, args.background, args.hidden, args.tray);
+        let of = args.bench_of;
+
+        let has_background = services.background.is_some();
         ui::home::bind_keys(cx);
         // A scrolling measurement moves the shelves itself.
-        cx.set_reduce_motion(bench.is_some() || platform::motion::reduced());
+        let moves = bench.is_some() && !matches!(of, Of::Pages | Of::Idle);
+        cx.set_reduce_motion(moves || platform::motion::reduced());
         // A timed --play run has nothing to return to, so it skips the tray.
         let tray = if want_tray && play.is_none() {
             let paused = has_background.then_some(device.background_paused);
@@ -465,13 +482,17 @@ fn main() {
             },
             move |window, cx| {
                 window.set_window_title("Torflix");
-                if on_trial {
-                    // The database opened and the first frame was presented by
-                    // the time the second is drawn: this version works.
-                    window.on_next_frame(move |window, _| {
-                        window.on_next_frame(move |_, _| updates::confirm(&data_dir))
-                    });
-                }
+                // The first frame was presented by the time the second is
+                // drawn.
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, _| {
+                        log::info!("First frame after {} ms", launched.elapsed().as_millis());
+                        // The database opened too: this version works.
+                        if on_trial {
+                            updates::confirm(&data_dir);
+                        }
+                    })
+                });
                 let shell = cx.new(|cx| {
                     let mut shell = Shell::new(services, start, window, cx);
                     shell.tray = shell_tray;
@@ -481,8 +502,8 @@ fn main() {
                 });
                 let weak = shell.downgrade();
                 // Closing hides to the tray if the viewer wants that. Otherwise
-                // it quits, after libmpv has torn down its native window and
-                // the last progress is saved.
+                // it quits, hidden too, after libmpv has torn down its native
+                // window and the last progress is saved.
                 window.on_window_should_close(cx, move |window, cx| {
                     let hide = has_tray
                         && weak
@@ -501,7 +522,7 @@ fn main() {
                     }
                     if let Some(seconds) = bench {
                         // The first render requests the next frame.
-                        shell.bench(seconds);
+                        shell.bench(of, seconds, window, cx);
                     }
                 });
                 shell
@@ -513,6 +534,10 @@ fn main() {
             let _tray = tray;
             while let Ok(command) = commands.recv().await {
                 if matches!(command, tray::Command::Show) {
+                    // Its window is gone for good.
+                    if window.read_with(cx, |shell, _| shell.quitting)? {
+                        continue;
+                    }
                     tray::show(window.into(), cx)?;
                 }
                 window.update(cx, |shell, window, cx| match command {

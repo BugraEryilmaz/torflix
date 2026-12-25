@@ -354,11 +354,11 @@ pub(crate) fn wanted(r: &Repo, profile: ProfileId) -> anyhow::Result<Vec<WantedS
                             .id(ids::tmdb(saved.title.kind))
                             .and_then(|id| id.parse().ok())
                             .unwrap_or(0),
-                        name: saved.title.name,
+                        name: saved.title.name.clone(),
                         year: saved.title.year,
-                        overview: saved.title.overview,
-                        poster: saved.title.poster,
-                        genres: saved.title.genres,
+                        overview: saved.title.overview.clone(),
+                        poster: saved.title.poster.clone(),
+                        genres: saved.title.genres.clone(),
                     },
                     catalog: want.catalog,
                     season,

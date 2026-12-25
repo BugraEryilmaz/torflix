@@ -4,6 +4,8 @@
 //!
 //! [`Session::trailer`]: crate::ui::playback::Session::trailer
 
+use std::sync::Arc;
+
 use gpui::{AnyElement, Context, Window, prelude::*};
 use torflix_core::catalog::{TitleKind, Video, choose_trailer};
 
@@ -79,7 +81,7 @@ impl Shell {
             let _ = this.update(cx, |shell, cx| {
                 let view = shell.discover.title.as_mut();
                 if let Some(view) = view.filter(|view| view.catalog.id == id) {
-                    view.catalog.title.videos = Some(videos);
+                    Arc::make_mut(&mut view.catalog).title.videos = Some(videos);
                     cx.notify();
                 }
             });

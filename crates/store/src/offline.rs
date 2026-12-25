@@ -250,7 +250,7 @@ impl Repo<'_> {
     pub fn subtitle_delays(&self, media: &str) -> Result<Vec<(String, i64)>> {
         let mut statement = self
             .tx
-            .prepare("SELECT subtitle, delay_ms FROM subtitle_delays WHERE media = ?1")?;
+            .prepare_cached("SELECT subtitle, delay_ms FROM subtitle_delays WHERE media = ?1")?;
         let rows = statement.query_map(params![media], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

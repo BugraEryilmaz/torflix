@@ -170,7 +170,7 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_genre(i, cx))),
             );
         }
-        let tmdb = self.credentials.get(TMDB).is_some();
+        let tmdb = self.credentials.has(TMDB);
         // What is searched for sources now, beyond the free films.
         let saved = &self.settings_page.sources.saved;
         let indexers = saved.asked().count() + saved.feeds.len();
