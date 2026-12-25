@@ -96,6 +96,9 @@ fn judge_after() -> Duration {
 }
 /// Progress is saved and reported this often.
 const REPORT: Duration = Duration::from_secs(1);
+/// How long an engine that stopped may take to let go of its cache entry
+/// before the cache is tidied without it.
+const LET_GO: Duration = Duration::from_secs(2);
 /// An episode the disk has no room for waits this long before trying again.
 const ROOM_WAIT_MS: i64 = 3_600_000;
 /// More than this on disk beyond what is planned of a file is given back.
@@ -1157,6 +1160,13 @@ fn fetch(
     drop(beside);
     drop(engine);
     if !shares {
+        // The engine lets go of the entry a moment later. Whoever takes the
+        // transfers does not wait for that.
+        let entry = env.config.folder().join(&plan.info_hash);
+        let until = Instant::now() + LET_GO;
+        while Cache::in_use(&entry) && !cancel.is_cancelled() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         tidy(env, target(env));
     }
     // A swarm that never answered is told by all the time it was asked,

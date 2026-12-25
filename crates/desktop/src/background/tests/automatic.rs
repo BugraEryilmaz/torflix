@@ -362,6 +362,31 @@ fn each_series_gets_what_the_way_it_is_watched_asks_for() {
     block_on(background.stop());
 }
 
+/// Watched in a row from a torrent for each episode, the coming ones are
+/// searched for and fetched one after another: three, and no fourth.
+#[test]
+fn episodes_after_the_next_come_one_at_a_time() {
+    let mut place = Place::new();
+    let row = place.series("Row", &[400; 6], 2, false);
+    place.played(row, 1, 26);
+    place.played(row, 2, 2);
+    let background = place.start(Place::device(200));
+    let mut most = 0;
+    until("three episodes to be here", || {
+        let plans = place.plans(row);
+        let unfinished = plans.iter().filter(|(_, plan)| !plan.whole()).count();
+        assert!(unfinished <= 1, "{plans:?}");
+        most = most.max(plans.len());
+        plans.len() == 3 && unfinished == 0
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let whole = |n: u32| (n, "whole".to_owned());
+    assert_eq!(place.ready(row), [whole(3), whole(4), whole(5)]);
+    assert_eq!(most, 3);
+    assert_eq!(place.searches.searches.load(Ordering::SeqCst), 3);
+    block_on(background.stop());
+}
+
 /// On a cache with no room for a whole episode each series still gets a
 /// start, and an episode after the next is not begun.
 #[test]
