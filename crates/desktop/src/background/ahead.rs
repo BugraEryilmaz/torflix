@@ -145,7 +145,9 @@ impl Ahead {
 
     /// The player reported where it is, about twice a second.
     pub fn observe(&mut self, state: &Snapshot) {
-        let place = state.time.zip(state.duration);
+        // Before its first picture it may still be on its way to where the
+        // viewer left it.
+        let place = state.time.zip(state.duration).filter(|_| state.presented);
         if !self.begun && place.is_some_and(|(time, all)| self.sitting.observe(time, all)) {
             self.begun = true;
             self.foreground.shared.gate.lock().unwrap().watching = Some(self.watching.clone());

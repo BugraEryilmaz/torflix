@@ -306,6 +306,7 @@ impl Player {
             duration: Some(SECONDS),
             buffered: Some(self.at + ahead),
             starving,
+            presented: true,
             ..Default::default()
         });
     }
@@ -508,6 +509,49 @@ fn leaving_early_leaves_nothing_running() {
         setting.plan().is_none() && setting.store.run_blocking(|r| r.jobs()).unwrap().is_empty()
     });
     quiet("nothing more comes", || setting.arrived() == arrived);
+    block_on(background.stop());
+}
+
+/// The source found first has nobody left to send it. It is given up while
+/// the episode before it still plays, and another takes its place.
+#[test]
+fn a_dead_source_is_replaced_before_it_is_needed() {
+    let mut setting = setting(false, None);
+    let gone = tempfile::tempdir().unwrap();
+    let file = gone.path().join("Show.S01E02.1080p.WEB-DL.mkv");
+    std::fs::write(&file, matroska(77)).unwrap();
+    let seeder = Engine::new(gone.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+    let metainfo = seeder.seed(&file).unwrap();
+    drop(seeder);
+    let torrent = gone.path().join("gone.torrent");
+    std::fs::write(&torrent, &metainfo).unwrap();
+    let dead = torflix_torrent::saved(&metainfo).unwrap().info_hash;
+    let mut listed = setting.providers.listings[0].1.clone();
+    listed[0].name = "Show S01E02 720p WEB".into();
+    listed.push(listing(
+        "Show S01E02 1080p WEB-DL",
+        Locator::File(torrent.to_string_lossy().into_owned()),
+        "torznab",
+        Some(&dead),
+    ));
+    setting.providers = Arc::new(Fake {
+        listings: vec![("torznab", listed)],
+        searches: AtomicUsize::new(0),
+    });
+    let background = setting.background();
+    let mut player = setting.play(&background, 1 << 10);
+    player.watch(320., 60.);
+    until("the dead source to be tried", || {
+        setting
+            .second()
+            .is_some_and(|work| setting.torrent_of(work).0 == dead)
+    });
+    until("another one's start to be ready", || {
+        setting.torrent_of(setting.second().unwrap()).0 != dead
+            && matches!(setting.plan(), Some((PlanState::Ready, _)))
+    });
+    assert_eq!(setting.searches(), 2);
+    player.stop(&setting.store);
     block_on(background.stop());
 }
 
