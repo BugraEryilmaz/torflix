@@ -8,6 +8,7 @@
 //! and never logged.
 pub mod archive;
 pub mod catalog;
+pub mod indexers;
 pub mod introdb;
 pub mod matching;
 pub mod meta;

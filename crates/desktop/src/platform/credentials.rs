@@ -52,6 +52,82 @@ impl Backend for Keyring {
     }
 }
 
+/// Windows keeps at most 2560 bytes, 1280 UTF-16 units, in one credential.
+/// A longer secret, such as many indexers, is kept in pieces of this size.
+const PIECE: usize = 1200;
+/// What the credential holds instead of a secret kept in pieces, followed by
+/// which of two sets they are in and how many they are, as in `a7`.
+const IN_PIECES: &str = "\u{1}pieces:";
+
+fn pieces_of(secret: &str) -> Vec<String> {
+    // The Keychain has no such limit, and may ask for each entry.
+    if !cfg!(windows) {
+        return vec![secret.to_owned()];
+    }
+    let mut pieces = vec![String::new()];
+    let mut size = 0;
+    for c in secret.chars() {
+        size += c.len_utf16();
+        if size > PIECE {
+            pieces.push(String::new());
+            size = c.len_utf16();
+        }
+        pieces.last_mut().expect("never empty").push(c);
+    }
+    pieces
+}
+
+/// The names of the pieces a credential that holds `head` is kept in.
+fn piece_names(name: &str, head: Option<&str>) -> Vec<String> {
+    head.and_then(|h| {
+        let (set, count) = h.strip_prefix(IN_PIECES)?.split_at_checked(1)?;
+        let count: usize = count.parse().ok()?;
+        Some((0..count).map(|i| format!("{name}.{set}{i}")).collect())
+    })
+    .unwrap_or_default()
+}
+
+fn read_whole(backend: &dyn Backend, name: &str) -> Result<Option<String>, String> {
+    let head = backend.get(name)?;
+    let names = piece_names(name, head.as_deref());
+    if names.is_empty() {
+        return Ok(head);
+    }
+    let piece = |name: &String| backend.get(name)?.ok_or("a part of it is missing".into());
+    names.iter().map(piece).collect::<Result<_, _>>().map(Some)
+}
+
+/// Pieces go to the set not in use, so the secret there was stands until all
+/// of the new one is written.
+fn write_whole(backend: &dyn Backend, name: &str, secret: &str) -> Result<(), String> {
+    let head = backend.get(name)?;
+    let old = piece_names(name, head.as_deref());
+    let pieces = pieces_of(secret);
+    let (head, new) = if pieces.len() == 1 {
+        (secret.to_owned(), Vec::new())
+    } else {
+        let set = match old.first() {
+            Some(first) if *first == format!("{name}.a0") => 'b',
+            _ => 'a',
+        };
+        let head = format!("{IN_PIECES}{set}{}", pieces.len());
+        let names = piece_names(name, Some(&head));
+        (head, names)
+    };
+    let written = new
+        .iter()
+        .zip(&pieces)
+        .try_for_each(|(name, piece)| backend.set(name, piece))
+        .and_then(|()| backend.set(name, &head));
+    let unused = if written.is_ok() { &old } else { &new };
+    for name in unused {
+        if let Err(e) = backend.delete(name) {
+            log::warn!("Cannot remove an unused part of a credential: {e}");
+        }
+    }
+    written
+}
+
 pub struct Credentials {
     backend: Option<Box<dyn Backend>>,
     session: HashMap<String, String>,
@@ -103,7 +179,7 @@ impl Credentials {
             return Ok(Some(secret.clone()));
         }
         match &self.backend {
-            Some(backend) => backend.get(name),
+            Some(backend) => read_whole(&**backend, name),
             None => Ok(None),
         }
     }
@@ -111,7 +187,7 @@ impl Credentials {
     /// Save a secret. If the OS store refuses it, keep it for this session.
     pub fn set(&mut self, name: &str, secret: &str) -> Storage {
         if let Some(backend) = &self.backend {
-            match backend.set(name, secret) {
+            match write_whole(&**backend, name, secret) {
                 Ok(()) => {
                     self.session.remove(name);
                     return Storage::Os;
@@ -129,10 +205,14 @@ impl Credentials {
 
     pub fn delete(&mut self, name: &str) -> Result<(), String> {
         self.session.remove(name);
-        match &self.backend {
-            Some(backend) => backend.delete(name),
-            None => Ok(()),
-        }
+        let Some(backend) = &self.backend else {
+            return Ok(());
+        };
+        let head = backend.get(name)?;
+        backend.delete(name)?;
+        piece_names(name, head.as_deref())
+            .iter()
+            .try_for_each(|piece| backend.delete(piece))
     }
 }
 
@@ -147,6 +227,8 @@ mod tests {
     struct Memory {
         secrets: Rc<RefCell<HashMap<String, String>>>,
         refuse_writes: bool,
+        /// Refuse a piece with this in it.
+        refuse: Option<&'static str>,
     }
 
     impl Backend for Memory {
@@ -154,8 +236,12 @@ mod tests {
             Ok(self.secrets.borrow().get(name).cloned())
         }
         fn set(&self, name: &str, secret: &str) -> Result<(), String> {
-            if self.refuse_writes {
+            if self.refuse_writes || self.refuse.is_some_and(|r| secret.contains(r)) {
                 return Err("locked".into());
+            }
+            // As Windows does.
+            if secret.encode_utf16().count() > 1280 {
+                return Err("too long".into());
             }
             self.secrets.borrow_mut().insert(name.into(), secret.into());
             Ok(())
@@ -221,6 +307,37 @@ mod tests {
             }
         );
         assert_eq!(credentials.get("tmdb").as_deref(), Some("s3cret"));
+        assert!(memory.secrets.borrow().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_secret_is_kept_in_pieces() {
+        let memory = Memory::default();
+        let mut credentials = Credentials::with(Box::new(memory.clone()));
+        let kept = |name: &str| {
+            Credentials::with(Box::new(memory.clone()))
+                .read(name)
+                .unwrap()
+        };
+        let long = |c: char| format!("{c}\u{1f3ac}").repeat(1500);
+        for secret in [long('x'), long('y'), "short".to_owned(), long('z')] {
+            assert_eq!(credentials.set("sources", &secret), Storage::Os);
+            assert_eq!(kept("sources"), Some(secret.clone()));
+            // Nothing is left of the one before.
+            let entries = memory.secrets.borrow().len();
+            assert_eq!(entries, if secret == "short" { 1 } else { 5 });
+        }
+        // A write that stops half way leaves what there was.
+        let mut stopped = Credentials::with(Box::new(Memory {
+            refuse: Some("end"),
+            ..memory.clone()
+        }));
+        let stored = stopped.set("sources", &(long('w') + "end"));
+        assert!(matches!(stored, Storage::Session { .. }));
+        assert_eq!(kept("sources"), Some(long('z')));
+        assert_eq!(memory.secrets.borrow().len(), 5);
+        credentials.delete("sources").unwrap();
         assert!(memory.secrets.borrow().is_empty());
     }
 }

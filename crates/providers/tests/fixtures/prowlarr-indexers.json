@@ -1,0 +1,200 @@
+[
+  {
+    "indexerUrls": [
+      "https://archive.org/"
+    ],
+    "legacyUrls": [],
+    "definitionName": "internetarchive",
+    "language": "en-US",
+    "encoding": "Unicode (UTF-8)",
+    "enable": true,
+    "redirect": false,
+    "supportsRss": true,
+    "supportsSearch": true,
+    "supportsRedirect": false,
+    "supportsPagination": false,
+    "appProfileId": 1,
+    "protocol": "torrent",
+    "privacy": "public",
+    "priority": 25,
+    "downloadClientId": 0,
+    "added": "2026-12-25T06:55:23Z",
+    "sortName": "internet archive",
+    "name": "Internet Archive",
+    "fields": [
+      {
+        "order": 0,
+        "name": "definitionFile",
+        "value": "internetarchive",
+        "type": "textbox",
+        "advanced": false,
+        "hidden": "hidden",
+        "privacy": "normal",
+        "isFloat": false
+      },
+      {
+        "order": 1,
+        "name": "baseUrl",
+        "label": "Base Url",
+        "helpText": "Select which base url Prowlarr will use for requests to the site",
+        "type": "select",
+        "advanced": false,
+        "selectOptionsProviderAction": "getUrls",
+        "privacy": "normal",
+        "isFloat": false
+      }
+    ],
+    "implementationName": "Cardigann",
+    "implementation": "Cardigann",
+    "configContract": "CardigannSettings",
+    "infoLink": "https://wiki.servarr.com/prowlarr/supported-indexers#internetarchive",
+    "tags": [],
+    "id": 3
+  },
+  {
+    "indexerUrls": [
+      "https://knaben.org/"
+    ],
+    "legacyUrls": [],
+    "definitionName": "Knaben",
+    "language": "en-US",
+    "encoding": "Unicode (UTF-8)",
+    "enable": false,
+    "redirect": false,
+    "supportsRss": true,
+    "supportsSearch": true,
+    "supportsRedirect": false,
+    "supportsPagination": false,
+    "appProfileId": 1,
+    "protocol": "torrent",
+    "privacy": "public",
+    "priority": 25,
+    "downloadClientId": 0,
+    "added": "2026-12-25T06:55:23Z",
+    "sortName": "knaben",
+    "name": "Knaben",
+    "fields": [
+      {
+        "order": 0,
+        "name": "baseUrl",
+        "label": "Base Url",
+        "helpText": "Select which base url Prowlarr will use for requests to the site",
+        "type": "select",
+        "advanced": false,
+        "selectOptionsProviderAction": "getUrls",
+        "privacy": "normal",
+        "isFloat": false
+      }
+    ],
+    "implementationName": "Knaben",
+    "implementation": "Knaben",
+    "configContract": "NoAuthTorrentBaseSettings",
+    "infoLink": "https://wiki.servarr.com/prowlarr/supported-indexers#knaben",
+    "tags": [],
+    "id": 2
+  },
+  {
+    "indexerUrls": [
+      "https://nyaa.si/"
+    ],
+    "legacyUrls": [],
+    "definitionName": "nyaasi",
+    "language": "en-US",
+    "encoding": "Unicode (UTF-8)",
+    "enable": true,
+    "redirect": false,
+    "supportsRss": true,
+    "supportsSearch": true,
+    "supportsRedirect": false,
+    "supportsPagination": false,
+    "appProfileId": 1,
+    "protocol": "torrent",
+    "privacy": "public",
+    "priority": 25,
+    "downloadClientId": 0,
+    "added": "2026-12-25T06:55:23Z",
+    "sortName": "my nyaa co",
+    "name": "My Nyaa & co",
+    "fields": [
+      {
+        "order": 0,
+        "name": "definitionFile",
+        "value": "nyaasi",
+        "type": "textbox",
+        "advanced": false,
+        "hidden": "hidden",
+        "privacy": "normal",
+        "isFloat": false
+      },
+      {
+        "order": 1,
+        "name": "baseUrl",
+        "label": "Base Url",
+        "helpText": "Select which base url Prowlarr will use for requests to the site",
+        "type": "select",
+        "advanced": false,
+        "selectOptionsProviderAction": "getUrls",
+        "privacy": "normal",
+        "isFloat": false
+      }
+    ],
+    "implementationName": "Cardigann",
+    "implementation": "Cardigann",
+    "configContract": "CardigannSettings",
+    "infoLink": "https://wiki.servarr.com/prowlarr/supported-indexers#nyaasi",
+    "tags": [],
+    "id": 4
+  },
+  {
+    "indexerUrls": [
+      ""
+    ],
+    "legacyUrls": [],
+    "definitionName": "Newznab",
+    "language": "en-US",
+    "encoding": "Unicode (UTF-8)",
+    "enable": true,
+    "redirect": true,
+    "supportsRss": true,
+    "supportsSearch": true,
+    "supportsRedirect": true,
+    "supportsPagination": true,
+    "appProfileId": 1,
+    "protocol": "usenet",
+    "privacy": "private",
+    "priority": 25,
+    "downloadClientId": 0,
+    "added": "2026-12-25T06:55:23Z",
+    "sortName": "some usenet",
+    "name": "Some Usenet",
+    "fields": [
+      {
+        "order": 0,
+        "name": "baseUrl",
+        "label": "Url",
+        "value": "http://127.0.0.1:1",
+        "type": "textbox",
+        "advanced": false,
+        "privacy": "normal",
+        "isFloat": false
+      },
+      {
+        "order": 2,
+        "name": "apiKey",
+        "label": "API Key",
+        "helpText": "Site API Key",
+        "value": "********",
+        "type": "textbox",
+        "advanced": false,
+        "privacy": "apiKey",
+        "isFloat": false
+      }
+    ],
+    "implementationName": "Newznab",
+    "implementation": "Newznab",
+    "configContract": "NewznabSettings",
+    "infoLink": "https://wiki.servarr.com/prowlarr/supported-indexers#newznab",
+    "tags": [],
+    "id": 1
+  }
+]

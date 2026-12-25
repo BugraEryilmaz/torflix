@@ -4,7 +4,9 @@
 //!
 //! Torznab endpoints and feeds can carry keys in their URLs, so they live in
 //! the OS credential store as one JSON secret, never in the database or the
-//! logs. PeerTube instances and the Archive switch are device settings.
+//! logs. The indexers of a connected Jackett or Prowlarr are endpoints like
+//! any other, kept in step with its list. PeerTube instances and the Archive
+//! switch are device settings.
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
@@ -29,6 +31,7 @@ use torflix_core::policy::torrent::{TorrentFile, choose_video, named_video, side
 use torflix_core::{DeviceSettings, ProfileSettings};
 use torflix_player::Source;
 use torflix_providers::Http;
+use torflix_providers::indexers::{self, Indexer, Place, Program};
 use torflix_providers::matching::{EpisodeWant, episode_mismatch};
 use torflix_providers::search::{Endpoint, FeedSource, Fetched, Request, Sources};
 use torflix_providers::torznab::{IdKind, SeriesId};
@@ -170,8 +173,48 @@ pub const FILM_SECONDS: u64 = 100 * 60;
 pub struct SavedEndpoint {
     pub label: String,
     pub url: String,
+    /// None for an indexer of a connected program, whose key it is.
     #[serde(default)]
     pub key: Option<String>,
+    /// The viewer turned it off: it keeps its place and is not asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+    /// The program it belongs to no longer lists it: it keeps its place, is
+    /// not asked, and is again once it is back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
+/// A Jackett or Prowlarr whose indexers are read from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProgram {
+    pub program: Program,
+    /// Its own address, as [`indexers::root`] gives it.
+    pub url: String,
+    pub key: String,
+}
+
+impl SavedProgram {
+    /// Where in this program `endpoint` leads, if to it. The same key tells
+    /// it under another of the computer's names.
+    pub fn holds(&self, endpoint: &SavedEndpoint) -> Option<Place> {
+        let place = indexers::place(&endpoint.url)?;
+        let key = endpoint.key.as_ref().or(place.key.as_ref());
+        let ours = place.program == self.program
+            && (indexers::same_root(&place.root, &self.url) || key == Some(&self.key));
+        ours.then_some(place)
+    }
+}
+
+/// What reading a program's list changed, by label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub added: Vec<String>,
+    /// No longer listed, or listed again.
+    pub gone: Vec<String>,
+    pub back: Vec<String>,
+    /// Endpoints left out because they asked the same indexers once more.
+    pub twice: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +230,8 @@ pub struct Saved {
     pub torznab: Vec<SavedEndpoint>,
     #[serde(default)]
     pub feeds: Vec<SavedFeed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<SavedProgram>,
 }
 
 impl Saved {
@@ -212,6 +257,103 @@ impl Saved {
         let json = serde_json::to_string(self).expect("serializable");
         credentials.set(SECRET, &json)
     }
+
+    /// The endpoints a search asks.
+    pub fn asked(&self) -> impl Iterator<Item = &SavedEndpoint> {
+        self.torznab.iter().filter(|e| !e.off && !e.gone)
+    }
+
+    /// The connected program that `endpoint` belongs to.
+    pub fn program_of(&self, endpoint: &SavedEndpoint) -> Option<&SavedProgram> {
+        self.programs.iter().find(|p| p.holds(endpoint).is_some())
+    }
+
+    /// Keep `program`, and bring its endpoints in step with the indexers it
+    /// lists. One that is here already, entered by hand or read before,
+    /// keeps its label and its place in the order. One not listed stays, and
+    /// is not asked. New ones take the place of an endpoint that asked all of
+    /// them at once, which goes, or else come last.
+    pub fn connect(&mut self, program: SavedProgram, listed: &[Indexer]) -> Changes {
+        let known = self.programs.iter().position(|p| {
+            p.program == program.program
+                && (p.key == program.key || indexers::same_root(&p.url, &program.url))
+        });
+        // Its address or its key may be another than before.
+        let before = match known {
+            Some(i) => Some(std::mem::replace(&mut self.programs[i], program.clone())),
+            None => {
+                self.programs.push(program.clone());
+                None
+            }
+        };
+        let mut changes = Changes::default();
+        let mut seen: Vec<String> = Vec::new();
+        let mut new_at = None;
+        let mut kept: Vec<SavedEndpoint> = Vec::new();
+        for mut endpoint in std::mem::take(&mut self.torznab) {
+            let place = program
+                .holds(&endpoint)
+                .or_else(|| before.as_ref()?.holds(&endpoint));
+            match place.map(|p| p.id) {
+                None => kept.push(endpoint),
+                Some(None) if listed.is_empty() => kept.push(endpoint),
+                Some(None) => {
+                    new_at.get_or_insert(kept.len());
+                    changes.twice.push(endpoint.label);
+                }
+                Some(Some(id)) if seen.contains(&id) => changes.twice.push(endpoint.label),
+                Some(Some(id)) => {
+                    let gone = !listed.iter().any(|i| i.id == id);
+                    if gone != endpoint.gone {
+                        let moved = if gone {
+                            &mut changes.gone
+                        } else {
+                            &mut changes.back
+                        };
+                        moved.push(endpoint.label.clone());
+                    }
+                    endpoint.gone = gone;
+                    endpoint.url = program.program.endpoint(&program.url, &id);
+                    endpoint.key = None;
+                    seen.push(id);
+                    kept.push(endpoint);
+                }
+            }
+        }
+        let new = listed.iter().filter(|i| !seen.contains(&i.id));
+        for (at, indexer) in (new_at.unwrap_or(kept.len())..).zip(new) {
+            let label = free_label(&indexer.name, &kept);
+            changes.added.push(label.clone());
+            let endpoint = SavedEndpoint {
+                label,
+                url: program.program.endpoint(&program.url, &indexer.id),
+                ..Default::default()
+            };
+            kept.insert(at, endpoint);
+        }
+        self.torznab = kept;
+        changes
+    }
+
+    /// Forget the program at `url` with its key, and its endpoints, which
+    /// need that key.
+    pub fn disconnect(&mut self, url: &str) {
+        let Some(at) = self.programs.iter().position(|p| p.url == url) else {
+            return;
+        };
+        let program = self.programs.remove(at);
+        self.torznab.retain(|e| program.holds(e).is_none());
+    }
+}
+
+/// `name`, or with a number after it when an endpoint has that label: health
+/// and trust go by the label.
+fn free_label(name: &str, taken: &[SavedEndpoint]) -> String {
+    let free = |label: &String| !taken.iter().any(|e| e.label.eq_ignore_ascii_case(label));
+    std::iter::once(name.to_owned())
+        .chain((2..).map(|n| format!("{name} {n}")))
+        .find(free)
+        .expect("numbers do not run out")
 }
 
 /// The host of a URL, which is safe to show where the URL is not.
@@ -246,12 +388,14 @@ pub fn sources(device: &DeviceSettings, saved: &Saved) -> Sources {
         archive: device.archive_search,
         peertube: device.peertube_hosts.clone(),
         torznab: saved
-            .torznab
-            .iter()
+            .asked()
             .map(|e| Endpoint {
                 label: e.label.clone(),
                 url: e.url.clone(),
-                key: e.key.clone(),
+                key: e
+                    .key
+                    .clone()
+                    .or_else(|| Some(saved.program_of(e)?.key.clone())),
             })
             .collect(),
         feeds: saved
@@ -4141,11 +4285,13 @@ mod tests {
                 label: "Home".into(),
                 url: "http://127.0.0.1:9117/api/v2.0/indexers/x/results/torznab".into(),
                 key: Some("secret".into()),
+                ..Default::default()
             }],
             feeds: vec![SavedFeed {
                 label: "Blender".into(),
                 url: "https://video.blender.org/feeds/videos.xml".into(),
             }],
+            programs: Vec::new(),
         };
         saved.save(&mut credentials);
         assert_eq!(Saved::load(&credentials), saved);
@@ -4162,6 +4308,148 @@ mod tests {
                 "feed:Blender"
             ]
         );
+    }
+
+    fn listed(ids: &[&str]) -> Vec<Indexer> {
+        ids.iter()
+            .map(|id| Indexer {
+                id: (*id).into(),
+                name: format!("The {id}"),
+            })
+            .collect()
+    }
+
+    fn by_hand(label: &str, url: &str, key: &str) -> SavedEndpoint {
+        SavedEndpoint {
+            label: label.into(),
+            url: url.into(),
+            key: Some(key.into()),
+            ..Default::default()
+        }
+    }
+
+    fn labels(saved: &Saved) -> Vec<&str> {
+        saved.torznab.iter().map(|e| e.label.as_str()).collect()
+    }
+
+    fn jackett(url: &str, key: &str) -> SavedProgram {
+        SavedProgram {
+            program: Program::Jackett,
+            url: url.into(),
+            key: key.into(),
+        }
+    }
+
+    /// The case that asked for this: six indexers of one Jackett entered one
+    /// by one, and its `all`.
+    #[test]
+    fn a_connected_jackett_takes_over_what_was_entered_by_hand() {
+        let at = |host: &str, id: &str| {
+            format!("http://{host}:9117/api/v2.0/indexers/{id}/results/torznab")
+        };
+        let mut saved = Saved {
+            torznab: vec![
+                by_hand("Mine", &at("127.0.0.1", "a"), "k"),
+                by_hand("Second", &(at("localhost", "b") + "/"), "k"),
+                // Another name of the computer: the key tells it.
+                by_hand("Third", &(at("desktop", "c") + "/api"), "k"),
+                by_hand("All", &at("127.0.0.1", "all"), "k"),
+                by_hand("Other", "https://idx.example/api", "o"),
+                by_hand("Dead", &at("127.0.0.1", "d"), "k"),
+                by_hand("Again", &at("127.0.0.1", "a"), "k"),
+                by_hand("Fifth", &at("127.0.0.1", "e"), "k"),
+            ],
+            ..Default::default()
+        };
+        let program = jackett("http://127.0.0.1:9117", "k");
+        let list = listed(&["a", "b", "c", "e", "f"]);
+        let changes = saved.connect(program.clone(), &list);
+        // One each, in their places, and the new one where `all` was.
+        assert_eq!(
+            labels(&saved),
+            ["Mine", "Second", "Third", "The f", "Other", "Dead", "Fifth"]
+        );
+        assert_eq!(
+            changes,
+            Changes {
+                added: vec!["The f".into()],
+                gone: vec!["Dead".into()],
+                back: Vec::new(),
+                twice: vec!["All".into(), "Again".into()],
+            }
+        );
+        // Each is asked at its own address with the program's key, but for
+        // the one that is not set up.
+        let asked = sources(&DeviceSettings::default(), &saved).torznab;
+        let asked: Vec<_> = asked
+            .iter()
+            .map(|e| (e.label.as_str(), e.url.as_str(), e.key.as_deref()))
+            .collect();
+        let own = |id: &str| at("127.0.0.1", id) + "/";
+        assert_eq!(
+            asked,
+            [
+                ("Mine", own("a").as_str(), Some("k")),
+                ("Second", own("b").as_str(), Some("k")),
+                ("Third", own("c").as_str(), Some("k")),
+                ("The f", own("f").as_str(), Some("k")),
+                ("Other", "https://idx.example/api", Some("o")),
+                ("Fifth", own("e").as_str(), Some("k")),
+            ]
+        );
+        // Read again, nothing moves.
+        let same = saved.clone();
+        assert_eq!(saved.connect(program, &list), Changes::default());
+        assert_eq!(saved, same);
+        // The key is kept once.
+        let mut credentials = Credentials::session_only("test".into());
+        saved.save(&mut credentials);
+        let json = credentials.get(SECRET).unwrap();
+        assert_eq!(json.matches(r#""key":"k""#).count(), 1, "{json}");
+        assert_eq!(Saved::load(&credentials), saved);
+    }
+
+    #[test]
+    fn a_list_read_again_is_followed() {
+        let mut saved = Saved::default();
+        let program = jackett("http://127.0.0.1:9117", "k");
+        saved.connect(program.clone(), &listed(&["a", "b"]));
+        saved.torznab.swap(0, 1);
+        saved.torznab[1].label = "Mine".into();
+        saved.torznab[1].off = true;
+        // One goes and one comes.
+        let changes = saved.connect(program, &listed(&["b", "c"]));
+        assert_eq!(labels(&saved), ["The b", "Mine", "The c"]);
+        assert_eq!(changes.gone, ["Mine"]);
+        assert_eq!(changes.added, ["The c"]);
+        assert_eq!(saved.asked().count(), 2);
+        // It is back, at another address and with another key, one at a
+        // time: in its place, and as the viewer left it.
+        let changes = saved.connect(jackett("http://nas:1", "k"), &listed(&["a", "b", "c"]));
+        assert_eq!(changes.back, ["Mine"]);
+        saved.connect(jackett("http://nas:1", "k2"), &listed(&["a", "b", "c"]));
+        assert_eq!(saved.programs, [jackett("http://nas:1", "k2")]);
+        assert_eq!(labels(&saved), ["The b", "Mine", "The c"]);
+        assert!(saved.torznab[1].off && !saved.torznab[1].gone);
+        let asked = sources(&DeviceSettings::default(), &saved).torznab;
+        assert_eq!(asked.len(), 2);
+        assert!(asked.iter().all(|e| e.key.as_deref() == Some("k2")));
+        // A Prowlarr beside it has numbers for IDs, and a label is used once.
+        let prowlarr = SavedProgram {
+            program: Program::Prowlarr,
+            url: "http://nas:9696".into(),
+            key: "p".into(),
+        };
+        let one = [Indexer {
+            id: "7".into(),
+            name: "the B".into(),
+        }];
+        saved.connect(prowlarr, &one);
+        assert_eq!(labels(&saved), ["The b", "Mine", "The c", "the B 2"]);
+        assert_eq!(saved.torznab[3].url, "http://nas:9696/7/api");
+        saved.disconnect("http://nas:1");
+        assert_eq!(labels(&saved), ["the B 2"]);
+        assert_eq!(saved.programs.len(), 1);
     }
 
     #[test]

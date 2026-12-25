@@ -4655,9 +4655,10 @@ fn reordering_indexers_reranks_sources_already_found(cx: &mut TestAppContext) {
                     label: label.into(),
                     url: format!("http://127.0.0.1:9117/{label}/torznab"),
                     key: None,
+                    ..Default::default()
                 })
                 .to_vec(),
-            feeds: Vec::new(),
+            ..Default::default()
         };
         s.settings_page.sources.order = (0..2).map(|_| cx.focus_handle()).collect();
         s.move_torznab(1, -1, cx);
@@ -4680,9 +4681,10 @@ fn the_focused_indexer_stays_in_view_and_menus_give_its_keys_back(cx: &mut TestA
                     label: format!("indexer{i}"),
                     url: format!("http://127.0.0.1:9117/indexer{i}/torznab"),
                     key: None,
+                    ..Default::default()
                 })
                 .collect(),
-            feeds: Vec::new(),
+            ..Default::default()
         };
         cx.notify();
     });
@@ -5738,6 +5740,7 @@ mod matching;
 mod motion;
 mod offers;
 mod pictures;
+mod programs;
 mod rate;
 mod seasons;
 mod still;
@@ -5977,7 +5980,7 @@ fn back_from_the_welcome_reaches_the_update_offer(cx: &mut TestAppContext) {
     click(cx, "way-indexer-add");
     cx.update(|window, cx| {
         let page = &shell.read(cx).settings_page;
-        assert!(page.sources.torznab_label.focus.is_focused(window));
+        assert!(page.sources.program_url.focus.is_focused(window));
     });
     assert!(a11y(cx).contains("Step 1. Install Prowlarr or Jackett"));
     // And the way back to its steps leads the page.

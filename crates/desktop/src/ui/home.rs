@@ -678,6 +678,7 @@ pub struct Shell {
     /// Looks up the title a saved one is matched to.
     pub(crate) look_up_catalog: crate::ui::matching::LookUp,
     pub(crate) check_indexer: crate::ui::source_settings::CheckIndexer,
+    pub(crate) read_indexers: crate::ui::source_settings::ReadIndexers,
     /// Lists a genre's popular titles for Discover.
     pub(crate) browse_catalog: crate::ui::discover::BrowseCatalog,
     /// Reads what a season's episodes are about, for a series' page.
@@ -865,6 +866,7 @@ impl Shell {
             search_catalog: crate::ui::discover::search_catalog,
             look_up_catalog: crate::ui::discover::look_up_catalog,
             check_indexer: crate::ui::source_settings::check_indexer,
+            read_indexers: crate::ui::source_settings::read_indexers,
             browse_catalog: crate::ui::discover::browse_catalog,
             season_notes: crate::ui::discover::season_notes,
             take_picture: crate::ui::preview::take_picture,
@@ -898,6 +900,7 @@ impl Shell {
         shell.listen_sync(window, cx);
         shell.listen_updates(window, cx);
         shell.follow_the_day(window, cx);
+        shell.follow_programs(cx);
         // A control with the keys can go while they are on it (the card
         // over a stalled picture, once it plays): the player keeps them.
         cx.on_focus_lost(window, |this, window, cx| {

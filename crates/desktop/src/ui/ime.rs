@@ -39,7 +39,7 @@ pub(crate) enum Site {
     Custom,
 }
 
-const SITES: [Site; 22] = [
+const SITES: [Site; 24] = [
     Site::Query,
     Site::Manual,
     Site::Link,
@@ -53,6 +53,8 @@ const SITES: [Site; 22] = [
     Site::Key(KeyField::OsUser),
     Site::Key(KeyField::OsPassword),
     Site::Source(Input::PeerTube),
+    Site::Source(Input::ProgramUrl),
+    Site::Source(Input::ProgramKey),
     Site::Source(Input::TorznabLabel),
     Site::Source(Input::TorznabUrl),
     Site::Source(Input::TorznabKey),

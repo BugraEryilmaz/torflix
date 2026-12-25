@@ -696,11 +696,11 @@ fn finish(mut it: Item) -> Item {
     it
 }
 
-fn local(e: &BytesStart) -> String {
+pub(crate) fn local(e: &BytesStart) -> String {
     String::from_utf8_lossy(e.local_name().as_ref()).into_owned()
 }
 
-fn attr(e: &BytesStart, name: &str) -> Option<String> {
+pub(crate) fn attr(e: &BytesStart, name: &str) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
         (a.key.local_name().as_ref() == name.as_bytes())
             .then(|| {
@@ -712,7 +712,7 @@ fn attr(e: &BytesStart, name: &str) -> Option<String> {
     })
 }
 
-fn entity(name: &str) -> Option<char> {
+pub(crate) fn entity(name: &str) -> Option<char> {
     match name {
         "amp" => Some('&'),
         "lt" => Some('<'),
@@ -731,7 +731,7 @@ fn entity(name: &str) -> Option<char> {
 }
 
 /// Map a Torznab error element to a failure. Codes follow the Newznab API.
-fn error(provider: &'static str, e: &BytesStart) -> Error {
+pub(crate) fn error(provider: &'static str, e: &BytesStart) -> Error {
     let code: u16 = attr(e, "code").and_then(|c| c.parse().ok()).unwrap_or(900);
     let description = attr(e, "description").unwrap_or_default();
     let failure = match code {

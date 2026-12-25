@@ -173,7 +173,7 @@ impl Shell {
         let tmdb = self.credentials.get(TMDB).is_some();
         // What is searched for sources now, beyond the free films.
         let saved = &self.settings_page.sources.saved;
-        let indexers = saved.torznab.len() + saved.feeds.len();
+        let indexers = saved.asked().count() + saved.feeds.len();
         let free = match (self.device.archive_search, self.device.peertube_hosts.len()) {
             (true, 0) => "The Internet Archive's free films are searched",
             (true, _) => "The Internet Archive's free films and PeerTube sites are searched",

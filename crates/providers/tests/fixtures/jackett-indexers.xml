@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<indexers>
+  <indexer id="internetarchive" configured="true">
+    <title>Internet Archive</title>
+    <description>Internet Archive is a non-profit digital library offering free universal access to books, movies &amp; music, as well as 406 billion archived web pages</description>
+    <link>https://archive.org/</link>
+    <language>en-US</language>
+    <type>public</type>
+    <caps>
+      <server title="Jackett" />
+      <limits default="100" max="100" />
+      <searching>
+        <search available="yes" supportedParams="q" />
+        <tv-search available="yes" supportedParams="q,season,ep" />
+        <movie-search available="yes" supportedParams="q" />
+        <music-search available="yes" supportedParams="q" />
+        <audio-search available="yes" supportedParams="q" />
+        <book-search available="yes" supportedParams="q" />
+      </searching>
+    </caps>
+  </indexer>
+  <indexer id="nyaasi" configured="true">
+    <title>Nyaa.si &amp; co</title>
+    <description>Nyaa is a Public torrent site focused on Eastern ASIAN media including anime, manga, literature and music</description>
+    <link>https://nyaa.si/</link>
+    <language>en-US</language>
+    <type>public</type>
+    <caps>
+      <server title="Jackett" />
+      <limits default="100" max="100" />
+      <searching>
+        <search available="yes" supportedParams="q" searchEngine="raw" />
+        <tv-search available="yes" supportedParams="q,season,ep" searchEngine="raw" />
+        <movie-search available="yes" supportedParams="q" searchEngine="raw" />
+        <music-search available="yes" supportedParams="q" searchEngine="raw" />
+        <audio-search available="yes" supportedParams="q" searchEngine="raw" />
+        <book-search available="yes" supportedParams="q" searchEngine="raw" />
+      </searching>
+    </caps>
+  </indexer>
+  <indexer id="1337x" configured="false">
+    <title>1337x</title>
+    <description>1337x is a Public torrent site that offers verified torrent downloads</description>
+    <link>https://1337x.to/</link>
+    <language>en-US</language>
+    <type>public</type>
+    <caps>
+      <server title="Jackett" />
+      <limits default="100" max="100" />
+      <searching>
+        <search available="yes" supportedParams="q" searchEngine="raw" />
+        <tv-search available="yes" supportedParams="q,season,ep" searchEngine="raw" />
+        <movie-search available="yes" supportedParams="q" searchEngine="raw" />
+        <music-search available="yes" supportedParams="q" searchEngine="raw" />
+        <audio-search available="yes" supportedParams="q" searchEngine="raw" />
+        <book-search available="yes" supportedParams="q" searchEngine="raw" />
+      </searching>
+    </caps>
+  </indexer>
+</indexers>
