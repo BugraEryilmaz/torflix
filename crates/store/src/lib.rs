@@ -84,17 +84,18 @@ impl Db {
 
     /// Run `f` in one transaction. An error rolls everything back.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&Repo) -> Result<T>) -> Result<T> {
-        self.history.begin(self.conn.total_changes());
-        let tx = self.conn.transaction()?;
         // Torflix writes through this connection alone, but nothing keeps
-        // another program from the file.
-        let version = tx
+        // another program from the file. Asked before the transaction: one
+        // that read already does not wait for another program's write.
+        let version = self
+            .conn
             .prepare_cached("PRAGMA data_version")?
             .query_row([], |r| r.get(0))?;
         if std::mem::replace(&mut self.version, version) != version {
             (self.catalogs, self.history) = Default::default();
-            self.history.begin(tx.total_changes());
         }
+        self.history.begin(self.conn.total_changes());
+        let tx = self.conn.transaction()?;
         let done = f(&Repo::new(&tx, &self.catalogs, &self.history)).and_then(|value| {
             tx.commit()?;
             Ok(value)

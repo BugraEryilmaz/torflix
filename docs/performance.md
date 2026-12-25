@@ -133,5 +133,6 @@ It buys nothing that can be told from chance, for a build that takes longer. Nei
 | Processor time 2.5 s later | 844 ms | 836 ms | 1,016 ms |
 | Program | 46.7 MB | 46.0 MB | 42.6 MB |
 | Build of the app's crate | 89 to 105 s | 140 s | 38 s |
+
 `panic = "abort"` is out for what it does, not for what it saves: a panic on a thread of its own, such as one that reads a subtitle or asks a provider, ends that work and nothing else, and would end Torflix.
 

@@ -257,6 +257,75 @@ fn a_change_of_profile_ends_with_its_own_home(cx: &mut TestAppContext) {
     }
 }
 
+/// An answer about the viewer's taste that changes no suggestion leaves Home
+/// as it was, wherever its page is left to.
+#[gpui::test]
+fn home_is_whole_after_the_questions(cx: &mut TestAppContext) {
+    use crate::ui::home::Page;
+    use crate::ui::{knowing::View, settings::Category};
+    let store = memory_store();
+    add(&store, "Harbour");
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.run_until_parked();
+    for to in [Page::Settings, Page::Home] {
+        shell.update_in(cx, |s, window, cx| {
+            s.show_settings_at(Category::Recommendations, window, cx);
+            s.show_knowing(View::Ask, window, cx);
+        });
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.knowing.changed = true);
+        match to {
+            Page::Home => shell.update_in(cx, |s, window, cx| s.show_home(window, cx)),
+            _ => cx.simulate_keystrokes("escape"),
+        }
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert!(s.page == to && !s.knowing.changed);
+            let mut works = s.shelves.iter().flat_map(|s| &s.works);
+            assert!(works.any(|w| w.title == "Harbour"));
+        });
+    }
+}
+
+/// A change of profile finds its suggestions as they were left, as a start
+/// does, and does not make them again.
+#[gpui::test]
+fn a_change_of_profile_keeps_its_suggestions(cx: &mut TestAppContext) {
+    use crate::recommend::FOR_YOU;
+    let store = memory_store();
+    let listed = |id: u64| torflix_store::TitleRef {
+        kind: torflix_core::catalog::TitleKind::Movie,
+        tmdb_id: id,
+        name: format!("Film {id}"),
+        year: Some(2020),
+        overview: String::new(),
+        poster: None,
+        genres: vec!["Drama".into()],
+    };
+    let listed: Vec<_> = (1..9).map(listed).collect();
+    let (ada, grace) = store
+        .run_blocking(move |r| {
+            r.save_suggestions(torflix_store::POPULAR, &listed)?;
+            Ok((r.create_profile("Ada")?.id, r.create_profile("Grace")?.id))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, None);
+    let picks = |of| store.run_blocking(move |r| r.picks(of, FOR_YOU)).unwrap();
+    for to in [ada, grace] {
+        shell.update_in(cx, |s, window, cx| s.switch_profile(to, window, cx));
+        cx.run_until_parked();
+        assert!(!picks(to).is_empty());
+    }
+    // Taken away behind its back: made again, they would be back.
+    store
+        .run_blocking(move |r| r.save_picks(ada, FOR_YOU, &[]))
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| s.switch_profile(ada, window, cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| assert!(s.taste.stamp.is_some()));
+    assert!(picks(ada).is_empty());
+}
+
 /// Live progress is written on a card while its film plays. When it ends
 /// and nothing of it was saved, a reading that finds the same as before
 /// still puts the card right.

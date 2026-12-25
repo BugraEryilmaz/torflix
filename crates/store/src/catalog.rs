@@ -903,6 +903,16 @@ mod tests {
             .execute("UPDATE catalog_titles SET name = '1899'", [])
             .unwrap();
         assert_eq!(name(&mut db), "1899");
+
+        // A write waits for one of the other program's to end.
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let write = |r: &Repo| Ok(r.tx.execute("DELETE FROM catalog_titles", [])?);
+        assert_eq!(db.transaction(write).unwrap(), 1);
+        ends.join().unwrap();
     }
 
     #[test]

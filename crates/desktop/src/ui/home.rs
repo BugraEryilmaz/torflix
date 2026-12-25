@@ -478,7 +478,7 @@ pub(crate) struct Reading {
     select: Option<(ProfileId, u64)>,
     /// What the shelves show, by its digest, and whether its cards were held
     /// in their places. None once something else filled the shelves.
-    shown: Option<(u64, bool)>,
+    pub(crate) shown: Option<(u64, bool)>,
 }
 
 /// Background work tells of each thing it did, dozens at once after a start.
@@ -1394,6 +1394,8 @@ impl Shell {
             self.page_glide.stop();
             self.page_scroll.set_offset(gpui::Point::default());
             self.turned_down.clear();
+            // Its suggestions are found as they were left, as at a start.
+            self.taste.stamp = None;
             self.knowing.reset();
             self.autoplay = None;
             // Another profile's genre choice and title page are not this one's.

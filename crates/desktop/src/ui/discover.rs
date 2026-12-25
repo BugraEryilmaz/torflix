@@ -6116,8 +6116,12 @@ impl Shell {
         }
         // Once the page is drawn: the store may take a while to answer.
         cx.spawn(async move |this, cx| {
-            let asking = this.read_with(cx, |shell, cx| {
-                let token = shell.credentials.get(TMDB)?;
+            let asking = this.update(cx, |shell, cx| {
+                let Some(token) = shell.credentials.get(TMDB) else {
+                    // The store may answer the next time.
+                    shell.discover.notes_asked.remove(&key);
+                    return None;
+                };
                 let (http, read) = (shell.http.clone(), shell.season_notes);
                 Some(cx.background_spawn(async move { read(&http, &token, key.0, key.1) }))
             });
