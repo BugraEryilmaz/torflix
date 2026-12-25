@@ -612,12 +612,13 @@ fn ask_series(
 ) -> Result<Vec<Found>> {
     let began = Instant::now();
     let in_time = |asked: u32| began.elapsed() * (asked + 1) / asked <= ANSWERS_WITHIN;
-    // A season that is still on has no pack, only its episodes. That answers
+    // A season that is still on has no pack, only its episodes. They answer
     // the question too, and the episode's own results wait for no other.
-    let settled = |found: &[Found]| {
-        (episode.is_none() && !found.is_empty())
-            || found.iter().any(|(item, by_id)| fits(item, *by_id))
+    let answers = |item: &Item, by_id: bool| match episode {
+        Some(_) => fits(item, by_id),
+        None => by_id || contains_title(&item.title, &request.title),
     };
+    let settled = |found: &[Found]| found.iter().any(|(item, by_id)| answers(item, *by_id));
     // What was found already must not be lost to a slow answer to the next
     // question.
     let next = |found: &[Found]| match found {
@@ -638,11 +639,7 @@ fn ask_series(
         for item in torznab.series(Series::Id(id), season, episode)? {
             let stated = item.ids.contains(&id);
             let another = !stated && item.ids.iter().any(|i| i.kind == id.kind);
-            let named = match episode {
-                Some(_) => fits(&item, false),
-                None => contains_title(&item.title, &request.title),
-            };
-            let sure = stated || (!another && named);
+            let sure = stated || (!another && answers(&item, false));
             whole &= sure;
             if sure || !(another || torznab.aggregate()) {
                 own.push((item, stated));
@@ -669,9 +666,11 @@ fn ask_series(
                 }
             }
             // This search may be broken there and the one by name not, but a
-            // refusal is the same for both.
+            // refusal is the same for both, and the episode's own results
+            // wait for no second season search as slow as the first.
             Err(e)
                 if matches!(e.failure, Failure::Unauthorized | Failure::RateLimited(_))
+                    || (episode.is_none() && matches!(e.failure, Failure::Timeout(_)))
                     || !in_time(asked) =>
             {
                 return Err(e);
@@ -1531,6 +1530,30 @@ mod tests {
         }
     }
 
+    /// As its search by ID timed out, one by name would most likely too.
+    #[test]
+    fn a_season_that_timed_out_is_not_asked_for_again() {
+        let request = konusanlar();
+        let fake = Fake::new(
+            "x",
+            || (200, Vec::new(), caps(",tvdbid")),
+            |_| {
+                std::thread::sleep(Duration::from_secs(2));
+                releases(&[])
+            },
+        )
+        .learnt(&request);
+        let torznab =
+            Torznab::new(&fake.http, &fake.endpoint.url, None).timeout(Duration::from_millis(300));
+        let error = ask_series(&torznab, &request, 1, None, |_, _| false).unwrap_err();
+        assert!(matches!(error.failure, Failure::Timeout(_)));
+        assert_eq!(fake.questions().1.len(), 1);
+        // The episode is what the search is for: its name is tried as well.
+        let error = ask_series(&torznab, &request, 1, Some(31), |_, _| false).unwrap_err();
+        assert!(matches!(error.failure, Failure::Timeout(_)));
+        assert_eq!(fake.questions().0.len(), 2);
+    }
+
     /// Two answers of an indexer this slow may not both come in time, so the
     /// one by name is not made to wait again.
     #[test]
@@ -1652,16 +1675,31 @@ mod tests {
                 "api/v2.0/indexers/all/results/torznab",
                 || (200, Vec::new(), caps(",imdbid")),
                 move |question| match question {
-                    q if q.contains("imdbid=") => releases(&[("The.Talkers.S01E31", ID)]),
+                    q if q.contains("ep=31") && q.contains("imdbid=") => {
+                        releases(&[("The.Talkers.S01E31", ID)])
+                    }
+                    q if q.contains("imdbid=") => releases(&[("The.Talkers.S01", ID)]),
                     q if named && q.contains("ep=31") => releases(&[("Konusanlar S01E31", &[])]),
-                    _ => releases(&[]),
+                    q if q.contains("ep=31") => releases(&[]),
+                    // A season of another show is no answer.
+                    _ => releases(&[(
+                        if named {
+                            "Konusanlar S01E30"
+                        } else {
+                            "Friends S01"
+                        },
+                        &[],
+                    )]),
                 },
             )
         };
         let fake = all(false).learnt(&request);
         assert_eq!(
             fake.search(&request).unwrap(),
-            [("The.Talkers.S01E31".to_owned(), Confidence::High)]
+            [
+                ("The.Talkers.S01E31".to_owned(), Confidence::High),
+                ("The.Talkers.S01".to_owned(), Confidence::High)
+            ]
         );
         assert_eq!(
             fake.questions().0,
