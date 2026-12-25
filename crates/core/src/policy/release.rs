@@ -197,7 +197,12 @@ fn traits_of(name: &str, title: &str) -> Traits {
         "predvd",
         "predvdrip",
     ];
-    let origin = if CINEMA.iter().any(|tag| has(tag)) {
+    // "HD-TS" and "Pre-DVDRip" are the same tags in two words.
+    let split = |tag: &str| {
+        w.windows(2)
+            .any(|x| tag.strip_prefix(x[0].as_str()) == Some(x[1].as_str()))
+    };
+    let origin = if CINEMA.iter().any(|tag| has(tag) || split(tag)) {
         Some(Origin::Camera)
     } else if has("remux") || has("bdremux") {
         Some(Origin::Remux)
@@ -1410,6 +1415,10 @@ mod tests {
             "PreDVDRip",
             "HDCAM.WEBRip",
             "WEB-DL.HDTS",
+            "Pre-DVD",
+            "Pre-DVDRip",
+            "HD-TS.WEBRip",
+            "Tele-Sync",
         ] {
             let name = format!("Film.2023.1080p.{tag}.x264");
             assert_eq!(traits(&name).origin, Some(Origin::Camera), "{name}");
