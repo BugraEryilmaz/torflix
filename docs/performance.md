@@ -78,25 +78,29 @@ Other programs that start or end can also hold the graphics driver, and with it 
 
 ## Where it stands
 
-On 25 December 2026, in turns with 0.7.1 on the same computer. The library is the large one above; with 40 films and 12 series the first frame takes 230 ms, and took 232.
+On 25 December 2026, below normal priority and in turns with 0.7.1 on the same computer. The library is the large one above; with 40 films and 12 series the first frame takes 209 ms, and took 220.
 
 | | 0.7.1 | Now |
 | --- | --- | --- |
-| First frame, from the process | 324 ms | 238 ms |
-| Processor time 2.5 s later | 1,245 ms | 723 ms |
-| The same 8 s later, with the recommendation model | 2,626 ms | 863 ms |
-| Most memory at that launch | 616 MB | 204 MB, and 520 MB for the first one of a day |
-| First picture of a file | 865 ms | 142 ms, and 327 ms for the first film after an install |
-| First picture of a torrent, from a seeder beside it | not measured | 196 ms |
-| Window gone after closing it, and quit | 76 ms | 3 ms, and 11 ms |
-| Window gone while a file plays, and quit | 157 ms | 2 ms, and 88 ms |
-| Quit while an episode arrives, and while a torrent plays | not measured | 404 ms, and 211 ms |
+| First frame, from the process | 285 ms | 218 ms |
+| Processor time 2.5 s later | 1,223 ms | 726 ms |
+| The same 8 s later, with the recommendation model | 2,910 ms | 936 ms |
+| Most memory at that launch | 616 MB | 234 MB, and 515 MB for the first one of a day |
+| First picture of a file | 899 ms | 156 ms, and 288 ms for the first film after an install |
+| First picture of a torrent, from a seeder beside it | not measured | 196 ms in one series of runs, 443 ms in another |
+| Window gone after closing it, and quit | 72 ms | 3 ms, and 10 ms |
+| Window gone while a file plays, and quit | 169 ms | 2 ms, and 82 ms |
+| Quit while an episode arrives, and while a torrent plays | not measured | 404 ms, and 275 ms |
 
-Frames came every 8.3 ms, 99 of 100 within 9, with shelves, Home and Activity scrolled and pages changed. The first frame of a page was over 16 ms after it was asked for, two frames of the display, and what was read for it was there within 25. The interface's own part of a frame is 0.8 ms for Home, 0.4 for 300 downloads or 200 notifications, 0.7 for 400 results, and 1.0 for a season of 1,000 episodes. SESSION A 1080p film takes a steady 5.7 % of a core, as it did, and a 4K HDR one of 30 Mbit/s 16 %, with no frame dropped in three runs of 20 s. Each series past the store's cache costs 52 µs, at 2,000 as at 3,000 of them. IDLE
+Frames came every 8.3 ms, 99 of 100 within 9.1, with shelves, Home and Activity scrolled and pages changed. The first frame of a page was over 16 ms after it was asked for, two frames of the display, and what was read for it was there within 25. The interface's own part of a frame is 0.9 ms for Home, 0.4 for 300 downloads or 200 notifications, 0.8 for 400 results, and 1.1 for a season of 1,000 episodes. Each series past the store's cache costs 52 µs, at 2,000 as at 3,000 of them.
+
+With nothing happening a window in view takes 1.0 to 1.4 % of a core and a hidden one 0.5 %, where an empty GPUI window takes 1.1 % and 0.4 %. No page is drawn more than once in 15 s.
+
+A 1080p film takes 5.7 % of a core, as it did. A 4K HDR one of 30 Mbit/s takes 16 %, as it did; five of six runs of 20 s dropped no frame, and one dropped six, against four of six before. A session of half an hour, with 63 plays and pages scrolled in between, came to 256 to 274 MB within three minutes and stayed there.
 
 ## What keeps it there
 
-**Launch.** Of the 0.6 s of processor time a start with the large library takes, some 0.25 s go to the graphics and the first frame, 0.25 s to the 40 posters in and near the view, on other threads, and 0.1 s to the database. Next to nothing follows the first frame. Home is read on the database's thread while the graphics start, and the credential store is reached on another: its first answer takes some 10 ms, the next ones less than a tenth of one. What runs in the background, sync and updates begin with the window. Suggestions are not made again: `pick_rounds` holds what the shelves were last made from, and a start with nothing new leaves the recommendation model and the catalog of series, which are 260 MB, on the disk. Once a day, and after anything they are made from changed, they are read, each table straight to where it stays.
+**Launch.** Of the 0.6 to 0.7 s of processor time a start with the large library takes, some 0.25 s go to the graphics and the first frame, 0.25 s to the 40 posters in and near the view, on other threads, and 0.1 s to the database. Next to nothing follows the first frame. Home is read on the database's thread while the graphics start, and the credential store is reached on another: its first answer takes some 10 ms, the next ones less than a tenth of one. What runs in the background, sync and updates begin with the window. Suggestions are not made again: `pick_rounds` holds what the shelves were last made from, and a start with nothing new leaves the recommendation model and the catalog of series, which are 260 MB, on the disk. Once a day, and after anything they are made from changed, they are read, each table straight to where it stays.
 
 **Reading.** The store keeps every statement it prepared, the titles it read (up to 50,000 rows, some 12 MB; what does not fit is read each time, until one of the kept was not asked for in 20,000 askings and makes room), and the last history until something is written. A query about one series must not go through the whole history: `EXPLAIN QUERY PLAN` is checked by a test for those where SQLite once chose to.
 
@@ -110,7 +114,7 @@ Frames came every 8.3 ms, 99 of 100 within 9, with shelves, Home and Activity sc
 
 **At rest** Torflix does nothing on any page. What a window still costs is GPUI's loop, which looks at each window once a frame of the display, on the window's thread and one called `VSyncProvider`: an empty GPUI window costs the same.
 
-**Memory.** Any launch with the large library takes some 210 MB at most, of which an empty GPUI window has 80. The first of a day has the index of series beside that, about 100 MB of names and dates made of a file of 54, the model, 190 to 200 for a file of 204, and some 20 for the scores. The two are needed together, to choose among films and series at once, and both are gone seconds later.
+**Memory.** Any launch with the large library takes some 230 MB at most, of which an empty GPUI window has 80. The first of a day has the index of series beside that, about 100 MB of names and dates made of a file of 54, the model, 190 to 200 for a file of 204, and some 20 for the scores. The two are needed together, to choose among films and series at once, and both are gone seconds later.
 
 ## Release settings
 
