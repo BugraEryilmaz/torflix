@@ -26,6 +26,12 @@ struct StartFile {
     playlist_entry_id: i64,
 }
 
+#[repr(C)]
+struct Hook {
+    name: *const c_char,
+    id: u64,
+}
+
 /// `mpv_node`, for the reply of a command that has one.
 #[repr(C)]
 struct Node {
@@ -71,6 +77,9 @@ unsafe extern "C" {
     fn mpv_free_node_contents(node: *mut Node);
     fn mpv_get_property_string(ctx: *mut c_void, name: *const c_char) -> *mut c_char;
     fn mpv_free(data: *mut c_void);
+    fn mpv_hook_add(ctx: *mut c_void, userdata: u64, name: *const c_char, priority: c_int)
+    -> c_int;
+    fn mpv_hook_continue(ctx: *mut c_void, id: u64) -> c_int;
     fn mpv_wait_event(ctx: *mut c_void, timeout: f64) -> *const Event;
 }
 
@@ -89,6 +98,9 @@ pub enum Update {
         reason: i32,
         error: Option<String>,
     },
+    /// The current file's tracks are known and none is decoded yet. It waits
+    /// for [`Mpv::go_on`] with this, after [`Mpv::hold_files`].
+    Held(u64),
     /// The current file was opened and its tracks are known.
     Loaded,
     /// A seek began.
@@ -138,6 +150,16 @@ impl Mpv {
         *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(input);
     }
 
+    /// Hold each file from now on before anything of it is decoded.
+    pub fn hold_files(&self) -> Result<(), String> {
+        check(unsafe { mpv_hook_add(self.0, 0, c"on_preloaded".as_ptr(), 0) })
+    }
+
+    /// Let a held file go on.
+    pub fn go_on(&self, held: u64) -> Result<(), String> {
+        check(unsafe { mpv_hook_continue(self.0, held) })
+    }
+
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
         // mpv_command consumes this null-terminated array before returning.
         let strings: Vec<_> = args.iter().map(|s| CString::new(*s).unwrap()).collect();
@@ -149,7 +171,12 @@ impl Mpv {
 
     /// The frame being shown, as the filters left it.
     pub fn frame(&self) -> Result<Picture, String> {
-        let args = [c"screenshot-raw".as_ptr(), c"video".as_ptr(), ptr::null()];
+        self.screenshot(c"video")
+    }
+
+    /// `of` the video, or of the window with all that is done to it there.
+    pub fn screenshot(&self, of: &CStr) -> Result<Picture, String> {
+        let args = [c"screenshot-raw".as_ptr(), of.as_ptr(), ptr::null()];
         let mut reply = Node {
             value: Value { int64: 0 },
             format: 0,
@@ -196,6 +223,7 @@ impl Mpv {
             8 => Update::Loaded,
             20 => Update::Seek,
             21 => Update::Restart,
+            25 => Update::Held(unsafe { &*event.data.cast::<Hook>() }.id),
             _ => Update::Other,
         }
     }

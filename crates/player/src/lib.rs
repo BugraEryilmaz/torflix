@@ -1,4 +1,6 @@
 mod bars;
+#[cfg(all(test, windows))]
+mod colours;
 #[cfg(windows)]
 mod dxgi;
 mod ffi;
@@ -19,6 +21,11 @@ pub use stream::{Progress, ReadSeek, Source};
 use torflix_core::policy::switch::{self, Compat, Handoff};
 pub use torflix_core::policy::tracks::{Track, TrackKind};
 pub use torflix_core::policy::watch::End;
+
+/// Why a file in Dolby Vision only is not shown: its frames came without the
+/// metadata that its colours need, or with metadata that cannot be read.
+pub const COLOURS_LOST: &str = "The release is in Dolby Vision only, and the data that its \
+                                colours need is missing or damaged";
 
 /// How a session starts, from the profile's and device's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -262,6 +269,19 @@ fn mapping(source: &str, target: &str) -> &'static str {
     }
 }
 
+/// Whether only Dolby Vision's metadata gives this track's picture its
+/// colours: it has no ordinary HDR or SDR version to fall back on.
+fn dolby_vision_only(mpv: &Mpv, track: &str) -> bool {
+    mpv.get(&format!("{track}/dolby-vision-profile")) == "5"
+}
+
+/// Whether such a picture has that metadata, for the frame decoded last,
+/// which is a little ahead of the one shown. None before the first.
+fn has_its_colours(mpv: &Mpv) -> Option<bool> {
+    let matrix = mpv.get("video-dec-params/colormatrix");
+    (matrix != "—").then(|| matrix == "dolbyvision")
+}
+
 fn tracks(mpv: &Mpv) -> Vec<Track> {
     let count = mpv.get("track-list/count").parse::<usize>().unwrap_or(0);
     (0..count)
@@ -320,13 +340,17 @@ fn sample(
     Snapshot {
         clock,
         source: format!(
-            "{} × {}   {}   {} fps   {} / {}",
+            "{} × {}   {}   {} fps   {} / {}{}",
             get("width"),
             get("height"),
             get("video-format"),
             number("container-fps", 3),
             get("video-params/primaries"),
-            source
+            source,
+            match has_its_colours(mpv) {
+                Some(true) => "   Dolby Vision",
+                _ => "",
+            }
         ),
         renderer: format!(
             "{}   {}   {} / {}",
@@ -469,6 +493,12 @@ fn set_volume(mpv: &Mpv, percent: f64) -> Result<(), String> {
     let percent = format!("{:.0}", percent.clamp(0., 100.));
     mpv.command(&["set", "volume", &percent])?;
     mpv.command(&["set", "mute", "no"])
+}
+
+/// Show black in place of the picture, or the picture again. What is drawn
+/// over it stays.
+fn cover(mpv: &Mpv, on: bool) -> Result<(), String> {
+    mpv.command(&["set", "contrast", if on { "-100" } else { "0" }])
 }
 
 /// Apply crop, fill, zoom, pan and subtitle position for a frame of
@@ -676,6 +706,34 @@ fn pixel(mpv: &Mpv) -> f64 {
         .unwrap_or(1.)
 }
 
+/// How libmpv decodes and shows the picture.
+fn video_output(hardware_decoding: bool) -> Vec<(&'static str, &'static str)> {
+    let hwdec = |native| if hardware_decoding { native } else { "no" };
+    vec![
+        ("vo", "gpu-next"),
+        #[cfg(windows)]
+        ("target-colorspace-hint", "auto"),
+        #[cfg(windows)]
+        ("gpu-context", "d3d11"),
+        #[cfg(windows)]
+        ("hwdec", hwdec("d3d11va")),
+        // macvk doesn't report a target transfer to gpu-next. Ask the
+        // swapchain to follow each source so SDR stays SDR.
+        #[cfg(target_os = "macos")]
+        ("target-colorspace-hint", "yes"),
+        #[cfg(target_os = "macos")]
+        ("target-colorspace-hint-mode", "source"),
+        #[cfg(target_os = "macos")]
+        ("gpu-context", "macvk"),
+        // An unpatched libmpv opens its own window, which must not take
+        // focus from the app.
+        #[cfg(target_os = "macos")]
+        ("focus-on", "never"),
+        #[cfg(target_os = "macos")]
+        ("hwdec", hwdec("videotoolbox")),
+    ]
+}
+
 /// Run on a worker while GPUI services the native event loop on the main thread.
 /// libmpv presents into `host`, a native view inside the app window: an HWND
 /// on Windows, an `NSView` on macOS. Playback begins `start` seconds in.
@@ -710,13 +768,6 @@ pub unsafe fn play(
     let sub_scale = sub_scale(options.subtitle_size);
     let alang = options.audio_languages.join(",");
     let cache = if options.read_ahead { "yes" } else { "auto" };
-    let hwdec = |native| {
-        if options.hardware_decoding {
-            native
-        } else {
-            "no"
-        }
-    };
     let mut settings: Vec<(&str, &str)> = vec![
         ("config", "no"),
         ("load-scripts", "no"),
@@ -756,30 +807,8 @@ pub unsafe fn play(
     if options.headless {
         settings.extend([("vo", "null"), ("ao", "null")]);
     } else {
-        settings.extend([
-            ("wid", host.as_str()),
-            ("vo", "gpu-next"),
-            #[cfg(windows)]
-            ("target-colorspace-hint", "auto"),
-            #[cfg(windows)]
-            ("gpu-context", "d3d11"),
-            #[cfg(windows)]
-            ("hwdec", hwdec("d3d11va")),
-            // macvk doesn't report a target transfer to gpu-next. Ask the
-            // swapchain to follow each source so SDR stays SDR.
-            #[cfg(target_os = "macos")]
-            ("target-colorspace-hint", "yes"),
-            #[cfg(target_os = "macos")]
-            ("target-colorspace-hint-mode", "source"),
-            #[cfg(target_os = "macos")]
-            ("gpu-context", "macvk"),
-            // An unpatched libmpv opens its own window, which must not take
-            // focus from the app.
-            #[cfg(target_os = "macos")]
-            ("focus-on", "never"),
-            #[cfg(target_os = "macos")]
-            ("hwdec", hwdec("videotoolbox")),
-        ]);
+        settings.push(("wid", &host));
+        settings.extend(video_output(options.hardware_decoding));
     }
     // The playing file's: libmpv ends a file whose read failed as if it
     // played to the end.
@@ -793,6 +822,7 @@ pub unsafe fn play(
         },
         &settings,
     )?;
+    mpv.hold_files()?;
     mpv.command(&["set", "start", &format!("{:.3}", options.start.max(0.))])?;
     // Added once each file is open: libmpv drops them with every load.
     let mut externals: Vec<AddSubtitle> = options
@@ -816,6 +846,10 @@ pub unsafe fn play(
     let mut current: Option<i64> = None;
     let mut retired: Vec<i64> = Vec::new();
     let mut loaded = false;
+    // The file is in Dolby Vision only. Its picture is black until its
+    // colours are known to be right, from before a frame of it is decoded.
+    let mut dolby_vision = false;
+    let mut covered = false;
     // The player says so once a file's first frame is out.
     let mut presented = false;
     let mut loads: u64 = 0;
@@ -835,9 +869,23 @@ pub unsafe fn play(
                 current = Some(entry);
                 loaded = false;
                 presented = false;
+                dolby_vision = false;
+            }
+            Update::Held(id) => {
+                let count = mpv.get("track-list/count").parse().unwrap_or(0);
+                if (0..count).any(|n| dolby_vision_only(&mpv, &format!("track-list/{n}"))) {
+                    covered = true;
+                    cover(&mpv, true)?;
+                }
+                mpv.go_on(id)?;
             }
             Update::Loaded => {
                 loaded = true;
+                dolby_vision = dolby_vision_only(&mpv, "current-tracks/video");
+                if covered && !dolby_vision {
+                    covered = false;
+                    cover(&mpv, false)?;
+                }
                 for add in &externals {
                     if let Err(e) = add_subtitle(&mpv, add) {
                         notice = format!("Cannot load a subtitle file: {e}");
@@ -888,6 +936,26 @@ pub unsafe fn play(
                 }
             }
             _ => {}
+        }
+
+        if dolby_vision {
+            match has_its_colours(&mpv) {
+                Some(true) if covered => {
+                    covered = false;
+                    cover(&mpv, false)?;
+                }
+                // At any time: the data can be lost half way.
+                Some(false) => {
+                    dolby_vision = false;
+                    let _ = cover(&mpv, true);
+                    covered = true;
+                    if pending.is_none() {
+                        return Err(COLOURS_LOST.into());
+                    }
+                    failure.get_or_insert_with(|| COLOURS_LOST.into());
+                }
+                _ => {}
+            }
         }
 
         match actions.try_recv() {
