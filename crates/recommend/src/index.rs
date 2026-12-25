@@ -168,8 +168,7 @@ impl Index {
         let about: IndexAbout = serde_json::from_str(reader.fact("about"))
             .ok()
             .context("The index does not say what it is")?;
-        let shows: Vec<Show> = serde_json::from_slice(&reader.bytes("shows", Dtype::U8)?)
-            .context("The index cannot be read")?;
+        let shows: Vec<Show> = reader.json("shows").context("The index cannot be read")?;
         ensure!(shows.len() == about.shows, "The index is not complete");
         let vectors = match about.dims {
             0 => None,

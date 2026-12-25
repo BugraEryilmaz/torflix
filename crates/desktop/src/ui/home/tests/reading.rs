@@ -109,19 +109,22 @@ fn the_same_home_is_not_laid_out_again(cx: &mut TestAppContext) {
 #[gpui::test]
 fn shelves_far_away_have_no_cards(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, memory_store(), 200, Some("Ada"));
-    cx.simulate_accessibility_activation();
     cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(700.)));
     cx.run_until_parked();
     let last = shell.read_with(cx, |s, _| s.shelves.len() - 1);
     let drawn = |cx: &mut gpui::VisualTestContext| {
+        // Where cards were is kept: only what is drawn now counts.
+        shell.update(cx, |s, cx| {
+            s.card_bounds.borrow_mut().clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
         shell.read_with(cx, |s, _| {
             let bounds = s.card_bounds.borrow();
             let shelf = &s.shelves[last];
             shelf.works.iter().any(|w| bounds.contains_key(&w.id))
         })
     };
-    let name = shell.read_with(cx, |s, _| s.shelves[last].name());
-    assert!(a11y(cx).contains(name.as_ref()));
     assert!(!drawn(cx), "nothing is made for a shelf out of reach");
     let height =
         |cx: &mut gpui::VisualTestContext| shell.read_with(cx, |s, _| s.page_scroll.max_offset().y);
@@ -137,6 +140,14 @@ fn shelves_far_away_have_no_cards(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(drawn(cx), "the last shelf has its cards once it is reached");
     assert_eq!(height(cx), whole, "the page does not jump as cards come");
+
+    // A screen reader goes through the page without scrolling it.
+    shell.update_in(cx, |s, window, cx| s.select(0, 0, window, cx));
+    cx.run_until_parked();
+    assert!(!drawn(cx));
+    cx.simulate_accessibility_activation();
+    assert!(a11y(cx).contains("ListBoxOption"));
+    assert!(drawn(cx), "every shelf has its cards for a screen reader");
 }
 
 /// The disk is not read through for every piece of news on Activity.

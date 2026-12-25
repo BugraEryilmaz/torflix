@@ -284,6 +284,12 @@ impl Shell {
     }
 
     /// Settings that apply when the next session starts.
+    /// What a torrent waits for before it opens for the player.
+    pub(crate) fn transfers_gone(&self) -> crate::background::Alone {
+        let background = self.background.as_ref();
+        background.map(|b| b.alone()).unwrap_or_default()
+    }
+
     fn options(&self) -> Options {
         Options {
             start: 0.,
@@ -444,6 +450,7 @@ impl Shell {
         let settings = self.settings.clone();
         let subtitle_cache = self.paths.cache.join("subtitles");
         let background = self.background.clone();
+        let alone = self.transfers_gone();
         let held = Arc::<AtomicBool>::default();
         let watch_held = held.clone();
         thread::spawn(move || {
@@ -501,9 +508,7 @@ impl Shell {
                 Source::Torrent { info_hash, file } => {
                     notice("Connecting to people who share it, and checking what is saved");
                     // Two engines never fill the same cache entry.
-                    if let Some(held) = &foreground {
-                        held.alone();
-                    }
+                    alone.wait();
                     let hash = info_hash.clone();
                     store
                         .run_blocking(move |r| r.metainfo(&hash))

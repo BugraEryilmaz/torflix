@@ -7,8 +7,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 const SERVICE: &str = "Torflix";
+/// A store that would not say whether it holds a secret is asked again after
+/// this: it may be locked, or the viewer said no to its question.
+const ASK_AGAIN: Duration = Duration::from_secs(60);
 
 /// Where a secret was kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,13 +133,21 @@ fn write_whole(backend: &dyn Backend, name: &str, secret: &str) -> Result<(), St
     written
 }
 
+#[derive(Clone, Copy)]
+enum Held {
+    Yes,
+    No,
+    /// It could not be asked, at this time.
+    Unknown(Instant),
+}
+
 pub struct Credentials {
     backend: Option<Box<dyn Backend>>,
     session: HashMap<String, String>,
     storage: Storage,
     /// Which secrets the store was found to hold, never what they are:
     /// asking it takes a while, and pages ask each time they are drawn.
-    held: RefCell<HashMap<String, bool>>,
+    held: RefCell<HashMap<String, Held>>,
 }
 
 impl Credentials {
@@ -184,29 +196,32 @@ impl Credentials {
         if let Some(secret) = self.session.get(name) {
             return Ok(Some(secret.clone()));
         }
-        match &self.backend {
+        let found = match &self.backend {
             Some(backend) => read_whole(&**backend, name),
             None => Ok(None),
-        }
+        };
+        let mut held = self.held.borrow_mut();
+        let now = match &found {
+            Ok(Some(secret)) if !secret.trim().is_empty() => Held::Yes,
+            Ok(_) => Held::No,
+            // It was there, and is still: the store locked since.
+            Err(_) if matches!(held.get(name), Some(Held::Yes)) => Held::Yes,
+            Err(_) => Held::Unknown(Instant::now()),
+        };
+        held.insert(name.into(), now);
+        drop(held);
+        found
     }
 
-    /// Whether there is a secret, and not a blank one. Only the first time
-    /// is the OS store asked.
+    /// Whether there is a secret, and not a blank one, as the last reading
+    /// of it found. Only the first time is the OS store asked for it.
     pub fn has(&self, name: &str) -> bool {
-        if let Some(held) = self.held.borrow().get(name) {
-            return *held;
-        }
-        match self.read(name) {
-            Ok(secret) => {
-                let held = secret.is_some_and(|s| !s.trim().is_empty());
-                self.held.borrow_mut().insert(name.into(), held);
-                held
-            }
-            // It may be readable the next time.
-            Err(e) => {
-                log::warn!("Cannot read a saved credential: {e}");
-                false
-            }
+        let known = self.held.borrow().get(name).copied();
+        match known {
+            Some(Held::Yes) => true,
+            Some(Held::No) => false,
+            Some(Held::Unknown(at)) if at.elapsed() < ASK_AGAIN => false,
+            _ => self.get(name).is_some_and(|s| !s.trim().is_empty()),
         }
     }
 
@@ -257,12 +272,16 @@ mod tests {
         refuse_writes: bool,
         /// Refuse a piece with this in it.
         refuse: Option<&'static str>,
+        locked: Rc<Cell<bool>>,
         asked: Rc<Cell<usize>>,
     }
 
     impl Backend for Memory {
         fn get(&self, name: &str) -> Result<Option<String>, String> {
             self.asked.set(self.asked.get() + 1);
+            if self.locked.get() {
+                return Err("locked".into());
+            }
             Ok(self.secrets.borrow().get(name).cloned())
         }
         fn set(&self, name: &str, secret: &str) -> Result<(), String> {
@@ -325,6 +344,46 @@ mod tests {
         assert!(credentials.has("tmdb"));
         credentials.delete("tmdb").unwrap();
         assert!(!credentials.has("tmdb"));
+    }
+
+    /// A viewer who says no to the store's question is not asked again by
+    /// every frame that is drawn.
+    #[test]
+    fn a_locked_store_is_asked_once_in_a_while() {
+        let memory = Memory::default();
+        let mut credentials = Credentials::with(Box::new(memory.clone()));
+        memory
+            .secrets
+            .borrow_mut()
+            .insert("tmdb".into(), "s3cret".into());
+        memory.locked.set(true);
+        let before = memory.asked.get();
+        assert!((0..50).all(|_| !credentials.has("tmdb")));
+        assert_eq!(memory.asked.get(), before + 1);
+        // Unlocked: whoever needs the secret itself reads it, and with that
+        // it is known to be there.
+        memory.locked.set(false);
+        assert_eq!(credentials.get("tmdb").as_deref(), Some("s3cret"));
+        assert!(credentials.has("tmdb"));
+        // Taken out of the store by other means, which a reading notices.
+        memory.secrets.borrow_mut().clear();
+        assert!(credentials.has("tmdb"));
+        assert_eq!(credentials.get("tmdb"), None);
+        assert!(!credentials.has("tmdb"));
+        // Locked with a secret known to be in it: it is still there.
+        credentials.set("tmdb", "s3cret");
+        assert!(credentials.has("tmdb"));
+        memory.locked.set(true);
+        assert!(credentials.read("tmdb").is_err());
+        assert!(credentials.has("tmdb"));
+        memory.locked.set(false);
+        credentials.delete("tmdb").unwrap();
+        // Saving one asks anew whatever was known.
+        memory.locked.set(true);
+        assert!(credentials.read("tmdb").is_err());
+        memory.locked.set(false);
+        credentials.set("tmdb", "s3cret");
+        assert!(credentials.has("tmdb"));
     }
 
     #[test]

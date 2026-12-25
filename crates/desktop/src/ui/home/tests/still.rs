@@ -515,13 +515,12 @@ fn a_title_page_stays_put_as_its_top_grows(cx: &mut TestAppContext) {
 }
 
 /// Rows of Activity far out of view are not made, and nothing tells: the
-/// page is as long, screen readers list every series, and Tab finds them all.
+/// page is as long, and Tab and screen readers find them all.
 #[gpui::test]
 fn activity_makes_the_rows_in_view(cx: &mut TestAppContext) {
     let (store, ada) = ada_store(false);
     followed(&store, ada, 60);
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
-    cx.simulate_accessibility_activation();
     cx.simulate_resize(size(px(1000.), px(560.)));
     shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
     settle(&store, cx);
@@ -536,13 +535,6 @@ fn activity_makes_the_rows_in_view(cx: &mut TestAppContext) {
     // Every row was laid out once to know how high it is.
     let (rows, length) = draw(cx);
     assert!((1..25).contains(&rows), "{rows} rows made");
-    let listed = |cx: &mut VisualTestContext| {
-        let tree = a11y(cx);
-        (0..60)
-            .filter(|i| tree.contains(&format!("Series {i:02}")))
-            .count()
-    };
-    assert_eq!(listed(cx), 60);
 
     // Further down there are rows too, and the page stays as long.
     for part in [0.5, 1.] {
@@ -554,11 +546,63 @@ fn activity_makes_the_rows_in_view(cx: &mut TestAppContext) {
         let (rows, now) = draw(cx);
         assert!((1..25).contains(&rows), "{rows} rows made");
         assert_eq!(now, length);
-        assert_eq!(listed(cx), 60);
     }
 
     // The keys go into the page: all of it is there for them.
     shell.update_in(cx, |_, window, cx| window.focus_next(cx));
-    let (rows, _) = draw(cx);
-    assert_eq!(rows, 60);
+    assert_eq!(draw(cx).0, 60);
+    shell.update_in(cx, |s, window, cx| s.activity.focus.focus(window, cx));
+    assert!(draw(cx).0 < 25);
+    // And for a screen reader, with what each says and does.
+    cx.simulate_accessibility_activation();
+    assert_eq!(draw(cx).0, 60);
+}
+
+/// What comes into view on Activity is there in what is drawn last, with
+/// nothing else that asks for another drawing: a row that goes to the top
+/// of the page as its episode can be watched, and those a larger window
+/// makes room for.
+#[gpui::test]
+fn activity_leaves_no_gap_in_view(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    followed(&store, ada, 60);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    settle(&store, cx);
+    let gaps = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let scroll = &s.activity.scroll;
+            s.activity.hold.in_view_and_empty(scroll)
+        })
+    };
+    assert_eq!(gaps(cx), 0);
+    // All were laid out once. From the next drawing on most are left out.
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.activity.rows_built) < 25);
+
+    // The last of them has a source now, and is first on the page.
+    let last = shell.read_with(cx, |s, _| s.activity.shows.last().unwrap().follow.catalog);
+    let key = format!("show-{last}");
+    let start = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, _| s.activity.hold.start(&key).unwrap())
+    };
+    let before = start(cx);
+    found(&store, last);
+    shell.update_in(cx, |s, _, cx| s.reload_activity(false, cx));
+    settle(&store, cx);
+    assert!(start(cx) < before / 10., "it went up the page");
+    assert_eq!(gaps(cx), 0);
+
+    for height in [900., 1400., 2000., 700.] {
+        cx.simulate_resize(size(px(1000.), px(height)));
+        cx.run_until_parked();
+        assert_eq!(gaps(cx), 0, "{height} high");
+    }
+    // Straight to the end, as the End key goes.
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert_eq!(gaps(cx), 0);
+    assert!(shell.read_with(cx, |s, _| s.activity.rows_built) < 40);
 }

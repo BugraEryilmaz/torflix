@@ -1975,7 +1975,8 @@ fn a_file_does_not_wait_for_a_transfer_to_stop() {
         shared.gate.lock().unwrap().transfer = None;
         shared.changed.notify_all();
     });
-    held.alone();
+    // Such as a switch to a torrent while the file plays.
+    background.alone().wait();
     assert!(stopped.load(Ordering::SeqCst), "two would fill one entry");
     stopping.join().unwrap();
     drop(held);

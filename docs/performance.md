@@ -10,7 +10,7 @@ What Torflix is held to, how it is measured, and what keeps it there. The number
 cargo test --release --locked -p torflix-desktop perf:: -- --ignored --nocapture --test-threads 1
 ```
 
-"Read" lines are one transaction each, as the store runs them. "Frame" lines are the interface's part of a frame: building, layout and paint commands, without the graphics card. A frame at 120 Hz has 8.3 ms for all of it. `more_series_than_are_kept` reads Home with 500 and with 1,500 series begun, on either side of what the store keeps in memory.
+"Read" lines are one transaction each, as the store runs them. "Frame" lines are the interface's part of a frame: building, layout and paint commands, without the graphics card. A frame at 120 Hz has 8.3 ms for all of it. `more_series_than_are_kept` reads Home with 500, 1,000 and 2,000 series begun, on either side of what the store keeps in memory.
 
 **In the app, on Windows.** `tools/perf/perf.py` runs the program on a Windows desktop of its own: nothing shows, takes the focus or reaches the desktop in use. It works on a copy of the library and a dead proxy keeps it off the network. First keep the library of that test, its posters and a video that is first in Continue Watching:
 
@@ -24,16 +24,30 @@ Then, with `MPV_DIR` set to the folder of `libmpv-2.dll`:
 
 ```powershell
 python tools/perf/perf.py launch --data C:/perf --runs 10 old.exe new.exe
-python tools/perf/perf.py play --data C:/perf new.exe
+python tools/perf/perf.py play --data C:/perf new.exe            # --cold: as after an install
 python tools/perf/perf.py mpv --video C:/perf/film.mkv
 python tools/perf/perf.py scroll --data C:/perf --runs 3 new.exe
-python tools/perf/perf.py idle --data C:/perf --runs 1 new.exe
-python tools/perf/perf.py session --data C:/perf --runs 1 new.exe
+python tools/perf/perf.py idle --data C:/perf --runs 3 new.exe
+python tools/perf/perf.py redraws --data C:/perf --runs 1 new.exe
+python tools/perf/perf.py session --data C:/perf --runs 1 --minutes 30 new.exe
+python tools/perf/perf.py drops --data C:/perf --runs 1 --video C:/perf/uhd-hdr.mkv new.exe
 ```
 
-Several programs take turns, so that whatever else the computer does falls on each alike. The first launch of each fills the file cache and does not count. Every run is a line of JSON in `%TEMP%\torflix-perf\runs.jsonl`, those that failed too; a program that has to be ended counts as failed.
+`launch` with `recommender.safetensors` and `catalog` copied into the folder measures a start with the recommendation model. The first of each program makes the day's suggestions and reads it; the others do not.
 
-**On macOS** the log has the same lines, and Instruments or `ps -o %cpu,rss` the rest.
+Quitting while something is fetched needs a seeder on this computer. `torflix-seed` writes `<video>.torrent` beside a video as it starts, and the fixture takes that as the next episode of a followed series:
+
+```powershell
+cargo build --release --locked -p torflix-torrent --bin torflix-seed
+./target/release/torflix-seed.exe C:/perf/Arriving.S01E02.1080p.WEB.mkv    # stop it once it says Seeding
+$env:TORFLIX_PERF_TORRENT = "C:/perf/Arriving.S01E02.1080p.WEB.mkv.torrent"
+cargo test --release --locked -p torflix-desktop perf::a_large_library -- --ignored    # into an empty folder
+python tools/perf/perf.py quit --data C:/perf --seed target/release/torflix-seed.exe --video C:/perf/Arriving.S01E02.1080p.WEB.mkv new.exe
+```
+
+Several programs take turns, so that whatever else the computer does falls on each alike. The first launch and the first film of each fill the file cache; they do not count and are printed beside the others as "first of all". Every run is a line of JSON in `%TEMP%\torflix-perf\runs.jsonl`, those that failed too; a program that has to be ended counts as failed.
+
+**On macOS** the log has the same lines, and Instruments or `ps -o %cpu,rss` the rest. There a window that is hidden, covered or on a dark display draws no frames, and the lines come once it does.
 
 What the numbers mean:
 
@@ -43,12 +57,34 @@ What the numbers mean:
 | First frame, from main | `main` begins; the log's `First frame after` | the same |
 | First picture | Play or Enter; the log's `First picture` | the interface hears from libmpv that the picture is out |
 | Uncovered | the same; the log's `Picture uncovered` | the frame after the first one without the opening card |
-| libmpv alone | a libmpv handle is made | its first picture, with the settings Torflix gives it, in a process that has drawn nothing yet. What is left between it and `play` is Torflix's own; `play` can come out ahead, since the app's graphics driver is loaded by then |
+| libmpv, first picture | a libmpv handle is made with the settings Torflix gives it | its first picture: in a process that has drawn nothing yet, and once more in the same one. The second is what to hold `play` against, since the app has drawn long before |
+| Frame, sideways or up and down | a frame begins | the next one does, while `--bench-of` moves something in each |
+| First frame of a page | the page was asked for | its first frame is over |
+| Drawn in 15 s | nothing happens | times Torflix built its window |
+| Quit with a transfer | the window is closed while an episode arrives | the process is gone |
+| Started again meanwhile | the second process is created | its first frame, for which it waits until the first has quit |
 | % of a core | processor time of the whole process | over the time that passed; 100 is one core |
 | Private, most | memory only the process has | the most it ever had committed |
-| Window gone, quit | the window is closed as its button does | it is out of sight; the process is gone |
+| Window gone, quit | the window is closed as its button does | it is out of sight; the program has ended and its exit code is set |
+| Cleared away | the same | Windows has taken the process down |
 
-A quit now and then takes several seconds although the log says `Closed cleanly` within ten milliseconds. The process has left Torflix's code by then and Windows is ending it; it came in clusters, to every build alike. The window is gone and the data folder unlocked meanwhile, so Torflix can be started again.
+Windows now and then takes seconds, once a minute, to clear a process away that has ended. It came in clusters, to every build alike: nothing of Torflix runs in it, one thread is left and uses no processor time. The window is gone and the data folder unlocked by then, so Torflix can be started again.
+
+## Where it stands
+
+On 25 December 2026, in turns with 0.7.1 on the same computer, which was busy with other builds. The library is the large one above. Quieter, the same launch took 202 ms against 282, and the first picture came after 158.
+
+| | 0.7.1 | Now |
+| --- | --- | --- |
+| First frame, from the process | 549 ms | 419 ms |
+| Processor time 2.5 s later | 1,453 ms | 875 ms |
+| The same 8 s later, with the recommendation model | 2,500 ms | 1,016 ms |
+| Most memory at that launch | 621 MB | 224 MB, and 520 MB for the first one of a day |
+| First picture of a file | 1,043 ms | 229 ms, and 441 ms for the first film after an install |
+| Window gone after closing it, and quit | 81 ms | 3 ms, and 10 ms |
+| Quit while an episode arrives | not measured | 391 ms |
+
+Frames came every 8.3 ms, 99 of 100 within 8.6, with shelves, Home and Activity scrolled and pages changed. In 30 minutes of 489 rounds of browsing and 62 plays, private memory stayed between 252 and 263 MB from the second minute on, but for one reading of 320. Of a 4K HDR film of 30 Mbit/s no frame was dropped in 20 s.
 
 ## What keeps it there
 
@@ -56,11 +92,13 @@ A quit now and then takes several seconds although the log says `Closed cleanly`
 
 **Reading.** The store keeps every statement it prepared, the titles it read (up to 50,000 rows, some 12 MB; what does not fit is read each time), and the last history until something is written. A query about one series must not go through the whole history: `EXPLAIN QUERY PLAN` is checked by a test for those where SQLite once chose to.
 
-**Reacting.** News from the background is shown at once, and what follows within 400 ms together. One reading of Home, and one of Activity, runs at a time, with one more after it if it was asked for meanwhile. Home is laid out again only if its digest changed. The cache folder is measured at most every five seconds, and only for Activity.
+**Reacting.** News from the background is shown at once, and what follows within 400 ms together. One reading of Home, and one of Activity, runs at a time, with one more after it if it was asked for meanwhile. What waits is kept through a change of page or profile. Home is laid out again only if its digest changed. The cache folder is measured at most every five seconds, and only for Activity.
 
-**Drawing.** Cards of shelves, and rows of Activity, more than half a view away are not made: their place is kept, and rows keep their name for screen readers. Nothing is read from the database, the disk or the credential store while drawing. At most 160 decoded posters stay in memory.
+**Drawing.** Cards of shelves, and rows of Activity, more than half a view away are not made: their place is kept. When something that only keeps its place comes into view as the page is laid out, the page is drawn again at once. With a screen reader, or once Tab went into Activity, all of them are made. Nothing is read from the database, the disk or the credential store while drawing. Files the viewer adds, moves or loads as subtitles are looked at on a thread of their own: their drive may sleep. At most 160 decoded posters stay in memory.
 
-**Playing.** A file on the disk does not wait for a transfer to stop. libmpv compiles its shaders for each film unless it has a folder to keep them in: `shaders` in the cache folder is that, and Torflix keeps it under 48 MiB. The player looks every 20 ms for the picture until it is out, and twice a second from then on.
+**Playing.** A file on the disk does not wait for a transfer to stop. libmpv compiles its shaders for each film unless it has a folder to keep them in: `shaders` in the cache folder is that, and Torflix keeps it under 48 MiB. A switch to a torrent waits, as a torrent does from the start: two engines never write one cache entry. The player looks every 20 ms for the picture until it is out, and twice a second from then on.
+
+**Quitting.** The window goes first. A transfer is told to stop and what its engine leaves behind ends on a thread of its own. Torflix started again meanwhile waits for the lock on the data folder.
 
 **At rest** Torflix does nothing on any page. What a visible window still costs is GPUI's loop, which looks at each window once a frame of the display.
 

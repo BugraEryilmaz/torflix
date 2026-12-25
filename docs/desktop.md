@@ -55,6 +55,8 @@ A second launch with the same data folder makes the running Torflix show its win
 
 On Windows the request is a named event, called after the lock file's identity on its volume, so it reaches only the process that holds that data folder. The second launch passes on its right to take the foreground first. On macOS it is a connection to `torflix.sock` in the data folder. Opening the app bundle again does not get that far, because macOS activates the running app itself.
 
+A Torflix that is quitting hides its window at once and may take a moment to stop a transfer. It leaves `torflix.quitting` beside the lock meanwhile, and a launch that finds it waits up to a minute for the lock and opens, instead of asking for a window that is on its way out. Not while it restarts to update: then it comes back by itself. On macOS that is for a launch of the program itself: opening the bundle again activates the one that is quitting, and it has to be opened once more when that is gone, as a rule within half a second.
+
 ## Starting with Windows
 
 Settings › This device › **Start with Windows, in the tray** starts Torflix when the viewer signs in to Windows, with `--hidden`: no window opens and nothing takes the focus, while [background work](following-preparation.md) and update checks run as usual. A click on the tray icon opens the window, and so does starting Torflix again. If the tray icon cannot be made, or with `--no-tray`, a hidden start shows its window instead, behind the focused one, because nothing on screen could open it. If Windows itself does not show the icon, starting Torflix again opens the window.

@@ -475,7 +475,8 @@ impl Shell {
         let background = self.background.clone();
         std::thread::spawn(move || {
             // The next episode's preparation lets go of the engine first: it
-            // may be reading the very torrent this one goes on with.
+            // may be reading the very torrent this one goes on with. So does a
+            // transfer that a session which began with a file did not wait for.
             let _foreground = background.as_ref().map(|b| b.foreground());
             let opened = store
                 .run_blocking(move |r| Ok((r.metainfo(&hash)?, r.subtitle_delays(&media)?)))

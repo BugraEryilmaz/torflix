@@ -658,7 +658,7 @@ impl Repo<'_> {
         )?;
         let overdue: Vec<String> = self
             .tx
-            .prepare("SELECT key FROM jobs WHERE next_ms <= ?1")?
+            .prepare_cached("SELECT key FROM jobs WHERE next_ms <= ?1")?
             .query_map([now], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for key in &overdue {
@@ -723,9 +723,9 @@ impl Repo<'_> {
     /// Mark the notifications `ids` of `profile` read: the ones a page has
     /// put in front of the viewer, and no others.
     pub fn read_listed_notifications(&self, profile: ProfileId, ids: &[i64]) -> Result<()> {
-        let mut update = self
-            .tx
-            .prepare("UPDATE notifications SET read = 1 WHERE profile_id = ?1 AND id = ?2")?;
+        let mut update = self.tx.prepare_cached(
+            "UPDATE notifications SET read = 1 WHERE profile_id = ?1 AND id = ?2",
+        )?;
         for id in ids {
             update.execute(rusqlite::params![profile.0, id])?;
         }
@@ -842,7 +842,7 @@ impl Repo<'_> {
     ) -> Result<Vec<PrefetchPlan>> {
         let rows: Vec<_> = self
             .tx
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT info_hash, file_index, work_id, ranges, bytes, seconds, state, done,
                         ready_seconds, error, updated_ms
                  FROM prefetch_plans {filter} ORDER BY updated_ms, info_hash, file_index"

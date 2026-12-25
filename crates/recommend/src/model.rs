@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail, ensure};
 use safetensors::Dtype;
 use safetensors::tensor::Metadata;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use torflix_core::catalog::TitleKind;
 use torflix_core::policy::suggest::Key;
 use torflix_core::policy::taste::{Part, Says, weigh};
@@ -141,19 +142,33 @@ impl<'a> Reader<'a> {
             .unwrap_or_default()
     }
 
-    pub(crate) fn bytes(&self, name: &str, kind: Dtype) -> Result<Vec<u8>> {
+    /// Go to a tensor: how long it is.
+    fn find(&self, name: &str, kind: Dtype) -> Result<usize> {
         let tensor = self
             .header
             .info(name)
             .with_context(|| format!("The file has no {name}"))?;
         ensure!(tensor.dtype == kind, "{name} is of the wrong type");
         let (from, to) = tensor.data_offsets;
-        let mut bytes = vec![0; to - from];
+        let at = SeekFrom::Start(self.start + from as u64);
+        self.from.borrow_mut().seek(at)?;
+        Ok(to - from)
+    }
+
+    pub(crate) fn bytes(&self, name: &str, kind: Dtype) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; self.find(name, kind)?];
         let mut file = self.from.borrow_mut();
-        file.seek(SeekFrom::Start(self.start + from as u64))?;
         file.read_exact(&mut bytes)
             .with_context(|| format!("Cannot read {name}"))?;
         Ok(bytes)
+    }
+
+    /// What a tensor of JSON says, made as it is read.
+    pub(crate) fn json<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
+        let length = self.find(name, Dtype::U8)?;
+        let mut file = self.from.borrow_mut();
+        let text = BufReader::with_capacity(1 << 18, (&mut **file).take(length as u64));
+        Ok(serde_json::from_reader(text)?)
     }
 
     pub(crate) fn floats(&self, name: &str, count: usize) -> Result<Vec<f32>> {

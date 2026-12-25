@@ -2,9 +2,18 @@
 //! asks the first to show its window and exits, so two schedulers never write
 //! the same database or cache. The operating system releases the lock when
 //! the process ends, including after a crash.
+//!
+//! One that is quitting has no window any more, and may still wait for a
+//! transfer to stop. It says so beside the lock, and a launch then waits for
+//! it instead of asking for a window that is on its way out.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// How long a launch waits for one that is quitting.
+const PATIENCE: Duration = Duration::from_secs(60);
+const QUITTING: &str = "torflix.quitting";
 
 pub struct Instance {
     _lock: File,
@@ -26,6 +35,29 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// This process is on its way out: whoever starts Torflix next waits.
+pub fn quitting(data: &Path) {
+    let _ = File::create(data.join(QUITTING));
+}
+
+pub fn acquire(data: &Path) -> Result<Instance, Error> {
+    let until = Instant::now() + PATIENCE;
+    loop {
+        match lock(data) {
+            Err(Error::AlreadyRunning)
+                if data.join(QUITTING).exists() && Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(instance) => {
+                let _ = std::fs::remove_file(data.join(QUITTING));
+                return Ok(instance);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn open_lock(data: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -34,7 +66,7 @@ fn open_lock(data: &Path) -> std::io::Result<File> {
         .open(data.join("torflix.lock"))
 }
 
-pub fn acquire(data: &Path) -> Result<Instance, Error> {
+fn lock(data: &Path) -> Result<Instance, Error> {
     let file = open_lock(data).map_err(Error::Io)?;
     match file.try_lock() {
         Ok(()) => {
@@ -194,5 +226,29 @@ mod tests {
         show_running(dir.path()).unwrap();
         assert_eq!(shown.recv_timeout(wait), Ok("first"));
         assert!(shown.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    /// Started again while the last one quits, Torflix opens once it has.
+    #[test]
+    fn a_launch_waits_for_one_that_is_quitting() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = acquire(dir.path()).unwrap();
+        quitting(dir.path());
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(first);
+        });
+        let from = Instant::now();
+        let second = acquire(dir.path()).unwrap();
+        assert!(from.elapsed() >= Duration::from_millis(250));
+        ending.join().unwrap();
+        // The new one is not quitting: another is refused at once.
+        let from = Instant::now();
+        assert!(matches!(acquire(dir.path()), Err(Error::AlreadyRunning)));
+        assert!(from.elapsed() < Duration::from_secs(5));
+        // Nothing is left to wait for after a crash in the middle of it.
+        quitting(dir.path());
+        drop(second);
+        assert!(acquire(dir.path()).is_ok());
     }
 }

@@ -23,6 +23,7 @@ use crate::Config;
 use crate::background::{Background, Command as BackgroundCommand, Event as BackgroundEvent, Live};
 use crate::platform::credentials::Credentials;
 use crate::platform::paths::Paths;
+use crate::ui::bench::Bench;
 use crate::ui::card::{ACCENT, GAP, MUTED, PosterCard, SURFACE};
 use crate::ui::discover::DiscoverPage;
 use crate::ui::downloads::DownloadsPage;
@@ -240,7 +241,7 @@ impl Shelf {
     }
 
     /// At once, without gliding there.
-    fn jump_to(&self, left: f32) {
+    pub(crate) fn jump_to(&self, left: f32) {
         self.glide.stop();
         self.scroll.set_offset(self.offset_for(left));
     }
@@ -433,18 +434,6 @@ pub(crate) fn load_saved(r: &torflix_store::Repo, profile: ProfileId) -> anyhow:
     Ok(saved)
 }
 
-/// Scrolls the large shelf every frame and reports frame pacing.
-struct Bench {
-    /// The shelf it scrolls. Focus decides `current`, so keep it here.
-    shelf: usize,
-    /// Pixels scrolled, to show the bench moved the shelf.
-    scrolled: f32,
-    until: Instant,
-    last: Option<Instant>,
-    intervals: Vec<f32>,
-    renders: Vec<f32>,
-}
-
 impl Page {
     /// The next episode's offer has a place here, when an episode started
     /// from this page ends.
@@ -485,6 +474,8 @@ pub(crate) struct News {
     /// Some of it is of the library, which other pages play from too: it is
     /// read again whatever page is up when the news is shown.
     pub library: bool,
+    /// Some is of downloads, which are started from the list as it is read.
+    pub downloads: bool,
 }
 
 /// How long news from the background is gathered.
@@ -680,7 +671,9 @@ pub struct Shell {
     pub(crate) digit_rated: Option<Instant>,
     /// Follow, and the no of either question Home asks.
     pub(crate) question_buttons: [FocusHandle; 2],
-    bench: Option<Bench>,
+    pub(crate) bench: Option<Bench>,
+    /// How often the window was drawn.
+    pub(crate) drawn: u64,
     /// The card being played starts from its beginning, not where it was
     /// left. Read, and forgotten, as its session starts.
     pub(crate) from_start: bool,
@@ -889,6 +882,7 @@ impl Shell {
             digit_rated: None,
             question_buttons: [(); 2].map(|_| cx.focus_handle().tab_stop(true)),
             bench: None,
+            drawn: 0,
             follows_motion: false,
             from_start: false,
             play_after: None,
@@ -1142,7 +1136,10 @@ impl Shell {
                         shell.news.library = true;
                         shell.background_changed(window, cx);
                     }
-                    BackgroundEvent::Downloads => shell.reload_downloads(cx),
+                    BackgroundEvent::Downloads => {
+                        shell.news.downloads = true;
+                        shell.background_changed(window, cx);
+                    }
                     BackgroundEvent::Progress {
                         info_hash,
                         file,
@@ -1171,22 +1168,6 @@ impl Shell {
         if let Some(background) = &self.background {
             background.send(command);
         }
-    }
-
-    pub fn bench(&mut self, seconds: f64) {
-        if self.shelves.is_empty() {
-            return;
-        }
-        self.current = self.shelves.len() - 1;
-        self.page_scroll.scroll_to_item(self.current);
-        self.bench = Some(Bench {
-            shelf: self.current,
-            scrolled: 0.,
-            until: Instant::now() + Duration::from_secs_f64(seconds),
-            last: None,
-            intervals: Vec::new(),
-            renders: Vec::new(),
-        });
     }
 
     /// Play the card for `work` and quit when it ends, as the earlier
@@ -1873,12 +1854,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let reply = self.store.run(move |r| {
-            let mut added = Vec::new();
+        // A drive that sleeps, or one on the network, may take its time:
+        // neither the window nor the database waits for it.
+        let looked = cx.background_spawn(async move {
+            let mut found = Vec::new();
             let mut skipped = Vec::new();
             for path in paths {
                 match crate::local_media(&path) {
-                    Ok((path, size)) => added.push(r.add_local_file(&path, size)?.id),
+                    Ok(media) => found.push(media),
                     Err(why) => skipped.push((
                         path.file_name()
                             .map(|n| n.to_string_lossy().into_owned())
@@ -1887,13 +1870,22 @@ impl Shell {
                     )),
                 }
             }
-            let show = crate::matching::unmatched_show(r, &added)?;
-            Ok((added, skipped, show))
+            (found, skipped)
         });
+        let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let added = reply.await;
+            let (found, skipped) = looked.await;
+            let added = store.run(move |r| {
+                let mut added = Vec::new();
+                for (path, size) in found {
+                    added.push(r.add_local_file(&path, size)?.id);
+                }
+                let show = crate::matching::unmatched_show(r, &added)?;
+                Ok((added, show))
+            });
+            let added = added.await;
             let _ = this.update_in(cx, |shell, window, cx| match added {
-                Ok((added, skipped, show)) => {
+                Ok((added, show)) => {
                     let mut said = skipped_notice(added.len(), &skipped);
                     if let Some(show) = show {
                         said.push_str(&format!(
@@ -1998,7 +1990,15 @@ impl Shell {
 
     /// Quit once playback has stopped and its progress is saved.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        self.quitting = true;
+        // Asked again, as the tray can while a transfer stops: once is all.
+        if std::mem::replace(&mut self.quitting, true) {
+            return;
+        }
+        // Torflix started from here on waits until this one is gone. Not
+        // while an update is put in its place, which starts it again itself.
+        if !self.restart_after_quit {
+            crate::platform::instance::quitting(&self.paths.data);
+        }
         if self.page == Page::Home {
             self.note_shown();
         }
@@ -2260,8 +2260,9 @@ impl Shell {
 
     /// Whether a shelf is in view or so close that its cards are made ready.
     fn near(&self, index: usize, window: &Window) -> bool {
-        // The keys are on it, and move the page to it.
-        if index == self.current {
+        // The keys are on it, and move the page to it. A screen reader goes
+        // through all of them.
+        if index == self.current || window.is_a11y_active() {
             return true;
         }
         let view = self.page_scroll.bounds();
@@ -2485,53 +2486,6 @@ impl Shell {
                 ),
             )
     }
-
-    fn bench_frame(&mut self, rendered: Instant, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bench) = &mut self.bench else {
-            return;
-        };
-        let now = Instant::now();
-        if let Some(last) = bench.last {
-            bench.intervals.push((now - last).as_secs_f32() * 1000.);
-            bench.renders.push((now - rendered).as_secs_f32() * 1000.);
-        }
-        bench.last = Some(now);
-        if now < bench.until {
-            // About 15 cards a second at 120 Hz, wrapping at the end.
-            let shelf = &self.shelves[bench.shelf];
-            let (left, width) = shelf.viewport();
-            let end = shelf.works.len() as f32 * shelf.stride() - width;
-            shelf.jump_to(if left + 24. >= end { 0. } else { left + 24. });
-            bench.scrolled += (shelf.viewport().0 - left).abs();
-            window.request_animation_frame();
-            return;
-        }
-        let stats = |name: &str, values: &mut Vec<f32>| {
-            values.sort_by(f32::total_cmp);
-            let at = |q: f32| values[((values.len() - 1) as f32 * q) as usize];
-            println!(
-                "{name}: p50 {:.2} ms  p95 {:.2} ms  p99 {:.2} ms  max {:.2} ms",
-                at(0.5),
-                at(0.95),
-                at(0.99),
-                at(1.)
-            );
-        };
-        let mut bench = self.bench.take().unwrap();
-        println!(
-            "Scroll bench: {} frames over {:.0} px of {} ({} cards), {} posters kept",
-            bench.intervals.len(),
-            bench.scrolled,
-            self.shelves[bench.shelf].title,
-            self.shelves[bench.shelf].works.len(),
-            self.posters.loaded()
-        );
-        if !bench.intervals.is_empty() {
-            stats("Frame interval", &mut bench.intervals);
-            stats("Element build", &mut bench.renders);
-        }
-        self.quit(cx);
-    }
 }
 
 /// Whether part of what lies from `top` to `bottom` is in view, or at most
@@ -2544,6 +2498,7 @@ fn close(top: Pixels, bottom: Pixels, view: Bounds<Pixels>) -> bool {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rendered = Instant::now();
+        self.drawn += 1;
         self.read_reduced_motion(cx);
         // Tab moves focus between shelves. Follow it.
         if let Some(i) = self.shelves.iter().position(|s| s.focus.is_focused(window)) {

@@ -35,7 +35,10 @@ kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 psapi = ctypes.WinDLL("psapi")
 gdi = ctypes.WinDLL("gdi32")
 
-KEYS = {"Home": 0x1B, "Discover": 0x44, "Activity": 0x41, "Settings": 0x53, "Enter": 0x0D}
+KEYS = {
+    "Home": 0x1B, "Discover": 0x44, "Activity": 0x41, "Settings": 0x53, "Downloads": 0x47,
+    "Title": 0x54, "Enter": 0x0D, "First": 0x24, "Right": 0x27, "Stop": 0x51,
+}
 
 
 class StartupInfo(ctypes.Structure):
@@ -116,17 +119,24 @@ def spawn(command, printed):
 class App:
     """One run of the program."""
 
-    def __init__(self, desktop, exe, root, *args, front=True):
+    def __init__(self, desktop, exe, root, *args, front=True, peer="127.0.0.1:9", media="media"):
         self.desktop, self.root = desktop, Path(root)
         # A peer given by hand keeps torrents off the DHT and trackers.
-        command = [str(exe), "--data-dir", str(root), "--cache", str(self.root / "media")]
-        command += ["--no-tray", "--peer", "127.0.0.1:9", "--profile", "Ada", *args]
+        command = [str(exe), "--data-dir", str(root), "--cache", str(self.root / media)]
+        command += ["--no-tray", "--peer", peer, "--profile", "Ada", *args]
         command += [] if front else ["--background"]
         self.printed = self.root / "stdout.txt"
         self.logged = len(self.log())
         self.started, self.wall = time.perf_counter(), time.time()
         self.info = spawn(command, self.printed)
         self.process, self.hwnd = w.HANDLE(self.info.process), None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if not self.ended(0):
+            self.kill()
 
     def window(self, limit=20):
         """Wait for the window."""
@@ -147,12 +157,13 @@ class App:
     def log(self):
         return "".join(p.read_text(errors="replace") for p in self.root.rglob("torflix.log"))
 
-    def said(self, pattern, limit=20):
-        """Wait for a line in this run's log: what it says, and when, in ms
-        after the process was started."""
+    def said(self, pattern, limit=20, nth=0):
+        """Wait for the nth line like that in this run's log: what it says,
+        and when, in ms after the process was started."""
         until = time.perf_counter() + limit
         while time.perf_counter() < until:
-            for line in self.log()[self.logged :].splitlines():
+            lines = self.log()[self.logged :].splitlines()
+            for line in [line for line in lines if re.search(pattern, line)][nth:]:
                 if found := re.search(pattern, line):
                     at = datetime.fromisoformat(line.split(" ")[0].replace("Z", "+00:00"))
                     return int(found[1]), round((at.timestamp() - self.wall) * 1000)
@@ -178,7 +189,7 @@ class App:
         return round(memory.private / 1e6), round(memory.peak_pagefile / 1e6)
 
     def key(self, name):
-        code = KEYS[name]
+        code = KEYS.get(name) or ord(name)
         scan = user.MapVirtualKeyW(code, 0)
         user.PostMessageW(self.hwnd, 0x100, code, 1 | scan << 16)
         user.PostMessageW(self.hwnd, 0x101, code, 1 | scan << 16 | 3 << 30)
@@ -215,20 +226,33 @@ class App:
     def ended(self, seconds):
         return kernel.WaitForSingleObject(self.process, int(seconds * 1000)) == 0
 
-    def close(self, limit=15):
+    def left(self, seconds):
+        """Wait until the program has ended itself. Windows may take seconds
+        more to clear the process away, in which nothing of it runs."""
+        until, code = time.perf_counter() + seconds, w.DWORD(259)
+        while time.perf_counter() < until:
+            kernel.GetExitCodeProcess(self.process, ctypes.byref(code))
+            if code.value != 259:  # STILL_ACTIVE
+                return True
+            time.sleep(0.002)
+        return False
+
+    def close(self, limit=60):
         """Close the window as its button does: ms until it is out of sight,
-        and until the process is gone."""
+        until the program has ended, and until Windows has cleared it away."""
         from_ = time.perf_counter()
+        took = lambda: round((time.perf_counter() - from_) * 1000)
         if self.hwnd:
             user.PostMessageW(self.hwnd, 0x10, 0, 0)
-            while user.IsWindowVisible(w.HWND(self.hwnd)) and time.perf_counter() - from_ < limit:
+            while user.IsWindowVisible(w.HWND(self.hwnd)) and took() < limit * 1000:
                 time.sleep(0.002)
-        out = round((time.perf_counter() - from_) * 1000)
-        if self.hwnd is None or not self.ended(limit):
+        out = took()
+        if self.hwnd is None or not self.left(limit):
             self.kill()
             raise RuntimeError(f"it did not quit within {limit} s and was ended")
-        gone = round((time.perf_counter() - from_) * 1000)
-        return {"window gone (ms)": out, "quit (ms)": gone}
+        quit = took()
+        self.ended(limit)
+        return {"window gone (ms)": out, "quit (ms)": quit, "cleared away by Windows (ms)": took()}
 
     def kill(self):
         kernel.TerminateProcess(self.process, 9)
@@ -256,13 +280,12 @@ def library(data, root, art=True):
         shutil.copytree(Path(data, "catalog"), root / "catalog")
 
 
-# What can be measured. Each takes a program and its folder, and returns
+# What can be measured. Each takes a way to start a program, and returns
 # numbers by name.
 
 
 def launch(start, options):
-    app = start()
-    try:
+    with start() as app:
         app.window()
         own, first = app.said(r"First frame after (\d+) ms")
         time.sleep(options.settle)
@@ -275,14 +298,13 @@ def launch(start, options):
             "most (MB)": peak,
             **app.close(),
         }
-    except RuntimeError:
-        app.kill()
-        raise
 
 
 def idle(start, options):
-    app, found = start(), {}
-    try:
+    """Each page left alone, and the window hidden. The clock of processor
+    time ticks every 15.6 ms: over 15 s that is a tenth of a percent."""
+    found = {}
+    with start() as app:
         app.window()
         # What follows a launch is over.
         time.sleep(8)
@@ -294,38 +316,53 @@ def idle(start, options):
             time.sleep(2)
             if options.shots:
                 app.shot(options.out / f"{page.lower()}.png")
-            found[f"{page} (% of a core)"] = app.load(5)
+            found[f"{page} (% of a core)"] = app.load(15)
         app.key("Home")
         app.hide()
         time.sleep(1)
-        found["hidden (% of a core)"] = app.load(8)
+        found["hidden (% of a core)"] = app.load(15)
         found["private (MB)"], found["most (MB)"] = app.memory()
         return found | app.close()
-    except RuntimeError:
-        app.kill()
-        raise
+
+
+def own(start, of, seconds, limit):
+    """Let the app measure itself, and take what it prints."""
+    with start("--bench-scroll", str(seconds), "--bench-of", of) as app:
+        if not app.left(limit):
+            raise RuntimeError(f"the measurement of {of} did not end")
+        lines = app.printed.read_text(errors="replace").splitlines()
+    # A desktop of its own has no pointer, and the log says so.
+    lines = [line for line in lines if not re.match(r"\d{4}-", line)]
+    print("   ", "\n    ".join(lines))
+    return lines
 
 
 def scroll(start, _):
-    """The app's own measurement moves the shelves and times each frame."""
-    app = start("--bench-scroll", "8")
-    if not app.ended(40):
-        app.kill()
-        raise RuntimeError("the measurement did not end")
-    printed = app.printed.read_text(errors="replace")
-    for line in printed.splitlines():
-        # A desktop of its own has no pointer, and the log says so.
-        if not re.match(r"\d{4}-", line):
-            print("   ", line)
-    names = ["p50", "p95", "p99", "max"]
-    return {f"frame {n} (ms)": float(m[1]) for n in names if (m := re.search(rf"{n}\D*([\d.]+)", printed))}
+    """A shelf sideways, Home and Activity up and down, and one page after
+    the other: how evenly frames come."""
+    found = {}
+    for of in ["shelf", "home", "activity", "pages"]:
+        for line in own(start, of, 8, 40):
+            if timed := re.match(r"(Frame interval|First frame of a page): (.*)", line):
+                name = f"{of}, frame" if timed[1].startswith("Frame") else "first frame of a page"
+                for quantile, ms in re.findall(r"(p50|p95|p99|max) ([\d.]+) ms", timed[2]):
+                    found[f"{name} {quantile} (ms)"] = float(ms)
+    return found
 
 
-def play(start, _):
+def redraws(start, _):
+    """How often each page is drawn while nothing happens."""
+    lines = own(start, "idle", 15, 150)
+    return {f"{m[1]} drawn in 15 s": int(m[2]) for line in lines if (m := re.match(r"(\w+): drawn (\d+)", line))}
+
+
+def play(start, options):
     """Enter on the first card of Home, which goes on with the video, with
     background work, sync and updates as in ordinary use."""
-    app = start()
-    try:
+    if options.cold:
+        for folder in options.out.glob("library-*/cache/shaders"):
+            shutil.rmtree(folder)
+    with start() as app:
         app.window()
         app.said(r"First frame after (\d+) ms")
         time.sleep(3)
@@ -340,62 +377,163 @@ def play(start, _):
             "private (MB)": app.memory()[0],
             **app.close(),
         }
-    except RuntimeError:
-        app.kill()
-        raise
+
+
+def drops(start, options):
+    """Frames of --video that were not shown in time, over 20 s."""
+    with start("--play", str(options.video.resolve())) as app:
+        app.window()
+        app.said(r"First picture (\d+) ms after Play")
+        time.sleep(2)
+        load = app.load(20)
+        # The probe prints what libmpv counts twice a second.
+        counts = re.findall(r"Drops (\d+) VO\s+·\s+(\d+) decoder", app.printed.read_text("utf-8", "replace"))
+        if not counts:
+            raise RuntimeError("libmpv counted nothing")
+        return {
+            "not shown in time": int(counts[-1][0]),
+            "left out by the decoder": int(counts[-1][1]),
+            "playing (% of a core)": load,
+            **app.close(),
+        }
+
+
+def quitting(start, options):
+    """Quit while an episode is being fetched from a seeder on this computer,
+    and start again at once."""
+    # Nothing of an earlier run is there to be found again.
+    media = f"media-{time.time_ns()}"
+    address = f"127.0.0.1:{options.port}"
+    seeder = subprocess.Popen(
+        [options.seed.resolve(), options.video.resolve(), "--listen", address, "--rate", "200"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=0x08000000, text=True,
+    )
+    try:
+        # It checks the file first.
+        if "Seeding" not in (said := seeder.stdout.readline()):
+            raise RuntimeError(f"the seeder says {said!r}")
+        with start(peer=address, media=media) as app:
+            app.window()
+            app.said(r"Preparing (\d+) MB", 60)
+            before = 0
+            while (now := folder_size(app.root / media)) < 20e6 or now == before:
+                before = now
+                time.sleep(0.5)
+                if time.perf_counter() - app.started > 90:
+                    raise RuntimeError("nothing arrives")
+            user.PostMessageW(app.hwnd, 0x10, 0, 0)
+            from_ = time.perf_counter()
+            with start(peer=address, media=media) as again:
+                if not app.left(60):
+                    raise RuntimeError("it did not quit within 60 s")
+                gone = round((time.perf_counter() - from_) * 1000)
+                again.window(60)
+                _, shown = again.said(r"First frame after (\d+) ms", 60)
+                again.close()
+        return {"quit with a transfer running (ms)": gone, "started again meanwhile, first frame (ms)": shown}
+    finally:
+        seeder.kill()
+        shutil.rmtree(options.out / "library-0" / media, ignore_errors=True)
+
+
+def folder_size(folder):
+    total = 0
+    for file in folder.rglob("*") if folder.is_dir() else []:
+        try:
+            total += allocated(file)
+        except OSError:
+            pass
+    return total
+
+
+def allocated(file):
+    """Bytes on the disk: the files of a torrent are as long as they will be
+    from the start, and empty."""
+    high = w.DWORD()
+    kernel.GetCompressedFileSizeW.restype = w.DWORD
+    low = kernel.GetCompressedFileSizeW(str(file), ctypes.byref(high))
+    return high.value << 32 | low
 
 
 def session(start, options):
-    """Pages opened and shelves scrolled over and over, as an evening of
-    browsing would: what memory does from the first rounds to the last."""
-    app, held = start(), []
-    try:
+    """An evening of use, over and over for --minutes: Home scrolled, pages
+    and title pages opened, titles searched for, and the video played."""
+    held, films = [], 0
+    with start() as app:
         app.window()
         time.sleep(4)
-        for turn in range(options.turns):
+        until = time.perf_counter() + options.minutes * 60
+        while time.perf_counter() < until:
+            turn = len(held)
             app.key("Home")
             for i in range(24):
                 app.wheel(down=(turn + i // 12) % 2 == 0)
                 time.sleep(0.03)
-            for page in ["Discover", "Activity", "Settings"]:
+            for page in ["Activity", "Settings", "Downloads"]:
                 app.key(page)
                 time.sleep(0.25)
+                app.key("Home")
+            # Along a shelf, to the page of a title on it.
+            for _ in range(1 + turn % 9):
+                app.key("Right")
+            app.key("Title")
+            time.sleep(0.6)
+            app.key("Home")
+            app.key("Discover")
+            for letter in ("ABCDEFGHIJKL"[turn % 12], "O", "N"):
+                app.key(letter)
+            time.sleep(0.6)
+            app.key("Home")
+            if turn % 8 == 0:
+                time.sleep(0.3)
+                app.key("First")
+                app.key("Enter")
+                app.said(r"First picture (\d+) ms after Play", nth=films)
+                films += 1
+                time.sleep(5)
+                app.key("Stop")
+                time.sleep(1.5)
             held.append(app.memory()[0])
-        print("    private MB by turn:", held)
+        step = max(len(held) // 30, 1)
+        print(f"    {len(held)} turns, {films} plays; private MB, every {step}:", held[::step])
         third = max(len(held) // 3, 1)
         app.key("Home")
         time.sleep(5)
         return {
+            "turns": len(held),
+            "plays": films,
             "private, second third (MB)": round(statistics.median(held[third : 2 * third])),
             "private, last third (MB)": round(statistics.median(held[-third:])),
             "private at rest (MB)": app.memory()[0],
-            "at rest (% of a core)": app.load(5),
+            "at rest (% of a core)": app.load(15),
             **app.close(),
         }
-    except RuntimeError:
-        app.kill()
-        raise
 
 
 def mpv_alone(options):
     """The time libmpv itself takes to show a file, with the settings Torflix
-    gives it and nothing around it: what `play` cannot go below. It runs in a
-    process on the private desktop, where its threads can draw."""
+    gives it and nothing around it. It runs in a process on the private
+    desktop, where its threads can draw."""
     printed = options.out / "mpv.txt"
+    if options.cold:
+        shutil.rmtree(options.out / "shaders", ignore_errors=True)
     command = [sys.executable, __file__, "mpv-here", "--video", str(options.video.resolve())]
     command += ["--libmpv", options.libmpv, "--out", str(options.out)]
     process = w.HANDLE(spawn(command, printed).process)
-    if kernel.WaitForSingleObject(process, 30_000):
+    if kernel.WaitForSingleObject(process, 60_000):
         kernel.TerminateProcess(process, 9)
         raise RuntimeError("libmpv did not end")
-    said = printed.read_text(errors="replace").strip()
-    if not said.isdigit():
-        raise RuntimeError(f"libmpv showed nothing: {said}")
-    return {"libmpv alone, first picture (ms)": int(said)}
+    said = printed.read_text(errors="replace").split()
+    if len(said) != 2 or not all(ms.isdigit() for ms in said):
+        raise RuntimeError(f"libmpv showed nothing: {' '.join(said)}")
+    return {
+        "libmpv in a new process, first picture (ms)": int(said[0]),
+        "libmpv once more in it, first picture (ms)": int(said[1]),
+    }
 
 
 def mpv_here(options):
-    from ctypes import byref, c_char_p, c_double, c_int, c_void_p
+    from ctypes import c_char_p, c_double, c_int, c_void_p
 
     os.add_dll_directory(options.libmpv)
     mpv = ctypes.CDLL(str(Path(options.libmpv, "libmpv-2.dll")))
@@ -404,6 +542,15 @@ def mpv_here(options):
     mpv.mpv_wait_event.restype = ctypes.POINTER(c_int)
     mpv.mpv_wait_event.argtypes = [c_void_p, c_double]
     user.CreateWindowExW.restype = w.HWND
+    # The app's process has drawn long before anything plays, so the second
+    # is what to hold it against.
+    for _ in range(2):
+        print(mpv_shows(mpv, options), flush=True)
+
+
+def mpv_shows(mpv, options):
+    from ctypes import byref, c_char_p, c_void_p
+
     # A plain visible window of the app's size, for libmpv to draw into.
     host = user.CreateWindowExW(0, "STATIC", "mpv", 0x90000000, 0, 0, 1280, 860, None, None, None, None)
     began = time.perf_counter()
@@ -435,10 +582,14 @@ def mpv_here(options):
         while user.PeekMessageW(byref(message), None, 0, 0, 1):
             user.DispatchMessageW(byref(message))
         time.sleep(0.002)
-    print(took if drawn else "no video output")
+    user.DestroyWindow(w.HWND(host))
+    return took if drawn else "no video output"
 
 
-WHAT = {"launch": launch, "idle": idle, "scroll": scroll, "play": play, "session": session}
+WHAT = {
+    "launch": launch, "idle": idle, "redraws": redraws, "scroll": scroll, "play": play,
+    "drops": drops, "quit": quitting, "session": session,
+}
 
 
 def main():
@@ -448,8 +599,11 @@ def main():
     options.add_argument("--data", type=Path, help="the folder the fixture was written to")
     options.add_argument("--runs", type=int, default=5, help="runs of each program that count")
     options.add_argument("--settle", type=float, default=2.5, help="seconds a launch is watched for")
-    options.add_argument("--turns", type=int, default=24, help="rounds of a session")
-    options.add_argument("--video", type=Path, help="the file `mpv` shows")
+    options.add_argument("--minutes", type=float, default=2, help="how long a session goes on")
+    options.add_argument("--cold", action="store_true", help="play as after an install: no shaders kept")
+    options.add_argument("--video", type=Path, help="the file `mpv` and `drops` show, and `quit` fetches")
+    options.add_argument("--seed", type=Path, help="torflix-seed.exe, for `quit`")
+    options.add_argument("--port", type=int, default=6991, help="where it listens")
     options.add_argument("--libmpv", default=os.environ.get("MPV_DIR", ""), help="the folder of libmpv-2.dll")
     options.add_argument("--out", type=Path, default=Path(tempfile.gettempdir(), "torflix-perf"))
     options.add_argument("--shots", action="store_true", help="save a picture of each page (idle)")
@@ -461,7 +615,7 @@ def main():
         user.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         return mpv_here(options)
     desktop = private_desktop()
-    runs = {}
+    runs, warmed = {}, {}
     raw = (options.out / "runs.jsonl").open("a", encoding="utf-8")
 
     def take(program, measure, counts=True):
@@ -472,8 +626,7 @@ def main():
         line = {"at": datetime.now().isoformat("T", "seconds"), "what": options.what, "program": str(program)}
         raw.write(json.dumps({**line, "counts": counts, **found}) + "\n")
         raw.flush()
-        if counts:
-            runs.setdefault(str(program), []).append(found)
+        (runs if counts else warmed).setdefault(str(program), []).append(found)
 
     if options.what == "mpv":
         for i in range(options.runs + 1):
@@ -489,10 +642,10 @@ def main():
         warm = 1 if options.what in ("launch", "play") else 0
         for turn in range(options.runs + warm):
             for program, folder in zip(options.programs, folders):
-                if options.what == "play" and turn:
+                if options.what in ("play", "quit") and turn:
                     # From the same place each time, not where the last ended.
                     library(options.data, folder, art=False)
-                start = lambda *args: App(desktop, program.resolve(), folder, *args)
+                start = lambda *args, **more: App(desktop, program.resolve(), folder, *args, **more)
                 take(program, lambda: measure(start, options), counts=turn >= warm)
     raw.close()
 
@@ -503,7 +656,9 @@ def main():
             print(f"    FAILED: {failure}")
         for name in good[0] if good else []:
             values = [f[name] for f in good if name in f]
-            print(f"    {name:<38} median {statistics.median(values):>8g}   best {min(values):>8g}   worst {max(values):>8g}")
+            first = [f[name] for f in warmed.get(program, []) if name in f]
+            before = f"   first of all {first[0]:>8g}" if first else ""
+            print(f"    {name:<38} median {statistics.median(values):>8g}   best {min(values):>8g}   worst {max(values):>8g}{before}")
     print(f"\nEvery run: {raw.name}")
 
 

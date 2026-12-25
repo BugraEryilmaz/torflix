@@ -3,7 +3,7 @@
 //! of that is a reason to scroll.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::rc::Rc;
 
@@ -75,6 +75,8 @@ fn in_order(starts: &[f32]) -> Vec<usize> {
 struct State {
     /// The parts of the frame being laid out.
     asked: Vec<(SharedString, LayoutId)>,
+    /// Those of them that only keep a place: see [`Hold::gap`].
+    gaps: Vec<SharedString>,
     /// Where they were in the frame before.
     drawn: Vec<Placed<SharedString>>,
     /// Where the scroller was in the window then.
@@ -93,6 +95,18 @@ impl Hold {
             child: element.into_any_element(),
             hold: self.clone(),
             role: Part::Row(what.into()),
+        }
+    }
+
+    /// Keeps the place of the part `what`, which [`Hold::far`] says is out of
+    /// view. If it is not once the page is laid out, because the page was
+    /// put in another order, the window grew or something else went, the
+    /// page is drawn again at once, with the part made.
+    pub(crate) fn gap(&self, what: impl Into<SharedString>, element: impl IntoElement) -> Held {
+        Held {
+            child: element.into_any_element(),
+            hold: self.clone(),
+            role: Part::Gap(what.into()),
         }
     }
 
@@ -115,15 +129,35 @@ impl Hold {
     /// The parts that were more than half a view away from what `scroll`
     /// shows when they were last laid out, and how high each was.
     pub(crate) fn far(&self, scroll: &ScrollHandle) -> HashMap<SharedString, Pixels> {
-        let room = f32::from(scroll.bounds().size.height);
-        let from = -f32::from(scroll.offset().y);
-        let away = |start: f32, end: f32| end < from - room / 2. || start > from + room * 1.5;
+        let room = scroll.bounds().size.height;
         let state = self.0.borrow();
-        let parts = state.drawn.iter().filter(|_| room > 0.);
+        let parts = state.drawn.iter().filter(|_| room > px(0.));
         parts
-            .filter(|(_, start, end)| away(*start, *end))
+            .filter(|part| away(part, scroll.offset().y, room))
             .map(|(what, start, end)| (what.clone(), px(end - start)))
             .collect()
+    }
+
+    /// Whether something that only keeps its place is in view, or near it.
+    fn gaps(&self, room: Pixels, scroll: &ScrollHandle) -> bool {
+        let state = self.0.borrow();
+        if state.gaps.is_empty() {
+            return false;
+        }
+        let gaps: HashSet<&SharedString> = state.gaps.iter().collect();
+        let mut parts = state.drawn.iter();
+        parts.any(|part| gaps.contains(&part.0) && !away(part, scroll.offset().y, room))
+    }
+
+    /// How many parts in view, or part of them, only keep their place.
+    #[cfg(test)]
+    pub(crate) fn in_view_and_empty(&self, scroll: &ScrollHandle) -> usize {
+        let state = self.0.borrow();
+        let from = -f32::from(scroll.offset().y);
+        let room = f32::from(scroll.bounds().size.height);
+        let seen = |part: &&Placed<SharedString>| part.2 > from && part.1 < from + room;
+        let parts = state.drawn.iter().filter(seen);
+        parts.filter(|part| state.gaps.contains(&part.0)).count()
     }
 
     /// Where the part `what` starts in the scroller, before it is scrolled.
@@ -175,8 +209,16 @@ impl Hold {
     }
 }
 
+/// Whether a part is more than half a view away from a view of `room` that
+/// is scrolled by `offset`.
+fn away<K>((_, start, end): &Placed<K>, offset: Pixels, room: Pixels) -> bool {
+    let (from, room) = (-f32::from(offset), f32::from(room));
+    *end < from - room / 2. || *start > from + room * 1.5
+}
+
 enum Part {
     Row(SharedString),
+    Gap(SharedString),
     Scroller(ScrollHandle, Vec<Rc<Glide>>),
 }
 
@@ -207,11 +249,17 @@ impl Element for Held {
         cx: &mut App,
     ) -> (LayoutId, ()) {
         if matches!(self.role, Part::Scroller(..)) {
-            self.hold.0.borrow_mut().asked.clear();
+            let mut state = self.hold.0.borrow_mut();
+            state.asked.clear();
+            state.gaps.clear();
         }
         let id = self.child.request_layout(window, cx);
-        if let Part::Row(what) = &self.role {
-            self.hold.0.borrow_mut().asked.push((what.clone(), id));
+        if let Part::Row(what) | Part::Gap(what) = &self.role {
+            let mut state = self.hold.0.borrow_mut();
+            state.asked.push((what.clone(), id));
+            if matches!(self.role, Part::Gap(_)) {
+                state.gaps.push(what.clone());
+            }
         }
         (id, ())
     }
@@ -227,6 +275,10 @@ impl Element for Held {
     ) {
         if let Part::Scroller(scroll, glides) = &self.role {
             self.hold.settle(bounds, scroll, glides, window);
+            if self.hold.gaps(bounds.size.height, scroll) {
+                let page = window.current_view();
+                cx.defer(move |cx| cx.notify(page));
+            }
         }
         self.child.prepaint(window, cx);
     }

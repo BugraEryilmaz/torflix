@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod autoplay;
+pub mod bench;
 pub mod captions;
 pub mod card;
 pub mod controls;

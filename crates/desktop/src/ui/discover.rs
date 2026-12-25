@@ -3690,17 +3690,21 @@ impl Shell {
                 shell.notice = text;
             }
         };
-        let (path, size) = match crate::local_media(&path) {
-            Ok(found) => found,
-            Err(e) => {
-                say(self, format!("{e}.").into());
-                cx.notify();
-                return;
-            }
-        };
-        let reply = self.store.run(move |r| r.move_local_file(id, &path, size));
+        // Its drive may take a while to answer.
+        let looked = cx.background_spawn(async move { crate::local_media(&path) });
+        let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let moved = reply.await;
+            let (path, size) = match looked.await {
+                Ok(found) => found,
+                Err(e) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        say(shell, format!("{e}.").into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let moved = store.run(move |r| r.move_local_file(id, &path, size)).await;
             let _ = this.update_in(cx, |shell, window, cx| {
                 match moved {
                     Ok(work) => {
@@ -6052,15 +6056,19 @@ impl Shell {
         let Some(key) = self.notes_key() else {
             return;
         };
-        let Some(token) = self.credentials.get(TMDB).filter(|k| !k.trim().is_empty()) else {
-            return;
-        };
-        if !self.discover.notes_asked.insert(key) {
+        if !self.credentials.has(TMDB) || !self.discover.notes_asked.insert(key) {
             return;
         }
-        let (http, read) = (self.http.clone(), self.season_notes);
-        let asking = cx.background_spawn(async move { read(&http, &token, key.0, key.1) });
+        // Once the page is drawn: the store may take a while to answer.
         cx.spawn(async move |this, cx| {
+            let asking = this.read_with(cx, |shell, cx| {
+                let token = shell.credentials.get(TMDB)?;
+                let (http, read) = (shell.http.clone(), shell.season_notes);
+                Some(cx.background_spawn(async move { read(&http, &token, key.0, key.1) }))
+            });
+            let Ok(Some(asking)) = asking else {
+                return;
+            };
             let found = asking.await;
             let _ = this.update(cx, |shell, cx| match found {
                 Ok(notes) => {

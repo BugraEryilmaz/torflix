@@ -5,7 +5,9 @@
 //!
 //! `TORFLIX_PERF_DATA` names a folder to keep the library and its posters
 //! in, for runs of the whole app on it, and `TORFLIX_PERF_VIDEO` a video
-//! that is first in its Continue Watching. See `docs/performance.md`.
+//! that is first in its Continue Watching. `TORFLIX_PERF_TORRENT` names a
+//! `.torrent` whose video is the next episode of a series Ada follows. See
+//! `docs/performance.md`.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -15,7 +17,7 @@ use torflix_core::ProfileId;
 use torflix_core::catalog::{CatalogEpisode, Credit, ExternalId, TitleKind, ids};
 use torflix_core::policy::watch::{Checkpoint, Reason};
 use torflix_store::{
-    Because, Card, CatalogLink, Db, Mark, Picked, Repo, Store, TitleRef, What, now_ms,
+    Because, Card, CatalogLink, Db, Imported, Mark, Picked, Repo, Store, TitleRef, What, now_ms,
 };
 
 use super::journey::series;
@@ -28,9 +30,9 @@ const SEASONS: u32 = 6;
 const EPISODES: u32 = 10;
 const FILMS: usize = 2000;
 const DAY: i64 = 86_400_000;
-/// More series than the store keeps in memory once read: 1,500 of them are
-/// 114,000 rows.
-const MANY: usize = 1500;
+/// Series of 75 episodes. The store keeps some 650 of them in memory once
+/// read: the first are fewer, the others two sizes past that.
+const MANY: [usize; 3] = [500, 1000, 2000];
 
 fn poster(n: usize) -> Option<String> {
     Some(format!("/perf{n}.jpg"))
@@ -230,6 +232,38 @@ fn started(r: &Repo, ada: ProfileId, video: &Path) -> anyhow::Result<()> {
     r.save_profile_settings(ada, &settings)
 }
 
+/// The next episode of a followed series is in the torrent `metainfo`, to be
+/// prepared as the app runs.
+fn arriving(r: &Repo, ada: ProfileId, metainfo: &[u8], folder: &Path) -> anyhow::Result<()> {
+    let config = Config {
+        peers: vec!["127.0.0.1:9".parse()?],
+        cache: Some(folder.join("media")),
+        limit: None,
+    };
+    let torrent = crate::torrents::read(metainfo, &config, &r.device_settings()?)
+        .map_err(anyhow::Error::msg)?;
+    let file = torflix_core::policy::torrent::default_video(&torrent.files).unwrap();
+    let torrent = crate::torrents::chosen(&torrent, file).unwrap();
+    let title = series("Arriving", "9999");
+    let episode = |number| super::journey::episode(number, "Episode", Some("2020-01-01"), None);
+    let id = r.save_catalog(&title, &[episode(1), episode(2)])?;
+    r.follow(ada, id)?;
+    r.mark_episodes(ada, id, &[(1, 1)], true)?;
+    let (Imported::Added(work) | Imported::Existing(work)) =
+        r.add_torrent(&torrent, "Arriving", true)?;
+    let link = CatalogLink {
+        id,
+        episode: Some((1, 2)),
+    };
+    r.link_work(work.id, &link, "Arriving · Episode 2")?;
+    let mut settings = r.profile_settings(ada)?;
+    settings.prepare = true;
+    r.save_profile_settings(ada, &settings)?;
+    let mut device = r.device_settings()?;
+    device.free_space_floor_mib = 0;
+    r.save_device_settings(&device)
+}
+
 /// Prints the median and the worst of `times`.
 fn say(what: &str, mut times: Vec<Duration>) {
     times.sort();
@@ -283,6 +317,13 @@ fn a_large_library(cx: &mut TestAppContext) {
     if let Some(video) = std::env::var_os("TORFLIX_PERF_VIDEO") {
         store
             .run_blocking(move |r| started(r, ada, Path::new(&video)))
+            .unwrap();
+    }
+    if let Some(torrent) = std::env::var_os("TORFLIX_PERF_TORRENT") {
+        let metainfo = std::fs::read(torrent).unwrap();
+        let spare = folder.path().to_owned();
+        store
+            .run_blocking(move |r| arriving(r, ada, &metainfo, &spare))
             .unwrap();
     }
     let read = |what: &str, f: fn(&Repo, ProfileId)| {
@@ -399,12 +440,12 @@ fn a_large_library(cx: &mut TestAppContext) {
 }
 
 /// Reading Home where there are more series than stay in memory: what each
-/// costs, against a library of a third of them, which all stay.
+/// costs, against a library that stays whole.
 #[test]
 #[ignore = "prints how long things take, and checks nothing"]
 fn more_series_than_are_kept() {
     println!();
-    for count in [MANY / 3, MANY] {
+    for count in MANY {
         let store = Store::inline(Db::open_in_memory().unwrap());
         let ada = store
             .run_blocking(move |r| {

@@ -275,6 +275,9 @@ impl Shell {
         })
         .detach();
         self.count_unread(cx);
+        if std::mem::take(&mut self.news.downloads) {
+            self.reload_downloads(cx);
+        }
         if std::mem::take(&mut self.news.library) && self.page != Page::Home {
             self.refresh(None, window, cx);
         }
@@ -1034,9 +1037,11 @@ impl Shell {
             .live
             .as_ref()
             .map(|(_, _, _, rate)| style::rate(*rate));
-        // While the keys are on the page and not on something in it, rows far
-        // out of view are not made. Tab goes through all of them.
-        let far = match self.activity.focus.is_focused(window) {
+        // Rows far out of view are not made, unless something other than eyes
+        // goes through them: Tab, once the keys are on something in the
+        // page, or a screen reader.
+        let seen = self.activity.focus.is_focused(window) && !window.is_a11y_active();
+        let far = match seen {
             true => hold.far(&self.activity.scroll),
             false => Default::default(),
         };
@@ -1096,23 +1101,15 @@ impl Shell {
             };
             in_a_row |= fetched;
             let which = format!("show-{}", show.follow.catalog);
-            let row = match far.get(which.as_str()).copied() {
-                // Its place is kept, and what it is said.
-                Some(height) => div()
-                    .id(("activity-show", show.follow.catalog as usize))
-                    .role(Role::ListItem)
-                    .aria_label(SharedString::from(named(show)))
-                    .h(height)
-                    .flex_none()
-                    .into_any_element(),
-                None => {
-                    #[cfg(test)]
-                    {
-                        self.activity.rows_built += 1;
-                    }
-                    self.show_row(i, show, named(show), live, window, cx)
-                }
-            };
+            if let Some(height) = far.get(which.as_str()) {
+                followed = followed.child(hold.gap(which, div().h(*height).flex_none()));
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.activity.rows_built += 1;
+            }
+            let row = self.show_row(i, show, named(show), live, window, cx);
             followed = followed.child(hold.part(which, row));
         }
         if !done.is_empty() {

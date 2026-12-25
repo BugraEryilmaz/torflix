@@ -34,12 +34,14 @@ use platform::credentials::Credentials;
 use platform::paths::Paths;
 use platform::startup::Startup;
 use platform::{instance, tray};
+use ui::bench::Of;
 use ui::home::{Services, Shell, Start};
 
 const USAGE: &str = "Usage: torflix-desktop [<video file|file.torrent|magnet:...>]... \
                      [--profile NAME] [--data-dir DIR] [--play] [--peer ADDR]... [--cache DIR] \
                      [--cache-limit MIB] [--samples N] [--artwork-delay MS] [--no-tray] \
-                     [--background] [--hidden] [--bench-scroll SECONDS] [--version]";
+                     [--background] [--hidden] [--bench-scroll SECONDS \
+                     [--bench-of shelf|home|activity|pages|idle]] [--version]";
 
 /// Where torrents are cached and which peers they use.
 #[derive(Clone)]
@@ -77,6 +79,7 @@ struct Args {
     /// Torflix at sign-in.
     hidden: bool,
     bench: Option<f64>,
+    bench_of: Of,
 }
 
 fn args() -> Result<Args, String> {
@@ -97,6 +100,7 @@ fn args() -> Result<Args, String> {
         background: false,
         hidden: false,
         bench: None,
+        bench_of: Of::default(),
     };
     fn value<T: std::str::FromStr>(arg: Option<String>, error: &str) -> Result<T, String> {
         arg.and_then(|a| a.parse().ok())
@@ -138,6 +142,12 @@ fn args() -> Result<Args, String> {
                     return Err("--bench-scroll takes a positive number of seconds".into());
                 }
                 parsed.bench = Some(seconds)
+            }
+            "--bench-of" => {
+                parsed.bench_of = value(
+                    args.next(),
+                    "--bench-of takes shelf, home, activity, pages or idle",
+                )?
             }
             _ if arg.starts_with("--") => return Err(format!("Unexpected option {arg}")),
             _ => parsed.inputs.push(arg),
@@ -356,6 +366,9 @@ fn main() {
     // Home is read while the graphics start: neither waits for the other.
     let start = Start::load(&store, args.profile.clone());
     let play = play.filter(|_| args.play);
+    // Following and preparation run while the app does, but not in timed
+    // probe runs, which measure playback or drawing alone.
+    let timed = play.is_some() || (args.bench.is_some() && args.bench_of != Of::Idle);
     let http = torflix_providers::Http::new(None)
         .unwrap_or_else(|e| fail(format!("Cannot start the HTTP client: {e:#}"), 1));
     let http = std::sync::Arc::new(http);
@@ -368,9 +381,7 @@ fn main() {
         if args.play && start.active.is_none() {
             fail("--play needs a profile: add --profile NAME", 2);
         }
-        // Following and preparation run while the app does, but not in timed
-        // probe runs, which measure playback alone.
-        let (background, live) = if play.is_none() && args.bench.is_none() {
+        let (background, live) = if !timed {
             let live =
                 std::sync::Arc::new(background::Live::new(http.clone(), &credentials, &device));
             let background = background::Background::start(background::Setup {
@@ -389,10 +400,9 @@ fn main() {
         };
         // Watch sync runs only for profiles the viewer linked, and not in timed
         // probe runs.
-        let syncer =
-            (play.is_none() && args.bench.is_none()).then(|| sync::Syncer::start(store.clone()));
+        let syncer = (!timed).then(|| sync::Syncer::start(store.clone()));
         // Timed probe runs measure playback alone.
-        let updater = if play.is_none() && args.bench.is_none() {
+        let updater = if !timed {
             updates::Updater::start(&paths, device.updates, relaunch)
         } else {
             Err("Not checked in timed runs".into())
@@ -423,11 +433,13 @@ fn main() {
         };
         let (bench, background, hidden, want_tray) =
             (args.bench, args.background, args.hidden, args.tray);
+        let of = args.bench_of;
 
         let has_background = services.background.is_some();
         ui::home::bind_keys(cx);
         // A scrolling measurement moves the shelves itself.
-        cx.set_reduce_motion(bench.is_some() || platform::motion::reduced());
+        let moves = bench.is_some() && !matches!(of, Of::Pages | Of::Idle);
+        cx.set_reduce_motion(moves || platform::motion::reduced());
         // A timed --play run has nothing to return to, so it skips the tray.
         let tray = if want_tray && play.is_none() {
             let paused = has_background.then_some(device.background_paused);
@@ -497,7 +509,7 @@ fn main() {
                     }
                     if let Some(seconds) = bench {
                         // The first render requests the next frame.
-                        shell.bench(seconds);
+                        shell.bench(of, seconds, window, cx);
                     }
                 });
                 shell
@@ -509,6 +521,10 @@ fn main() {
             let _tray = tray;
             while let Ok(command) = commands.recv().await {
                 if matches!(command, tray::Command::Show) {
+                    // Its window is gone for good.
+                    if window.read_with(cx, |shell, _| shell.quitting)? {
+                        continue;
+                    }
                     tray::show(window.into(), cx)?;
                 }
                 window.update(cx, |shell, window, cx| match command {

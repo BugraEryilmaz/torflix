@@ -346,17 +346,15 @@ fn screen_readers_see_labelled_virtualized_shelves(cx: &mut TestAppContext) {
         assert!(tree.contains(shelf), "{shelf} missing");
     }
     // Every label carries the whole title, however the card truncates it.
-    let (shelf, long) = shell.read_with(cx, |s, _| {
-        let shelves = s.shelves.iter().enumerate();
-        shelves
-            .flat_map(|(i, s)| s.works.iter().take(4).map(move |w| (i, w.title.clone())))
-            .max_by_key(|(_, t)| t.len())
+    let long = shell.read_with(cx, |s, _| {
+        s.shelves
+            .iter()
+            .flat_map(|s| s.works.iter().take(4))
+            .map(|w| w.title.clone())
+            .max_by_key(|t| t.len())
             .unwrap()
     });
     assert!(long.len() > 60, "{long}");
-    shell.update_in(cx, |s, window, cx| s.select(shelf, 0, window, cx));
-    cx.run_until_parked();
-    let tree = a11y(cx);
     assert!(tree.contains(long.as_ref()), "{long} missing");
     // Only cards near the viewport exist, not 2000.
     let options = tree.matches("ListBoxOption").count();
@@ -1757,6 +1755,32 @@ fn stopping_while_a_torrent_opens_cancels_the_open(cx: &mut TestAppContext) {
     shell.update(cx, |s, cx| s.quit(cx));
     assert!(cancel.is_cancelled());
     assert_eq!(sent.try_recv(), Ok(Action::Quit));
+}
+
+/// Quitting is done once, however often it is asked for, and says beside
+/// the lock that a start may wait for it: not when an update is put in place
+/// next, which starts Torflix itself.
+#[gpui::test]
+fn quitting_is_said_once_and_not_for_an_update(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let folder = tempfile::tempdir().unwrap();
+    let said = |restart: bool, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, _| {
+            s.paths = Paths::under(folder.path());
+            std::fs::create_dir_all(&s.paths.data).unwrap();
+            (s.quitting, s.restart_after_quit) = (false, restart);
+        });
+        let sent = fake_session(&shell, cx);
+        shell.update(cx, |s, cx| {
+            s.quit(cx);
+            s.quit(cx);
+        });
+        assert_eq!(sent.try_iter().filter(|a| *a == Action::Quit).count(), 1);
+        let marker = shell.read_with(cx, |s, _| s.paths.data.join("torflix.quitting"));
+        std::fs::remove_file(marker).is_ok()
+    };
+    assert!(said(false, cx));
+    assert!(!said(true, cx));
 }
 
 fn film() -> torflix_core::catalog::CatalogTitle {

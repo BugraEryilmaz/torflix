@@ -369,13 +369,13 @@ pub struct Foreground {
     commands: mpsc::Sender<Command>,
 }
 
-impl Foreground {
+impl Shared {
     /// Wait, for at most a few seconds, until a running preparation, or a
     /// search reading the starts of sources, has stopped, so that two
     /// engines never write the same cache entry. Blocks: call it on a
     /// worker.
-    pub fn alone(&self) {
-        let mut gate = self.shared.gate.lock().unwrap();
+    fn alone(&self) {
+        let mut gate = self.gate.lock().unwrap();
         let until = Instant::now() + YIELD_WAIT;
         while gate.transfer.is_some() || gate.measuring.is_some() {
             let left = until.saturating_duration_since(Instant::now());
@@ -383,7 +383,22 @@ impl Foreground {
                 log::warn!("A preparation did not stop in time for playback");
                 break;
             }
-            gate = self.shared.changed.wait_timeout(gate, left).unwrap().0;
+            gate = self.changed.wait_timeout(gate, left).unwrap().0;
+        }
+    }
+}
+
+/// Waits until the transfers a [`Foreground`] holds have stopped. Whoever
+/// opens a torrent for playback calls it first, however long the session
+/// has gone on: it may have begun with a file.
+#[derive(Clone, Default)]
+pub struct Alone(Option<Arc<Shared>>);
+
+impl Alone {
+    /// Blocks: call it on a worker.
+    pub fn wait(&self) {
+        if let Some(shared) = &self.0 {
+            shared.alone();
         }
     }
 }
@@ -488,11 +503,16 @@ impl Background {
     }
 
     /// Hold background transfers for playback or a download, and wait for
-    /// the ones that run: see [`Foreground::alone`].
+    /// the ones that run: two engines never write the same cache entry.
     pub fn foreground(&self) -> Foreground {
         let held = self.hold();
-        held.alone();
+        self.shared.alone();
         held
+    }
+
+    /// See [`Alone`].
+    pub fn alone(&self) -> Alone {
+        Alone(Some(self.shared.clone()))
     }
 
     /// Hold background transfers. A running one is told to stop, and may go
