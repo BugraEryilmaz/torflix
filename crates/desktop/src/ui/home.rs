@@ -343,6 +343,8 @@ pub struct Services {
     pub syncer: Option<crate::sync::Syncer>,
     /// New versions of Torflix, or why this copy cannot update itself.
     pub updater: Result<crate::updates::Updater, String>,
+    /// Starting with Windows. None where that is not offered.
+    pub startup: Option<crate::platform::startup::Startup>,
 }
 
 /// The active profile and what Home shows for it.
@@ -633,6 +635,7 @@ pub struct Shell {
     pub(crate) live: Option<Arc<Live>>,
     pub(crate) syncer: Option<crate::sync::Syncer>,
     pub(crate) updater: Option<crate::updates::Updater>,
+    pub(crate) startup: Option<crate::platform::startup::Startup>,
     /// What Settings shows about updates.
     pub(crate) update: crate::updates::Status,
     /// The viewer chose to install the staged update: install it on quit
@@ -726,6 +729,7 @@ impl Shell {
             live,
             syncer,
             updater,
+            startup,
         } = services;
         let (updater, update) = match updater {
             Ok(updater) => (
@@ -824,6 +828,7 @@ impl Shell {
             live,
             syncer,
             updater,
+            startup,
             update,
             restart_after_quit: false,
             update_offer: None,

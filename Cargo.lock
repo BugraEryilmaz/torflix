@@ -7739,6 +7739,7 @@ dependencies = [
  "tray-icon",
  "unicode-segmentation",
  "windows 0.61.3",
+ "windows-registry",
 ]
 
 [[package]]

@@ -28,6 +28,7 @@ Files named on the command line join the library. **Add files** (O) on Home does
 | --- | --- |
 | `--profile NAME` | Open with this profile, creating it if needed. `--play` requires it. |
 | `--data-dir DIR` | Keep the database, cache and logs under one folder instead of the platform directories. Useful for probes and side-by-side checks. |
+| `--hidden` | Windows only. Start in the tray with no window, as [Start with Windows](#starting-with-windows) does. |
 
 The other options are listed in the [GPUI probe](gpui-probe.md#build-and-run).
 
@@ -50,9 +51,21 @@ One worker thread owns the connection. Each request runs in a transaction, and a
 
 At startup Torflix locks `torflix.lock` in the data folder. The operating system releases the lock when the process ends, including after a crash.
 
-A second launch with the same data folder makes the running Torflix show its window, as **Show Torflix** in the tray menu does: out of the tray, restored if minimized, in front and focused. It logs that Torflix is already running and exits with status 0. With `--background` it leaves the window as it is. It does not hand over files or torrents named on its command line: the window still comes forward, but the second launch logs that they were not opened and exits with status 3. It also exits with status 3 if it could not ask the running Torflix.
+A second launch with the same data folder makes the running Torflix show its window, as **Show Torflix** in the tray menu does: out of the tray, restored if minimized, in front and focused. It logs that Torflix is already running and exits with status 0. With `--background` or `--hidden` it leaves the window as it is. It does not hand over files or torrents named on its command line: the window still comes forward, but the second launch logs that they were not opened and exits with status 3. It also exits with status 3 if it could not ask the running Torflix.
 
 On Windows the request is a named event, called after the lock file's identity on its volume, so it reaches only the process that holds that data folder. The second launch passes on its right to take the foreground first. On macOS it is a connection to `torflix.sock` in the data folder. Opening the app bundle again does not get that far, because macOS activates the running app itself.
+
+## Starting with Windows
+
+Settings › This device › **Start with Windows, in the tray** starts Torflix when the viewer signs in to Windows, with `--hidden`: no window opens and nothing takes the focus, while [background work](following-preparation.md) and update checks run as usual. A click on the tray icon opens the window, and so does starting Torflix again. If the tray icon cannot be made, or with `--no-tray`, a hidden start shows its window instead, behind the focused one, because nothing on screen could open it. If Windows itself does not show the icon, starting Torflix again opens the window.
+
+The setting is off by default. Only a copy installed from a package offers it, and only without `--data-dir`, so a development build, a test or a probe never registers itself. macOS does not have the setting.
+
+The only record is Windows' own, the value `Torflix` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which needs no administrator rights. Windows keeps a switch-off in Task Manager or Windows' Settings beside it, in `Explorer\StartupApproved\Run`. The setting is read from both whenever it is drawn, so it shows off when Windows will not start Torflix. Turning it on in Torflix undoes a switch-off in Windows. Turning it off removes the entry.
+
+An update replaces the application folder in place, so the entry stays right. If its folder was moved, the next start from the new place registers that. The uninstaller removes the entry. An uninstaller from 0.7.1 or earlier does not, because updates leave the uninstaller as it was installed: the entry then names a program that is gone, and Windows skips it. Turn the setting off first, or run the newest installer once.
+
+A hidden start of a version still [on trial](desktop-updates.md#how-it-works) draws nothing, so it neither confirms the version nor counts as a failed start.
 
 ## Logs
 
@@ -64,7 +77,7 @@ Titles are wrapped as sensitive where they are logged and appear as `<redacted>`
 
 The profile picker opens at launch when there is more than one profile, and asks for a name when there are none. P on Home returns to it. Arrows choose and Enter opens. Names are 1 to 40 characters and unique regardless of case. Switching profile stops playback, saves its position and then loads the other profile's Home and settings. Profiles keep histories and preferences apart. They are not access control.
 
-Each profile has its own playback settings: ordered spoken languages, languages it understands, subtitle mode and ordered subtitle languages, accessibility and online subtitle preferences ([stage 4](languages-downloads.md#language-preferences)), subtitle position, Fit or Fill and volume. The device has a media cache target, a download folder, closing to the tray and hardware decoding. [Stage 5](following-preparation.md#settings) adds preparation and notification choices for the profile, and pausing and limiting background work for the device. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played.
+Each profile has its own playback settings: ordered spoken languages, languages it understands, subtitle mode and ordered subtitle languages, accessibility and online subtitle preferences ([stage 4](languages-downloads.md#language-preferences)), subtitle position, Fit or Fill and volume. The device has a media cache target, a download folder, closing to the tray, [starting with Windows](#starting-with-windows) and hardware decoding. [Stage 5](following-preparation.md#settings) adds preparation and notification choices for the profile, and pausing and limiting background work for the device. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played.
 
 ## The seek bar
 

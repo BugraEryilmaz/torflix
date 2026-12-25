@@ -382,6 +382,11 @@ fn a_signed_release_installs_and_the_previous_version_goes_once_confirmed() {
     let pending = State::load(&data.join("updates")).pending.unwrap();
     assert_eq!(info(&pending.previous).version, "1.0.0");
 
+    // A start in the tray draws nothing, so it neither counts nor confirms.
+    assert!(!state::on_trial(&data, "1.0.0"));
+    for _ in 0..=state::MAX_TRIES {
+        assert!(state::on_trial(&data, "1.1.0"));
+    }
     assert_eq!(
         state::startup(&data, "1.1.0", &[]),
         Startup::Trial {

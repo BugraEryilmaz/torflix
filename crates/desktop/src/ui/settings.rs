@@ -1616,6 +1616,24 @@ impl Shell {
         .on_click(cx.listener(|this, _, w, cx| {
             this.change_device(|d| d.close_to_tray = !d.close_to_tray, w, cx)
         }));
+        // Read each time: Windows' own settings can switch it off.
+        let startup = self.startup.as_ref().map(|startup| {
+            let on = startup.is_on();
+            choices().child(
+                chip(
+                    "start-with-windows".into(),
+                    "Start with Windows, in the tray".into(),
+                    Role::CheckBox,
+                    on,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(Err(e)) = this.startup.as_ref().map(|s| s.set(!on)) {
+                        this.report(format!("Cannot change what Windows starts: {e}"), cx);
+                    }
+                    cx.notify();
+                })),
+            )
+        });
         let hwdec = chip(
             "hardware-decoding".into(),
             "Use the GPU when supported".into(),
@@ -1677,6 +1695,13 @@ impl Shell {
                     .child(tray)
                     .child(label("Otherwise closing quits")),
             ))
+            .when_some(startup, |section, startup| {
+                section.child(setting("Starting", startup)).child(note(
+                    "startup-note",
+                    "When you sign in to Windows, Torflix starts with no window and keeps looking \
+                     for new episodes. Click its tray icon to open it.",
+                ))
+            })
             .child(setting("Hardware decoding", choices().child(hwdec)))
     }
 

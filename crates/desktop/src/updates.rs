@@ -467,8 +467,12 @@ impl Worker {
 }
 
 /// Count this start of a new version, rolling it back if it keeps failing.
-/// Returns whether this version is on trial and needs [`confirm`].
-pub fn startup(paths: &Paths, args: &[String]) -> bool {
+/// Returns whether this version is on trial and needs [`confirm`]. A `hidden`
+/// start draws nothing that could confirm it, so it is not counted.
+pub fn startup(paths: &Paths, args: &[String], hidden: bool) -> bool {
+    if hidden {
+        return state::on_trial(&paths.data, VERSION);
+    }
     match state::startup(&paths.data, VERSION, args) {
         Startup::Normal => false,
         Startup::Trial { version } => {

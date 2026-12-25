@@ -1,10 +1,10 @@
 //! What the updater remembers between runs, in `<data>/updates/state.json`.
 //!
 //! After the helper swaps in a new version it records it as pending, with
-//! where the previous one was kept. Each start of that version counts an
-//! attempt; the app confirms it once its database is open and its window
-//! drawn, which deletes the previous version. A version that has not been
-//! confirmed after [`MAX_TRIES`] starts is rolled back.
+//! where the previous one was kept. Each start of that version that shows its
+//! window counts an attempt; the app confirms it once its database is open and
+//! its window drawn, which deletes the previous version. A version that has
+//! not been confirmed after [`MAX_TRIES`] starts is rolled back.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -132,6 +132,13 @@ pub fn startup(data_dir: &Path, version: &str, args: &[String]) -> Startup {
         log::warn!("Cannot record the update's start: {e}");
     }
     Startup::Trial { version }
+}
+
+/// Whether `version` is on trial, without counting a start.
+pub fn on_trial(data_dir: &Path, version: &str) -> bool {
+    State::load(&data_dir.join("updates"))
+        .pending
+        .is_some_and(|pending| pending.version == version)
 }
 
 /// The pending version works: drop the previous one.
