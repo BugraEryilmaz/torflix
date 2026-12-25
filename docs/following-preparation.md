@@ -64,9 +64,21 @@ Preparation gives way:
 - **Foreground.** Playback and downloads hold a guard. Taking it stops a running preparation, which keeps what arrived, within 10 seconds, and no new one starts until they finish. The one exception is [the next episode](#the-next-episode-while-one-plays) while an episode plays.
 - **Bandwidth.** Settings › Following › Background transfers limits preparations to 5, 10, 20 or 50 Mbit/s, 20 by default, and never above the download limit. It holds for everything after the part that makes an episode play at once, which is read like a search: about a minute of video for each episode. It holds for peers in the swarm and for HTTP web seeds.
 - **Battery.** By default nothing is prepared on battery, and a preparation running when the charger is unplugged stops within 30 seconds. Schedule, feed and source checks still run.
+- **Fullscreen apps.** With Settings › Following › **Not while a game or other app is fullscreen**, off by default and on Windows only, preparations wait while [another app fills a screen](#fullscreen-apps).
 - **Pause.** **Pause background work**, in the tray menu, on the Activity page or in Settings, stops all of it until resumed: a running preparation stops at once, and a running check stops before it announces anything or fetches a torrent. Withdrawing torrent permission does the same.
 
 Prepared starts are checked again against the cache when playback or a download ends, at start, on waking and after **Clear media cache**. One whose pieces were evicted becomes **cleared from the cache** and is prepared again at the next schedule check, about 6 hours later, unless its series was [left alone](#how-much-is-prepared). A plan nobody wants any more, because its profiles watched the episode, stopped following, turned preparation off or the episode was downloaded, is dropped, and its pieces become ordinary cache entries. Quitting stops the running preparation, and the next start continues it. Quitting does not wait for a running search, which the next start runs again.
+
+## Fullscreen apps
+
+The setting is for whoever plays games on the computer that Torflix runs on. While a game or any other app but Torflix is fullscreen, a video in a browser too, no episode is fetched ahead:
+
+- **Held.** A running preparation, and a search that is reading the starts of sources, stop within about 2 seconds and keep what arrived. No new one starts, also not for [the next episode](#the-next-episode-while-one-plays) while one plays in Torflix.
+- **Not held.** Schedule, feed and source checks, which cost little: a source that is found is saved without reading any of it, as on battery. Playback, downloads the viewer asked for and updates of Torflix go on.
+- **Afterwards.** The work goes on by itself within 30 seconds, from what is there already. Until then the episode's status says that it waits for the fullscreen app.
+- **What counts.** An app that covers a whole screen, on any of them, in exclusive or borderless fullscreen, while it is in view. A small window over it changes nothing. A minimized game, or one under a maximized window or the desktop, does not count, and neither does a maximized window, a screen saver, the lock screen, an overlay that lets clicks through, or Torflix itself.
+
+`platform/fullscreen.rs` goes through the windows from the top and takes the first on each screen that fills it. `SHQueryUserNotificationState` was tried and not used: it did not report a borderless window during Windows' quiet time after setup, and does not say whose window it means. A look takes about 10 µs on a plain desktop. Torflix looks every 2 seconds while a check or a preparation runs, and otherwise when it looks at the queue, at least every 30 seconds. With the setting off, while background work is paused or without leave for torrent transfers it never looks. macOS does not have the setting.
 
 ## How much is prepared
 
@@ -164,7 +176,7 @@ The tray menu has **Show Torflix**, **Pause background work**, which shows a che
 
 ## Settings
 
-Settings › Following holds, for the profile: preparation on or off, [how much of an episode](#how-much-is-prepared), and notifications for new episodes, prepared starts and finished downloads. For the device: pause background work, not on battery, and the background transfer limit.
+Settings › Following holds, for the profile: preparation on or off, [how much of an episode](#how-much-is-prepared), and notifications for new episodes, prepared starts and finished downloads. For the device: pause background work, not on battery, on Windows not while a game or other app is [fullscreen](#fullscreen-apps), and the background transfer limit.
 
 ## Evidence and limits
 
@@ -175,6 +187,8 @@ Settings › Following holds, for the profile: preparation on or off, [how much 
 - The app played two made-up episodes in a row from local seeders, with an indexer that takes 10 seconds. From the end of the first to the first picture of the second took 10.9 s before the next episode was made ready while one plays and 0.4 s after, and 11.0 s and 0.6 s from a season pack. On a line of 4.6 Mbit/s for episodes of 4 Mbit/s it took 19.8 s and 0.4 s, and the first episode never stalled, before or after.
 - `crates/desktop/src/background/tests/automatic.rs` prepares four made-up series from real engines into a cache of 170 MiB: a new episode comes whole, three of a series watched in a row come whole from one season pack and no fourth, a series left alone keeps 5 minutes and any other gets 10. In a smaller cache the series left alone goes, alone, and is not fetched again until its page is opened. A cache of 36 MiB gets starts, and a disk at its floor nothing. An episode that came whole is cut down to 5 minutes after two months without the viewer, and those still verify with nobody sharing it.
 - The app prepared the same four cases from local seeders at the default 20 Mbit/s: made-up episodes of 24 minutes in a cache of 700 MB. All of it was there after 90 seconds, each series was announced once, and the whole files were identical to the seeded ones. With a cache of 640 MB only the series left alone went. With nobody sharing it, a whole episode played on 18 minutes in.
+- `crates/desktop/src/background/tests/ahead.rs` also holds a followed episode while a made-up app is fullscreen: its source is found, nothing is fetched and its status says why. Once the app is gone it is fetched, stops when one comes back and then goes on with what it had. The other background tests have the setting off and fail if anything looks for a fullscreen app.
+- The detection was tried with real windows on GitHub's Windows Server 2025 and Windows 11 machines: exclusive (Server only) and borderless fullscreen, a fullscreen and a maximized browser, with the taskbar shown and hiding, minimized and covered games, the desktop, the task switcher, a screen saver, the lock screen and a window of the same process. Two screens were only tried as a list of windows in a test.
 - Core tests cover how a series is watched, how the room is shared out, the next-episode order, readiness labels, plans, the readiness slack, job keys and backoff. Store tests cover follows, marks, finds, job claiming, leases, recovery, notification de-duplication and plans. The test of the pass criterion found that a file smaller than two pieces counted as prepared with nothing cached. That is fixed.
 - Not yet checked: the new pages and real notifications on a display, macOS at all, including battery detection and notification center permissions, a public swarm, and a real sleep and wake.
 - Windows shows toasts from an unpackaged build under a generic application identity, and metered connections are not detected. Home's Up Next, Newly Available and Coming Soon shelves are in the [stage 6 guide](home-recommendations.md).

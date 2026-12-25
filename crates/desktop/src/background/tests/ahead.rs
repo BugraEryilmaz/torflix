@@ -2,6 +2,8 @@
 //! engine plays the first episode, and the test says what the player would:
 //! where it is and how much it has buffered.
 
+use std::sync::atomic::AtomicBool;
+
 use torflix_core::{WorkId, WorkKind};
 use torflix_player::Snapshot;
 use torflix_store::{CatalogLink, NewSource, NewTorrent};
@@ -656,6 +658,7 @@ fn a_season_goes_on_with_the_next_and_battery_only_searches() {
         device: setting.device.clone(),
         profile: Some(setting.ada),
         battery: || Some(true),
+        fullscreen: || false,
     });
     let mut player = setting.play(&background, 1 << 10);
     player.watch(320., 60.);
@@ -718,5 +721,123 @@ fn a_new_episode_comes_whole_and_goes_on_after_this_one() {
         readiness(&setting.store, ada)[0].readiness.label(),
         "Whole episode ready"
     );
+    block_on(background.stop());
+}
+
+/// While an app is fullscreen a followed episode's source is found and
+/// nothing of it is fetched, which its status says. A preparation that runs
+/// when one comes stops, and goes on by itself with what it had.
+#[test]
+fn a_fullscreen_app_holds_transfers_and_they_go_on_after_it() {
+    static FULLSCREEN: AtomicBool = AtomicBool::new(true);
+    let mut setting = setting(false, Some(1_500_000));
+    setting.device.pause_on_fullscreen = true;
+    setting.change(|s| s.prepare_minutes = None);
+    let (ada, catalog) = (setting.ada, setting.catalog);
+    setting
+        .store
+        .run_blocking(move |r| {
+            r.follow(ada, catalog)?;
+            r.mark_episodes(ada, catalog, &[(1, 1)], true)
+        })
+        .unwrap();
+    let background = Background::start(Setup {
+        store: setting.store.clone(),
+        providers: setting.providers.clone(),
+        notifier: setting.notifier.clone(),
+        http: Arc::new(Http::new(None).unwrap()),
+        config: setting.config.clone(),
+        device: setting.device.clone(),
+        profile: Some(ada),
+        battery: || Some(false),
+        fullscreen: || FULLSCREEN.load(Ordering::SeqCst),
+    });
+    let status = |fullscreen| {
+        let shown = setting.store.run_blocking(move |r| {
+            shows(
+                r,
+                ada,
+                &DeviceSettings::default(),
+                true,
+                fullscreen,
+                now_ms(),
+            )
+        });
+        shown.unwrap().remove(0).readiness
+    };
+    until("a source while an app is fullscreen", || {
+        setting.searches() == 1 && setting.plan().is_some()
+    });
+    quiet("nothing is fetched while an app is fullscreen", || {
+        matches!(setting.plan(), Some((PlanState::Waiting, 0))) && setting.arrived() == 0
+    });
+    assert!(background.held_by_fullscreen());
+    let why = Readiness::Waiting("an app is fullscreen".into());
+    assert_eq!(status(background.held_by_fullscreen()), why);
+    // Part of it being here does not hide why the rest waits.
+    let (hash, _, file) = setting.torrent_of(setting.second().unwrap());
+    setting
+        .store
+        .run_blocking(move |r| r.set_plan_state(&hash, file, PlanState::Waiting, 9, 0, None))
+        .unwrap();
+    assert_eq!(status(true), why);
+    assert!(matches!(
+        status(false),
+        Readiness::Preparing { done: 9, .. }
+    ));
+
+    // The app is gone, and nothing but time tells the coordinator.
+    FULLSCREEN.store(false, Ordering::SeqCst);
+    until("some of it to arrive", || setting.arrived() >= 4 << 20);
+    assert!(!background.held_by_fullscreen());
+    FULLSCREEN.store(true, Ordering::SeqCst);
+    until("the preparation to stop", || {
+        background.held_by_fullscreen() && background.shared.gate.lock().unwrap().transfer.is_none()
+    });
+    let held = setting.arrived();
+    assert!(held < (MIB as u64) << 20, "stopped part way");
+    quiet("nothing more is fetched", || setting.arrived() == held);
+
+    FULLSCREEN.store(false, Ordering::SeqCst);
+    background.send(Command::Wake);
+    until("the rest of it", || {
+        let here = setting.arrived();
+        assert!(here >= held, "{here} of {held} left");
+        here == (MIB as u64) << 20
+    });
+    block_on(background.stop());
+}
+
+/// A search that reads the starts of sources reads no more once an app is
+/// fullscreen, and the other checks go on.
+#[test]
+fn a_fullscreen_app_stops_a_search_from_reading() {
+    static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+    let mut setting = setting(false, None);
+    setting.device.pause_on_fullscreen = true;
+    let background = Background::start(Setup {
+        store: setting.store.clone(),
+        providers: setting.providers.clone(),
+        notifier: setting.notifier.clone(),
+        http: Arc::new(Http::new(None).unwrap()),
+        config: setting.config.clone(),
+        device: setting.device.clone(),
+        profile: Some(setting.ada),
+        battery: || Some(false),
+        fullscreen: || FULLSCREEN.load(Ordering::SeqCst),
+    });
+    let checks = torflix_torrent::Cancel::new();
+    // The first plan holds the cache still for a moment.
+    let mut reading = None;
+    until("the transfers to be free", || {
+        reading = background.shared.measure(&checks);
+        reading.is_some()
+    });
+    let reading = reading.unwrap();
+    FULLSCREEN.store(true, Ordering::SeqCst);
+    background.send(Command::Wake);
+    until("the reading to stop", || reading.cancel.is_cancelled());
+    assert!(!checks.is_cancelled());
+    drop(reading);
     block_on(background.stop());
 }

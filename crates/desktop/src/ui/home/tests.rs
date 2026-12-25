@@ -5835,6 +5835,44 @@ fn settings_start_torflix_with_windows_and_tell_when_windows_does_not(cx: &mut T
     assert!(!windows.is_on());
 }
 
+/// Background transfers wait for fullscreen apps only once the viewer says
+/// so, from the keyboard and at every text size, and Settings says what that
+/// covers. macOS does not have the setting.
+#[gpui::test]
+fn settings_hold_transfers_while_an_app_is_fullscreen(cx: &mut TestAppContext) {
+    const LABEL: &str = "Not while a game or other app is fullscreen";
+    let store = memory_store();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let on = || {
+        let device = store.run_blocking(|r| r.device_settings()).unwrap();
+        device.pause_on_fullscreen
+    };
+    assert!(!on(), "off until the viewer asks for it");
+    for text_size in [100, 175] {
+        cx.simulate_resize(size(px(900.), px(640.)));
+        shell.update_in(cx, |s, window, cx| {
+            s.settings.text_size = text_size;
+            s.show_settings_at(crate::ui::settings::Category::Following, window, cx);
+        });
+        let tree = a11y(cx);
+        assert_eq!(tree.contains(LABEL), cfg!(windows));
+        assert_eq!(tree.contains("a video in a browser too"), cfg!(windows));
+        if !cfg!(windows) {
+            continue;
+        }
+        let bounds = cx.debug_bounds("pause-on-fullscreen").unwrap();
+        assert!(
+            bounds.left() >= px(0.) && bounds.right() <= px(900.),
+            "at {text_size}: {bounds:?}"
+        );
+        offers::tab_to(cx, LABEL);
+        let was = on();
+        motion::press(cx, "space");
+        assert_eq!(on(), !was, "at {text_size}");
+    }
+}
+
 #[gpui::test]
 fn settings_show_what_the_updater_is_doing(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 0);

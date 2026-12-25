@@ -166,7 +166,7 @@ impl Shell {
         cx.notify();
         let reply = self.store.run(move |r| {
             let profile = r.create_profile(&name)?;
-            load_active(r, profile)
+            load_active(r, profile, false)
         });
         cx.spawn_in(window, async move |this, cx| {
             let created = reply.await;

@@ -177,6 +177,9 @@ fn held(why: &str) -> Option<String> {
         "background work is paused" => {
             "A source is known. Background work is paused, so its start is not saved ahead.".into()
         }
+        "an app is fullscreen" => {
+            "A source is known. Its start is saved once no game or other app is fullscreen.".into()
+        }
         "allow torrent transfers to prepare it" => {
             "A source is known. Torrents are off in Settings, so its start is not saved ahead."
                 .into()
@@ -513,6 +516,10 @@ pub(crate) mod tests {
         assert!(!replacing(&queued));
         let paused = said(&Readiness::Waiting("background work is paused".into()), now);
         assert_eq!(paused.short, "Available");
+        let held = Readiness::Waiting("an app is fullscreen".into());
+        assert_eq!(said(&held, now).short, "Available");
+        assert!(said(&held, now).detail.contains("game or other app"));
+        assert!(!replacing(&held));
         // A start that plays at once is ready, however much more follows.
         let minute = said(
             &Readiness::Ready {

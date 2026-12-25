@@ -135,7 +135,16 @@ fn series_named(name: &str, id: &str, air_ms: i64) -> (CatalogTitle, Vec<Catalog
 
 fn readiness(store: &Store, profile: ProfileId) -> Vec<Show> {
     store
-        .run_blocking(move |r| shows(r, profile, &DeviceSettings::default(), true, now_ms()))
+        .run_blocking(move |r| {
+            shows(
+                r,
+                profile,
+                &DeviceSettings::default(),
+                true,
+                false,
+                now_ms(),
+            )
+        })
         .unwrap()
 }
 
@@ -198,6 +207,8 @@ fn start_on(
         device,
         profile: Some(profile),
         battery: || Some(false),
+        // Nothing asks while the viewer has not turned the setting on.
+        fullscreen: || panic!("looked for a fullscreen app"),
     })
 }
 
@@ -1821,6 +1832,7 @@ fn live_following_report() {
             device: device.clone(),
             profile: Some(profile),
             battery: || Some(false),
+            fullscreen: || false,
         })
     };
     let background = open();

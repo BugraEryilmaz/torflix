@@ -671,6 +671,9 @@ pub struct DeviceSettings {
     /// Hold preparation while the computer runs on battery, when that can
     /// be detected.
     pub pause_on_battery: bool,
+    /// Hold preparation while a game or another app is fullscreen, on a
+    /// system where that can be detected.
+    pub pause_on_fullscreen: bool,
     /// How new versions of Torflix arrive.
     pub updates: UpdateMode,
 }
@@ -709,6 +712,7 @@ impl Default for DeviceSettings {
             background_paused: false,
             background_limit_mbps: 20,
             pause_on_battery: true,
+            pause_on_fullscreen: false,
             updates: UpdateMode::Automatic,
         }
     }
@@ -1075,6 +1079,7 @@ mod tests {
         assert_eq!(fixed.prepare_minutes, None);
         let device = DeviceSettings::default();
         assert!(!device.background_paused && device.pause_on_battery);
+        assert!(!device.pause_on_fullscreen);
         assert_eq!(device.background_bps(), Some(2_500_000));
         let limited = DeviceSettings {
             download_limit_mbps: 8,

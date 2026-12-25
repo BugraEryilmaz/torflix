@@ -68,7 +68,7 @@ fn notice(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
 }
 
 /// Tab from the page's bar until the control named `label` has the keys.
-fn tab_to(cx: &mut VisualTestContext, label: &str) {
+pub(super) fn tab_to(cx: &mut VisualTestContext, label: &str) {
     for _ in 0..40 {
         press(cx, "tab");
         let tree: serde_json::Value = serde_json::from_str(&a11y(cx)).unwrap();

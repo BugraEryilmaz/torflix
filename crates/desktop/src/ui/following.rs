@@ -147,10 +147,11 @@ impl Shell {
         let catalog = view.catalog.id;
         let device = self.device.clone();
         let allowed = device.torrents_allowed || !self.config.peers.is_empty();
+        let fullscreen = self.held_by_fullscreen();
         let reply = self.store.run(move |r| {
             let follow = r.follow_of(profile, catalog)?;
             let show = match &follow {
-                Some(_) => shows(r, profile, &device, allowed, now_ms())?
+                Some(_) => shows(r, profile, &device, allowed, fullscreen, now_ms())?
                     .into_iter()
                     .find(|s| s.follow.catalog == catalog),
                 None => None,
