@@ -57,6 +57,9 @@ pub struct Title {
     pub name: String,
     pub original_language: String,
     pub date: Option<String>,
+    /// What visitors rate it, from 1 to 10, and how many of them.
+    pub rating: f32,
+    pub votes: u32,
     pub imdb: Option<String>,
     pub tvdb: Option<u64>,
     pub runtime: Option<u32>,
@@ -95,6 +98,9 @@ pub struct Suggested {
     pub hit: Hit,
     /// Genre names from Torflix's list, mapped from TMDB's numbers.
     pub genres: Vec<String>,
+    /// What TMDB's visitors rate it, from 1 to 10, and how many did.
+    pub rating: f32,
+    pub votes: u32,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +126,10 @@ struct MultiHit {
     poster_path: Option<String>,
     #[serde(default)]
     genre_ids: Vec<u32>,
+    #[serde(default)]
+    vote_average: f32,
+    #[serde(default)]
+    vote_count: u32,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +195,10 @@ struct Details {
     #[serde(default)]
     overview: Option<String>,
     poster_path: Option<String>,
+    #[serde(default)]
+    vote_average: f32,
+    #[serde(default)]
+    vote_count: u32,
     #[serde(default)]
     genres: Vec<Named>,
     original_title: Option<String>,
@@ -577,6 +591,8 @@ fn suggested(found: Listed, kind: Option<Kind>) -> Vec<Suggested> {
             let kind = media_kind(h.media_type.as_deref()).or(kind)?;
             let genres = genres(&h.genre_ids);
             Some(Suggested {
+                rating: h.vote_average,
+                votes: h.vote_count,
                 hit: hit(h, kind),
                 genres,
             })
@@ -765,6 +781,8 @@ fn convert(kind: Kind, d: Details) -> Title {
         kind,
         name: d.title.or(d.name).unwrap_or_default(),
         original_language: d.original_language,
+        rating: d.vote_average,
+        votes: d.vote_count,
         date: d
             .release_date
             .or(d.first_air_date)

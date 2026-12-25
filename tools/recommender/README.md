@@ -46,7 +46,7 @@ python export.py WORK recommender.safetensors
 The steps above score the model alone. `torflix-evaluate` runs the code that fills Home, with or without a model and the [series catalog](../../docs/catalog.md), on the same people kept for testing. Movies and series are scored apart.
 
 ```text
-python histories.py WORK                 the people kept out, their titles, and stand-in lists
+python histories.py WORK                 the people kept out, their titles with stand-in ratings, and stand-in lists
 
 cargo build --release --locked -p torflix-recommend --bin torflix-evaluate
 target/release/torflix-evaluate WORK --model HELDOUT --index CATALOG.index --split test
@@ -65,11 +65,28 @@ python tune.py WORK --index CATALOG.index --model HELDOUT --method hybrid
 | `content` | The catalog alone, without lists |
 | `hybrid` | The model with the catalog |
 
-`hybrid-about`, `-model`, `-lately`, `-facts`, `-liked`, `-fame` and `-against` leave one part out, to see what it adds. `hybrid-own` fits the weights to each person. `content@FILE` and `model@FILE` compare another index or model. The same `--seed`, files and people give the same numbers; the report names them all.
+`hybrid-about`, `-model`, `-lately`, `-facts`, `-liked`, `-fame` and `-against` leave one part out, to see what it adds. `hybrid-own` fits the weights to each person. `content@FILE` and `model@FILE` compare another index or model. The same `--seed`, files and people give the same numbers; the report names them all. Shelves are made with the settings of a new profile, so one suggestion in ten strays from what is usual; `--explore never` measures without those.
 
-Each person is asked about in three ways. *Dated* replays the history up to a day and looks for what was begun and liked in the 120 days after. *Short* keeps 0 to 30 titles, which only imitates a new viewer. *Hidden* takes out some favorites and looks for them. All three can only reward what somebody watched already, so a good series nobody knows counts as a miss. `fair` corrects for a part of that: how often a wanted series is put above others that about as many people watched. 0.5 is chance.
+Each person is asked about in four ways. *Dated* replays the history up to a day and looks for what was begun and liked in the 120 days after. *Short* keeps 0 to 30 titles, which only imitates a new viewer. *Hidden* takes out some favorites and looks for them. Those look for series; *films* asks the same of films, dated and hidden. All of them can only reward what somebody watched already, so a good series nobody knows counts as a miss. `fair` corrects for a part of that: how often a wanted series is put above others that about as many people watched. 0.5 is chance.
 
-`starter.py CATALOG.index` writes the series a new viewer is asked about first.
+Titles that go on from one that is not in the history are left out of the test for every method, as neither hit nor miss: of each person only the last 100 plays are known, so nobody can tell whether they had seen what came before.
+
+A second table looks at Home as one who only glances at it: the first 12 cards of every shelf. `found` is how many of the wanted series are among them, and the columns by shelf how much of each is wanted. `doubtful` is the share of series there that are rated under 6.5, or not rated and hardly looked at; `foreign` of those in a language that is not in the history; and `named` the share of cards that name the title of the history named most often. `balance` is how much of the history's genres the cards have as well.
+
+To read what a number cannot say, `--show viewers.json` prints every shelf for the made-up viewers of that file, with the reason on each card, instead of measuring anything:
+
+```text
+target/release/torflix-evaluate WORK --model MODEL --index CATALOG.index
+    --methods hybrid,listed --show viewers.json
+```
+
+`--pairs pairs.json` counts how often two titles of that file are said to be alike where somebody judged that they are, or are not. Add to it when a reason on Home reads wrong. Series are judged both with the catalog and without it.
+
+`--faults yes` counts what must not be on Home, per shelf and way of running, over whole Homes of `--people N`, and names the titles: later parts of stories, two parts of one, poor titles, series unlike what their shelf is named after, titles of a genre or subject of which the viewer thought two or more bad and none good, programmes that were watched and are listed twice, and cards of the first dozen that nothing in particular speaks for. It also says how long making a Home took; for that use `--threads 1`, and take the middle of three runs.
+
+`kinds.py` makes the finer kinds of well-known titles from `kinds.txt`, which is written and corrected by hand, for each title what it is known for first; see [finer kinds](../../docs/recommendations.md#finer-kinds).
+
+`starter.py CATALOG.index` writes the series a new viewer is asked about first and which ones are most looked at, `stories.py WORK` the films and series that tell one story, in their order, and `subjects.py WORK` what films and well-known series are about and of what genres those series are, both from Wikidata. Run those two again now and then for what came out since, and read what changed.
 
 ## Sources and their terms
 
@@ -78,7 +95,7 @@ Each person is asked about in three ways. *Dated* replays the history up to a da
 | [Trakt users 12k](https://huggingface.co/datasets/jahb57/trakt_users_12k) | What people watched and rated, with dates; films and series | No licence is given. It has user names: `prepare.py` never reads that column, and nothing written from it has names. |
 | [Letterboxd ratings](https://huggingface.co/datasets/titouann/letterboxd-140M-movies-ratings-2026) | What people rated; films | CC BY-NC 4.0: not for commercial use |
 | [IMDb datasets](https://developer.imdb.com/non-commercial-datasets/) | Genres, directors, creators, cast, years | Personal and non-commercial use |
-| [Wikipedia](https://www.wikipedia.org) and [Wikidata](https://www.wikidata.org) | What a title is about, and its language | CC BY-SA 4.0 and CC0 |
+| [Wikipedia](https://www.wikipedia.org) and [Wikidata](https://www.wikidata.org) | What a title is about, and its language; which titles tell one story, the subjects of films, and the subjects and genres of series | CC BY-SA 4.0 and CC0 |
 | [potion-base-8M](https://huggingface.co/minishlab/potion-base-8M) | Word vectors, which are part of the model file | MIT |
 
 TMDB is not a source: its terms do not allow its data to be used for machine learning. Only its numbers for titles appear here, as they do in the histories above.

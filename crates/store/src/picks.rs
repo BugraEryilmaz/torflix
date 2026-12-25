@@ -8,7 +8,7 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use torflix_core::ProfileId;
-use torflix_core::policy::suggest::Key;
+use torflix_core::policy::suggest::{Key, Tie};
 
 use crate::repo::{Repo, now_ms};
 use crate::{TitleRef, home};
@@ -35,6 +35,12 @@ pub struct Because {
     pub names: Vec<String>,
     /// How many there are in all.
     pub speak: usize,
+    /// What it has to do with them. Before it was told apart, all of it was
+    /// said to be a likeness.
+    pub tie: Tie,
+    /// Of what kind it and they are: "Crime drama".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Why, for a title that none of them speaks for: "Popular in Crime".
     pub note: Option<String>,
     /// What it shares with them: "The time travel of Dark".
@@ -162,12 +168,56 @@ impl Repo<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Of what genres films with a card are.
+    pub fn film_genres(&self) -> Result<HashMap<Key, Vec<String>>> {
+        let mut query = self
+            .tx
+            .prepare_cached("SELECT tmdb_id, genres FROM title_cards WHERE kind = 'movie'")?;
+        let rows = query.query_map([], |r| {
+            let key = (
+                torflix_core::catalog::TitleKind::Movie,
+                r.get::<_, i64>(0)? as u64,
+            );
+            Ok((key, home::genres(&r.get::<_, String>(1)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// TMDB lets its details be kept for six months at most: drop the cards
     /// fetched before `before_ms`. Those still needed are fetched again.
     pub fn forget_cards(&self, before_ms: i64) -> Result<usize> {
+        self.tx.execute(
+            "DELETE FROM title_ratings WHERE fetched_ms < ?1",
+            [before_ms],
+        )?;
         Ok(self
             .tx
             .execute("DELETE FROM title_cards WHERE fetched_ms < ?1", [before_ms])?)
+    }
+
+    /// Keep what TMDB's visitors rate titles, with how many of them did.
+    pub fn save_ratings(&self, ratings: &[(Key, f32, u32)]) -> Result<()> {
+        let mut insert = self.tx.prepare_cached(
+            "INSERT OR REPLACE INTO title_ratings (kind, tmdb_id, rating, votes, fetched_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (key, rating, votes) in ratings.iter().filter(|(_, _, votes)| *votes > 0) {
+            let (kind, id) = (key.0.as_str(), key.1 as i64);
+            insert.execute(params![kind, id, rating, votes, now_ms()])?;
+        }
+        Ok(())
+    }
+
+    pub fn ratings(&self) -> Result<HashMap<Key, (f32, u32)>> {
+        let mut query = self
+            .tx
+            .prepare_cached("SELECT kind, tmdb_id, rating, votes FROM title_ratings")?;
+        let rows = query.query_map([], |r| {
+            let kind = home::kind(&r.get::<_, String>(0)?)?;
+            let key = (kind, r.get::<_, i64>(1)? as u64);
+            Ok((key, (r.get(2)?, r.get(3)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Replace what is on a shelf. Returns whether it is any different now.
@@ -498,8 +548,13 @@ mod tests {
             assert_eq!(r.suggested_title(listed.key())?, Some(listed));
             assert_eq!(r.suggested_title((TitleKind::Movie, 12))?, None);
             assert_eq!(r.carded()?, HashSet::from([key]));
+            let (film, show) = ((TitleKind::Movie, 1), (TitleKind::Series, 1));
+            r.save_ratings(&[(film, 5.5, 900), (show, 9., 0)])?;
+            r.save_ratings(&[(film, 6., 1000)])?;
+            assert_eq!(r.ratings()?, HashMap::from([(film, (6., 1000))]));
             assert_eq!(r.forget_cards(now_ms() - 1_000)?, 0);
             assert_eq!(r.forget_cards(now_ms() + 1)?, 1);
+            assert!(r.ratings()?.is_empty());
             assert!(r.carded()?.is_empty());
             Ok(())
         })

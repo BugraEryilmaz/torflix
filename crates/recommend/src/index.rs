@@ -6,17 +6,23 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 use serde::{Deserialize, Serialize};
 use torflix_core::catalog::TitleKind;
+use torflix_core::policy::follow::date_ms;
 use torflix_core::policy::suggest::Key;
 
 use crate::Described;
+use crate::blend::side_by_side;
 use crate::features::Features;
-use crate::model::{Reader, Table};
+use crate::kinds;
+use crate::likeness::{self, Common};
+use crate::model::{Reader, Small, Table};
+use crate::subjects::KINDS;
 use crate::words::plain_name;
 
 /// The layout this version reads.
@@ -140,6 +146,77 @@ pub struct Index {
     by_name: HashMap<String, Vec<u32>>,
     vectors: Option<Table>,
     features: Features,
+    /// What series of a term that may be said aloud have in common.
+    typical: HashMap<&'static str, Small>,
+    /// Per series, how much it is like what most people look at.
+    hubs: Vec<f32>,
+    /// Per series, of what finer kinds it is.
+    finer: Vec<&'static [kinds::Kind]>,
+    /// Per series, which of [`KINDS`] it is about for certain, by their
+    /// places as bits, once that was asked for: see [`Self::sure`].
+    sure: Vec<AtomicU32>,
+    /// Per series: when it began, in milliseconds.
+    pub(crate) began: Vec<Option<i64>>,
+    pub(crate) languages: Kinds,
+    pub(crate) forms: Kinds,
+    /// How many of the well-known series are of each genre.
+    pub(crate) of_genre: HashMap<String, usize>,
+}
+
+/// Something each series has one of, by number: its language, or its form.
+pub(crate) struct Kinds {
+    pub names: Vec<String>,
+    /// Per series.
+    pub of: Vec<u16>,
+    /// Per kind, how much of what most people watch is of it, all of them 1
+    /// together.
+    pub usual: Vec<f32>,
+}
+
+impl Kinds {
+    fn of(shows: &[Show], own: impl Fn(&Show) -> &str) -> Self {
+        let mut numbers: HashMap<&str, u16> = HashMap::new();
+        let of: Vec<u16> = shows
+            .iter()
+            .map(|show| {
+                let next = numbers.len() as u16;
+                *numbers.entry(own(show)).or_insert(next)
+            })
+            .collect();
+        let mut names = vec![String::new(); numbers.len()];
+        for (name, number) in &numbers {
+            names[usize::from(*number)] = (*name).to_owned();
+        }
+        let mut usual = vec![0f32; numbers.len()];
+        let known = || shows.iter().zip(&of).filter(|(show, _)| show.fame >= 90);
+        let all = known().count().max(1) as f32;
+        known().for_each(|(_, kind)| usual[usize::from(*kind)] += 1. / all);
+        Self { names, of, usual }
+    }
+}
+
+/// How near a series is at least to what is typical of a term for the term
+/// to be what it is about, and not a word in passing. Half of the series
+/// whose synopsis has the word are not.
+const TYPICAL: f32 = 0.38;
+
+/// From how much on a series is one that nearly everybody knows of.
+const FAMOUS: u8 = 97;
+
+/// The middle of the series that each term is told of.
+fn typical(shows: &[Show], vectors: &Table, dims: usize) -> HashMap<&'static str, Small> {
+    let mut sums: HashMap<&'static str, Vec<f32>> = crate::traits::said_aloud()
+        .map(|term| (term, vec![0.; dims]))
+        .collect();
+    for (at, show) in shows.iter().enumerate() {
+        for term in &show.traits {
+            if let Some(sum) = sums.get_mut(term.as_str()) {
+                vectors.add(at, 1., sum);
+            }
+        }
+    }
+    let one = |(term, sum)| (term, Small::of(&crate::model::unit(sum)));
+    sums.into_iter().map(one).collect()
 }
 
 impl Index {
@@ -191,7 +268,31 @@ impl Index {
                 by_name.entry(name).or_default().push(i as u32);
             }
         }
+        let mut of_genre: HashMap<String, usize> = HashMap::new();
+        for genre in shows
+            .iter()
+            .filter(|s| s.fame >= 80)
+            .flat_map(|s| &s.genres)
+        {
+            *of_genre.entry(genre.clone()).or_default() += 1;
+        }
         let numbered = shows.iter().enumerate();
+        let mut famous = vec![0.; about.dims];
+        if let Some(vectors) = &vectors {
+            let some = shows.iter().enumerate().filter(|(_, s)| s.fame >= FAMOUS);
+            some.for_each(|(at, _)| vectors.add(at, 1., &mut famous));
+        }
+        let famous = Small::of(&crate::model::unit(famous));
+        let hubs = match &vectors {
+            Some(vectors) if !famous.is_empty() => {
+                side_by_side(shows.len(), |at| vectors.dot_small(at, &famous))
+            }
+            _ => vec![0.; shows.len()],
+        };
+        let typical = match &vectors {
+            Some(vectors) => typical(&shows, vectors, about.dims),
+            None => HashMap::new(),
+        };
         Self {
             by_key: numbered
                 .clone()
@@ -199,11 +300,92 @@ impl Index {
                 .collect(),
             by_imdb: numbered.filter_map(|(i, s)| Some((s.imdb?, i))).collect(),
             by_name,
+            began: shows
+                .iter()
+                .map(|s| s.premiered.as_deref().and_then(date_ms))
+                .collect(),
+            languages: Kinds::of(&shows, |s| &s.language),
+            forms: Kinds::of(&shows, |s| &s.form),
+            of_genre,
             features: Features::of(&shows),
             about,
+            sure: shows.iter().map(|_| AtomicU32::new(0)).collect(),
+            finer: shows.iter().map(likeness::kinds_of).collect(),
             shows,
             vectors,
+            typical,
+            hubs,
         }
+    }
+
+    /// The series of a name that is spelled as [`plain_name`] does.
+    pub(crate) fn of_name<'a>(&'a self, plain: &str) -> impl Iterator<Item = usize> + use<'a> {
+        let same = self.by_name.get(plain).into_iter().flatten();
+        same.map(|i| *i as usize)
+    }
+
+    /// How alike two series are by all that is known of what they are: 1 is
+    /// enough to say so.
+    pub fn alike(&self, a: usize, b: usize) -> f32 {
+        let (one, two) = (&self.shows[a], &self.shows[b]);
+        let common = Common {
+            about: self.near(a, b) - 0.45 * (self.like_most(a) + self.like_most(b)),
+            sure: (self.sure(a) & self.sure(b)).count_ones() as usize,
+            kinds: kinds::common(self.finer[a], self.finer[b]),
+        };
+        likeness::series(&common, one, two)
+    }
+
+    /// What a series is about for certain.
+    pub(crate) fn subjects(&self, at: usize) -> Vec<&'static str> {
+        let written = self.shows[at].key().map_or(&[][..], crate::subjects::of);
+        let known = |t: &String| Some(crate::traits::TERMS[crate::traits::find(t)?].id);
+        let own = self.shows[at].traits.iter().filter_map(known);
+        let own = own.filter(|t| !written.contains(t) && self.is_about(at, t));
+        written.iter().copied().chain(own).collect()
+    }
+
+    /// Whether a series is told with a term, and not only in passing.
+    pub(crate) fn leans_to(&self, at: usize, term: &str) -> bool {
+        const NEAR: f32 = 0.25;
+        let near = self.typical.get(term).map(|typical| self.like(at, typical));
+        let said = self.shows[at].traits.iter().any(|t| t == term);
+        said && near.is_none_or(|near| near >= NEAR)
+    }
+
+    /// Which of [`KINDS`] a series is about for certain, as bits. Two series
+    /// are compared thousands of times for one Home, so it is kept.
+    fn sure(&self, at: usize) -> u32 {
+        const TOLD: u32 = 1 << 31;
+        let known = self.sure[at].load(Ordering::Relaxed);
+        if known & TOLD != 0 {
+            return known & !TOLD;
+        }
+        let own = &self.shows[at].traits;
+        let kinds = KINDS.iter().enumerate();
+        let kinds = kinds.filter(|(_, t)| own.iter().any(|o| o == *t) && self.is_about(at, t));
+        let sure = kinds.fold(0, |sure, (bit, _)| sure | 1 << bit);
+        self.sure[at].store(sure | TOLD, Ordering::Relaxed);
+        sure
+    }
+
+    /// Whether a term is certain enough to be said of a series: it was
+    /// researched, or its synopsis is all about it.
+    pub(crate) fn is_about(&self, at: usize, term: &str) -> bool {
+        /// Terms of a researched series that are central to it.
+        const CENTRAL: usize = 6;
+        let show = &self.shows[at];
+        if show.told == Told::Researched {
+            return show.traits.iter().take(CENTRAL).any(|t| t == term);
+        }
+        let near = |term: &str| self.typical.get(term).map_or(0., |v| self.like(at, v));
+        let own = near(term);
+        let others = show.traits.iter().filter(|t| *t != term);
+        show.traits.iter().any(|t| t == term)
+            && crate::traits::plain(term, &show.genres)
+            && own >= TYPICAL
+            // What it is about most, of all that its synopsis has words for.
+            && others.map(|t| near(t)).all(|other| own >= other - 0.05)
     }
 
     /// The file of an index. A vector is as long as `about.dims`, or empty
@@ -287,8 +469,7 @@ impl Index {
     /// Series that go by a name. Services disagree on the year by one. More
     /// than one means that nobody can tell which is meant.
     pub fn named(&self, name: &str, year: Option<i32>) -> Vec<usize> {
-        let same = self.by_name.get(&plain_name(name)).into_iter().flatten();
-        let same: Vec<usize> = same.map(|i| *i as usize).collect();
+        let same: Vec<usize> = self.of_name(&plain_name(name)).collect();
         let Some(year) = year else { return same };
         let away = |i: &usize| self.shows[*i].year().map_or(9, |y| (y - year).abs());
         let near =
@@ -333,12 +514,23 @@ impl Index {
         out
     }
 
+    /// How much a series is like what most people look at. Some are a little
+    /// like everything, and no taste in particular speaks for those.
+    pub(crate) fn like_most(&self, at: usize) -> f32 {
+        self.hubs[at]
+    }
+
     /// How alike a series and a direction are, from -1 to 1.
-    pub(crate) fn like(&self, at: usize, direction: &[f32]) -> f32 {
-        match &self.vectors {
-            Some(vectors) if !direction.is_empty() => vectors.dot(at, direction),
-            _ => 0.,
-        }
+    pub(crate) fn like(&self, at: usize, direction: &Small) -> f32 {
+        let vectors = self.vectors.as_ref();
+        vectors.map_or(0., |vectors| vectors.dot_small(at, direction))
+    }
+
+    /// How alike two series are by what they are about, from -1 to 1. One
+    /// without a description is like none.
+    pub(crate) fn near(&self, a: usize, b: usize) -> f32 {
+        let vectors = self.vectors.as_ref();
+        vectors.map_or(0., |vectors| vectors.dot_rows(a, b))
     }
 }
 
@@ -391,8 +583,9 @@ pub(crate) mod tests {
         assert_eq!(index.find((TitleKind::Movie, 1001)), None);
         assert_eq!(index.find_imdb(5002), Some(1));
         assert!(index.has_vector(0) && !index.has_vector(2));
-        assert!((index.like(0, &index.vector(0)) - 1.).abs() < 0.02);
-        assert!(index.like(0, &index.vector(1)) < 0.);
+        assert!((index.near(0, 0) - 1.).abs() < 0.02);
+        assert!((index.like(0, &Small::of(&index.vector(0))) - 1.).abs() < 0.02);
+        assert!(index.near(0, 1) < 0. && index.near(0, 2) == 0.);
     }
 
     #[test]

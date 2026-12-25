@@ -368,6 +368,8 @@ fn odd_suggestions(index: &Index) -> Result<Vec<String>> {
             format: Format::Series,
             explore: Explore::Never,
             shown: &HashMap::new(),
+            films: &HashMap::new(),
+            ratings: &HashMap::new(),
         };
         let shelves = shelves::from_index(
             index,

@@ -300,7 +300,9 @@ pub const TERMS: &[Term] = &[
         "extraordinary powers",
         &[
             "superhero",
+            "superhuman",
             "superpower",
+            "super-powered",
             "special abilities",
             "supernatural abilities",
         ],
@@ -878,31 +880,37 @@ pub fn find(id: &str) -> Option<usize> {
     TERMS.iter().position(|t| t.id == id)
 }
 
-/// Terms whose words in a synopsis can hardly mean anything else, so that
-/// they may be said aloud of a series nobody has described. "Family" and
-/// "teenage" stand in every other synopsis and say nothing of what the
-/// series is.
-const PLAIN: &[&str] = &[
-    "time-travel",
-    "parallel-worlds",
-    "alternate-history",
-    "space",
-    "aliens",
-    "superpowers",
-    "magic",
-    "vampires-and-monsters",
-    "ghosts",
-    "espionage",
-    "courtroom",
-    "prison",
-    "detective-work",
-    "royal-court",
-    "heist-and-con",
+/// Terms that may be said aloud of a series nobody has described, with the
+/// genres it must be of one of: a documentary on octopuses tells of "aliens"
+/// too. "Family" and "teenage" stand in every other synopsis and say nothing
+/// of what the series is.
+const PLAIN: &[(&str, &[&str])] = &[
+    ("time-travel", &["Science Fiction", "Fantasy"]),
+    ("parallel-worlds", &["Science Fiction", "Fantasy"]),
+    ("alternate-history", &["Science Fiction", "History", "War"]),
+    ("space", &["Science Fiction"]),
+    ("aliens", &["Science Fiction"]),
+    ("superpowers", &["Science Fiction", "Fantasy", "Action"]),
+    ("magic", &["Fantasy"]),
+    ("vampires-and-monsters", &["Horror", "Fantasy"]),
+    ("ghosts", &["Horror", "Fantasy"]),
+    ("espionage", &["Thriller", "Action", "Crime", "War"]),
+    ("courtroom", &["Crime", "Drama"]),
+    ("prison", &["Crime", "Drama"]),
+    ("detective-work", &["Crime", "Mystery"]),
+    ("royal-court", &["History", "Romance"]),
+    ("heist-and-con", &["Crime", "Thriller"]),
 ];
 
-/// Whether a term guessed from a synopsis may be said aloud.
-pub fn plain(id: &str) -> bool {
-    PLAIN.contains(&id)
+/// Terms that may be said aloud although they were guessed from a synopsis.
+pub fn said_aloud() -> impl Iterator<Item = &'static str> {
+    PLAIN.iter().map(|(id, _)| *id)
+}
+
+/// Whether a term guessed from a synopsis goes with the genres of a series.
+pub fn plain(id: &str, genres: &[String]) -> bool {
+    let of = PLAIN.iter().find(|(own, _)| *own == id);
+    of.is_some_and(|(_, some)| genres.iter().any(|g| some.contains(&g.as_str())))
 }
 
 /// Terms that a synopsis hints at, at most `most`, in the list's order.

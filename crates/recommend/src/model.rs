@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail, ensure};
 use safetensors::Dtype;
@@ -33,6 +34,43 @@ const LARGEST: u64 = 1 << 30;
 /// The groups a title's features come in: genre, kind, era, language, who
 /// made it and who is in it.
 const GROUPS: usize = 6;
+
+/// A direction in 8 bits like the rows of a [`Table`], to compare it with
+/// many of them: whole numbers are several times as fast.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Small {
+    scale: f32,
+    value: Vec<i8>,
+}
+
+impl Small {
+    pub(crate) fn of(x: &[f32]) -> Self {
+        let most = x.iter().fold(0f32, |most, v| most.max(v.abs()));
+        let scale = (most / 127.).max(1e-12);
+        Self {
+            scale,
+            value: x.iter().map(|v| (v / scale).round() as i8).collect(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.value.iter().all(|v| *v == 0)
+    }
+}
+
+/// The products of two rows of whole numbers, summed.
+fn dot_small(a: &[i8], b: &[i8]) -> f32 {
+    let mut sums = [0i32; 16];
+    let ((some, rest), (others, last)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    for (a, b) in some.iter().zip(others) {
+        for i in 0..16 {
+            sums[i] += i32::from(i16::from(a[i]) * i16::from(b[i]));
+        }
+    }
+    let tail = rest.iter().zip(last);
+    let tail: i32 = tail.map(|(a, b)| i32::from(*a) * i32::from(*b)).sum();
+    (sums.iter().sum::<i32>() + tail) as f32
+}
 
 /// A table in 8 bits, with a scale for each row.
 pub(crate) struct Table {
@@ -79,6 +117,16 @@ impl Table {
             .map(|(v, x)| f32::from(*v) * x)
             .sum();
         (sums.iter().sum::<f32>() + tail) * self.scale[row]
+    }
+
+    /// The same for a direction in 8 bits.
+    pub(crate) fn dot_small(&self, row: usize, x: &Small) -> f32 {
+        dot_small(self.row(row), &x.value) * self.scale[row] * x.scale
+    }
+
+    /// The same for two rows of the table.
+    pub(crate) fn dot_rows(&self, a: usize, b: usize) -> f32 {
+        dot_small(self.row(a), self.row(b)) * self.scale[a] * self.scale[b]
     }
 
     /// Each row times `x`, plus its bias.
@@ -415,6 +463,8 @@ pub struct Model {
     places: HashMap<String, u32>,
     vectors: Table,
     features: HashMap<String, usize>,
+    /// What the movies have in common, and the series, once it was asked for.
+    usual: OnceLock<[Vec<f32>; 2]>,
 }
 
 impl Model {
@@ -532,6 +582,7 @@ impl Model {
             places: places.into_iter().zip(0..).collect(),
             vectors: r.table("words.vector", known, sizes.words)?,
             features: feature_names.into_iter().zip(0..).collect(),
+            usual: OnceLock::new(),
         })
     }
 
@@ -794,10 +845,41 @@ impl Model {
         unit(out)
     }
 
+    /// What all titles of a kind have in common, as directions: the movies,
+    /// then the series.
+    pub(crate) fn usual(&self) -> &[Vec<f32>; 2] {
+        self.usual.get_or_init(|| {
+            [TitleKind::Movie, TitleKind::Series].map(|kind| {
+                let width = self.nets[0].score.width;
+                let mut sum = vec![0.; width];
+                for title in self.places_of(kind) {
+                    let own = self.direction(title);
+                    sum.iter_mut().zip(own).for_each(|(s, o)| *s += o);
+                }
+                let count = self.places_of(kind).len().max(1) as f32;
+                sum.iter_mut().for_each(|s| *s /= count);
+                sum
+            })
+        })
+    }
+
     /// The same, from what a title is.
     pub(crate) fn told_direction(&self, content: &Content) -> Vec<f32> {
         unit(self.nets[0].told_out.tell(content))
     }
+}
+
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
+    // Eight sums at once, as in [`Table::dot`].
+    let mut sums = [0f32; 8];
+    let ((some, rest), (others, last)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    for (a, b) in some.iter().zip(others) {
+        for i in 0..8 {
+            sums[i] += a[i] * b[i];
+        }
+    }
+    let tail: f32 = rest.iter().zip(last).map(|(a, b)| a * b).sum();
+    sums.iter().sum::<f32>() + tail
 }
 
 pub(crate) fn unit(mut x: Vec<f32>) -> Vec<f32> {
