@@ -36,6 +36,7 @@ use crate::ui::menu::{Command, MenuItem};
 use crate::ui::motion;
 use crate::ui::seasons::{Offer, can_download, offer};
 use crate::ui::settings::{TMDB, choices, note, plain_chip as chip, section, setting};
+use crate::ui::status::{ahead, episode_day, now_ms, today};
 use crate::ui::style;
 
 /// The source search gives up waiting for providers after this long.
@@ -741,10 +742,10 @@ pub(crate) fn source_facts(candidate: &Candidate) -> String {
 
 /// The one release date a film's page says: the day it can be watched at
 /// home while that is ahead or a few weeks past, the day it came to cinemas
-/// while it is only there, else the day it first came out. Dates as the rest
-/// of the app writes them. A release that is ahead or recent names its
-/// country when that is not the viewer's; the day a film first came out is
-/// the same day for everybody.
+/// while it is only there, else the day it first came out. Days as the rest
+/// of the app says them: counted to up to 30 days ahead, else a date. A
+/// release that is ahead or recent names its country when that is not the
+/// viewer's; the day a film first came out is the same day for everybody.
 fn release_said(
     releases: &[&torflix_core::catalog::RegionalRelease],
     region: Option<&str>,
@@ -780,19 +781,23 @@ fn release_said(
         .find(|(_, r)| matches!(r.kind, Kind::Theatrical | Kind::Limited))
         .filter(|(day, _)| !out && *day >= back(365))
         .map(|(day, r)| {
-            let what = match *day > today {
-                true => "In cinemas from",
-                false => "In cinemas since",
+            let what = match ahead(*day, today) {
+                Some(_) => "In cinemas",
+                None if *day > today => "In cinemas from",
+                None => "In cinemas since",
             };
             (what, *day, *r)
         });
-    let first = dated
-        .iter()
-        .min_by_key(|(day, _)| *day)
-        .map(|(day, r)| ("First released", *day, *r));
+    let first = dated.iter().min_by_key(|(day, _)| *day).map(|(day, r)| {
+        let what = match ahead(*day, today) {
+            Some(_) if *day > today => "First release",
+            _ => "First released",
+        };
+        (what, *day, *r)
+    });
     let dated = at_home.or(cinemas);
     let (what, day, release) = dated.or(first)?;
-    let date = day.strftime("%-d %b %Y");
+    let date = ahead(day, today).unwrap_or_else(|| day.strftime("%-d %b %Y").to_string());
     Some(
         match dated.is_none() || region == Some(release.country.as_str()) {
             true => format!("{what} {date}"),
@@ -804,8 +809,8 @@ fn release_said(
 /// The dates other listings give for an episode, kept as "tmdb lists
 /// 2026-11-01", said as the page says its own date and without the
 /// listing's name, which means nothing to a viewer: "Other listings say
-/// 1 Nov 2026".
-fn other_dates(conflict: &str) -> String {
+/// 1 Nov 2026", or "Other listings say in 4 days" of one soon.
+fn other_dates(conflict: &str, today: jiff::civil::Date) -> String {
     let mut days: Vec<String> = Vec::new();
     for note in conflict.split("; ") {
         let Some((_, date)) = note.split_once(" lists ") else {
@@ -813,7 +818,7 @@ fn other_dates(conflict: &str) -> String {
             return conflict.to_owned();
         };
         let day = match date.parse::<jiff::civil::Date>() {
-            Ok(day) => day.strftime("%-d %b %Y").to_string(),
+            Ok(day) => ahead(day, today).unwrap_or_else(|| day.strftime("%-d %b %Y").to_string()),
             Err(_) => date.to_owned(),
         };
         if !days.contains(&day) {
@@ -5929,7 +5934,7 @@ impl Shell {
             credits = credits.child(div().text_sm().child(overview.clone()));
         }
         let releases = t.releases_in(region.as_deref());
-        if let Some(line) = release_said(&releases, region.as_deref(), jiff::Zoned::now().date()) {
+        if let Some(line) = release_said(&releases, region.as_deref(), today(now_ms())) {
             credits = credits.child(
                 div()
                     .id("title-releases")
@@ -6130,7 +6135,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1();
-        let now = torflix_store::now_ms();
+        let now = now_ms();
         let play_starting = self.play_starting();
         for (i, e) in view.catalog.episodes.iter().enumerate() {
             if Some(e.season) != view.season {
@@ -6155,30 +6160,7 @@ impl Shell {
             } else {
                 e.name.clone()
             };
-            let when = match (&e.date, e.stamp_ms) {
-                (_, Some(stamp)) => {
-                    let zoned = jiff::Timestamp::from_millisecond(stamp)
-                        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
-                        .ok();
-                    match zoned {
-                        // In the viewer's own time zone.
-                        Some(z) if stamp > now => {
-                            format!("Airs {}", z.strftime("%a %-d %b %Y, %H:%M"))
-                        }
-                        Some(z) => format!("Aired {}", z.strftime("%-d %b %Y")),
-                        None => String::new(),
-                    }
-                }
-                // A day with no hour: said as the dated ones are.
-                (Some(date), None) => match date.parse::<jiff::civil::Date>() {
-                    Ok(day) if day > jiff::Zoned::now().date() => {
-                        format!("Airs {}", day.strftime("%a %-d %b %Y"))
-                    }
-                    Ok(day) => format!("Aired {}", day.strftime("%-d %b %Y")),
-                    Err(_) => date.clone(),
-                },
-                (None, None) => "Date not announced".into(),
-            };
+            let when = episode_day(e.date.as_deref(), e.stamp_ms, now);
             // What it is about and how long it runs, where TMDB says.
             let note = e
                 .number
@@ -6196,9 +6178,10 @@ impl Shell {
             detail.extend(rated.map(|rating| format!("You rated it {rating} of 10")));
             let mut said = detail.clone();
             if let Some(conflict) = &e.conflict {
-                said.push(other_dates(conflict));
+                let other = other_dates(conflict, today(now));
+                said.push(other.clone());
                 if dates_far_apart(conflict, e.date.as_deref()) {
-                    detail.push(other_dates(conflict));
+                    detail.push(other);
                 }
             }
             let code = match e.number {
@@ -7962,7 +7945,7 @@ mod tests {
         ];
         assert_eq!(
             said(&new, Some("CH")).as_deref(),
-            Some("Digital release 12 Jan 2027")
+            Some("Digital release in 25 days")
         );
         // Only in cinemas so far, which is why its sources are poor.
         assert_eq!(
@@ -7974,6 +7957,18 @@ mod tests {
             said(&ahead, None).as_deref(),
             Some("In cinemas from 5 Mar 2027 (CH)")
         );
+        // Soon, it says how many days are left.
+        for (kind, date, line) in [
+            (Kind::Digital, "2026-12-18", "Digital release today"),
+            (Kind::Digital, "2026-12-19", "Digital release tomorrow"),
+            (Kind::Theatrical, "2026-12-18", "In cinemas today"),
+            (Kind::Theatrical, "2026-12-24", "In cinemas in 6 days"),
+            (Kind::Premiere, "2027-01-17", "First release in 30 days"),
+            (Kind::Premiere, "2027-01-18", "First released 18 Jan 2027"),
+        ] {
+            let soon = [release(kind, date, "CH")];
+            assert_eq!(said(&soon, Some("CH")).as_deref(), Some(line));
+        }
         assert_eq!(said(&[], Some("CH")), None);
     }
 
@@ -7981,19 +7976,24 @@ mod tests {
     /// does, not as the stored note.
     #[test]
     fn another_listings_date_is_said_as_a_date() {
+        let today = "2026-12-18".parse().unwrap();
         assert_eq!(
-            other_dates("tmdb lists 2026-11-01"),
+            other_dates("tmdb lists 2026-11-01", today),
             "Other listings say 1 Nov 2026"
         );
         assert_eq!(
-            other_dates("tmdb lists 2026-11-01; tvmaze lists 2026-11-03"),
+            other_dates("tmdb lists 2026-11-01; tvmaze lists 2026-11-03", today),
             "Other listings say 1 Nov 2026 and 3 Nov 2026"
         );
         assert_eq!(
-            other_dates("tmdb lists 2026-11-01; tvdb lists 2026-11-01"),
+            other_dates("tmdb lists 2026-11-01; tvdb lists 2026-11-01", today),
             "Other listings say 1 Nov 2026"
         );
-        assert_eq!(other_dates("an older note"), "an older note");
+        assert_eq!(other_dates("an older note", today), "an older note");
+        assert_eq!(
+            other_dates("tmdb lists 2026-12-19; tvmaze lists 2026-12-28", today),
+            "Other listings say tomorrow and in 10 days"
+        );
         // Two days apart is one broadcast; two weeks apart is worth a line.
         let own = Some("2026-10-30");
         assert!(!dates_far_apart("tmdb lists 2026-11-01", own));

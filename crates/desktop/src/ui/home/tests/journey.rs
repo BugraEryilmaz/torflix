@@ -156,6 +156,88 @@ pub(super) fn fake_player(
     sent
 }
 
+/// A series that airs is told of in days on Home, its page and Activity,
+/// and all three are right again once the viewer's midnight has passed,
+/// with nothing else happening meanwhile.
+#[gpui::test]
+fn the_days_to_an_episode_count_down_at_midnight(cx: &mut TestAppContext) {
+    use crate::ui::status::{now_ms, tests::Clock, today};
+    let clock = Clock::noon();
+    let days = |n: i64| today(now_ms()).saturating_add(jiff::Span::new().days(n));
+    let evening = |n: i64| {
+        let at = days(n).at(21, 0, 0, 0);
+        let at = at.to_zoned(jiff::tz::TimeZone::system()).unwrap();
+        at.timestamp().as_millisecond()
+    };
+    let far = days(31).strftime("%a %-d %b").to_string();
+    let shows = [
+        ("Harbour", None, Some(evening(3))),
+        ("Coastline", Some(days(4).to_string()), None),
+        ("Lantern", None, Some(evening(31))),
+    ];
+    let (store, ada) = ada_store(false);
+    let harbour = store
+        .run_blocking(move |r| {
+            let mut ids = Vec::new();
+            for (i, (name, date, stamp)) in shows.into_iter().enumerate() {
+                let next = episode(1, "Storm", date.as_deref(), stamp);
+                let id = r.save_catalog(&series(name, &(100 + i).to_string()), &[next])?;
+                r.follow(ada, id)?;
+                ids.push(id);
+            }
+            Ok(r.catalog(ids[0])?.unwrap())
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    let coming = |cx: &mut VisualTestContext, said: [&str; 3]| {
+        for (name, said) in ["Harbour", "Coastline", "Lantern"].into_iter().zip(said) {
+            let label = label(&shell, cx, "Coming Soon", name);
+            let card = format!("{name}, S1 E1 · Storm, {said}, opens its page");
+            assert_eq!(label, card);
+        }
+    };
+    let day_passes = |cx: &mut VisualTestContext, hours: u64| {
+        clock.pass(Duration::from_secs(hours * 3_600));
+        cx.executor().advance_clock(Duration::from_secs(61));
+        cx.run_until_parked();
+    };
+    // What the window shows, without asking it to draw again.
+    let shown = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.debug_a11y_tree_json())
+            .expect("accessibility is active")
+    };
+    coming(cx, ["In 3 days", "In 4 days", &far]);
+    day_passes(cx, 13);
+    coming(cx, ["In 2 days", "In 3 days", "In 30 days"]);
+
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(harbour, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("Storm · Airs in 2 days at 21:00"), "{tree}");
+    assert!(
+        tree.contains("Next: S1 E1 · Storm. Airs in 2 days. At 21:00 your time"),
+        "{tree}"
+    );
+    day_passes(cx, 24);
+    let tree = shown(cx);
+    assert!(tree.contains("Storm · Airs tomorrow at 21:00"), "{tree}");
+    assert!(tree.contains("Storm. Airs tomorrow. At 21:00"), "{tree}");
+    // Home behind it is right when the viewer comes back to it.
+    coming(cx, ["Tomorrow", "In 2 days", "In 29 days"]);
+
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("Storm. Airs tomorrow. At 21:00"), "{tree}");
+    day_passes(cx, 24);
+    let tree = shown(cx);
+    assert!(tree.contains("Storm. Airs today. At 21:00"), "{tree}");
+    coming(cx, ["Today", "Tomorrow", "In 28 days"]);
+}
+
 #[gpui::test]
 fn home_lists_next_new_and_coming_episodes_offline(cx: &mut TestAppContext) {
     let now = torflix_store::now_ms();

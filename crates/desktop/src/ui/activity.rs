@@ -9,7 +9,7 @@ use gpui::{
 };
 use torflix_core::policy::follow::Readiness;
 use torflix_core::policy::jobs::Job;
-use torflix_store::{Notification, PlanState, now_ms};
+use torflix_store::{Notification, PlanState};
 use torflix_torrent::Cache;
 
 use crate::background::Command as BackgroundCommand;
@@ -17,7 +17,7 @@ use crate::background::readiness::{Show, shows};
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell};
 use crate::ui::library::Open;
-use crate::ui::status::{ago, of};
+use crate::ui::status::{ago, air_day, now_ms, of};
 use crate::ui::style;
 use crate::ui::style::tab_button_style as button_style;
 
@@ -895,10 +895,11 @@ impl Shell {
             .collect();
         let mut order: Vec<usize> = (0..shows.len()).collect();
         order.sort_by_key(|i| {
+            // By the day it says, then the moment.
             let at = match shows[*i].readiness {
-                Readiness::Scheduled { at_ms, .. } => at_ms,
-                Readiness::Unannounced => i64::MAX,
-                _ => 0,
+                Readiness::Scheduled { at_ms, date_only } => (air_day(at_ms, date_only), at_ms),
+                Readiness::Unannounced => (jiff::civil::Date::MAX, i64::MAX),
+                _ => (jiff::civil::Date::MIN, 0),
             };
             (group(&shows[*i].readiness), at)
         });
