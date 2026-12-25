@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use torflix_core::policy::ahead::{Sitting, Spare};
 use torflix_core::policy::follow::{Number, available_from, episode_after, find};
 use torflix_core::policy::jobs::Job;
+use torflix_core::policy::watch::COMPLETE_AT;
 use torflix_core::{ProfileId, WorkId, WorkKind};
 use torflix_player::Snapshot;
 use torflix_store::{CatalogLink, Repo, now_ms};
@@ -122,6 +123,8 @@ pub struct Ahead {
     begun: bool,
     /// It plays from a file, and needs no line.
     from_file: bool,
+    /// The viewer is at its end.
+    over: bool,
 }
 
 impl Ahead {
@@ -143,6 +146,7 @@ impl Ahead {
             spare: Spare::default(),
             begun: false,
             from_file: false,
+            over: false,
         }
     }
 
@@ -151,6 +155,9 @@ impl Ahead {
         // Before its first picture it may still be on its way to where the
         // viewer left it.
         let place = state.time.zip(state.duration).filter(|_| state.presented);
+        if let Some((time, all)) = place {
+            self.over = all > 0. && time / all >= COMPLETE_AT;
+        }
         if !self.begun && place.is_some_and(|(time, all)| self.sitting.observe(time, all)) {
             self.begun = true;
             self.foreground.shared.gate.lock().unwrap().watching = Some(self.watching.clone());
@@ -199,7 +206,8 @@ impl Ahead {
     /// Playback is over, and its engine about to stop: nothing uses it any
     /// more when this returns. What was made ready of the next episode is
     /// kept from the trim that follows, and given back for [`Ready::settle`].
-    pub fn stop(self) -> Ready {
+    /// An episode that is over makes room before anything that is prepared.
+    pub fn stop(self, store: &torflix_store::Store) -> Ready {
         let shared = self.foreground.shared.clone();
         let mut gate = shared.gate.lock().unwrap();
         let (job, search) = match gate.watching.take() {
@@ -223,9 +231,14 @@ impl Ahead {
         }
         let stopped = gate.transfer.is_none();
         drop(gate);
-        let held = match (&job, self.watching.playing()) {
+        let over = self.over.then_some(self.watching.work);
+        let playing = self.watching.playing();
+        if let Some(Playing { cache, .. }) = &playing {
+            super::prepare::rank(store, cache.root(), over);
+        }
+        let held = match (&job, playing) {
             (Some(Job::Prepare { info_hash, .. }), Some(playing)) if stopped => {
-                let entry = playing.cache.hold(info_hash);
+                let entry = Cache::hold(playing.cache.root(), info_hash);
                 entry.map(|entry| (entry, playing.cache))
             }
             _ => None,
@@ -234,6 +247,7 @@ impl Ahead {
             shared,
             commands: self.foreground.commands.clone(),
             work: self.watching.work,
+            over: self.over,
             job,
             held,
             _foreground: self.foreground,
@@ -245,8 +259,9 @@ impl Ahead {
 pub struct Ready {
     shared: Arc<Shared>,
     commands: std::sync::mpsc::Sender<Command>,
-    /// What played.
+    /// What played, and whether to its end.
     work: WorkId,
+    over: bool,
     /// The next one's preparation, and what it has in the cache.
     job: Option<Job>,
     held: Option<(Entry, Cache)>,
@@ -272,27 +287,35 @@ impl Ready {
         };
         // A season pack is one cache entry. With the episode that was just
         // watched in it, it can be far over the target, and it would grow
-        // by one with each episode: only the next one's start is kept.
-        let work = self.work;
+        // by one with each episode: only the next one and what else is
+        // prepared of it is kept.
+        let (work, over) = (self.work, self.over);
         let pack = store.run_blocking({
             let info_hash = info_hash.clone();
             move |r| {
                 let played = r.work(work)?.map(|w| w.kind);
-                Ok(match played {
-                    Some(WorkKind::Torrent { info_hash: of, .. })
-                        if of.eq_ignore_ascii_case(&info_hash) =>
-                    {
-                        Some(r.metainfo(&info_hash)?)
-                    }
-                    _ => None,
-                })
+                if !matches!(played, Some(WorkKind::Torrent { info_hash: of, .. })
+                    if of.eq_ignore_ascii_case(&info_hash))
+                {
+                    return Ok(None);
+                }
+                let kept = r.plans()?.into_iter().filter(|plan| {
+                    plan.info_hash == info_hash
+                        && plan.rank.is_some()
+                        && !(over && plan.work == work)
+                });
+                let kept: Vec<usize> = kept.map(|plan| plan.file).collect();
+                Ok(Some((r.metainfo(&info_hash)?, kept)))
             }
         });
-        if let Ok(Some(metainfo)) = pack
+        if let Ok(Some((metainfo, mut kept))) = pack
             && entry.size().is_ok_and(|size| size > cache.target())
-            && let Err(e) = torflix_torrent::keep_file(entry.path(), &metainfo, file)
         {
-            log::warn!("Cannot drop a watched episode from the cache: {e:#}");
+            kept.push(file);
+            let kept: Vec<_> = kept.into_iter().map(|f| (f, vec![(0, u64::MAX)])).collect();
+            if let Err(e) = torflix_torrent::keep_only_parts(entry.path(), &metainfo, &kept) {
+                log::warn!("Cannot drop a watched episode from the cache: {e:#}");
+            }
         }
         *self.shared.held.lock().unwrap() = Some(Held {
             entry,

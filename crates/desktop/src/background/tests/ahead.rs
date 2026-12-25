@@ -107,6 +107,7 @@ fn setting_with(pack: bool, rate: Option<u32>, second: &str) -> Setting {
                 ada,
                 &ProfileSettings {
                     prepare: true,
+                    prepare_minutes: Some(3),
                     ..Default::default()
                 },
             )?;
@@ -321,7 +322,7 @@ impl Player {
 
     /// Stop it as the playback thread does.
     fn stop(self, store: &Store) {
-        let ready = self.ahead.stop();
+        let ready = self.ahead.stop(store);
         sources::release(&self.keep);
         ready.settle(store);
     }
@@ -666,5 +667,56 @@ fn a_season_goes_on_with_the_next_and_battery_only_searches() {
     });
     setting.change(|s| s.prepare = false);
     player.stop(&setting.store);
+    block_on(background.stop());
+}
+
+/// With the amount left to Torflix a new episode comes whole, beside the one
+/// that plays. Once that one is over nothing starts again: what following
+/// wants of it is the same, and the rest of it goes on from there.
+#[test]
+fn a_new_episode_comes_whole_and_goes_on_after_this_one() {
+    let setting = setting(false, Some(1_500_000));
+    setting.change(|s| s.prepare_minutes = None);
+    let (ada, catalog) = (setting.ada, setting.catalog);
+    setting
+        .store
+        .run_blocking(move |r| r.follow(ada, catalog))
+        .unwrap();
+    let background = setting.background();
+    let mut player = setting.play(&background, 1 << 10);
+    player.watch(320., 60.);
+    let here = || setting.arrived();
+    until("some of it to arrive", || here() >= 6 << 20);
+    let planned = setting.store.run_blocking(|r| r.plans()).unwrap();
+    let next = setting.second().unwrap();
+    let plan = planned.iter().find(|p| p.work == next).unwrap();
+    assert!(plan.plan.whole(), "{plan:?}");
+
+    // The first is over, and counts as watched.
+    player.at = SECONDS - 2.;
+    player.says(2., false);
+    player.stop(&setting.store);
+    setting
+        .store
+        .run_blocking(move |r| r.mark_episodes(ada, catalog, &[(1, 1)], true))
+        .unwrap();
+    let arrived = here();
+    assert!(arrived >= 6 << 20, "{arrived}");
+    background.send(Command::Reconcile);
+    until("the first to be planned no more", || {
+        let plans = setting.store.run_blocking(|r| r.plans()).unwrap();
+        plans.iter().all(|p| p.work == next)
+    });
+    let kept = setting.store.run_blocking(|r| r.plans()).unwrap();
+    assert_eq!(kept[0].plan, plan.plan);
+    assert!(here() >= arrived);
+    until("all of it to be here", || {
+        setting.store.run_blocking(|r| r.plans()).unwrap()[0].whole()
+    });
+    assert_eq!(here(), (MIB as u64) << 20);
+    assert_eq!(
+        readiness(&setting.store, ada)[0].readiness.label(),
+        "Whole episode ready"
+    );
     block_on(background.stop());
 }

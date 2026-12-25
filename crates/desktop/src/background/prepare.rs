@@ -1,23 +1,27 @@
-//! Preparing the start of an episode: fetching its head, its index at the
-//! end and the first minutes into the media cache, then checking what the
+//! Preparing an episode: fetching its head, its index at the end and its
+//! first minutes, or all of it, into the media cache, then checking what the
 //! cache really holds. Readiness counts only pieces that verify, and is
-//! checked again whenever the cache may have changed. The start of the
-//! episode after the one that plays may be fetched beside it: see `ahead`.
+//! checked again whenever the cache may have changed. The episode after the
+//! one that plays may be fetched beside it: see `ahead`. What there is no
+//! room for any more is taken from the cache here too: see [`tidy`].
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use torflix_core::policy::availability::{bitrate, keeps_up};
+use torflix_core::policy::follow::next_episode;
 use torflix_core::policy::follow::ready_key;
 use torflix_core::policy::jobs::{Job, retry_delay};
 use torflix_core::policy::prefetch::{
-    Assessment, HEAD_BYTES, NO_DATA, TOO_SLOW, assess, fits, seconds_of, start_end,
+    Assessment, HEAD_BYTES, NO_DATA, Rank, TOO_SLOW, assess, seconds_of, start_end,
 };
-use torflix_store::{PlanState, PrefetchPlan, now_ms};
-use torflix_torrent::{Cancel, cached_bytes, piece_length};
+use torflix_store::{PlanState, PrefetchPlan, Store, now_ms};
+use torflix_torrent::{Cache, Cancel, cached_bytes, free_space, piece_length};
 
 use super::ahead::Playing;
 use super::{Env, Event, Outcome};
@@ -82,7 +86,8 @@ pub(super) fn had_its_turn(ran: Duration, quiet: Option<Duration>, looked: bool)
         None => ran >= first_look(),
     }
 }
-/// A preparation never runs longer than this.
+/// A preparation never runs longer than this at a time. An episode that
+/// plays at once by then goes on in another turn.
 const BUDGET: Duration = Duration::from_secs(30 * 60);
 /// A swarm's rate is judged this long after its first byte: one that sends
 /// the start slower than the file plays would not play it either.
@@ -91,8 +96,11 @@ fn judge_after() -> Duration {
 }
 /// Progress is saved and reported this often.
 const REPORT: Duration = Duration::from_secs(1);
-/// A plan with no room in the cache waits this long before trying again.
+/// An episode the disk has no room for waits this long before trying again.
 const ROOM_WAIT_MS: i64 = 3_600_000;
+/// More than this on disk beyond what is planned of a file is given back.
+/// Reading a start fetches up to 32 MiB past its end. Tests use small files.
+const SURPLUS: u64 = if cfg!(test) { 8 << 20 } else { 64 << 20 };
 
 /// What a preparation runs beside.
 #[derive(Default)]
@@ -108,26 +116,157 @@ fn megabytes(bytes: u64) -> u64 {
 }
 
 /// The cache target in bytes.
-fn target(env: &Env) -> u64 {
+pub(super) fn target(env: &Env) -> u64 {
     env.config
         .limit
         .unwrap_or(env.device.cache_limit_mib)
         .saturating_mul(1 << 20)
 }
 
-/// What the cache holds of a plan's ranges.
-fn measure(env: &Env, plan: &PrefetchPlan, metainfo: &[u8]) -> (u64, Assessment) {
+/// The free space no preparation may go below, in bytes.
+fn floor(env: &Env) -> u64 {
+    env.device.free_space_floor_mib.saturating_mul(1 << 20)
+}
+
+/// What the disk has for the cache above the free space to keep: what is
+/// free, and what the cache holds now. What plays does not count, since it
+/// gives nothing back. None when the disk cannot be asked.
+pub(super) fn free(env: &Env) -> Option<u64> {
+    let folder = env.config.folder();
+    let free = free_space(&folder).ok()?.saturating_sub(floor(env));
+    let (idle, used) = Cache::usage_at(&folder).ok()?;
+    let used = if env.shared.playing() { 0 } else { used };
+    Some(free + idle + used)
+}
+
+/// What the cache holds of a plan's ranges. While `playing` has the entry
+/// open, its engine knows. `read` says that all of it was read through.
+fn measure(
+    env: &Env,
+    plan: &PrefetchPlan,
+    metainfo: &[u8],
+    playing: Option<&Playing>,
+    read: bool,
+) -> (u64, Assessment) {
     let entry = env.config.folder().join(&plan.info_hash);
     let piece = piece_length(metainfo).unwrap_or(1);
-    let counts = if entry.is_dir() {
-        cached_bytes(&entry, metainfo, plan.file, &plan.plan.ranges).unwrap_or_else(|e| {
-            log::warn!("Cannot check a prepared start: {e:#}");
-            Vec::new()
-        })
-    } else {
-        Vec::new()
+    let ranges = &plan.plan.ranges;
+    let known =
+        playing.and_then(|playing| playing.engine.verified(&plan.info_hash, plan.file, ranges));
+    let counts = match known {
+        Some(counts) => counts,
+        None if entry.is_dir() => {
+            cached_bytes(&entry, metainfo, plan.file, ranges).unwrap_or_else(|e| {
+                log::warn!("Cannot check a prepared episode: {e:#}");
+                Vec::new()
+            })
+        }
+        None => Vec::new(),
     };
-    (counts.iter().sum(), assess(&plan.plan, &counts, piece))
+    let assessment = assess(&plan.plan, &counts, piece, read);
+    (counts.iter().sum(), assessment)
+}
+
+/// Tell the cache what is prepared and what may go first, for every trim
+/// from now on. `done` was watched to its end and is not prepared any more.
+pub(super) fn rank(store: &Store, folder: &Path, done: Option<torflix_core::WorkId>) {
+    let ranked = store.run_blocking(move |r| {
+        let mut ranks: HashMap<String, u8> = HashMap::new();
+        for plan in r.plans()? {
+            if let Some(rank) = plan.rank.filter(|_| Some(plan.work) != done) {
+                let kept = ranks.entry(plan.info_hash).or_default();
+                *kept = (*kept).max(rank as u8);
+            }
+        }
+        Ok(ranks)
+    });
+    let ranked = ranked.and_then(|ranks| Ok(Cache::rank(folder, &ranks)?));
+    if let Err(e) = ranked {
+        log::warn!("Cannot rank the media cache: {e:#}");
+    }
+}
+
+/// Bring the cache in line with the plans, and within `limit` bytes. An
+/// episode there is no room for any more goes, and so does all but the start
+/// of one that was left alone. When the cache is over the limit, more of a
+/// file than is planned goes next: until then it stays, since a viewer may be
+/// in the middle of it. Then the rest gives way as it is ranked. Entries in
+/// use are left alone. Nothing else may open one meanwhile.
+pub(super) fn tidy(env: &Env, limit: u64) {
+    let folder = env.config.folder();
+    if !folder.is_dir() {
+        return;
+    }
+    rank(&env.store, &folder, None);
+    let plans = env.store.run_blocking(|r| {
+        let mut torrents: HashMap<String, (Vec<u8>, Vec<PrefetchPlan>)> = HashMap::new();
+        for plan in r.plans()? {
+            match torrents.get_mut(&plan.info_hash) {
+                Some((_, plans)) => plans.push(plan),
+                None => {
+                    let metainfo = r.metainfo(&plan.info_hash)?;
+                    torrents.insert(plan.info_hash.clone(), (metainfo, vec![plan]));
+                }
+            }
+        }
+        Ok(torrents)
+    });
+    let plans = match plans {
+        Ok(plans) => plans,
+        Err(e) => {
+            log::warn!("Cannot read what is prepared: {e:#}");
+            return;
+        }
+    };
+    let used = |folder: &Path| Cache::usage_at(folder).map_or(0, |(idle, _)| idle);
+    let before = used(&folder);
+    for (hash, (metainfo, plans)) in plans {
+        let entry = folder.join(&hash);
+        if entry.is_dir()
+            && !Cache::in_use(&entry)
+            && let Err(e) = cut(&entry, &metainfo, &plans, before > limit)
+        {
+            log::warn!("Cannot give cache space back: {e:#}");
+        }
+    }
+    // Opening it trims it.
+    if used(&folder) > limit
+        && let Err(e) = Cache::open(&folder, limit)
+    {
+        log::warn!("Cache trim failed: {e}");
+    }
+    let after = used(&folder);
+    if after < before {
+        log::info!("The media cache gave back {} MB", megabytes(before - after));
+        recheck(env);
+    }
+}
+
+/// Take from a torrent's cache entry what [`tidy`] says of its `plans`, and
+/// when `short` of room the other files of a season pack too.
+fn cut(entry: &Path, metainfo: &[u8], plans: &[PrefetchPlan], short: bool) -> anyhow::Result<()> {
+    let sizes = torflix_torrent::on_disk(entry, metainfo)?;
+    let mut wanted = Vec::new();
+    let mut surplus = false;
+    for (file, size) in sizes.iter().enumerate().filter(|(_, size)| **size > 0) {
+        match plans.iter().find(|plan| plan.file == file) {
+            // There is no room for it.
+            Some(plan) if plan.rank.is_none() => surplus = true,
+            Some(plan) => {
+                surplus |= *size > plan.plan.bytes + SURPLUS
+                    && (short || plan.rank == Some(Rank::Untouched));
+                wanted.push((file, plan.plan.ranges.clone()));
+            }
+            None if short => surplus = true,
+            None => wanted.push((file, vec![(0, u64::MAX)])),
+        }
+    }
+    match (surplus, wanted.is_empty()) {
+        (false, _) => {}
+        (true, true) => Cache::delete(entry)?,
+        (true, false) => torflix_torrent::keep_only_parts(entry, metainfo, &wanted)?,
+    }
+    Ok(())
 }
 
 /// Save what the cache holds of a plan, and announce it once it is ready.
@@ -173,7 +312,13 @@ fn save(env: &Env, plan: &PrefetchPlan, state: PlanState, done: u64, seconds: u3
             Some(watching) => watching.upcoming(r, now_ms())?,
             None => None,
         };
+        let episodes = r.catalog(link.id)?.map(|c| c.episodes).unwrap_or_default();
         for owner in owners {
+            // One that comes after the episode they watch next is no news.
+            let watched = r.watched_episodes(owner, link.id)?;
+            if next_episode(&episodes, &watched) != Some(number) {
+                continue;
+            }
             // Not in the middle of the episode before it: the player offers
             // it at the end.
             let watches = upcoming
@@ -234,13 +379,15 @@ pub fn recheck(env: &Env) {
         }
     };
     for (plan, metainfo) in plans {
-        let (done, assessment) = measure(env, &plan, &metainfo);
+        // An engine that has it open only adds to it, and says so itself.
+        let entry = env.config.folder().join(&plan.info_hash);
+        let open = Cache::in_use(&entry) && !torflix_torrent::is_recorded(&entry);
         // A start still marked as running was interrupted by a quit or a
         // crash. It waits for a run that checks its header too. A run that
         // finished meanwhile keeps what it saved.
         let was = match plan.state {
             PlanState::Running => {
-                let (hash, file) = (plan.info_hash.clone(), plan.file);
+                let (hash, file, done) = (plan.info_hash.clone(), plan.file, plan.done);
                 let _ = env.store.run_blocking(move |r| {
                     if r.plan(&hash, file)?
                         .is_some_and(|p| p.state == PlanState::Running)
@@ -251,8 +398,10 @@ pub fn recheck(env: &Env) {
                 });
                 continue;
             }
+            state if open && state != PlanState::Stale => continue,
             state => state,
         };
+        let (done, assessment) = measure(env, &plan, &metainfo, None, plan.filled());
         // As it was saved: all of it, or the part that plays at once.
         let kept = match assessment {
             Assessment::Ready => plan.ready_seconds == plan.plan.seconds,
@@ -282,20 +431,10 @@ pub(super) fn prepare(
     cancel: &Cancel,
 ) -> Outcome {
     let hash = info_hash.to_owned();
-    let watching = env.shared.watching().filter(|_| companion.next);
     let loaded = env.store.run_blocking(move |r| {
         let Some(plan) = r.plan(&hash, file)? else {
             return Ok(None);
         };
-        let mut reserved = r.reserved_bytes(&hash, file)?;
-        // The start of the episode that plays has done its work: it leaves
-        // its room to the next one's.
-        if let Some(watching) = watching
-            && let Some(played) = r.plan_for_work(watching.work)?
-            && matches!(played.state, PlanState::Ready | PlanState::Partial)
-        {
-            reserved = reserved.saturating_sub(played.plan.bytes);
-        }
         // How long the episode runs: as the player measured it, else the
         // catalog's runtime.
         let measured = r
@@ -312,14 +451,14 @@ pub(super) fn prepare(
                 .map(|m| u64::from(m) * 60),
             (None, None) => None,
         };
-        Ok(Some((plan, r.metainfo(&hash)?, reserved, runtime)))
+        Ok(Some((plan, r.metainfo(&hash)?, runtime)))
     });
-    let (plan, metainfo, reserved, runtime) = match loaded {
+    let (plan, metainfo, runtime) = match loaded {
         Ok(Some(loaded)) => loaded,
         Ok(None) => return Outcome::Done(None),
         Err(e) => return Outcome::Retry(format!("{e:#}"), retry_delay),
     };
-    if plan.owners.is_empty() {
+    if plan.owners.is_empty() || plan.rank.is_none() {
         return Outcome::Done(None);
     }
     // A start that plays at once stays ready while the rest of it is
@@ -352,14 +491,19 @@ pub(super) fn prepare(
         }
         env.changed();
     };
-    if !fits(reserved, plan.plan.bytes, target(env)) {
-        let why = "Waiting for room: prepared starts use at most half of the media cache";
-        set(PlanState::Waiting, 0, Some(why.into()));
-        return Outcome::Yield(now_ms() + ROOM_WAIT_MS, Some(why.into()));
-    }
-    // Even a start already in the cache is read through, so its header is
+    // Even an episode already in the cache is read through, so its header is
     // checked before it counts as ready.
-    let (done, _) = measure(env, &plan, &metainfo);
+    let playing = companion.playing.clone();
+    let (done, _) = measure(env, &plan, &metainfo, playing.as_ref(), false);
+    if let Err(why) = make_room(env, &plan, plan.plan.bytes.saturating_sub(done)) {
+        let state = if deep {
+            PlanState::Ready
+        } else {
+            PlanState::Waiting
+        };
+        set(state, done, Some(why.clone()));
+        return Outcome::Yield(now_ms() + ROOM_WAIT_MS, Some(why));
+    }
     // Counted from what its earlier turns reported, when that is more.
     let done = match plan.state {
         PlanState::Waiting | PlanState::Running if plan.error.is_none() => done.max(plan.done),
@@ -372,8 +516,13 @@ pub(super) fn prepare(
     };
     set(running, done, None);
     log::info!(
-        "Preparing {} MB of a start",
-        megabytes(plan.plan.ranges.iter().map(|(a, b)| b - a).sum())
+        "Preparing {} MB of {}",
+        megabytes(plan.plan.length()),
+        if plan.plan.whole() {
+            "an episode, all of it"
+        } else {
+            "a start"
+        }
     );
     let runtime = runtime
         .filter(|s| *s > 0)
@@ -386,7 +535,8 @@ pub(super) fn prepare(
         // plan has its own job.
         return Outcome::Yield(now_ms(), None);
     }
-    let (done, assessment) = measure(env, &plan, &metainfo);
+    let (done, assessment) = measure(env, &plan, &metainfo, playing.as_ref(), fetched.is_ok());
+    drop(playing);
     // The part that plays at once counts once its header was checked, now
     // or when it became ready. Whatever stopped the rest, it stays ready.
     let (assessment, plays) = match assessment {
@@ -505,6 +655,31 @@ pub(super) fn prepare(
     finished(env, &plan, outcome)
 }
 
+/// Make room for `missing` more bytes of `plan`: the cache never holds more
+/// than its target for something that does not play yet. Says why when the
+/// disk has no room for them.
+fn make_room(env: &Env, plan: &PrefetchPlan, missing: u64) -> Result<(), String> {
+    let folder = env.config.folder();
+    // What is here of it stays, and counts.
+    let hold = Cache::hold(&folder, &plan.info_hash);
+    let here = hold.as_ref().map_or(0, |entry| entry.size().unwrap_or(0));
+    let limit = target(env).min(free(env).unwrap_or(u64::MAX));
+    tidy(env, limit.saturating_sub(here + missing));
+    drop(hold);
+    match free_space(&folder) {
+        Ok(free) if free < floor(env) + missing => Err(low(free)),
+        _ => Ok(()),
+    }
+}
+
+/// Why an episode waits that the disk has no room for.
+fn low(free: u64) -> String {
+    format!(
+        "Waiting for disk space: only {:.1} GB is free on the cache drive",
+        free as f64 / 1e9
+    )
+}
+
 /// Plan again after a start failed, so a search for another source is
 /// queued when the failed one should give way.
 fn replan(env: &Env) {
@@ -535,24 +710,6 @@ fn current(env: &Env, plan: &PrefetchPlan) -> bool {
     env.store
         .run_blocking(move |r| same(r, &claimed))
         .unwrap_or(true)
-}
-
-/// After a trim, prepared starts whose entries were deleted are stale.
-fn evicted(env: &Env) {
-    let folder = env.config.folder();
-    let marked = env.store.run_blocking(move |r| {
-        for plan in r.plans()? {
-            if matches!(plan.state, PlanState::Ready | PlanState::Partial)
-                && !folder.join(&plan.info_hash).is_dir()
-            {
-                r.set_plan_state(&plan.info_hash, plan.file, PlanState::Stale, 0, 0, None)?;
-            }
-        }
-        Ok(())
-    });
-    if let Err(e) = marked {
-        log::warn!("Cannot check prepared starts: {e:#}");
-    }
 }
 
 /// Why a fetch stopped early.
@@ -587,13 +744,13 @@ impl Pace {
 }
 
 /// Read a plan's ranges through an engine: first the part that makes it
-/// play at once (its first minute and the end of the file), then the rest
-/// of the start, limited to the background rate. Once it plays at once it
+/// play at once (its first minute and the end of the file), then the rest,
+/// limited to the background rate. Once it plays at once it
 /// is saved as ready, and gives the transfers to any other start that does
 /// not play yet. `already` bytes were in the cache before, and `deep` says
 /// the start played at once before.
 /// Stops at the end, on cancellation, when nobody wants the plan any more,
-/// after [`stall`] without data, at [`BUDGET`], after its [`turn`] when
+/// after [`stall`] without data, at [`BUDGET`], when the disk fills up, after its [`turn`] when
 /// another preparation waits, or once the swarm proves too slow to play a
 /// file that runs `runtime` seconds.
 /// Also says whether the header was read and checked.
@@ -629,34 +786,24 @@ fn fetch(
     // on, also while its torrent is still being joined.
     env.shared.starting.store(!deep, Ordering::Release);
     let limit = env.config.limit.unwrap_or(env.device.cache_limit_mib);
-    // What keeps the stream alive, and the cache to trim once it is over.
-    // The cache of what plays is trimmed when that ends.
-    type Alive = (Box<dyn std::any::Any>, Option<torflix_torrent::Cache>);
-    let opened: Result<(_, Alive), String> = match playing {
-        Some(playing) => {
-            // What plays stops when the disk runs full: the next one's start
-            // must not be what fills it.
-            let floor = device.free_space_floor_mib.saturating_mul(1 << 20);
-            torrents::check_space(&env.config.folder(), floor + plan.plan.bytes)
-                .and_then(|()| {
-                    playing
-                        .engine
-                        .open_beside(
-                            metainfo,
-                            plan.file,
-                            env.config.peers.clone(),
-                            &playing.cache,
-                            background.and_then(NonZeroU32::new),
-                            cancel,
-                        )
-                        .map_err(torrents::describe)
-                })
-                .map(|(stream, beside)| (stream, (Box::new(beside) as Box<_>, None)))
-        }
+    // The engine it is read through, and what puts its torrent to rest when
+    // something else plays from that engine.
+    let opened = match playing {
+        Some(Playing { engine, cache }) => engine
+            .open_beside(
+                metainfo,
+                plan.file,
+                env.config.peers.clone(),
+                &cache,
+                background.and_then(NonZeroU32::new),
+                cancel,
+            )
+            .map_err(torrents::describe)
+            .map(|(stream, beside)| (stream, engine, Some(beside))),
         None => torrents::open_stream(metainfo, plan.file, &env.config, &device, limit, cancel)
-            .map(|s| (s.stream, (Box::new(s.engine) as Box<_>, Some(s.cache)))),
+            .map(|s| (s.stream, Arc::new(s.engine), None)),
     };
-    let (stream, (engine, cache)) = match opened {
+    let (stream, engine, beside) = match opened {
         Ok(opened) => opened,
         Err(e) => {
             env.shared.starting.store(false, Ordering::Release);
@@ -666,6 +813,7 @@ fn fetch(
     let name = stream.name.clone();
     let interrupt = stream.interrupt();
     let transfer = stream.transfer();
+    let web = transfer(false).host.is_some();
     // The bitrate the file plays at, which its swarm must keep up with
     // here, unless this source was already judged: then it is prepared as
     // it comes. Under a download limit below that bitrate no swarm can
@@ -684,12 +832,14 @@ fn fetch(
         (Some(plays), _) => keeps_up(rate, plays),
         (None, _) => true,
     };
-    let total: u64 = plan.plan.ranges.iter().map(|(a, b)| b - a).sum();
+    let total = plan.plan.length();
     let read = Arc::new(AtomicU64::new(0));
     let finished = Arc::new(AtomicBool::new(false));
     // How long it went without data before it was stopped, in seconds.
     let stalled = Arc::new(AtomicU64::new(0));
     let slow = Arc::new(AtomicU64::new(0));
+    // The free space the disk was down to when it was stopped for that.
+    let full = Arc::new(AtomicU64::new(u64::MAX));
     let turned = Arc::new(AtomicBool::new(false));
     // Whether the start plays at once, from an earlier run or from now on.
     let plays = Arc::new(AtomicBool::new(deep));
@@ -722,7 +872,7 @@ fn fetch(
         }
     };
     let watchdog = {
-        let (read, finished, stalled, slow, turned, plays, cancel, waits, sent, here, pacing) = (
+        let (read, finished, stalled, slow, turned, plays, cancel, waits, sent, here, pacing, full) = (
             read.clone(),
             finished.clone(),
             stalled.clone(),
@@ -734,8 +884,10 @@ fn fetch(
             sent.clone(),
             here.clone(),
             pacing.clone(),
+            full.clone(),
         );
         let (env, claimed) = (env.clone(), plan.clone());
+        let folder = env.config.folder();
         std::thread::spawn(move || {
             let started = Instant::now();
             let (mut last, mut since, mut checked) = (0, Instant::now(), Instant::now());
@@ -796,6 +948,13 @@ fn fetch(
                 let (mut wanted, mut waited_for) = (true, false);
                 if checked.elapsed() >= REPORT {
                     checked = Instant::now();
+                    if let Ok(free) = free_space(&folder)
+                        && free < floor(&env)
+                    {
+                        full.store(free, Ordering::Release);
+                        interrupt();
+                        return;
+                    }
                     wanted = current(&env, &claimed);
                     let quiet = (received > 0).then(|| got_at.elapsed());
                     let turn = had_its_turn(started.elapsed(), quiet, looked);
@@ -811,6 +970,12 @@ fn fetch(
                             turn && waits(true)
                         };
                 }
+                // One that plays already goes on in another turn, however
+                // long all of it takes.
+                waited_for |= wanted
+                    && plays.load(Ordering::Acquire)
+                    && started.elapsed() >= BUDGET
+                    && since.elapsed() < patience;
                 if waited_for && !cancel.is_cancelled() {
                     turned.store(true, Ordering::Release);
                     interrupt();
@@ -830,6 +995,18 @@ fn fetch(
                 std::thread::sleep(Duration::from_millis(100));
             }
         })
+    };
+    // How far the file is here without a gap, from `at` on.
+    let piece = piece_length(metainfo).unwrap_or(1);
+    let held = |mut at: u64, end: u64| {
+        while at < end {
+            let to = (at + piece).min(end);
+            match engine.verified(&plan.info_hash, plan.file, &[(at, to)]) {
+                Some(here) if here[0] == to - at => at = to,
+                _ => break,
+            }
+        }
+        at
     };
     let mut reader = stream.into_reader();
     let mut buffer = vec![0; 256 << 10];
@@ -858,11 +1035,13 @@ fn fetch(
     // neither has a web seed: reading on waits until what has come fits the
     // background rate. What a player reads first is not held up by the
     // pieces that came ahead of it, but counts.
-    let pace = background.filter(|_| shares).map(|bytes_per_second| Pace {
-        bytes_per_second,
-        since: Instant::now(),
-        before: here.load(Ordering::Acquire),
-    });
+    let pace = background
+        .filter(|_| shares || (deep && web))
+        .map(|bytes_per_second| Pace {
+            bytes_per_second,
+            since: Instant::now(),
+            before: here.load(Ordering::Acquire),
+        });
     // Bytes of the start range read so far, for the seconds it holds.
     let mut of_start = 0;
     let result = (|| {
@@ -881,8 +1060,14 @@ fn fetch(
                 }
             }
             let in_start = start < plan.plan.ranges[0].1;
-            reader.seek(SeekFrom::Start(start)).map_err(failed)?;
             let mut at = start;
+            // What an earlier turn left of the rest is not read again.
+            if part >= needed_to_play {
+                at = held(start, end);
+                of_start += at - start;
+                read.fetch_add(at - start, Ordering::Relaxed);
+            }
+            reader.seek(SeekFrom::Start(at)).map_err(failed)?;
             while at < end {
                 if let Some(pace) = pace.as_ref().filter(|_| in_start && start >= header) {
                     pacing.store(true, Ordering::Release);
@@ -920,7 +1105,7 @@ fn fetch(
                         file: plan.file,
                         done,
                         total,
-                        rate_bps: (read as f64 * 8. / seconds) as u64,
+                        rate_bps: (sent.load(Ordering::Relaxed) as f64 * 8. / seconds) as u64,
                     });
                     let (state, ready) = if plays.load(Ordering::Acquire) {
                         let ready = seconds_of(&plan.plan, of_start).max(plan.ready_seconds);
@@ -966,16 +1151,13 @@ fn fetch(
         && stalled.load(Ordering::Acquire) == 0;
     env.shared
         .set_silent(&key, unanswered.then(|| silent_before + started.elapsed()));
-    // Stop the transfer and give idle space back to the target. The
-    // prepared entry is the newest, so it stays.
+    // Stop the transfer. Its room was made before it began, and what its
+    // reading ahead brought beyond that is given back.
     drop(reader);
+    drop(beside);
     drop(engine);
-    if let Some(cache) = cache {
-        if let Err(e) = cache.trim() {
-            log::warn!("Cache trim failed: {e}");
-        }
-        // The trim may have taken older prepared starts.
-        evicted(env);
+    if !shares {
+        tidy(env, target(env));
     }
     // A swarm that never answered is told by all the time it was asked,
     // over its turns.
@@ -988,6 +1170,9 @@ fn fetch(
         (quiet, _) => quiet,
     };
     let result = match (result, slow.load(Ordering::Acquire), needed) {
+        (Err(Stop::Failed(_)), ..) if full.load(Ordering::Acquire) != u64::MAX => {
+            Err(Stop::Failed(low(full.load(Ordering::Acquire))))
+        }
         (Err(Stop::Failed(_)), ..) if turned.load(Ordering::Acquire) => Err(Stop::Turn),
         (Err(Stop::Failed(_)), rate_bps, Some(needed_bps)) if rate_bps > 0 => Err(Stop::Slow {
             rate_bps,

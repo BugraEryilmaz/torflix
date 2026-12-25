@@ -261,6 +261,27 @@ impl Shared {
         self.gate.lock().unwrap().watching.clone()
     }
 
+    /// Playback or a download has the transfers.
+    fn playing(&self) -> bool {
+        self.gate.lock().unwrap().foreground > 0
+    }
+
+    /// Hold the cache still for a moment, when nothing uses it: playback, a
+    /// download and a preparation wait until what this returns is dropped.
+    /// None while one of them, or a search that reads sources, is at work.
+    fn quiet(self: &Arc<Self>) -> Option<Measuring> {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.foreground > 0 || gate.transfer.is_some() || gate.measuring.is_some() {
+            return None;
+        }
+        let cancel = Cancel::new();
+        gate.measuring = Some(cancel.clone());
+        Some(Measuring {
+            shared: self.clone(),
+            cancel,
+        })
+    }
+
     /// The preparation of the episode after `work` and the search for its
     /// source, as planned now. What waited for a later try had its new one.
     fn planned_next(&self, work: WorkId, job: Option<Job>, search: Option<Job>) {
@@ -774,9 +795,10 @@ impl Coordinator {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let outcome = run(&env, &job, companion, &cancel);
-            // A start that failed may need another source: plan again once
-            // the failure is recorded.
-            let replan = transfers && matches!(outcome, Outcome::Retry(..));
+            // A start that failed may need another source, and one that is
+            // all here may let the episode after it begin: plan again once
+            // that is recorded.
+            let replan = transfers && !matches!(outcome, Outcome::Yield(..));
             let saved = env.store.run_blocking({
                 let job = job.clone();
                 move |r| {

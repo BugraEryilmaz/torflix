@@ -217,9 +217,11 @@ pub enum Readiness {
         done: u64,
         total: u64,
     },
-    /// The exact file has this many seconds of verified start.
+    /// The exact file has this many seconds of verified start, or is all
+    /// here.
     Ready {
         seconds: u32,
+        whole: bool,
     },
     /// Only part of the start is verified.
     Partial {
@@ -250,9 +252,10 @@ impl Readiness {
                 };
                 format!("Preparing · {percent}%")
             }
-            Self::Ready { seconds } => format!("{} ready", minutes(*seconds)),
+            Self::Ready { whole: true, .. } => "Whole episode ready".into(),
+            Self::Ready { seconds, .. } => format!("{} ready", minutes(*seconds)),
             Self::Partial { seconds } => format!("Partly prepared · {}", minutes(*seconds)),
-            Self::Stale => "Prepared start was cleared".into(),
+            Self::Stale => "Cleared from the cache".into(),
             Self::Unavailable(why) => format!("Unavailable · {why}"),
             Self::Downloaded => "Downloaded".into(),
         }
@@ -454,7 +457,14 @@ mod tests {
 
     #[test]
     fn readiness_labels() {
-        assert_eq!(Readiness::Ready { seconds: 180 }.label(), "3 min ready");
+        assert_eq!(
+            Readiness::Ready {
+                seconds: 180,
+                whole: false
+            }
+            .label(),
+            "3 min ready"
+        );
         assert_eq!(
             Readiness::Partial { seconds: 45 }.label(),
             "Partly prepared · 45 s"
@@ -467,7 +477,13 @@ mod tests {
             .label(),
             "Preparing · 99%"
         );
-        assert!(Readiness::Ready { seconds: 1 }.playable());
+        assert!(
+            Readiness::Ready {
+                seconds: 1,
+                whole: false
+            }
+            .playable()
+        );
         assert!(
             !Readiness::Found {
                 release: "x".into()

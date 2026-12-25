@@ -274,11 +274,15 @@ pub fn piece_length(metainfo: &[u8]) -> anyhow::Result<u64> {
 }
 
 /// For each of `ranges` of file `index` (byte offsets in the file), how
-/// many of its bytes a cache entry folder holds in pieces that pass their
-/// hash. This is what a prepared start can rely on: pieces the cache lost,
+/// many of its bytes a cache entry folder holds in pieces that passed their
+/// hash. This is what a prepared episode can rely on: pieces the cache lost,
 /// never finished or holds corrupt do not count, and neither does a
-/// boundary piece whose neighbouring file's part is missing. Never modifies
-/// the cache. Needs no engine and no network.
+/// boundary piece whose neighbouring file's part is missing.
+///
+/// The engine that had the entry open last left a record of the pieces it
+/// checked, which is taken at its word, as the next engine takes it: hashing
+/// a whole episode again takes many seconds. Without a record every piece is
+/// hashed. Never modifies the cache. Needs no engine and no network.
 pub fn cached_bytes(
     cache_entry: &Path,
     metainfo: &[u8],
@@ -286,34 +290,49 @@ pub fn cached_bytes(
     ranges: &[(u64, u64)],
 ) -> anyhow::Result<Vec<u64>> {
     let layout = parse(metainfo)?;
-    layout.path_in(cache_entry, index)?;
-    let file = &layout.files[index];
+    let path = layout.path_in(cache_entry, index)?;
+    if !path.is_file() {
+        return Ok(vec![0; ranges.len()]);
+    }
+    if let Some(have) = crate::recorded(cache_entry) {
+        return bytes_in(&layout, index, ranges, |piece| {
+            Ok(crate::has_bit(&have, piece))
+        });
+    }
     let mut tree = Tree::new(cache_entry, false);
     let mut checked: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    bytes_in(&layout, index, ranges, |piece| {
+        if let Some(intact) = checked.get(&piece) {
+            return Ok(*intact);
+        }
+        let intact = tree
+            .read_piece(&layout, piece)?
+            .is_some_and(|data| matches_hash(&layout, piece, &data));
+        checked.insert(piece, intact);
+        Ok(intact)
+    })
+}
+
+/// How many bytes of each of `ranges` of file `index` are in the pieces that
+/// `has` says are here.
+pub(crate) fn bytes_in(
+    layout: &Layout,
+    index: usize,
+    ranges: &[(u64, u64)],
+    mut has: impl FnMut(u32) -> anyhow::Result<bool>,
+) -> anyhow::Result<Vec<u64>> {
+    let file = &layout.files[index];
     let mut counts = Vec::with_capacity(ranges.len());
     for &(start, end) in ranges {
         let (start, end) = (start.min(file.len), end.min(file.len));
-        if start >= end {
-            counts.push(0);
-            continue;
-        }
-        let (a, b) = (file.offset + start, file.offset + end);
-        let pieces = (a / layout.piece_length) as u32..((b - 1) / layout.piece_length) as u32 + 1;
         let mut count = 0;
-        for piece in pieces {
-            let intact = match checked.get(&piece) {
-                Some(intact) => *intact,
-                None => {
-                    let intact = tree
-                        .read_piece(&layout, piece)?
-                        .is_some_and(|data| matches_hash(&layout, piece, &data));
-                    checked.insert(piece, intact);
-                    intact
+        if start < end {
+            let (a, b) = (file.offset + start, file.offset + end);
+            for piece in layout.pieces_of(index, start, end) {
+                if has(piece)? {
+                    let (p, q) = layout.piece_range(piece);
+                    count += q.min(b).saturating_sub(p.max(a));
                 }
-            };
-            if intact {
-                let (p, q) = layout.piece_range(piece);
-                count += q.min(b).saturating_sub(p.max(a));
             }
         }
         counts.push(count);

@@ -9,13 +9,14 @@ use std::sync::Arc;
 use anyhow::Result;
 use torflix_core::catalog::CatalogEpisode;
 use torflix_core::policy::follow::{
-    FEED_EVERY_MS, Number, RECENT_MS, available_from, find, latest_aired, lookup_delay,
-    next_episode, release_key, schedule_delay,
+    FEED_EVERY_MS, Number, RECENT_MS, available_from, episode_after, find, latest_aired,
+    lookup_delay, next_episode, release_key, schedule_delay,
 };
+use torflix_core::policy::habit::{Habit, History};
 use torflix_core::policy::health::Health;
 use torflix_core::policy::jobs::{Job, retry_delay};
 use torflix_core::policy::names::contains_title;
-use torflix_core::policy::prefetch;
+use torflix_core::policy::prefetch::{self, Amount, LEAST, Rank, Want, allot, room};
 use torflix_core::policy::release::{
     Candidate, Capability, Verified, automatic, confident, merge, rank,
 };
@@ -25,7 +26,7 @@ use torflix_store::{CatalogLink, Find, Follow, PlanState, Repo, SavedCatalog, no
 use torflix_torrent::Cancel;
 
 use super::ahead::Upcoming;
-use super::{Env, Event, Outcome};
+use super::{Env, Event, Outcome, prepare};
 use crate::{downloads, seasons, sources, torrents};
 
 /// A source whose start failed this many times for another reason than
@@ -42,6 +43,11 @@ const REPLACED_BEHIND: i64 = 100_000_000_000;
 /// watched or aired years before, and ahead of the ones whose source was
 /// given up.
 pub(super) const SILENT_BEHIND: i64 = REPLACED_BEHIND / 2;
+/// An episode after the next one counts as this much less urgent: behind the
+/// next episode of every other series.
+const LATER_BEHIND: i64 = REPLACED_BEHIND / 4;
+/// Why an episode waits that gets no room in the cache.
+pub(super) const NO_ROOM: &str = "Waiting for room: other episodes take what the media cache has";
 /// With this many episodes of a season wanted, a season pack goes before the
 /// releases of single ones: it settles them all, in one quality.
 const PACK_FROM: usize = 3;
@@ -93,12 +99,16 @@ fn needs_replacing(r: &Repo, work: &Work) -> Result<bool> {
 /// of it now counts as one more, for the episode after it.
 struct Follower {
     profile: ProfileId,
-    /// Watching the episode before `next` at this moment.
+    /// Watching the episode before `coming` at this moment.
     watching: bool,
-    next: Option<Number>,
+    /// The episodes to see to: the next one, and while the viewer watches in
+    /// a row the ones after it too, each once the one before is here whole.
+    coming: Vec<Number>,
     /// Preparation is on for this series.
     prepare: bool,
-    minutes: u8,
+    /// How much of each to prepare.
+    amount: Amount,
+    habit: Habit,
     last_played: Option<i64>,
 }
 
@@ -109,55 +119,145 @@ fn followers(
     upcoming: Option<&Upcoming>,
 ) -> Result<Vec<Follower>> {
     let mut list = Vec::new();
+    let now = now_ms();
     if let Some(next) = upcoming.filter(|next| next.catalog == catalog.id) {
         // The series' own choice when it is followed, else the profile's.
         let settings = r.profile_settings(next.profile)?;
         let chosen = r
             .follow_of(next.profile, catalog.id)?
             .and_then(|f| f.prepare);
+        // The episode that plays counts as finished: it is by the time the
+        // next one is wanted.
+        let playing = r.work_link(next.playing)?.and_then(|link| link.episode);
+        let mut watched = r.watched_episodes(next.profile, catalog.id)?;
+        watched.extend(playing);
+        let mut finished = r.last_finished(next.profile, catalog.id, playing)?;
+        finished.insert(0, now);
+        let history = History {
+            episodes: &catalog.episodes,
+            watched: &watched,
+            finished: &finished,
+            touched: Some(now),
+        };
+        let habit = Habit::of(&history, next.number, now);
         list.push(Follower {
             profile: next.profile,
             watching: true,
-            next: Some(next.number),
+            coming: vec![next.number],
             prepare: chosen.unwrap_or(settings.prepare),
-            minutes: settings.prepare_minutes,
-            last_played: Some(now_ms()),
+            amount: amount(&settings, habit),
+            habit,
+            last_played: Some(now),
         });
     }
     for follow in follows.iter().filter(|f| f.catalog == catalog.id) {
         let settings = r.profile_settings(follow.profile)?;
         let watched = r.watched_episodes(follow.profile, catalog.id)?;
+        let prepare = follow.prepare.unwrap_or(settings.prepare);
+        let next = next_episode(&catalog.episodes, &watched);
+        let (mut habit, mut coming) = (Habit::Other, Vec::new());
+        if let Some(next) = next {
+            let history = History {
+                episodes: &catalog.episodes,
+                watched: &watched,
+                finished: &r.last_finished(follow.profile, catalog.id, None)?,
+                touched: r.last_touched(follow.profile, catalog.id)?,
+            };
+            habit = Habit::of(&history, next, now);
+            coming.push(next);
+            // A number of minutes the viewer chose is about the next one.
+            if prepare && settings.prepare_minutes.is_none() {
+                add_later(r, catalog, &mut coming, habit.episodes(), now)?;
+            }
+        }
         list.push(Follower {
             profile: follow.profile,
             watching: false,
-            next: next_episode(&catalog.episodes, &watched),
-            prepare: follow.prepare.unwrap_or(settings.prepare),
-            minutes: settings.prepare_minutes,
+            coming,
+            prepare,
+            amount: amount(&settings, habit),
+            habit,
             last_played: r.last_played(follow.profile, catalog.id)?,
         });
     }
     Ok(list)
 }
 
+/// How much of an episode to prepare: what the viewer chose, else what the
+/// way they watch the series asks for.
+fn amount(settings: &ProfileSettings, habit: Habit) -> Amount {
+    match settings.prepare_minutes {
+        Some(minutes) => Amount::Seconds(u32::from(minutes) * 60),
+        None => habit.amount(),
+    }
+}
+
+/// Go on from the next episode in `coming` to the ones after it that are out,
+/// up to `most` in all. Each is only seen to once the one before is on this
+/// computer whole, so a source is looked for and a transfer made for one at a
+/// time.
+fn add_later(
+    r: &Repo,
+    catalog: &SavedCatalog,
+    coming: &mut Vec<Number>,
+    most: usize,
+    now: i64,
+) -> Result<()> {
+    while coming.len() < most
+        && let Some(&last) = coming.last()
+        && here_whole(r, catalog.id, last)?
+        && let Some(after) = episode_after(&catalog.episodes, last)
+        && find(&catalog.episodes, after).is_some_and(|e| aired(e, now))
+    {
+        coming.push(after);
+    }
+    Ok(())
+}
+
+/// Whether all of an episode is on this computer.
+fn here_whole(r: &Repo, catalog: i64, number: Number) -> Result<bool> {
+    let link = CatalogLink {
+        id: catalog,
+        episode: Some(number),
+    };
+    let Some(work) = r.work_for(&link)? else {
+        return Ok(false);
+    };
+    let downloaded = r
+        .download_for_work(work.id)?
+        .is_some_and(|d| d.state == torflix_core::policy::download::State::Complete);
+    Ok(downloaded
+        || match &work.kind {
+            WorkKind::LocalFile { .. } => true,
+            WorkKind::Torrent {
+                info_hash, file, ..
+            } => r.plan(info_hash, *file)?.is_some_and(|plan| plan.whole()),
+        })
+}
+
 fn aired(episode: &CatalogEpisode, now: i64) -> bool {
     available_from(episode).is_some_and(|at| at <= now)
 }
 
-/// A prepared start wanted by some profiles.
+/// An episode some profiles want prepared.
 struct Wanted {
     work: torflix_core::WorkId,
     size: u64,
     runtime: Option<u64>,
-    minutes: u8,
+    /// The most any of them wants of it, and the best reason for it.
+    amount: Amount,
+    rank: Rank,
     owners: BTreeSet<ProfileId>,
     priority: i64,
 }
 
 /// Bring the queue and the prepared starts in line with the follows: a
 /// schedule check per followed series, a search for each next or newly
-/// aired episode without a source, a feed check per feed, and a prepared
-/// start per release file that a preparing profile watches next, shared by
-/// every profile that wants the same bytes. The episode after the one that
+/// aired episode without a source, a feed check per feed, and a plan per
+/// release file that a preparing profile watches next, shared by every
+/// profile that wants the same bytes. How much of each is prepared follows
+/// how its viewers watch the series (`policy::habit`) and the room the cache
+/// has (`prefetch::allot`). The episode after the one that
 /// plays is wanted as well, once it is time: its source from the torrent
 /// that plays, if that holds it, or from a search, and its start where the
 /// viewer has preparation on. Work nobody needs any more is dropped, and a
@@ -169,6 +269,8 @@ pub fn reconcile(env: &Env) -> Result<()> {
     let now = now_ms();
     let watching = env.shared.watching();
     let playing = watching.as_ref().map(|w| w.work);
+    let limit = prepare::target(env);
+    let room = room(limit, prepare::free(env));
     env.store
         .run_blocking(move |r| {
             // Episodes wanted for downloading: the ones with a source by
@@ -200,10 +302,14 @@ pub fn reconcile(env: &Env) -> Result<()> {
                 let people = followers(r, &catalog, &follows, upcoming.as_ref())?;
                 let finds = r.finds(id)?;
                 let mut episodes: BTreeMap<Number, Vec<&Follower>> = BTreeMap::new();
+                // The episode before each one that is not the next: the
+                // torrent that one plays from may hold it too.
+                let mut before: BTreeMap<Number, Number> = BTreeMap::new();
                 for person in &people {
-                    if let Some(next) = person.next {
-                        episodes.entry(next).or_default().push(person);
+                    for number in &person.coming {
+                        episodes.entry(*number).or_default().push(person);
                     }
+                    before.extend(person.coming.windows(2).map(|pair| (pair[1], pair[0])));
                 }
                 let latest =
                     latest_aired(&catalog.episodes, now).filter(|_| followed.contains(&id));
@@ -222,8 +328,21 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     // Watched up to right now: it is played in minutes, so it
                     // gets a source also without preparation.
                     let soon = upcoming.as_ref().filter(|next| next.link() == link);
-                    if let (None, Some(next)) = (&work, soon) {
-                        work = seasons::from_playing(r, &catalog, number, next.playing)?;
+                    if work.is_none() {
+                        let beside = match (soon, before.get(&number)) {
+                            (Some(next), _) => Some(next.playing),
+                            (None, Some(before)) => {
+                                let link = CatalogLink {
+                                    id,
+                                    episode: Some(*before),
+                                };
+                                r.work_for(&link)?.map(|work| work.id)
+                            }
+                            (None, None) => None,
+                        };
+                        if let Some(beside) = beside.filter(|_| allowed) {
+                            work = seasons::from_playing(r, &catalog, number, beside)?;
+                        }
                     }
                     let preparers: Vec<&&Follower> =
                         next_for.iter().filter(|p| p.prepare).collect();
@@ -238,9 +357,12 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     // Search until a source is found, and until a preparing
                     // profile has a library title to prepare. Before it airs,
                     // the search waits for the air time.
-                    // One that is only wanted to play next needs no search
-                    // once it has a source.
-                    let news = latest == Some(number) || next_for.iter().any(|p| !p.watching);
+                    // One that is only wanted to play next, or after the next,
+                    // needs no search once it has a source.
+                    let news = latest == Some(number)
+                        || next_for
+                            .iter()
+                            .any(|p| !p.watching && p.coming.first() == Some(&number));
                     let search = replace
                         || (!found && (news || work.is_none()))
                         || (wants && work.is_none() && allowed);
@@ -304,18 +426,22 @@ pub fn reconcile(env: &Env) -> Result<()> {
                                 work: work.id,
                                 size: *size,
                                 runtime,
-                                minutes: 0,
+                                amount: Amount::Seconds(0),
+                                rank: Rank::Untouched,
                                 owners: BTreeSet::new(),
                                 priority: i64::MIN,
                             });
                     for person in preparers {
                         entry.owners.insert(person.profile);
-                        entry.minutes = entry.minutes.max(person.minutes);
+                        let later = person.coming.first() != Some(&number);
+                        entry.amount = entry.amount.max(person.amount);
+                        entry.rank = entry.rank.max(person.habit.rank(later));
                         let recent = person
                             .last_played
                             .or(available_from(episode))
                             .unwrap_or_default();
-                        entry.priority = entry.priority.max(urgency(recent, tried));
+                        let behind = if later { LATER_BEHIND } else { 0 };
+                        entry.priority = entry.priority.max(urgency(recent, tried) - behind);
                     }
                 }
             }
@@ -328,17 +454,78 @@ pub fn reconcile(env: &Env) -> Result<()> {
                 keep.insert(job.key());
             }
             let mut planned: BTreeSet<(String, usize)> = BTreeSet::new();
-            for ((info_hash, file), want) in wanted {
-                let piece = torflix_torrent::piece_length(&r.metainfo(&info_hash)?)?;
-                let plan =
-                    prefetch::plan(want.size, want.runtime, piece, u32::from(want.minutes) * 60);
+            // The more urgent of equal rank gets room first.
+            let mut wanted: Vec<((String, usize), Wanted)> = wanted.into_iter().collect();
+            wanted.sort_by_key(|(_, want)| std::cmp::Reverse(want.priority));
+            let mut wants = Vec::new();
+            for ((info_hash, file), want) in &wanted {
+                let held = r.plan(info_hash, *file)?;
+                wants.push(Want {
+                    size: want.size,
+                    runtime: want.runtime,
+                    piece: torflix_torrent::piece_length(&r.metainfo(info_hash)?)?,
+                    amount: want.amount,
+                    rank: want.rank,
+                    held: held
+                        .filter(|p| p.state == PlanState::Ready)
+                        .map(|p| match p.whole() {
+                            true => Amount::Whole,
+                            false => Amount::Seconds(p.ready_seconds),
+                        }),
+                    playing: playing == Some(want.work),
+                });
+            }
+            let granted = allot(&wants, room);
+            for ((((info_hash, file), want), sized), plan) in
+                wanted.into_iter().zip(wants).zip(granted)
+            {
+                // An episode after the next one waits for room unseen.
+                if plan.is_none() && want.rank == Rank::Later {
+                    continue;
+                }
+                let rank = plan.is_some().then_some(want.rank);
+                let plan = plan.unwrap_or_else(|| {
+                    let least = want.amount.min(LEAST);
+                    prefetch::plan(sized.size, sized.runtime, sized.piece, least)
+                });
                 let owners: Vec<ProfileId> = want.owners.into_iter().collect();
-                r.save_plan(want.work, &info_hash, file, &plan, &owners)?;
+                r.save_plan(want.work, &info_hash, file, &plan, rank, &owners)?;
                 let saved = r.plan(&info_hash, file)?.expect("saved above");
                 let job = Job::Prepare {
                     info_hash: info_hash.clone(),
                     file,
                 };
+                planned.insert((info_hash.clone(), file));
+                let waits = saved.error.as_deref() == Some(NO_ROOM);
+                match (rank, saved.state) {
+                    (None, PlanState::Waiting | PlanState::Failed) if !waits => {
+                        r.set_plan_state(
+                            &info_hash,
+                            file,
+                            PlanState::Waiting,
+                            saved.done,
+                            0,
+                            Some(NO_ROOM),
+                        )?;
+                    }
+                    (Some(_), PlanState::Waiting) if waits => {
+                        r.set_plan_state(
+                            &info_hash,
+                            file,
+                            PlanState::Waiting,
+                            saved.done,
+                            0,
+                            None,
+                        )?;
+                    }
+                    _ => {}
+                }
+                // Nothing is fetched without room. And the start of a series
+                // nobody touches is not fetched again once it had to go.
+                let left_alone = want.rank == Rank::Untouched && saved.state == PlanState::Stale;
+                if rank.is_none() || left_alone {
+                    continue;
+                }
                 match saved.state {
                     PlanState::Waiting | PlanState::Running => {
                         r.ensure_job(&job, now, want.priority)?
@@ -350,7 +537,7 @@ pub fn reconcile(env: &Env) -> Result<()> {
                         want.priority,
                     )?,
                     // One that plays at once is still to be filled.
-                    PlanState::Ready if saved.ready_seconds < saved.plan.seconds => {
+                    PlanState::Ready if !saved.filled() => {
                         r.ensure_job(&job, now, want.priority)?
                     }
                     // A failed one retries on its own schedule.
@@ -360,13 +547,10 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     r.enqueue(&job, now, want.priority)?;
                 }
                 // A ready or failed start keeps a retry it already has.
-                let settled = matches!(saved.state, PlanState::Failed)
-                    || (saved.state == PlanState::Ready
-                        && saved.ready_seconds >= saved.plan.seconds);
+                let settled = matches!(saved.state, PlanState::Failed) || saved.filled();
                 if !settled || r.queued_job(&job)?.is_some() {
                     keep.insert(job.key());
                 }
-                planned.insert((info_hash, file));
             }
             let mut dropped = Vec::new();
             for plan in r.plans()? {
@@ -401,6 +585,11 @@ pub fn reconcile(env: &Env) -> Result<()> {
             }
             if settled > 0 {
                 let _ = env.events.try_send(Event::Downloads);
+            }
+            // What the plans say now holds for the cache as well. While
+            // something uses it, that is done when it stops.
+            if let Some(_quiet) = env.shared.quiet() {
+                prepare::tidy(env, limit);
             }
         })
 }
@@ -596,7 +785,7 @@ pub(super) fn lookup(env: &Env, catalog: i64, number: Number, cancel: &Cancel) -
     // source to play from.
     let preparers: Vec<&Follower> = people
         .iter()
-        .filter(|p| (p.prepare || p.watching) && p.next == Some(number))
+        .filter(|p| (p.prepare || p.watching) && p.coming.contains(&number))
         .collect();
     let replacing = failed.is_some() && !preparers.is_empty();
     if find.is_some() && !replacing && (preparers.is_empty() || work.is_some()) {
@@ -1000,7 +1189,7 @@ fn announce(
     // that: the player offers it at the end.
     let watching: Vec<ProfileId> = people
         .iter()
-        .filter(|p| p.watching && p.next == Some(number))
+        .filter(|p| p.watching && p.coming.contains(&number))
         .map(|p| p.profile)
         .collect();
     let mut profiles: Vec<ProfileId> = people.iter().map(|p| p.profile).collect();

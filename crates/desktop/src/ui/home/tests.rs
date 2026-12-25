@@ -1308,6 +1308,42 @@ fn settings_save_per_profile_and_refuse_invalid_values(cx: &mut TestAppContext) 
     shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Home));
 }
 
+/// How much of an episode is prepared is left to Torflix until the viewer
+/// chooses a number, and Settings says what that does: whole episodes are not
+/// to surprise anyone.
+#[gpui::test]
+fn how_much_to_prepare_starts_automatic_and_says_what_that_means(cx: &mut TestAppContext) {
+    let (store, ada, ..) = two_profiles(None);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1280.), px(2400.)));
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Following, window, cx)
+    });
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    for said in [
+        "Automatic saves whole episodes: a new one of a series you are up to date with, and the \
+         next three of one you watch several of in a row.",
+        "at most three quarters of the media cache",
+    ] {
+        assert!(tree.contains(said), "{said}: {tree}");
+    }
+    let chosen = |cx: &mut VisualTestContext, id: &'static str| {
+        if !id.is_empty() {
+            click(cx, id);
+        }
+        cx.run_until_parked();
+        store
+            .run_blocking(move |r| r.profile_settings(ada))
+            .unwrap()
+            .prepare_minutes
+    };
+    assert_eq!(chosen(cx, ""), None);
+    assert_eq!(chosen(cx, "prepare-minutes-5"), Some(5));
+    assert_eq!(chosen(cx, "prepare-automatic"), None);
+}
+
 /// A limit takes a value of the viewer's own beside its presets: typed in
 /// its unit, refused with what it takes, Escape leaving it as it was.
 #[gpui::test]

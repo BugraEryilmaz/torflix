@@ -158,13 +158,16 @@ fn aired(
             // on every page alike.
             let past = |seconds: u32| resume > 0. && resume >= f64::from(seconds);
             return Ok(match plan.state {
-                PlanState::Ready | PlanState::Partial if past(plan.ready_seconds) => {
+                PlanState::Ready | PlanState::Partial
+                    if !plan.whole() && past(plan.ready_seconds) =>
+                {
                     Readiness::Found {
                         release: String::new(),
                     }
                 }
                 PlanState::Ready => Readiness::Ready {
                     seconds: plan.ready_seconds,
+                    whole: plan.whole(),
                 },
                 PlanState::Partial => Readiness::Partial {
                     seconds: plan.ready_seconds,

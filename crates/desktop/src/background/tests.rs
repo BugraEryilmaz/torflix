@@ -1,4 +1,5 @@
 mod ahead;
+mod automatic;
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -200,6 +201,23 @@ fn start_on(
     })
 }
 
+/// `profile` stops an hour long episode at `position_ms`.
+fn stopped_at(store: &Store, profile: ProfileId, work: torflix_core::WorkId, position_ms: u64) {
+    use torflix_core::policy::watch::{Checkpoint, Reason};
+    let stopped = Checkpoint {
+        position_ms,
+        duration_ms: Some(3_600_000),
+        completed: false,
+        reason: Reason::Stopped,
+    };
+    store
+        .run_blocking(move |r| {
+            let revision = r.start_playback(profile, work)?.revision;
+            r.checkpoint(profile, work, revision, &stopped)
+        })
+        .unwrap();
+}
+
 fn ready(show: &Show) -> bool {
     matches!(show.readiness, Readiness::Ready { .. })
 }
@@ -244,6 +262,7 @@ fn an_announced_episode_is_matched_and_prepared_in_the_background() {
             let catalog = r.save_catalog(&title, &episodes)?;
             let prepare = ProfileSettings {
                 prepare: true,
+                prepare_minutes: Some(3),
                 ..Default::default()
             };
             let mut ids = Vec::new();
@@ -300,7 +319,7 @@ fn an_announced_episode_is_matched_and_prepared_in_the_background() {
         "searched once"
     );
     let shown = readiness(&store, ada);
-    assert_eq!(shown[0].readiness.label(), "3 min ready");
+    assert_eq!(shown[0].readiness.label(), "Whole episode ready");
     assert!(shown[0].work.is_some());
     assert_eq!(shown[0].work, readiness(&store, bob)[0].work);
 
@@ -464,6 +483,7 @@ fn a_season_pack_is_prepared_when_the_episode_s_own_torrent_is_gone() {
             let id = r.create_profile("Ada")?.id;
             let prepare = ProfileSettings {
                 prepare: true,
+                prepare_minutes: Some(3),
                 ..Default::default()
             };
             r.save_profile_settings(id, &prepare)?;
@@ -677,6 +697,7 @@ fn an_old_episode_is_found_past_dead_sources_without_news() {
             let id = r.create_profile("Ada")?.id;
             let prepare = ProfileSettings {
                 prepare: true,
+                prepare_minutes: Some(3),
                 ..Default::default()
             };
             r.save_profile_settings(id, &prepare)?;
@@ -846,6 +867,7 @@ fn follow_series(store: &Store, ada: ProfileId) {
             let catalog = r.save_catalog(&title, &episodes)?;
             let prepare = ProfileSettings {
                 prepare: true,
+                prepare_minutes: Some(3),
                 ..Default::default()
             };
             r.save_profile_settings(ada, &prepare)?;
@@ -1060,35 +1082,14 @@ fn replaced_on(releases: &Releases, first: &(Candidate, String), device: DeviceS
     // Every page is told that this source took another's place.
     let show = readiness(&store, ada).remove(0);
     assert!(show.replaced, "{show:?}");
-    // A viewer who goes on from inside the saved start is told it plays at
-    // once; one who goes on from past it is told a source is known, on
-    // every page alike.
-    let Readiness::Ready { seconds } = show.readiness else {
-        unreachable!()
-    };
+    // All of this small file is saved: it plays at once from anywhere.
     let work = show.work.expect("its library title");
-    let stopped_at = |position_ms: u64| {
-        store
-            .run_blocking(move |r| {
-                let revision = r.start_playback(ada, work)?.revision;
-                r.checkpoint(
-                    ada,
-                    work,
-                    revision,
-                    &torflix_core::policy::watch::Checkpoint {
-                        position_ms,
-                        duration_ms: Some(3_600_000),
-                        completed: false,
-                        reason: torflix_core::policy::watch::Reason::Stopped,
-                    },
-                )
-            })
-            .unwrap();
-        readiness(&store, ada).remove(0).readiness
-    };
-    assert!(matches!(stopped_at(1_000), Readiness::Ready { .. }));
-    let past = stopped_at((u64::from(seconds) + 60) * 1000);
-    assert!(matches!(past, Readiness::Found { .. }), "{past:?}");
+    stopped_at(&store, ada, work, 3_000_000);
+    let past = readiness(&store, ada).remove(0).readiness;
+    assert!(
+        matches!(past, Readiness::Ready { whole: true, .. }),
+        "{past:?}"
+    );
     store
         .run_blocking(move |r| r.clear_position(ada, work).map(|_| ()))
         .unwrap();
@@ -1290,7 +1291,7 @@ fn every_start_plays_at_once_before_any_is_filled() {
         .run_blocking(move |r| {
             let prepare = ProfileSettings {
                 prepare: true,
-                prepare_minutes: 8,
+                prepare_minutes: Some(8),
                 ..Default::default()
             };
             r.save_profile_settings(ada, &prepare)?;
