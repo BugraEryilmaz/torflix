@@ -229,6 +229,38 @@ fn each_series_is_asked_about_on_its_own(cx: &mut TestAppContext) {
     assert!(!offered(cx));
 }
 
+/// Home scrolls to the shelf the keys choose while a question stands above
+/// the shelves, and back up to the question when the keys come to it.
+#[gpui::test]
+fn the_shelves_scroll_right_under_an_offer(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    show(&store, ada, "Coastline", 2);
+    show(&store, ada, "Harbour", 1);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(900.), px(480.)));
+    assert!(offered(cx));
+    let last = shell.read_with(cx, |s, _| s.shelves.len() - 1);
+    for shelf in (0..=last).chain((0..last).rev()) {
+        shell.update_in(cx, |s, window, cx| s.select(shelf, 0, window, cx));
+        assert!(offered(cx));
+        shell.read_with(cx, |s, _| {
+            let view = f32::from(s.page_scroll.bounds().size.height);
+            let down = f32::from(s.page_scroll.offset().y);
+            let top = s.page_hold.start(s.shelves[shelf].title).unwrap() + down;
+            assert!((-0.5..view / 2.).contains(&top), "{shelf}: {top} of {view}");
+        });
+    }
+    // As far down as Home goes, then on with Tab, round to the question.
+    shell.update_in(cx, |s, window, cx| s.select(last, 0, window, cx));
+    cx.run_until_parked();
+    let hidden = cx.debug_bounds("follow-yes").unwrap();
+    let top = shell.read_with(cx, |s, _| s.header_bottom.get());
+    assert!(hidden.bottom() <= top, "it is scrolled away: {hidden:?}");
+    tab_to(cx, "Follow “Coastline”");
+    assert!(cx.debug_bounds("follow-yes").unwrap().top() >= top);
+}
+
 /// The words and both buttons are inside the offer, and the offer inside
 /// the page, at every window and text size.
 #[gpui::test]

@@ -349,11 +349,13 @@ impl Shell {
                     .gap_2()
                     .child(
                         style::button("follow-yes", "Follow", false)
+                            .track_focus(&self.follow_buttons[0])
                             .aria_label(SharedString::from(format!("Follow “{name}”")))
                             .on_click(answer(true)),
                     )
                     .child(
                         style::quiet("follow-no", "No thanks")
+                            .track_focus(&self.follow_buttons[1])
                             .debug_selector(|| "follow-no".into())
                             .aria_label(SharedString::from(format!(
                                 "No thanks, do not follow “{name}”"

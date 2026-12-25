@@ -630,6 +630,8 @@ pub struct Shell {
     airs: Option<i64>,
     /// Series to offer following of, by name, the one played last first.
     pub(crate) follow_offers: Vec<(torflix_store::CatalogId, String)>,
+    /// Follow and No thanks, in that offer.
+    pub(crate) follow_buttons: [FocusHandle; 2],
     bench: Option<Bench>,
     /// The card being played starts from its beginning, not where it was
     /// left. Read, and forgotten, as its session starts.
@@ -831,6 +833,7 @@ impl Shell {
             started: Instant::now(),
             airs: None,
             follow_offers: Vec::new(),
+            follow_buttons: [(); 2].map(|_| cx.focus_handle().tab_stop(true)),
             bench: None,
             follows_motion: false,
             from_start: false,
@@ -1272,6 +1275,10 @@ impl Shell {
             .position(|s| Some(&s.focus) == focused.as_ref())
         {
             self.current = i;
+        } else if self.follow_buttons.iter().any(|b| b.is_focused(window)) {
+            // Enter must not answer a question that is scrolled away.
+            self.page_glide.stop();
+            self.page_scroll.set_offset(gpui::Point::default());
         }
         cx.notify();
     }
@@ -1524,11 +1531,20 @@ impl Shell {
         cx.notify();
     }
 
+    /// The series Home offers to follow. One question at a time: the next
+    /// episode's offer goes first.
+    fn offered_follow(&self) -> Option<&(torflix_store::CatalogId, String)> {
+        self.follow_offers
+            .first()
+            .filter(|_| self.autoplay.is_none())
+    }
+
     /// Where a shelf is among the children of Home's scroller: after the
-    /// welcome and the lead. A shelf the lead stands in for is at the
-    /// lead's place.
+    /// welcome, the offer to follow a series and the lead. A shelf the lead
+    /// stands in for is at the lead's place.
     fn shelf_place(&self, shelf: usize) -> usize {
-        let before = usize::from(self.welcome.is_some());
+        let before =
+            usize::from(self.welcome.is_some()) + usize::from(self.offered_follow().is_some());
         match self.lead() {
             Some((solo, true)) if solo == shelf => before,
             Some((solo, true)) if solo < shelf => before + shelf,
@@ -2111,11 +2127,10 @@ impl Shell {
         let welcome = self.welcome_view(window, cx);
         let next = self.offer_line(cx);
         let offer = self.update_offer_view(window, cx);
-        // One question at a time: the next episode goes first.
-        let follow = match self.follow_offers.first().cloned() {
-            Some((id, name)) if next.is_none() => Some(self.follow_offer(id, &name, cx)),
-            _ => None,
-        };
+        let follow = self
+            .offered_follow()
+            .cloned()
+            .map(|(id, name)| self.follow_offer(id, &name, cx));
         let lead = self.lead_view(window, cx);
         // A shelf the lead stands in for has no row of its own.
         let stood_in = self.lead().filter(|(_, solo)| *solo).map(|(i, _)| i);
