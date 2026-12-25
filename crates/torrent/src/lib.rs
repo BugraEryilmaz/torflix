@@ -794,8 +794,14 @@ impl Engine {
                 .context("torrent was not added")?;
             let stream = handle.clone().stream(index).await?;
             // Not when the session already had it running.
-            if handle.is_paused() {
+            let rested = handle.is_paused();
+            if rested {
                 self.session.unpause(&handle).await?;
+            }
+            // It may have been added for another use, with that one's limit.
+            // What plays keeps its own beside something that is limited.
+            if rested || download_bps.is_none() {
+                handle.set_download_limit(download_bps);
             }
             anyhow::Ok((handle, stream))
         };
@@ -1838,7 +1844,7 @@ mod tests {
             (source, seeder, metainfo, bytes)
         };
         let (_plays, playing, plays, movie) = seed(7);
-        let (_next, other, next, _) = seed(11);
+        let (_next, other, next, other_bytes) = seed(11);
         let peers = |engine: &Engine| vec![engine.listen_addr().unwrap()];
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path(), u64::MAX).unwrap();
@@ -1880,12 +1886,20 @@ mod tests {
         player.read_to_end(&mut rest).unwrap();
         assert!(rest == movie[1 << 20..]);
 
-        // Read again, it wakes.
-        let (stream, _beside) = engine
-            .open_beside(&next, 0, peers(&other), &cache, limit, &cancel)
+        // Read again, it wakes. Played, it has no limit any more: under it
+        // the rest would take ten seconds.
+        let stream = engine
+            .open_file(&next, 0, peers(&other), &cache, &cancel)
             .unwrap();
-        let mut more = vec![0; 3 << 20];
-        stream.into_reader().read_exact(&mut more).unwrap();
+        let started = Instant::now();
+        let mut whole = Vec::new();
+        stream.into_reader().read_to_end(&mut whole).unwrap();
+        assert!(whole == other_bytes);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// Of a season pack in the cache one episode can be kept: the others

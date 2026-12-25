@@ -572,24 +572,17 @@ enum Stop {
 /// Keeps what arrives within a rate, over the time it has taken.
 struct Pace {
     bytes_per_second: u32,
-    /// When the first bytes came, and what was here before.
-    since: Option<(Instant, u64)>,
+    /// When it began, and what was here of the file by then.
+    since: Instant,
+    before: u64,
 }
 
 impl Pace {
-    fn new(bytes_per_second: u32) -> Self {
-        Self {
-            bytes_per_second,
-            since: None,
-        }
-    }
-
     /// Whether more has come by now than the rate allows, with `here` bytes
     /// of the file on disk.
-    fn ahead(&mut self, here: u64) -> bool {
-        let (since, before) = *self.since.get_or_insert((Instant::now(), here));
-        let allowed = since.elapsed().as_secs_f64() * f64::from(self.bytes_per_second);
-        here.saturating_sub(before) as f64 > allowed
+    fn ahead(&self, here: u64) -> bool {
+        let allowed = self.since.elapsed().as_secs_f64() * f64::from(self.bytes_per_second);
+        here.saturating_sub(self.before) as f64 > allowed
     }
 }
 
@@ -713,6 +706,8 @@ fn fetch(
     let sent = Arc::new(AtomicU64::new(0));
     // The file's bytes that are here.
     let here = Arc::new(AtomicU64::new(transfer(false).verified));
+    // Reading waits for the background rate, not for the swarm.
+    let pacing = Arc::new(AtomicBool::new(false));
     // Another preparation is due: any, or only one that does not play yet.
     // None of them may run while something plays.
     let waits = {
@@ -727,7 +722,7 @@ fn fetch(
         }
     };
     let watchdog = {
-        let (read, finished, stalled, slow, turned, plays, cancel, waits, sent, here) = (
+        let (read, finished, stalled, slow, turned, plays, cancel, waits, sent, here, pacing) = (
             read.clone(),
             finished.clone(),
             stalled.clone(),
@@ -738,6 +733,7 @@ fn fetch(
             waits.clone(),
             sent.clone(),
             here.clone(),
+            pacing.clone(),
         );
         let (env, claimed) = (env.clone(), plan.clone());
         std::thread::spawn(move || {
@@ -749,7 +745,7 @@ fn fetch(
             let (mut got, mut got_at) = (0, Instant::now());
             while !finished.load(Ordering::Acquire) {
                 let now = read.load(Ordering::Relaxed);
-                if now != last {
+                if now != last || pacing.load(Ordering::Acquire) {
                     (last, since) = (now, Instant::now());
                 }
                 let moved = transfer(false);
@@ -860,8 +856,13 @@ fn fetch(
     }
     // A torrent that plays has no limit of its own for this file, and
     // neither has a web seed: reading on waits until what has come fits the
-    // background rate.
-    let mut pace = background.filter(|_| shares).map(Pace::new);
+    // background rate. What a player reads first is not held up by the
+    // pieces that came ahead of it, but counts.
+    let pace = background.filter(|_| shares).map(|bytes_per_second| Pace {
+        bytes_per_second,
+        since: Instant::now(),
+        before: here.load(Ordering::Acquire),
+    });
     // Bytes of the start range read so far, for the seconds it holds.
     let mut of_start = 0;
     let result = (|| {
@@ -883,10 +884,12 @@ fn fetch(
             reader.seek(SeekFrom::Start(start)).map_err(failed)?;
             let mut at = start;
             while at < end {
-                if let Some(pace) = &mut pace {
+                if let Some(pace) = pace.as_ref().filter(|_| in_start && start >= header) {
+                    pacing.store(true, Ordering::Release);
                     while pace.ahead(here.load(Ordering::Acquire)) && !cancel.is_cancelled() {
                         std::thread::sleep(Duration::from_millis(50));
                     }
+                    pacing.store(false, Ordering::Release);
                 }
                 let want = ((end - at) as usize).min(buffer.len());
                 let n = reader.read(&mut buffer[..want]).map_err(failed)?;

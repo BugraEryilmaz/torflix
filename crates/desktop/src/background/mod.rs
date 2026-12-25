@@ -599,7 +599,7 @@ impl Coordinator {
                 pending.reconcile = true;
             }
             last_tick = now;
-            self.shared.release_held();
+            self.shared.release_held(&self.commands);
             if self.env.device.background_paused {
                 // Cache bookkeeping, such as after Clear media cache, still
                 // runs.

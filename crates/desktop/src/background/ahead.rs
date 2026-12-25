@@ -120,6 +120,8 @@ pub struct Ahead {
     sitting: Sitting,
     spare: Spare,
     begun: bool,
+    /// It plays from a file, and needs no line.
+    from_file: bool,
 }
 
 impl Ahead {
@@ -140,6 +142,7 @@ impl Ahead {
             sitting: Sitting::default(),
             spare: Spare::default(),
             begun: false,
+            from_file: false,
         }
     }
 
@@ -156,9 +159,13 @@ impl Ahead {
         if !self.begun {
             return;
         }
-        let from_file = self.watching.keep.lock().unwrap().is_none();
+        // Taken while an engine is made, for a source the viewer switches to:
+        // this one plays on, and the player must not wait for that.
+        if let Ok(keep) = self.watching.keep.try_lock() {
+            self.from_file = keep.is_none();
+        }
         let spare = match place {
-            Some(_) if from_file => true,
+            Some(_) if self.from_file => true,
             Some((time, all)) if !state.starving => {
                 let ahead = state.buffered.map_or(0., |to| to - time);
                 self.spare.observe(ahead, all - time, state.buffer_full)
@@ -214,9 +221,10 @@ impl Ahead {
             }
             gate = shared.changed.wait_timeout(gate, left).unwrap().0;
         }
+        let stopped = gate.transfer.is_none();
         drop(gate);
         let held = match (&job, self.watching.playing()) {
-            (Some(Job::Prepare { info_hash, .. }), Some(playing)) => {
+            (Some(Job::Prepare { info_hash, .. }), Some(playing)) if stopped => {
                 let entry = playing.cache.hold(info_hash);
                 entry.map(|entry| (entry, playing.cache))
             }
@@ -297,16 +305,19 @@ impl Ready {
 
 impl Shared {
     /// Let go of a start that nobody played in time, and trim what it kept.
-    pub(super) fn release_held(&self) {
+    pub(super) fn release_held(&self, commands: &std::sync::mpsc::Sender<Command>) {
         let mut held = self.held.lock().unwrap();
         let over = held.take_if(|held| Instant::now() >= held.until);
         drop(held);
         if let Some(Held { entry, cache, .. }) = over {
+            let commands = commands.clone();
             std::thread::spawn(move || {
                 drop(entry);
                 if let Err(e) = cache.trim() {
                     log::warn!("Cache trim failed: {e}");
                 }
+                // The trim may have taken prepared starts.
+                let _ = commands.send(Command::Recheck);
             });
         }
     }
