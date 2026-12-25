@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
     WINDOW_EX_STYLE, WS_POPUP,
@@ -13,6 +14,15 @@ use windows::core::w;
 use crate::Source;
 use crate::ffi::{Mpv, Update};
 use crate::stream::{self, Input, ReadFailure};
+
+/// Whether this runs as a service does, as on the CI runner. Windows gives
+/// Direct3D no swapchain there.
+fn in_a_service() -> bool {
+    let mut session = 1;
+    // SAFETY: it writes this process's session.
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.unwrap();
+    session == 0
+}
 
 /// The 16 patches of a fixture as the window shows them, in SDR whatever the
 /// display is.
@@ -52,6 +62,14 @@ fn shown(name: &str, hardware_decoding: bool) -> [[u8; 3]; 16] {
             ("wid", wid.as_str()),
         ];
         settings.extend(crate::video_output(hardware_decoding));
+        if in_a_service() {
+            // Vulkan draws there, with the same decoders and renderer. It
+            // takes D3D11VA's frames only as copies.
+            settings.push(("gpu-context", "winvk"));
+            if hardware_decoding {
+                settings.push(("hwdec", "d3d11va-copy"));
+            }
+        }
         let input = Input {
             size: source.size,
             reader: source.reader,
@@ -61,8 +79,12 @@ fn shown(name: &str, hardware_decoding: bool) -> [[u8; 3]; 16] {
         let mpv = Mpv::new(input, &settings).unwrap();
         mpv.command(&["loadfile", stream::URI]).unwrap();
         let until = Instant::now() + Duration::from_secs(30);
-        while !matches!(mpv.poll(), Update::Restart) {
-            assert!(Instant::now() < until, "no picture");
+        loop {
+            match mpv.poll() {
+                Update::Restart => break,
+                Update::End { error, .. } => panic!("no picture: {error:?}"),
+                _ => assert!(Instant::now() < until, "no picture"),
+            }
         }
         let picture = mpv.screenshot(c"window").unwrap();
         // What `play` shows until it knows the colours are right.
@@ -70,7 +92,8 @@ fn shown(name: &str, hardware_decoding: bool) -> [[u8; 3]; 16] {
         let covered = mpv.screenshot(c"window").unwrap();
         let black = |p: &[u8; 4]| p[..3].iter().all(|c| *c <= 1);
         assert!(covered.bgra.as_chunks::<4>().0.iter().all(black));
-        (picture, mpv.get("hwdec-current"))
+        let drawn = mpv.get("current-gpu-context");
+        (picture, mpv.get("hwdec-current"), drawn)
     });
     while !player.is_finished() {
         let mut message = MSG::default();
@@ -80,10 +103,15 @@ fn shown(name: &str, hardware_decoding: bool) -> [[u8; 3]; 16] {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (picture, decoder) = player.join().unwrap();
+    let (picture, decoder, drawn) = player.join().unwrap();
     // SAFETY: made above.
     unsafe { DestroyWindow(host) }.unwrap();
-    println!("{name}: decoded with {decoder}");
+    println!("{name}: decoded with {decoder}, drawn with {drawn}");
+    if in_a_service() && hardware_decoding {
+        // libmpv goes on in software when it cannot, and CI hides the line
+        // above.
+        assert_eq!(decoder, "d3d11va-copy");
+    }
     assert_eq!(
         (picture.width, picture.height),
         (width as u32, height as u32)
