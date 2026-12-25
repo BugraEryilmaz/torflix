@@ -93,6 +93,7 @@ fn following_is_offered_after_two_episodes_and_waits(cx: &mut TestAppContext) {
     let (id, works) = show(&store, ada, "Coastline", 0);
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1280.), px(800.)));
     let _sent = fake_player(&shell, cx);
     let mut clock = 0.;
     play_work(&shell, cx, works[0]);
@@ -117,6 +118,9 @@ fn following_is_offered_after_two_episodes_and_waits(cx: &mut TestAppContext) {
     assert!(!offered(cx), "nothing over the picture");
     end(&shell, cx, End::Stopped);
     assert!(offered(cx), "still there, unanswered");
+    let question = cx.debug_bounds("follow-offer").unwrap();
+    let bar = shell.read_with(cx, |s, _| s.header_bottom.get());
+    assert!(question.top() >= bar, "in sight: {question:?} under {bar}");
     let tree = a11y(cx);
     let words = "Follow “Coastline”? Torflix then looks for its new episodes and says when one \
                  is out.";
@@ -258,6 +262,16 @@ fn the_shelves_scroll_right_under_an_offer(cx: &mut TestAppContext) {
     let top = shell.read_with(cx, |s, _| s.header_bottom.get());
     assert!(hidden.bottom() <= top, "it is scrolled away: {hidden:?}");
     tab_to(cx, "Follow “Coastline”");
+    assert!(cx.debug_bounds("follow-yes").unwrap().top() >= top);
+    // And with Right from the bar's last button.
+    press(cx, "shift-tab");
+    shell.update(cx, |s, cx| {
+        s.page_scroll.set_offset(-s.page_scroll.max_offset());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("follow-yes").unwrap().bottom() <= top);
+    press(cx, "right");
     assert!(cx.debug_bounds("follow-yes").unwrap().top() >= top);
 }
 

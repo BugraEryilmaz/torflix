@@ -1297,7 +1297,7 @@ impl Shell {
         if !self.off_shelves(window, cx) {
             from.focus(window, cx);
         }
-        cx.notify();
+        self.follow_focus(window, cx);
     }
 
     pub(crate) fn focus_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1526,8 +1526,15 @@ impl Shell {
         if moved {
             self.drop_opening();
         }
-        self.page_glide
-            .reveal_item(&self.page_scroll, self.shelf_place(shelf));
+        let place = self.shelf_place(shelf);
+        if self.shelf_place(self.shelves.len()) == self.page_scroll.children_count() {
+            self.page_glide.reveal_item(&self.page_scroll, place);
+        } else {
+            // A row came or went since Home was drawn, such as the offer to
+            // follow a series: the places are the next drawing's.
+            self.page_glide.stop();
+            self.page_scroll.scroll_to_item(place);
+        }
         cx.notify();
     }
 
