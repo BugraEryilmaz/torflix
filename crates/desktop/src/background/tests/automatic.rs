@@ -554,7 +554,7 @@ fn a_whole_episode_nobody_touches_is_cut_down_to_its_start() {
              UPDATE catalog_episodes SET stamp_ms = stamp_ms - {by};"
         ));
     };
-    let reconcile = |what: &str, amount: &str| {
+    let reconcile = |what: &str, amount: &str, most: u64| {
         let background = start_on(
             &place.store,
             &place.searches,
@@ -563,15 +563,18 @@ fn a_whole_episode_nobody_touches_is_cut_down_to_its_start() {
             place.ada,
             Place::device(200),
         );
-        until(what, || place.ready(show) == [(2, amount.to_owned())]);
+        until(what, || {
+            // The plan changes first, and what is on disk follows.
+            place.ready(show) == [(2, amount.to_owned())] && place.cached() <= most
+        });
         block_on(background.stop());
         place.cached()
     };
     passes(30);
-    assert_eq!(reconcile("it to stay", "whole"), before);
+    assert_eq!(reconcile("it to stay", "whole", before), before);
     passes(30);
-    let after = reconcile("it to be cut", "5");
-    assert!((10 * MIB..=12 * MIB).contains(&after), "{after}");
+    let after = reconcile("it to be cut", "5", 12 * MIB);
+    assert!(after >= 10 * MIB, "{after}");
     assert_eq!(
         readiness(&place.store, place.ada)[0].readiness.label(),
         "5 min ready"
