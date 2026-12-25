@@ -70,10 +70,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("F", "Fullscreen"),
             ("Escape", "Leave fullscreen, close a panel, or go back"),
             ("1, 2", "Fit or Fill"),
-            ("B", "Remove bars baked into a 3840 × 2160 encode"),
+            ("B", "Find black bars in the picture and cut them away"),
             ("= and −", "Zoom in or out"),
             ("W, A, S, D", "Pan"),
-            ("R", "Reset framing"),
+            ("R", "Reset framing: the whole picture, fitted"),
             (
                 "Up, Down",
                 "Volume up or down; with a panel open, move in it",

@@ -5763,6 +5763,7 @@ fn a_subtitle_file_that_arrives_late_is_shown_when_it_is_wanted(cx: &mut TestApp
     assert_eq!(sent.try_iter().count(), 0);
 }
 
+mod bars;
 mod ends;
 mod exact;
 mod held;

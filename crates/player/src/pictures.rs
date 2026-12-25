@@ -52,16 +52,54 @@ impl Pictures {
     /// Open `source`, ready to give its picture at `at` seconds. The reader
     /// must not wait for data: a read that fails gives up the picture.
     pub fn open(source: Source, at: f64) -> Result<Self, NoPicture> {
+        // The scaled picture is a small part of a 4K frame, which saves
+        // converting and copying that.
+        let scale = format!(
+            "scale=w='min({WIDTH},iw*sar)':h='max(2,trunc(ow/dar/2)*2)':flags=bilinear,setsar=1"
+        );
+        let mut pictures = Self::with(
+            source,
+            at,
+            &scale,
+            // Frame threads need as many frames before the first comes out.
+            &[("vd-lavc-threads", "1"), ("vd-lavc-skiploopfilter", "all")],
+        )?;
+        // Its base layer is in colours nothing else can read.
+        if pictures
+            .mpv
+            .get("current-tracks/video/dolby-vision-profile")
+            == "5"
+        {
+            return Err(NoPicture::Ever("the file is in Dolby Vision only".into()));
+        }
+        pictures.pq = pictures.mpv.get("video-params/gamma") == "pq";
+        Ok(pictures)
+    }
+
+    /// Open `source` as [`Self::open`] does, for whole frames, pixel for
+    /// pixel as they are stored and in the file's own colours.
+    pub(crate) fn whole(source: Source, at: f64) -> Result<Self, NoPicture> {
+        // Threads that share a frame, where the encode allows it: threads
+        // with a frame each need as many before the first comes out.
+        let decoder = [("vd-lavc-threads", "4"), ("vd-lavc-o", "thread_type=slice")];
+        Self::with(source, at, "setsar=1", &decoder)
+    }
+
+    /// `filter` is libavfilter's, for each picture, and `decoder` how one is
+    /// decoded.
+    fn with(
+        source: Source,
+        at: f64,
+        filter: &str,
+        decoder: &[(&str, &str)],
+    ) -> Result<Self, NoPicture> {
         let format = super::format_of(&source.name).map_err(NoPicture::Ever)?;
         let failed = ReadFailure::default();
         let start = format!("{:.3}", at.max(0.));
-        // The scaled picture is a small part of a 4K frame, which saves
-        // converting and copying that. Dolby Vision's own metadata goes
-        // first: without it the base layer is ordinary HDR.
-        let scale = format!(
-            "format=dolbyvision=no,lavfi=[scale=w='min({WIDTH},iw*sar)':h='max(2,trunc(ow/dar/2)*2)':flags=bilinear,setsar=1]"
-        );
-        let settings = [
+        // Dolby Vision's own metadata goes first: without it the base layer
+        // is ordinary HDR.
+        let filter = format!("format=dolbyvision=no,lavfi=[{filter}]");
+        let mut settings = vec![
             ("config", "no"),
             ("load-scripts", "no"),
             ("ytdl", "no"),
@@ -78,9 +116,6 @@ impl Pictures {
             ("sid", "no"),
             // The display and its decoder belong to the film.
             ("hwdec", "no"),
-            // Frame threads need as many frames before the first comes out.
-            ("vd-lavc-threads", "1"),
-            ("vd-lavc-skiploopfilter", "all"),
             // To the frame that needs no other. Exact places would decode
             // seconds of film for each picture.
             ("hr-seek", "no"),
@@ -91,8 +126,9 @@ impl Pictures {
             ("demuxer-readahead-secs", "0"),
             ("demuxer-max-bytes", "16MiB"),
             ("demuxer-max-back-bytes", "0"),
-            ("vf", &scale),
+            ("vf", &filter),
         ];
+        settings.extend(decoder);
         let input = Input {
             size: source.size,
             reader: source.reader,
@@ -112,17 +148,13 @@ impl Pictures {
         if pictures.mpv.get("current-tracks/video/id") == "—" {
             return Err(NoPicture::Ever("the file has no picture".into()));
         }
-        // Its base layer is in colours nothing else can read.
-        if pictures
-            .mpv
-            .get("current-tracks/video/dolby-vision-profile")
-            == "5"
-        {
-            return Err(NoPicture::Ever("the file is in Dolby Vision only".into()));
-        }
         pictures.wait(|update| matches!(update, Update::Restart))?;
-        pictures.pq = pictures.mpv.get("video-params/gamma") == "pq";
         Ok(pictures)
+    }
+
+    /// Where the last picture is from, in seconds.
+    pub(crate) fn place(&self) -> f64 {
+        self.mpv.get("time-pos").parse().unwrap_or(-1.)
     }
 
     /// The picture at `at` seconds, or the nearest before it that needs no

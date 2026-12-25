@@ -39,16 +39,16 @@ Run `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D 
 | --- | --- |
 | Space, Left or Right | Pause or resume, seek ten seconds backward or forward |
 | F, Escape, Q | Toggle fullscreen, return to windowed playback, stop |
-| 1, 2 | Fit or Fill, preserving crop and clearing zoom and pan. Fill may clip the picture. |
-| B | Set the 3840×2160 example crop of 276 rows at each end. This is a manual preset. |
+| 1, 2 | Fit or Fill, preserving a cut and clearing zoom and pan. Fill may clip the picture. |
+| B | Find black bars that are part of the picture, in a frame of any size, and [cut them away](architecture.md#finding-the-bars). Details has the same under **Cut black bars**, beside buttons for the usual picture shapes. It was a preset of 276 rows for 3840×2160 when the measurements below were made. |
 | Edge buttons | Trim or restore four source pixels at a time on each edge |
 | = and −, W A S D | Zoom by tenths of a doubling, pan by 5% steps |
 | Up, Down, M | Volume up or down in 5% steps, sound off or on |
 | Shift+Up, Shift+Down | Raise or lower embedded text subtitles in 5% steps |
 | N | The next episode of a series |
-| R | Reset crop, Fit, zoom, pan and subtitle position |
+| R | Reset the cut, Fit, zoom, pan and subtitle position |
 
-The [mpv output controls](https://mpv.io/manual/master/#options-video-crop) apply crop before fit without a software video filter. Check the 3840×1608 picture on a 3440×1440 viewport. After B it should occupy about 3439×1440. Check R on the full-frame 16:9 source to make sure real picture content is preserved.
+The [mpv output controls](https://mpv.io/manual/master/#options-video-crop) apply crop before fit without a software video filter. Check the 3840×1608 picture on a 3440×1440 viewport. After B, and the few seconds it looks for the bars, it should occupy about 3439×1440. Check R on the full-frame 16:9 source to make sure real picture content is preserved.
 
 ## Reproduce the measurements
 

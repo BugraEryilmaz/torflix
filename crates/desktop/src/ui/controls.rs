@@ -76,8 +76,9 @@ impl Panel {
 /// The pointer and the seek bar on the player page.
 #[derive(Default)]
 pub struct Chrome {
-    /// The Details panel's parts that were asked for: the finer framing
-    /// controls, and what the renderer says of itself.
+    /// The Details panel's parts that were asked for: cutting black bars,
+    /// the finer framing controls, and what the renderer says of itself.
+    pub cutting: bool,
     pub adjusting: bool,
     pub technical: bool,
     /// The pointer is in the bottom zone.
@@ -246,6 +247,8 @@ pub(crate) fn panel_frame(
         .role(Role::Region)
         .aria_label(title)
         .w(px(width))
+        // Narrower in a window without that room.
+        .max_w_full()
         // Shrinks to the room above the bar, and scrolls there.
         .flex_shrink_1()
         .min_h_0()
@@ -359,7 +362,7 @@ pub fn fraction(bounds: Bounds<Pixels>, x: Pixels) -> f32 {
 }
 
 impl Shell {
-    fn button(
+    pub(crate) fn button(
         &self,
         name: &str,
         description: &str,
@@ -367,8 +370,9 @@ impl Shell {
         active: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        // Fit and Fill are a choice of two: the chosen one says so.
-        let choice = matches!(action, Action::Fit | Action::Fill);
+        // Fit and Fill are a choice of two, and so are the shapes one of
+        // several: the chosen one says so.
+        let choice = matches!(action, Action::Fit | Action::Fill | Action::Shape(..));
         // The chosen one looks as a chosen value does anywhere.
         match choice {
             true => style::tabbable(style::chip_style(active)),
@@ -426,6 +430,7 @@ impl Shell {
             }
             Action::Windowed if window.is_fullscreen() => window.toggle_fullscreen(),
             Action::Windowed => {}
+            Action::Bars => self.look_for_bars(cx),
             action => {
                 let starting = self.settings.volume;
                 if let Some(session) = self.session.as_mut() {
@@ -447,6 +452,11 @@ impl Shell {
                         }
                         Action::Mute => session.state.muted = !session.state.muted,
                         Action::Paused(on) => session.state.paused = on,
+                        // The viewer cuts it otherwise: a search still
+                        // going must not cut it again.
+                        Action::Shape(..) | Action::Crop(..) | Action::Reset => {
+                            session.bars = Default::default()
+                        }
                         _ => {}
                     }
                 }
@@ -1659,6 +1669,9 @@ impl Shell {
         let s = self.session.as_ref().expect("a session").state.clone();
         let f = s.framing;
         let (adjusting, technical) = (self.chrome.adjusting, self.chrome.technical);
+        let cutting = self.chrome.cutting;
+        let bars = cutting.then(|| self.bars_section(cx)).flatten();
+        let status = self.bars_status(cutting);
         // Each value stands between its two buttons, two to a line where
         // the panel has room.
         let mut edges = div().flex().flex_wrap().gap_x_4().gap_y_2();
@@ -1690,15 +1703,11 @@ impl Shell {
         let mut button = |name: &str, description: &str, action| {
             self.button(name, description, action, false, cx)
         };
-        let whole = row()
-            .child(fit)
-            .child(fill)
-            .child(button(
-                "Crop 276 px bars",
-                "Crop 276 pixel bars",
-                Action::Bars,
-            ))
-            .child(button("Reset", "Reset framing", Action::Reset));
+        let whole =
+            row()
+                .child(fit)
+                .child(fill)
+                .child(button("Reset", "Reset framing", Action::Reset));
         edges = edges
             .child(stepper(
                 "Zoom",
@@ -1733,6 +1742,17 @@ impl Shell {
                 }),
         )
         .child(whole)
+        .children(status)
+        .child(fold(
+            "details-bars",
+            "Cut black bars",
+            cutting,
+            cx.listener(|this, _, _, cx| {
+                this.chrome.cutting = !this.chrome.cutting;
+                cx.notify();
+            }),
+        ))
+        .children(bars)
         // What few titles need stays out of the picture's way until it is
         // asked for.
         .child(fold(
@@ -2520,6 +2540,7 @@ impl Shell {
                             div()
                                 .debug_selector(|| "panel-leaving".into())
                                 .max_h_full()
+                                .max_w_full()
                                 .min_h_0()
                                 .flex()
                                 .flex_col()
@@ -2619,18 +2640,23 @@ impl Shell {
                     .px_6()
                     .child(view)
             }))
-            .children(self.switch_came_view(cx).map(|view| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right(px(panel_width.map_or(0., |width| width + 12.)))
-                    .flex()
-                    .justify_center()
-                    .pt_6()
-                    .px_6()
-                    .child(view)
-            }))
+            // The answer to B stands where that of a switch does.
+            .children(
+                self.switch_came_view(cx)
+                    .or_else(|| self.bars_view())
+                    .map(|view| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right(px(panel_width.map_or(0., |width| width + 12.)))
+                            .flex()
+                            .justify_center()
+                            .pt_6()
+                            .px_6()
+                            .child(view)
+                    }),
+            )
             // In the middle of the picture, where the first frame will be,
             // until it plays.
             .when(self.opening(), |page| {
@@ -2706,6 +2732,7 @@ impl Shell {
                         .id("panel-layer")
                         .debug_selector(|| "panel-layer".into())
                         .max_h_full()
+                        .max_w_full()
                         .min_h_0()
                         .flex()
                         .flex_col()
@@ -2768,11 +2795,17 @@ fn panel_place(zone: Pixels, under_stop: bool) -> gpui::Div {
             .right_0()
             .items_center();
     }
-    place.top_3().right_3().bottom(zone + px(4.)).justify_end()
+    place
+        .top_3()
+        .left_3()
+        .right_3()
+        .bottom(zone + px(4.))
+        .justify_end()
+        .items_end()
 }
 
 /// A ring and a line over the picture, while it waits.
-fn waiting_pill(selector: &'static str, line: SharedString) -> impl IntoElement {
+pub(crate) fn waiting_pill(selector: &'static str, line: SharedString) -> impl IntoElement {
     motion::fade(
         selector,
         motion::waiting("buffering-ring", line.clone(), 0xffffff)

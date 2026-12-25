@@ -15,3 +15,19 @@ ffmpeg -y -f lavfi -i "testsrc2=size=320x180:rate=24:duration=24" -f lavfi -i "s
 ```sh
 ffmpeg -y -f lavfi -i "testsrc2=size=160x90:rate=24:duration=8" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=8" -f lavfi -i "sine=frequency=660:sample_rate=48000:duration=8" -i full.srt -i forced.srt -i sdh.srt -map 0 -map 1 -map 2 -map 3 -map 4 -map 5 -c:v libx264 -preset veryfast -b:v 30k -g 24 -pix_fmt yuv420p -c:a aac -b:a 16k -ac 1 -c:s srt -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn -metadata:s:s:0 language=eng -metadata:s:s:1 language=eng -metadata:s:s:1 title=Signs -disposition:s:1 forced -metadata:s:s:2 language=und -metadata:s:s:2 "title=English SDH" -disposition:s:2 hearing_impaired -disposition:a:0 default -disposition:a:1 0 -disposition:s:0 0 languages.mkv
 ```
+
+The `bars-*.mkv` clips are for `../bars.rs`: a minute of `testsrc2` at one picture a second in a 320 × 180 frame, with black bars above and below (`bars-top`, and `bars-hdr` in HEVC with PQ and BT.2020), at the sides, on all four edges, and with none. Each opens on six seconds of black and has a night scene from 30 to 44 seconds that is lit in one corner only. `bars-changing` has bars of 22 lines, and of 4 lines from 30 to 37 seconds. Regenerate them in Bash with:
+
+```sh
+# clip NAME WxH-of-picture FRAME-FILTER ENCODER...
+clip() { name=$1 size=$2 filter=$3; shift 3
+  ffmpeg -v error -y -f lavfi -i "testsrc2=size=$size:rate=1:duration=60" -vf "$filter" -g 1 "$@" "$name.mkv"; }
+x264="-c:v libx264 -preset veryslow -crf 30 -pix_fmt yuv420p"
+night="drawbox=color=black:t=fill:enable='lt(t,6)',drawbox=w=iw/2:h=ih/2:color=black:t=fill:enable='between(t,30,44)',drawbox=y=ih/3:color=black:t=fill:enable='between(t,30,44)'"
+clip bars-top 320x136 "$night,pad=320:180:0:22" $x264
+clip bars-sides 240x180 "$night,pad=320:180:40:0" $x264
+clip bars-both 240x136 "$night,pad=320:180:40:22" $x264
+clip bars-none 320x180 "$night" $x264
+clip bars-changing 320x180 "drawbox=h=22:color=black:t=fill:enable='not(between(t,30,37))',drawbox=y=158:h=22:color=black:t=fill:enable='not(between(t,30,37))',drawbox=h=4:color=black:t=fill,drawbox=y=176:h=4:color=black:t=fill" $x264
+clip bars-hdr 320x136 "$night,pad=320:180:0:22,format=yuv420p10le" -c:v libx265 -preset veryslow -crf 30 -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -x265-params "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited"
+```

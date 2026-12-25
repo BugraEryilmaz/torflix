@@ -1,3 +1,4 @@
+mod bars;
 #[cfg(windows)]
 mod dxgi;
 mod ffi;
@@ -9,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+pub use bars::{Bars, find_bars};
 use ffi::{END_EOF, Mpv, Update};
-pub use framing::{Action, Edge, Framing};
+pub use framing::{Action, Edge, Framing, SHAPES, shape_name};
 pub use pictures::{NoPicture, Picture, Pictures};
 use stream::{Input, ReadFailure};
 pub use stream::{Progress, ReadSeek, Source};
@@ -230,6 +232,8 @@ pub struct Snapshot {
     /// Video size in pixels, once known.
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// The shape of the picture as it is cut now, width to height.
+    pub shape: Option<f64>,
     /// The subtitle delay in milliseconds. Positive shows them later.
     pub subtitle_delay_ms: i64,
     /// The file is loaded and its subtitle files were tried.
@@ -375,6 +379,7 @@ fn sample(
         generation: 0,
         width: get("width").parse().ok(),
         height: get("height").parse().ok(),
+        shape: dims(mpv).and_then(|size| framing.shape(size, pixel(mpv))),
         subtitle_delay_ms: get("sub-delay")
             .parse::<f64>()
             .map(|d| (d * 1000.).round() as i64)
@@ -517,23 +522,31 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
         Action::VolumeTo(percent) => set_volume(mpv, f64::from(percent)),
         Action::Mute => mpv.command(&["cycle", "mute"]),
         // The host window owns fullscreen. The video follows its element.
-        Action::Fullscreen | Action::Windowed => Ok(()),
+        // It looks for black bars too, and answers with a cut.
+        Action::Fullscreen | Action::Windowed | Action::Bars => Ok(()),
         Action::Quit => unreachable!(),
         _ => {
             let dimension = |key| mpv.get(key).parse::<u32>().map_err(|_| "Waiting for video");
             let (width, height) = (dimension("width")?, dimension("height")?);
+            let action = match action {
+                Action::Shape(w, h) => {
+                    let shape = f64::from(w) / f64::from(h);
+                    let edges = framing::cut_to(shape, (width, height), pixel(mpv));
+                    Action::Cut(edges, (width, height))
+                }
+                action => action,
+            };
             let mut next = *framing;
             next.adjust(action, width, height)?;
             apply_framing(mpv, &next, width, height)?;
             *framing = next;
             let status = format!(
-                "{}   {:.2}×   •   Crop {}   •   Subtitle lift {}%",
+                "{}   {:.2}×   •   {}   •   Subtitle lift {}%",
                 if next.fill { "Fill" } else { "Fit" },
                 next.scale(),
-                if next.edges == [0; 4] {
-                    "off".into()
-                } else {
-                    next.crop(width, height)
+                match next.shape((width, height), pixel(mpv)) {
+                    Some(shape) if next.edges != [0; 4] => format!("Cut to {}", shape_name(shape)),
+                    _ => "Not cut".into(),
                 },
                 next.subtitle_lift,
             );
@@ -652,6 +665,15 @@ fn dims(mpv: &Mpv) -> Option<(u32, u32)> {
         mpv.get("width").parse().ok()?,
         mpv.get("height").parse().ok()?,
     ))
+}
+
+/// How wide the video's pixels are for their height.
+fn pixel(mpv: &Mpv) -> f64 {
+    mpv.get("video-params/par")
+        .parse()
+        .ok()
+        .filter(|par| *par > 0.)
+        .unwrap_or(1.)
 }
 
 /// Run on a worker while GPUI services the native event loop on the main thread.
