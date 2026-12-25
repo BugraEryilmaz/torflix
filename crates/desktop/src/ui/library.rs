@@ -339,6 +339,8 @@ impl Saved {
             titles,
             badges,
             left,
+            follow_offers,
+            unrated,
             // Not shown: when to read again.
             airs: _,
             up_next,
@@ -358,7 +360,7 @@ impl Saved {
         (continuing, library, up_next, newly, coming, recommended).hash(&mut all);
         (new, lesser, interests, different, watchlist, favorites).hash(&mut all);
         (unordered(titles), unordered(badges), unordered(stopped)).hash(&mut all);
-        unordered(left).hash(&mut all);
+        (unordered(left), follow_offers, unrated).hash(&mut all);
         fresh.hash(&mut all);
         all.finish()
     }

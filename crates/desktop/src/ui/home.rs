@@ -633,6 +633,8 @@ pub struct Shell {
     pub(crate) downloads: DownloadsPage,
     pub(crate) after_stop: AfterStop,
     pub(crate) quitting: bool,
+    /// Background work coming to its end, once Torflix quits.
+    stopping: Option<Task<()>>,
     /// Quit when this session ends: the probe's timed runs use it.
     pub(crate) quit_after_play: bool,
     /// Fullscreen kept with no player while the next episode's page finds
@@ -869,6 +871,7 @@ impl Shell {
             downloads: DownloadsPage::new(cx),
             after_stop: AfterStop::Return,
             quitting: false,
+            stopping: None,
             quit_after_play: false,
             next_fullscreen: false,
             handoff: false,
@@ -1532,11 +1535,13 @@ impl Shell {
 
     /// Home shows what was read already, each card where it would go now.
     fn shows_already(&self, digest: u64, window: &Window) -> bool {
-        let Some((shown, held)) = self.reading.shown else {
+        let Some((_, held)) = self.reading.shown.filter(|(shown, _)| *shown == digest) else {
             return false;
         };
-        let arranged = self.page == Page::Home && self.arranged && !self.fresh_visit;
-        arranged && shown == digest && (!held || self.holds_places(window))
+        // Behind another page the order does not matter: the cards take
+        // their own as Home comes up, which reads it again.
+        self.page != Page::Home
+            || self.arranged && !self.fresh_visit && (!held || self.holds_places(window))
     }
 
     /// Something saved on this computer could not be read: said plainly,
@@ -2018,7 +2023,12 @@ impl Shell {
         if !self.restart_after_quit {
             crate::platform::instance::quitting(&self.paths.data);
         }
+        if !cfg!(test) {
+            use crate::platform::instance;
+            instance::end_within(instance::LONGEST_QUIT);
+        }
         Self::put_away(cx);
+        self.stop_background(cx);
         if self.page == Page::Home {
             self.note_shown();
         }
@@ -2033,8 +2043,23 @@ impl Shell {
         if self.session.is_some() {
             self.after_stop = AfterStop::Quit;
             self.send(torflix_player::Action::Quit);
+            // libmpv may wait for a drive or a graphics driver that does not
+            // answer. Nobody sees the window any more to do something about it.
+            cx.spawn(async move |this, cx| {
+                let wait = crate::background::quit_wait();
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |shell, cx| shell.leave_player(cx));
+            })
+            .detach();
         } else {
             self.shutdown(cx);
+        }
+    }
+
+    fn stop_background(&mut self, cx: &mut Context<Self>) {
+        if self.stopping.is_none() {
+            let stopped = self.background.as_ref().map(Background::stop);
+            self.stopping = stopped.map(|stopped| cx.background_spawn(stopped));
         }
     }
 
@@ -2057,7 +2082,8 @@ impl Shell {
     /// then end the app.
     pub(crate) fn shutdown(&mut self, cx: &mut Context<Self>) {
         Self::put_away(cx);
-        let stopped = self.background.as_ref().map(Background::stop);
+        self.stop_background(cx);
+        let stopped = self.stopping.take();
         // Unsent changes stay queued for the next launch; a request in
         // flight is not waited for.
         if let Some(syncer) = &self.syncer {

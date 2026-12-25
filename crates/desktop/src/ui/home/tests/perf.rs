@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{TestAppContext, VisualTestContext, px, size};
 use torflix_core::catalog::{CatalogEpisode, Credit, ExternalId, TitleKind, ids};
+use torflix_core::policy::release::{Confidence, Locator};
 use torflix_core::policy::watch::{Checkpoint, Reason};
 use torflix_core::{ProfileId, WorkId};
 use torflix_store::{
@@ -449,6 +450,131 @@ fn a_large_library(cx: &mut TestAppContext) {
         frames(what, cx);
     }
     drop(store);
+}
+
+/// The pages at their fullest: what a viewer of many years may have on them.
+#[gpui::test]
+#[ignore = "prints how long things take, and checks nothing"]
+fn full_pages(cx: &mut TestAppContext) {
+    const EPISODE: &str = "A storm closes the harbour, and somebody who should have left \
+                           years ago has to say why. The lamp goes out twice before morning.";
+    let (store, ada) = super::journey::ada_store(false);
+    let long = store
+        .run_blocking(move |r| {
+            for i in 0..300 {
+                let torrent = torflix_store::NewTorrent {
+                    info_hash: format!("{i:040}"),
+                    name: format!("Film {i}"),
+                    metainfo: vec![1; 64],
+                    file: 0,
+                    path: format!("Film {i}.mkv"),
+                    size: 4 << 20,
+                };
+                let work = r.add_torrent(&torrent, &torrent.name, false)?.work().id;
+                let root = std::env::temp_dir().join("torflix-no-such-root");
+                let id = r.start_download(ada, work, &root)?.0.id;
+                let paused = torflix_core::policy::download::State::Paused;
+                r.set_download_state(id, paused, None)?;
+            }
+            for i in 0..200 {
+                let title = format!("New episode: Series {i}");
+                let body = "S1 E2 · Lies aired today.";
+                r.notify(ada, &format!("release:{i}:1:2"), "release", &title, body)?;
+            }
+            let episodes: Vec<_> = (1..=1000)
+                .map(|n| super::journey::episode(n, "The Lighthouse", Some("2020-01-01"), None))
+                .collect();
+            let id = r.save_catalog(&series("Coastline", "100"), &episodes)?;
+            Ok(r.catalog(id)?.expect("saved"))
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_resize(size(px(1280.), px(860.)));
+    println!();
+    let page = |what: &str, cx: &mut VisualTestContext| {
+        frames(&format!("Frame: {what}"), cx);
+        // As the first time, when it is not known how high the rows are.
+        let first = (0..20)
+            .map(|_| {
+                shell.update_in(cx, |s, window, _| {
+                    s.downloads.hold = Default::default();
+                    s.activity.hold = Default::default();
+                    s.discover.title_hold = Default::default();
+                    window.refresh();
+                });
+                let from = Instant::now();
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                from.elapsed()
+            })
+            .collect();
+        say("    the first one", first);
+    };
+    shell.update_in(cx, |s, window, cx| {
+        let _ = s.credentials.set(crate::ui::settings::TMDB, "token");
+        s.season_notes = |_, _, _, season| {
+            let note = |number| torflix_providers::tmdb::EpisodeNote {
+                season,
+                number,
+                overview: EPISODE.into(),
+                runtime: Some(52),
+            };
+            Ok((1..=1000).map(note).collect())
+        };
+        s.browse_catalog = |_, _, _, _, _| {
+            let hit = |id| torflix_providers::tmdb::Hit {
+                id,
+                kind: torflix_providers::Kind::Movie,
+                name: format!("Night {id}"),
+                year: Some(2020),
+                overview: EPISODE.into(),
+                poster: None,
+            };
+            Ok((1..=400).map(hit).collect::<Vec<_>>().into())
+        };
+        s.show_downloads(window, cx)
+    });
+    cx.run_until_parked();
+    page("300 downloads", cx);
+    shell.update_in(cx, |s, window, cx| s.show_activity(window, cx));
+    cx.run_until_parked();
+    page("200 notifications", cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_discover(window, cx);
+        s.choose_genre(Some("Drama".into()), window, cx)
+    });
+    cx.run_until_parked();
+    page("400 results", cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(long, None, false, window, cx);
+        s.select_episode(0, window, cx);
+    });
+    cx.run_until_parked();
+    page("a season of 1000 episodes", cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.find_sources(window, cx);
+        assert!(s.discover.title.as_ref().unwrap().search.is_some());
+        let found = (0..200).map(|i| {
+            let name = format!(
+                "Coastline.S01E01.{}p.WEB.x264-{i}",
+                [720, 1080, 2160][i % 3]
+            );
+            let mut found = super::candidate(&name, 'a', "torznab", i as u32, Confidence::High);
+            found.locators = vec![Locator::Magnet(format!("magnet:?xt=urn:btih:{i:040}"))];
+            found.size = Some(1_000_000_000 + i as u64 * 10_000_000);
+            found
+        });
+        let results = torflix_providers::search::Event::Results {
+            provider: "torznab:Home".into(),
+            candidates: found.collect(),
+            elapsed: Duration::from_millis(800),
+        };
+        s.apply_search(results, window, cx);
+        let search = s.discover.title.as_mut().unwrap().search.as_mut().unwrap();
+        search.show_all = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    page("200 sources and 1000 episodes", cx);
 }
 
 /// Reading Home where there are more series than stay in memory: what each

@@ -82,6 +82,13 @@ pub(crate) struct Measuring {
     pub times: usize,
 }
 
+/// Takes in what was read, and says whether it is another than before.
+pub(crate) fn take<T: PartialEq>(shown: &mut T, read: T) -> bool {
+    let other = *shown != read;
+    *shown = read;
+    other
+}
+
 /// The episode a notification is about, "12:1:3", when it is about one.
 fn about(key: &str) -> Option<String> {
     let mut parts = key.split(':');
@@ -130,6 +137,8 @@ pub struct ActivityPage {
     pub usage: Usage,
     pub(crate) measuring: Measuring,
     pub(crate) loading: Loading,
+    /// The minute it was read in last, since 1970.
+    minute: i64,
     /// Rows made in the last frame.
     #[cfg(test)]
     pub(crate) rows_built: usize,
@@ -163,6 +172,7 @@ impl ActivityPage {
             usage: Usage::default(),
             measuring: Measuring::default(),
             loading: Loading::default(),
+            minute: 0,
             #[cfg(test)]
             rows_built: 0,
             live: None,
@@ -393,13 +403,17 @@ impl Shell {
                         shell.count_unread(cx);
                     }
                     let page = &mut shell.activity;
-                    page.shows = read.shows;
-                    page.plans = read.plans;
-                    page.told_of = read.told_of;
+                    // The page says how long ago things were, by the minute.
+                    let minute = now_ms() / 60_000;
+                    let mut changed = !std::mem::replace(&mut page.loaded, true)
+                        | take(&mut page.minute, minute)
+                        | take(&mut page.shows, read.shows)
+                        | take(&mut page.plans, read.plans)
+                        | take(&mut page.told_of, read.told_of);
                     if !read.queue.iter().any(|q| q.running) {
-                        page.live = None;
+                        changed |= page.live.take().is_some();
                     }
-                    page.queue = read.queue;
+                    changed |= take(&mut page.queue, read.queue);
                     let mut notifications = read.notifications;
                     // Marked read once they are on the page in front of the
                     // viewer: left before, they stay unread.
@@ -429,16 +443,18 @@ impl Shell {
                     // page marked read stays listed until it is left.
                     let listed: std::collections::HashSet<i64> =
                         notifications.iter().map(|n| n.id).collect();
-                    let kept = std::mem::take(&mut page.notifications)
-                        .into_iter()
-                        .filter(|n| page.fresh.contains(&n.id) && !listed.contains(&n.id));
+                    let kept = page.notifications.iter();
+                    let kept = kept
+                        .filter(|n| page.fresh.contains(&n.id) && !listed.contains(&n.id))
+                        .cloned();
                     notifications.extend(kept);
                     notifications.sort_by_key(|n| std::cmp::Reverse((n.created_ms, n.id)));
-                    page.notifications = notifications;
-                    page.usage.prepared = read.prepared;
-                    page.usage.downloads = read.downloads;
-                    page.loaded = true;
-                    cx.notify();
+                    changed |= take(&mut page.notifications, notifications)
+                        | take(&mut page.usage.prepared, read.prepared)
+                        | take(&mut page.usage.downloads, read.downloads);
+                    if changed {
+                        cx.notify();
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => shell.unread("Activity could not be read.", &e, cx),
@@ -1041,10 +1057,8 @@ impl Shell {
         // goes through them: Tab, once the keys are on something in the
         // page, or a screen reader.
         let seen = self.activity.focus.is_focused(window) && !window.is_a11y_active();
-        let far = match seen {
-            true => hold.far(&self.activity.scroll),
-            false => Default::default(),
-        };
+        let far = hold.far(&self.activity.scroll, seen);
+        let rem = window.rem_size();
         #[cfg(test)]
         {
             self.activity.rows_built = 0;
@@ -1052,7 +1066,7 @@ impl Shell {
         let mut in_a_row = false;
         let mut last = None;
         let mut done = Vec::new();
-        for i in order {
+        for (at, i) in order.into_iter().enumerate() {
             let show = &shows[i];
             let part = group(&show.readiness);
             if part == Group::Done {
@@ -1101,8 +1115,8 @@ impl Shell {
             };
             in_a_row |= fetched;
             let which = format!("show-{}", show.follow.catalog);
-            if let Some(height) = far.get(which.as_str()) {
-                followed = followed.child(hold.gap(which, div().h(*height).flex_none()));
+            if let Some(height) = far.gap(&which, at, rem * 5.) {
+                followed = followed.child(hold.gap(which, height));
                 continue;
             }
             #[cfg(test)]
@@ -1250,12 +1264,23 @@ impl Shell {
         }
         // An episode with anything unread is new, its older news with it.
         let (mut fresh, mut earlier) = (false, false);
-        for (i, n, before) in rows {
+        for (at, (i, n, before)) in rows.into_iter().enumerate() {
             let n = &n;
             let read = n.read && before.iter().all(|e| e.read);
             match read {
                 true => earlier = true,
                 false => fresh = true,
+            }
+            // By what it is about, not its place: newer news moves it down.
+            let which = about(&n.key).unwrap_or_else(|| n.key.clone());
+            let what = format!("notification-{which}");
+            if let Some(height) = far.gap(&what, at, rem * 3.5) {
+                let gap = hold.gap(what, height);
+                match read {
+                    true => older = older.child(gap),
+                    false => notifications = notifications.child(gap),
+                }
+                continue;
             }
             let before = before
                 .iter()
@@ -1271,9 +1296,6 @@ impl Shell {
             let body = self.notice_body(n);
             // The rest of the row leads to the episode's page.
             let page = self.news_page(n);
-            // By what it is about, not its place: newer news moves it down.
-            let which = about(&n.key).unwrap_or_else(|| n.key.clone());
-            let what = format!("notification-{which}");
             let new = if read { "" } else { "New · " };
             let text = format!(
                 "{new}{} · {}{}{}{}",

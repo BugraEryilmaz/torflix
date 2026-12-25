@@ -52,10 +52,10 @@ const WAKE_GAP_MS: i64 = 3 * 60_000;
 const STARTUP_SPREAD_MS: i64 = 5_000;
 /// Playback waits at most this long for a preparation to let go.
 const YIELD_WAIT: Duration = Duration::from_secs(10);
-/// Quitting waits at most this long for a transfer that was told to stop.
-/// What it had written by then is checked again when it is used next, as
-/// after a crash.
-fn quit_wait() -> Duration {
+/// Quitting waits at most this long for a transfer that was told to stop, and
+/// for a film. What a transfer had written by then is checked again when it
+/// is used next, as after a crash.
+pub fn quit_wait() -> Duration {
     Duration::from_secs(if cfg!(test) { 4 } else { 10 })
 }
 /// How long a search waits for the preparation it stopped to leave the

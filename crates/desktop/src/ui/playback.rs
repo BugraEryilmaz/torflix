@@ -688,6 +688,27 @@ impl Shell {
         self.find_next(window, cx);
     }
 
+    /// Quit without the player, which did not end in time. How far it came is
+    /// saved as at any end.
+    pub(crate) fn leave_player(&mut self, cx: &mut Context<Self>) {
+        let last = self
+            .session
+            .as_mut()
+            .and_then(|s| s.watch.finish(End::Stopped))
+            .and_then(|checkpoint| self.save(checkpoint, cx));
+        // Whatever still comes from it is of a session that is over.
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        log::warn!("The player did not end in time for quitting");
+        session.cancel.cancel();
+        // The store writes it before it closes.
+        if let Some(saved) = last {
+            saved.detach();
+        }
+        self.shutdown(cx);
+    }
+
     /// Queue a checkpoint. The store applies writes in order, so the last one
     /// queued before closing is the last one saved.
     fn save(&self, checkpoint: Checkpoint, cx: &mut Context<Self>) -> Option<gpui::Task<()>> {
@@ -990,7 +1011,8 @@ impl Shell {
                 let asks = self.next_asks.is_some();
                 // Leave fullscreen and hand focus back to the card. The next
                 // episode keeps the screen this one was watched on.
-                if window.is_fullscreen() && !onward(after) && !asks {
+                // One that quits is out of sight, and stays so.
+                if window.is_fullscreen() && !onward(after) && !asks && !self.quitting {
                     window.toggle_fullscreen();
                 }
                 // Where the viewer left the volume is where the next title

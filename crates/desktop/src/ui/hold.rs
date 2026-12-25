@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, ScrollHandle, SharedString, Window, point, px,
+    LayoutId, Pixels, ScrollHandle, SharedString, Styled, Window, div, point, px,
 };
 
 use crate::ui::motion::Glide;
@@ -98,13 +98,13 @@ impl Hold {
         }
     }
 
-    /// Keeps the place of the part `what`, which [`Hold::far`] says is out of
-    /// view. If it is not once the page is laid out, because the page was
+    /// Keeps the place of the part `what`, `height` high, which [`Far::gap`]
+    /// says is out of view. If it is not once the page is laid out, because the page was
     /// put in another order, the window grew or something else went, the
     /// page is drawn again at once, with the part made.
-    pub(crate) fn gap(&self, what: impl Into<SharedString>, element: impl IntoElement) -> Held {
+    pub(crate) fn gap(&self, what: impl Into<SharedString>, height: Pixels) -> Held {
         Held {
-            child: element.into_any_element(),
+            child: div().h(height).flex_none().into_any_element(),
             hold: self.clone(),
             role: Part::Gap(what.into()),
         }
@@ -126,16 +126,22 @@ impl Hold {
         }
     }
 
-    /// The parts that were more than half a view away from what `scroll`
-    /// shows when they were last laid out, and how high each was.
-    pub(crate) fn far(&self, scroll: &ScrollHandle) -> HashMap<SharedString, Pixels> {
-        let room = scroll.bounds().size.height;
-        let state = self.0.borrow();
-        let parts = state.drawn.iter().filter(|_| room > px(0.));
-        parts
-            .filter(|part| away(part, scroll.offset().y, room))
-            .map(|(what, start, end)| (what.clone(), px(end - start)))
-            .collect()
+    /// What of the page need not be made, as `scroll` stands. `seen` says that
+    /// only eyes go through it: Tab and screen readers need all of it.
+    pub(crate) fn far(&self, scroll: &ScrollHandle, seen: bool) -> Far {
+        let known = seen.then(|| {
+            let room = scroll.bounds().size.height;
+            let state = self.0.borrow();
+            let parts = state.drawn.iter().filter(|_| room > px(0.));
+            parts
+                .map(|part| {
+                    let (what, start, end) = part;
+                    let away = away(part, scroll.offset().y, room);
+                    (what.clone(), (px(end - start), away))
+                })
+                .collect()
+        });
+        Far { known }
     }
 
     /// Whether something that only keeps its place is in view, or near it.
@@ -158,6 +164,13 @@ impl Hold {
         let seen = |part: &&Placed<SharedString>| part.2 > from && part.1 < from + room;
         let parts = state.drawn.iter().filter(seen);
         parts.filter(|part| state.gaps.contains(&part.0)).count()
+    }
+
+    /// How many parts were made in the last frame.
+    #[cfg(test)]
+    pub(crate) fn made(&self) -> usize {
+        let state = self.0.borrow();
+        state.drawn.len() - state.gaps.len()
     }
 
     /// Where the part `what` starts in the scroller, before it is scrolled.
@@ -205,6 +218,29 @@ impl Hold {
         scroll.set_offset(offset + by);
         for glide in glides {
             glide.shift(by);
+        }
+    }
+}
+
+/// Rows made of a list that was not laid out yet: more than any window shows.
+const FIRST: usize = 60;
+
+/// Which rows of long lists need not be made: those more than half a view out
+/// of sight. Each keeps its place with [`Hold::gap`].
+pub(crate) struct Far {
+    /// How high each part was, and whether it was out of view. None where
+    /// all of them are to be made.
+    known: Option<HashMap<SharedString, (Pixels, bool)>>,
+}
+
+impl Far {
+    /// How high a gap to leave for the row `what`, the `at`th of its list,
+    /// if it need not be made. One that was never laid out counts as `usual`
+    /// until it comes near.
+    pub(crate) fn gap(&self, what: &str, at: usize, usual: Pixels) -> Option<Pixels> {
+        match self.known.as_ref()?.get(what) {
+            Some((height, away)) => away.then_some(*height),
+            None => (at >= FIRST).then_some(usual),
         }
     }
 }

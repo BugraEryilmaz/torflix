@@ -83,7 +83,7 @@ pub struct Mark {
 }
 
 /// A title the profile finished and has not rated.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Unrated {
     pub catalog: CatalogId,
     pub title: TitleRef,

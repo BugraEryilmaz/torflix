@@ -1423,6 +1423,52 @@ fn quitting_saves_the_position_then_closes_the_database(cx: &mut TestAppContext)
     assert_eq!(settings.volume, 40);
 }
 
+/// libmpv may wait for a drive or a driver that never answers. Quitting goes
+/// on without it: how far the film came is saved, and the database closed.
+#[gpui::test]
+fn a_player_that_never_ends_does_not_hold_a_quit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("torflix.db");
+    let (store, ada, _, work) = two_profiles(Some(&path));
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    let _sent = session_on(&shell, cx, 0, 0);
+    play_through(&shell, cx, &mut 0., 0., 47.);
+    let id = shell.read_with(cx, |s, _| s.session.as_ref().unwrap().id);
+    shell.update(cx, |s, cx| s.quit(cx));
+    let wait = crate::background::quit_wait();
+    cx.executor()
+        .advance_clock(wait - Duration::from_millis(10));
+    cx.run_until_parked();
+    assert!(store.run_blocking(|r| r.profiles()).is_ok(), "it has time");
+    cx.executor().advance_clock(Duration::from_millis(20));
+    cx.run_until_parked();
+    assert!(store.run_blocking(|r| r.profiles()).is_err(), "closed");
+    // It ends after all: that is of no interest any more.
+    shell.update_in(cx, |s, window, cx| {
+        assert!(s.session.is_none());
+        s.handle_from(id, Event::Ended(Ok(End::Natural)), window, cx)
+    });
+    cx.run_until_parked();
+    let store = Store::inline(Db::open(&path).unwrap());
+    let progress = store.run_blocking(move |r| r.progress(ada, work)).unwrap();
+    assert_eq!((progress.position_ms, progress.watched), (47_000, false));
+}
+
+/// The window is out of sight once Torflix quits. Leaving the whole screen
+/// would show it again on macOS.
+#[gpui::test]
+fn quitting_a_film_on_the_whole_screen_leaves_the_window_alone(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 50);
+    let _sent = fake_session(&shell, cx);
+    cx.update(|window, _| window.toggle_fullscreen());
+    shell.update(cx, |s, cx| s.quit(cx));
+    shell.update_in(cx, |s, window, cx| {
+        s.handle(Event::Ended(Ok(End::Stopped)), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| window.is_fullscreen()));
+}
+
 #[gpui::test]
 fn playback_ending_behind_settings_keeps_settings_open(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx, 50);

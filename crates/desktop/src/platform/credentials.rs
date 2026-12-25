@@ -150,6 +150,15 @@ pub struct Credentials {
     held: RefCell<HashMap<String, Held>>,
 }
 
+/// A name nothing is kept under.
+const NOTHING: &str = "availability-check";
+
+/// Reach the OS store from this thread. The first question takes a program
+/// some 10 ms, the next ones less than a tenth of one, whoever asks.
+pub fn reach() {
+    let _ = Keyring.get(NOTHING);
+}
+
 impl Credentials {
     /// Use the OS store if a read succeeds, otherwise session-only storage.
     pub fn os() -> Self {
@@ -157,7 +166,7 @@ impl Credentials {
     }
 
     pub fn with(backend: Box<dyn Backend>) -> Self {
-        match backend.get("availability-check") {
+        match backend.get(NOTHING) {
             Ok(_) => Self {
                 backend: Some(backend),
                 session: HashMap::new(),
@@ -332,12 +341,13 @@ mod tests {
     fn whether_there_is_a_secret_is_asked_once() {
         let memory = Memory::default();
         let mut credentials = Credentials::with(Box::new(memory.clone()));
-        let before = memory.asked.get();
+        let mut before = memory.asked.get();
         assert!((0..50).all(|_| !credentials.has("tmdb")));
         assert_eq!(memory.asked.get(), before + 1);
         credentials.set("tmdb", "s3cret");
+        before = memory.asked.get();
         assert!((0..50).all(|_| credentials.has("tmdb")));
-        assert_eq!(memory.asked.get(), before + 2);
+        assert_eq!(memory.asked.get(), before + 1);
         credentials.set("tmdb", " ");
         assert!(!credentials.has("tmdb"), "a blank one is none");
         credentials.set("tmdb", "s3cret");

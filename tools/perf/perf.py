@@ -66,6 +66,13 @@ class Memory(ctypes.Structure):
     ]
 
 
+class Thread(ctypes.Structure):
+    _fields_ = [
+        ("size", w.DWORD), ("usage", w.DWORD), ("tid", w.DWORD), ("pid", w.DWORD),
+        ("base", ctypes.c_long), ("delta", ctypes.c_long), ("flags", w.DWORD),
+    ]
+
+
 class Point(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
@@ -81,6 +88,8 @@ gdi.CreateCompatibleDC.restype = w.HDC
 gdi.CreateCompatibleBitmap.restype = w.HBITMAP
 kernel.CreateFileW.restype = w.HANDLE
 kernel.OpenProcess.restype = w.HANDLE
+kernel.OpenThread.restype = w.HANDLE
+kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
 
 DESKTOP = f"torflix-perf-{os.getpid()}"
 
@@ -126,6 +135,33 @@ def in_front(process):
     state = (w.ULONG * 3)(1, 1, 0)
     if not kernel.SetProcessInformation(process, 4, ctypes.byref(state), ctypes.sizeof(state)):
         print(f"    still on the slow cores: error {ctypes.get_last_error()}")
+
+
+def seconds(times):
+    return sum(t.dwHighDateTime << 32 | t.dwLowDateTime for t in times) / 1e7
+
+
+def computer():
+    """Seconds of processor time all programs took so far, and all there was."""
+    idle, kernels, users = w.FILETIME(), w.FILETIME(), w.FILETIME()
+    kernel.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernels), ctypes.byref(users))
+    # The kernel's time has the idle time in it.
+    whole = seconds([kernels, users])
+    return whole - seconds([idle]), whole
+
+
+def driver():
+    """How long the graphics driver takes to make a device, in ms. Programs that
+    start and end beside this one can hold it for seconds, and with it
+    everything that draws."""
+    device, context, began = ctypes.c_void_p(), ctypes.c_void_p(), time.perf_counter()
+    made = ctypes.WinDLL("d3d11").D3D11CreateDevice(
+        None, 1, None, 0x20, None, 0, 7, ctypes.byref(device), None, ctypes.byref(context)
+    )
+    for thing in (context, device) if made == 0 else ():
+        table = ctypes.cast(thing, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+        ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(table[2])(thing)
+    return round((time.perf_counter() - began) * 1000)
 
 
 class App:
@@ -186,13 +222,40 @@ class App:
         """Seconds of processor time so far."""
         times = [w.FILETIME() for _ in range(4)]
         kernel.GetProcessTimes(self.process, *map(ctypes.byref, times))
-        return sum(t.dwHighDateTime << 32 | t.dwLowDateTime for t in times[2:]) / 1e7
+        return seconds(times[2:])
 
-    def load(self, seconds):
-        """Percent of one core over the next seconds."""
-        cpu, at = self.cpu(), time.perf_counter()
-        time.sleep(seconds)
-        return round(100 * (self.cpu() - cpu) / (time.perf_counter() - at), 2)
+    def threads(self):
+        """The processor time of each thread so far, with its name."""
+        snapshot = w.HANDLE(kernel.CreateToolhelp32Snapshot(4, 0))
+        entry, found = Thread(size=ctypes.sizeof(Thread)), {}
+        more = kernel.Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.pid == self.info.pid:
+                thread = w.HANDLE(kernel.OpenThread(0x0840, False, entry.tid))
+                times, name = [w.FILETIME() for _ in range(4)], ctypes.c_wchar_p()
+                kernel.GetThreadTimes(thread, *map(ctypes.byref, times))
+                kernel.GetThreadDescription(thread, ctypes.byref(name))
+                window = entry.tid == user.GetWindowThreadProcessId(w.HWND(self.hwnd), None)
+                found[entry.tid] = ("window" if window else name.value or "unnamed", seconds(times[2:]))
+                kernel.CloseHandle(thread)
+            more = kernel.Thread32Next(snapshot, ctypes.byref(entry))
+        kernel.CloseHandle(snapshot)
+        return found
+
+    def load(self, what, length):
+        """Percent of one core over the next seconds, and which threads took it."""
+        before, cpu, at = self.threads(), self.cpu(), time.perf_counter()
+        time.sleep(length)
+        took, whole = time.perf_counter() - at, self.cpu() - cpu
+        by, ended = {}, whole
+        for tid, (name, now) in self.threads().items():
+            spent = now - before.get(tid, ("", 0))[1]
+            by[name] = by.get(name, 0) + spent
+            ended -= spent
+        by["ended since"] = ended
+        most = sorted(((100 * spent / took, name) for name, spent in by.items()), reverse=True)
+        said = ", ".join(f"{name} {percent:.2f}" for percent, name in most[:6] if percent >= 0.05)
+        return {f"{what} (% of a core)": round(100 * whole / took, 2), f"{what}, by thread": said}
 
     def memory(self):
         """Private MB now, and the most the process ever had committed."""
@@ -328,11 +391,11 @@ def idle(start, options):
             time.sleep(2)
             if options.shots:
                 app.shot(options.out / f"{page.lower()}.png")
-            found[f"{page} (% of a core)"] = app.load(30)
+            found |= app.load(page, 30)
         app.key("Home")
         app.hide()
         time.sleep(1)
-        found["hidden (% of a core)"] = app.load(30)
+        found |= app.load("hidden", 30)
         found["private (MB)"], found["most (MB)"] = app.memory()
         return found | app.close()
 
@@ -378,24 +441,29 @@ def empty(start, _):
     with start() as app:
         app.window()
         time.sleep(5)
-        found = {"empty (% of a core)": app.load(30)}
+        found = app.load("empty", 30)
         app.hide()
         time.sleep(1)
-        found["empty and hidden (% of a core)"] = app.load(30)
+        found |= app.load("empty and hidden", 30)
         found["private (MB)"], found["most (MB)"] = app.memory()
         return found | app.close()
 
 
 def play(start, options):
-    """Enter on the first card of Home, which goes on with the video, with
-    background work, sync and updates as in ordinary use."""
+    """Enter on the first card of Home, or with --films on the last of so many,
+    which goes on with the video, with background work, sync and updates as in
+    ordinary use. With --seed that can be one that comes from a seeder."""
     if options.cold:
         for folder in options.out.glob("library-*/cache/shaders"):
             shutil.rmtree(folder)
-    with start() as app:
+    address = f"127.0.0.1:{options.port}"
+    with seeding(options, address), start(peer=address) as app:
         app.window()
         app.said(r"First frame after (\d+) ms")
         time.sleep(3)
+        app.key("First")
+        for _ in range(options.films - 1):
+            app.key("Right")
         app.key("Enter")
         picture, _ = app.said(r"First picture (\d+) ms after Play")
         uncovered, _ = app.said(r"Picture uncovered (\d+) ms after Play")
@@ -404,7 +472,7 @@ def play(start, options):
         return {
             "first picture (ms)": picture,
             "uncovered (ms)": uncovered,
-            "playing (% of a core)": app.load(10),
+            **app.load("playing", 10),
             "private (MB)": app.memory()[0],
             **app.close(),
         }
@@ -416,7 +484,7 @@ def drops(start, options):
         app.window()
         app.said(r"First picture (\d+) ms after Play")
         time.sleep(2)
-        load = app.load(20)
+        load = app.load("playing", 20)
         # The probe prints what libmpv counts twice a second.
         counts = re.findall(r"Drops (\d+) VO\s+·\s+(\d+) decoder", app.printed.read_text("utf-8", "replace"))
         if not counts:
@@ -424,7 +492,7 @@ def drops(start, options):
         return {
             "not shown in time": int(counts[-1][0]),
             "left out by the decoder": int(counts[-1][1]),
-            "playing (% of a core)": load,
+            **load,
             **app.close(),
         }
 
@@ -553,7 +621,7 @@ def session(start, options):
             "private, second third (MB)": round(statistics.median(held[third : 2 * third])),
             "private, last third (MB)": round(statistics.median(held[-third:])),
             "private at rest (MB)": app.memory()[0],
-            "at rest (% of a core)": app.load(15),
+            **app.load("at rest", 15),
             **app.close(),
         }
 
@@ -648,10 +716,10 @@ def main():
     options.add_argument("--runs", type=int, default=5, help="runs of each program that count")
     options.add_argument("--settle", type=float, default=2.5, help="seconds a launch is watched for")
     options.add_argument("--minutes", type=float, default=2, help="how long a session goes on")
-    options.add_argument("--films", type=int, default=1, help="how many cards a session plays in turn")
+    options.add_argument("--films", type=int, default=1, help="how many cards a session plays in turn, or which one `play` does")
     options.add_argument("--cold", action="store_true", help="play as after an install: no shaders kept")
-    options.add_argument("--video", type=Path, help="the file `mpv` and `drops` show, and `quit` fetches")
-    options.add_argument("--seed", type=Path, help="torflix-seed.exe, for `quit`")
+    options.add_argument("--video", type=Path, help="the file `mpv` and `drops` show, and a seeder has")
+    options.add_argument("--seed", type=Path, help="torflix-seed.exe, for `quit`, `play` and `session`")
     options.add_argument("--port", type=int, default=6991, help="where it listens")
     options.add_argument("--libmpv", default=os.environ.get("MPV_DIR", ""), help="the folder of libmpv-2.dll")
     options.add_argument("--out", type=Path, default=Path(tempfile.gettempdir(), "torflix-perf"))
@@ -668,11 +736,18 @@ def main():
     raw = (options.out / "runs.jsonl").open("a", encoding="utf-8")
 
     def take(program, measure, counts=True):
+        answered, (busy, whole) = driver(), computer()
         try:
             found = measure()
         except RuntimeError as error:
             found = {"failed": str(error)}
         line = {"at": datetime.now().isoformat("T", "seconds"), "what": options.what, "program": str(program)}
+        # What it ran beside, which a long time may be due to.
+        busy, whole = (now - then for now, then in zip(computer(), (busy, whole)))
+        found["beside"] = (
+            f"all programs took {100 * busy / whole:.0f} % of the computer, and the graphics driver "
+            f"answered in {answered} ms before and {driver()} ms after"
+        )
         raw.write(json.dumps({**line, "counts": counts, **found}) + "\n")
         raw.flush()
         (runs if counts else warmed).setdefault(str(program), []).append(found)
@@ -704,10 +779,20 @@ def main():
         for failure in (f["failed"] for f in found if "failed" in f):
             print(f"    FAILED: {failure}")
         for name in good[0] if good else []:
+            if name == "beside" or name.endswith("by thread"):
+                continue
             values = [f[name] for f in good if name in f]
             first = [f[name] for f in warmed.get(program, []) if name in f]
             before = f"   first of all {first[0]:>8g}" if first else ""
-            print(f"    {name:<38} median {statistics.median(values):>8g}   best {min(values):>8g}   worst {max(values):>8g}{before}")
+            middle = statistics.median(values)
+            print(f"    {name:<38} median {middle:>8g}   best {min(values):>8g}   worst {max(values):>8g}{before}")
+            # One that is far from the others is said to be, with what may
+            # explain it.
+            least = 5 if "%" in name else 100
+            for f in good:
+                if f.get(name, middle) > max(3 * middle, middle + least):
+                    where = f.get(name.replace(" (% of a core)", ", by thread"), "") if "%" in name else ""
+                    print(f"        {f[name]:g} is far from the rest: {f['beside']}{'; ' + where if where else ''}")
     print(f"\nEvery run: {raw.name}")
 
 

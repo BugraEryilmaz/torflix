@@ -363,8 +363,10 @@ fn main() {
         };
         play.get_or_insert(work);
     }
-    // Home is read while the graphics start: neither waits for the other.
+    // Home is read, and the credential store reached, while the graphics
+    // start: none waits for the other.
     let start = Start::load(&store, args.profile.clone());
+    std::thread::spawn(platform::credentials::reach);
     let play = play.filter(|_| args.play);
     // Following and preparation run while the app does, but not in timed
     // probe runs, which measure playback or drawing alone.
@@ -372,7 +374,6 @@ fn main() {
     let http = torflix_providers::Http::new(None)
         .unwrap_or_else(|e| fail(format!("Cannot start the HTTP client: {e:#}"), 1));
     let http = std::sync::Arc::new(http);
-    let credentials = Credentials::os();
     let (send, commands) = async_channel::unbounded();
     let second_launch = send.clone();
     instance.on_show(move || second_launch.try_send(tray::Command::Show).is_ok());
@@ -381,6 +382,7 @@ fn main() {
         if args.play && start.active.is_none() {
             fail("--play needs a profile: add --profile NAME", 2);
         }
+        let credentials = Credentials::os();
         let (background, live) = if !timed {
             let live =
                 std::sync::Arc::new(background::Live::new(http.clone(), &credentials, &device));

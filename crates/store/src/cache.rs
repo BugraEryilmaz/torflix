@@ -15,15 +15,27 @@ use crate::catalog::{CatalogId, SavedCatalog};
 /// each time: Home goes over every series in turn, so making room for one
 /// would only push out the next.
 const ROWS: usize = 50_000;
+/// Only a title that was not asked for in so many askings makes room, which
+/// are several readings of Home even with thousands of series.
+const FORGOTTEN: u64 = 20_000;
 
 fn rows(saved: &SavedCatalog) -> usize {
     1 + saved.episodes.len() + saved.title.credits.len()
 }
 
+struct Kept {
+    saved: Arc<SavedCatalog>,
+    /// The asking that last found it.
+    used: Cell<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Catalogs {
-    kept: RefCell<HashMap<CatalogId, Arc<SavedCatalog>>>,
+    kept: RefCell<HashMap<CatalogId, Kept>>,
     rows: Cell<usize>,
+    /// How often a title was asked for, and when to look for forgotten ones.
+    asked: Cell<u64>,
+    look: Cell<u64>,
     /// This transaction saves titles: what it reads may yet change, or be
     /// rolled back.
     saving: Cell<bool>,
@@ -31,7 +43,11 @@ pub(crate) struct Catalogs {
 
 impl Catalogs {
     pub fn get(&self, id: CatalogId) -> Option<Arc<SavedCatalog>> {
-        self.kept.borrow().get(&id).cloned()
+        self.asked.set(self.asked.get() + 1);
+        let kept = self.kept.borrow();
+        let found = kept.get(&id)?;
+        found.used.set(self.asked.get());
+        Some(found.saved.clone())
     }
 
     pub fn keep(&self, saved: &Arc<SavedCatalog>) {
@@ -39,10 +55,33 @@ impl Catalogs {
             return;
         }
         let rows = rows(saved);
+        if self.rows.get() + rows > ROWS {
+            self.forget();
+        }
         if self.rows.get() + rows <= ROWS {
             self.rows.set(self.rows.get() + rows);
-            self.kept.borrow_mut().insert(saved.id, saved.clone());
+            let kept = Kept {
+                saved: saved.clone(),
+                used: Cell::new(self.asked.get()),
+            };
+            self.kept.borrow_mut().insert(saved.id, kept);
         }
+    }
+
+    /// Make room of what nobody asks for any more: a series that was seen
+    /// to its end, a title whose page was open once.
+    fn forget(&self) {
+        let now = self.asked.get();
+        if now < self.look.get() {
+            return;
+        }
+        let mut kept = self.kept.borrow_mut();
+        kept.retain(|_, title| now - title.used.get() <= FORGOTTEN);
+        self.rows.set(kept.values().map(|t| rows(&t.saved)).sum());
+        // None of these is forgotten before that.
+        let oldest = kept.values().map(|t| t.used.get()).min();
+        let next = oldest.unwrap_or(now) + FORGOTTEN + 1;
+        self.look.set(next.max(now + FORGOTTEN / 20));
     }
 
     /// This title is about to be saved. Nothing is kept until the
@@ -51,7 +90,7 @@ impl Catalogs {
         self.saving.set(true);
         let old = id.and_then(|id| self.kept.borrow_mut().remove(&id));
         if let Some(old) = old {
-            self.rows.set(self.rows.get() - rows(&old));
+            self.rows.set(self.rows.get() - rows(&old.saved));
         }
     }
 
@@ -150,7 +189,8 @@ mod tests {
         let catalogs = Catalogs::default();
         for id in 0..10 {
             catalogs.keep(&saved(id, ROWS / 4));
-            let held: usize = catalogs.kept.borrow().values().map(|s| rows(s)).sum();
+            let kept = catalogs.kept.borrow();
+            let held: usize = kept.values().map(|t| rows(&t.saved)).sum();
             assert!(held <= ROWS && held == catalogs.rows.get());
         }
         assert!(catalogs.get(0).is_some() && catalogs.get(9).is_none());
@@ -161,5 +201,34 @@ mod tests {
         catalogs.settle();
         catalogs.keep(&saved(9, ROWS / 4));
         assert!(catalogs.get(0).is_none() && catalogs.get(9).is_some());
+    }
+
+    /// Three titles are asked for again and again, and one no more: a new
+    /// one takes its place after a while, and none of theirs.
+    #[test]
+    fn a_forgotten_title_makes_room() {
+        let catalogs = Catalogs::default();
+        for id in 0..4 {
+            catalogs.keep(&saved(id, ROWS / 5));
+        }
+        let ask = |times: u64| {
+            for _ in 0..times {
+                assert!((0..3).all(|id| catalogs.get(id).is_some()));
+                if catalogs.get(9).is_none() {
+                    catalogs.keep(&saved(9, ROWS / 4));
+                }
+            }
+        };
+        ask(FORGOTTEN / 8);
+        assert!(catalogs.get(9).is_none() && catalogs.kept.borrow().contains_key(&3));
+        ask(FORGOTTEN / 4);
+        assert!(catalogs.get(9).is_some() && !catalogs.kept.borrow().contains_key(&3));
+        let held: usize = catalogs
+            .kept
+            .borrow()
+            .values()
+            .map(|t| rows(&t.saved))
+            .sum();
+        assert_eq!(held, catalogs.rows.get());
     }
 }

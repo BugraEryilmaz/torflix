@@ -4177,9 +4177,15 @@ impl Shell {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn result_cards(&self) -> Vec<crate::ui::library::Work> {
+        self.result_cards_at(0..self.results_count())
+    }
+
+    /// What the results from one place to another show.
+    fn result_cards_at(&self, places: std::ops::Range<usize>) -> Vec<crate::ui::library::Work> {
         if !self.showing_hits() {
-            return self.suggested.clone();
+            return self.suggested[places].to_vec();
         }
         let owned: std::collections::HashSet<(TitleKind, u64)> = self
             .shelves
@@ -4189,8 +4195,7 @@ impl Shell {
             .filter_map(|work| work.open.as_ref())
             .map(|open| (open.title.kind, open.title.tmdb_id))
             .collect();
-        self.discover
-            .hits
+        self.discover.hits[places]
             .iter()
             .map(|hit| {
                 let kind = match hit.kind {
@@ -4282,9 +4287,8 @@ impl Shell {
                 .aria_label("Search")
                 .on_click(cx.listener(|this, _, w, cx| this.search_titles(w, cx))),
             );
-        let cards = self.result_cards();
         let suggesting = !self.showing_hits();
-        let count = cards.len();
+        let count = self.results_count();
         let focused = self.discover.focus.is_focused(window);
         let scale = window.scale_factor();
         // The cards share the row out between them, so the grid ends where
@@ -4342,7 +4346,32 @@ impl Shell {
             .flex_wrap()
             .gap(px(crate::ui::card::GAP))
             .w_full();
-        for (i, card) in cards.into_iter().enumerate() {
+        // The cards far above and below what is in view are not made, unless a
+        // screen reader goes through them. Every row is as high as the next,
+        // and what is above them is lower than the window.
+        let height = crate::ui::card::card_height(card_width, window.rem_size(), false);
+        let row = height + px(crate::ui::card::GAP);
+        let per_row = (room + crate::ui::card::GAP) / (card_width + crate::ui::card::GAP);
+        let per_row = (per_row.floor() as usize).max(1);
+        let view = window.viewport_size().height * 1.5;
+        let at = -self.discover.results_scroll.offset().y;
+        let rows = |y: gpui::Pixels| (y.max(px(0.)) / row) as usize * per_row;
+        let near = match window.is_a11y_active() {
+            true => 0..count,
+            false => rows(at - view).min(count)..(rows(at + view) + per_row).min(count),
+        };
+        let mut cards = self.result_cards_at(near.clone()).into_iter();
+        for i in 0..count {
+            let card = match near.contains(&i) {
+                true => cards.next(),
+                // The keys are on the chosen one.
+                false if i == selected => self.result_cards_at(i..i + 1).pop(),
+                false => None,
+            };
+            let Some(card) = card else {
+                grid = grid.child(div().w(px(card_width)).h(height));
+                continue;
+            };
             let poster = self
                 .posters
                 .get(card.id, card.artwork.as_deref(), poster_w, poster_h, cx);
@@ -6090,8 +6119,7 @@ impl Shell {
         let notes = self
             .notes_key()
             .and_then(|key| self.discover.notes.get(&key))
-            .cloned()
-            .unwrap_or_default();
+            .map_or(&[][..], Vec::as_slice);
         let rows = self.discover.episode_rows.record();
         let hold = self.discover.title_hold.clone();
         let laid = self.card_bounds.clone();
@@ -6144,8 +6172,21 @@ impl Shell {
             .gap_1();
         let now = now_ms();
         let play_starting = self.play_starting();
-        for (i, e) in view.catalog.episodes.iter().enumerate() {
-            if Some(e.season) != view.season {
+        // Of the rows only the chosen one is a stop for Tab.
+        let far = hold.far(&self.discover.title_scroll, !_window.is_a11y_active());
+        let usual = _window.rem_size() * 4.;
+        let title = view.catalog.id;
+        let shown = view.catalog.episodes.iter().enumerate();
+        let shown = shown.filter(|(_, e)| Some(e.season) == view.season);
+        for (at, (i, e)) in shown.enumerate() {
+            let which = match e.number {
+                Some(n) => format!("episode-{title}-{}-{n}", e.season),
+                None => format!("episode-{title}-{i}"),
+            };
+            if view.episode != Some(i)
+                && let Some(height) = far.gap(&which, at, usual)
+            {
+                list = list.child(hold.gap(which, height));
                 continue;
             }
             let number = e.number.map(|n| (e.season, n));
@@ -6360,11 +6401,6 @@ impl Shell {
                         .child("⋯"),
                 )
                 .child(style::record(&laid, crate::ui::menu::episode_key(i)));
-            let title = view.catalog.id;
-            let which = match e.number {
-                Some(n) => format!("episode-{title}-{}-{n}", e.season),
-                None => format!("episode-{title}-{i}"),
-            };
             list = list.child(hold.part(which, row));
         }
         // The rows play on a click, as their play marks say, and each has
