@@ -14,7 +14,7 @@ use torflix_core::policy::availability::{bitrate, keeps_up};
 use torflix_core::policy::follow::ready_key;
 use torflix_core::policy::jobs::{Job, retry_delay};
 use torflix_core::policy::prefetch::{
-    Assessment, NO_DATA, TOO_SLOW, assess, fits, seconds_of, start_end,
+    Assessment, HEAD_BYTES, NO_DATA, TOO_SLOW, assess, fits, seconds_of, start_end,
 };
 use torflix_store::{PlanState, PrefetchPlan, now_ms};
 use torflix_torrent::{Cancel, cached_bytes, piece_length};
@@ -847,10 +847,17 @@ fn fetch(
     let minute = start_end(&plan.plan);
     let mut order = vec![(begin, minute)];
     order.extend(plan.plan.ranges.iter().skip(1).copied());
+    let header = begin + HEAD_BYTES;
+    if next && header < minute {
+        // It is played in minutes, whatever has come by then: what a player
+        // reads before its first picture goes before the rest of the minute.
+        order[0].1 = header;
+        order.push((header, minute));
+    }
+    let needed_to_play = order.len();
     if minute < end {
         order.push((minute, end));
     }
-    let needed_to_play = plan.plan.ranges.len();
     // A torrent that plays has no limit of its own for this file, and
     // neither has a web seed: reading on waits until what has come fits the
     // background rate.
