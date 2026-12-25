@@ -8,7 +8,9 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{Context, SharedString, Window};
 use torflix_core::catalog::{TitleKind, ids};
-use torflix_core::policy::follow::{RECENT_MS, Readiness, available_from, find, next_episode};
+use torflix_core::policy::follow::{
+    RECENT_MS, Readiness, available_from, find, left, next_airing, next_episode,
+};
 use torflix_core::policy::suggest::Key;
 use torflix_core::{ProfileId, ProfileSettings};
 use torflix_store::{CatalogLink, Repo, TitleRef};
@@ -110,6 +112,10 @@ pub(crate) fn load(
         let Some(catalog) = r.catalog(id)? else {
             continue;
         };
+        saved.airs = [saved.airs, next_airing(&catalog.episodes, now)]
+            .into_iter()
+            .flatten()
+            .min();
         let Some(title) = TitleRef::of_catalog(&catalog.title) else {
             continue;
         };
@@ -118,6 +124,11 @@ pub(crate) fn load(
         }
         let watched = r.watched_episodes(profile, id)?;
         let next = next_episode(&catalog.episodes, &watched);
+        let left: Option<SharedString> =
+            left(&catalog.episodes, &watched, now).map(|left| left.label().into());
+        if let Some(left) = &left {
+            saved.left.insert(id, left.clone());
+        }
         let open = |episode| Open {
             title: title.clone(),
             catalog: Some(id),
@@ -186,6 +197,7 @@ pub(crate) fn load(
                         .map_or(UNFOLLOWED, |s| order(&s.readiness));
                     up_next.extend(card.map(|mut card| {
                         card.badge = Some(badge);
+                        card.left_of_series = left;
                         (order, card)
                     }));
                 }

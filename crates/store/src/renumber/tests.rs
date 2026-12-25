@@ -4,7 +4,7 @@ use std::path::Path;
 use torflix_core::catalog::{
     CatalogTitle, ExternalId, ProviderEpisode, TitleKind, merge_episodes, merge_schedule,
 };
-use torflix_core::policy::follow::{find, next_episode, ready_key, release_key};
+use torflix_core::policy::follow::{find, left, next_episode, ready_key, release_key};
 use torflix_core::policy::jobs::Job;
 use torflix_core::policy::watch::{Checkpoint, Reason};
 use torflix_sync_protocol::{Action, Outcome, apply};
@@ -122,6 +122,9 @@ fn watched_seasons_stay_watched_and_the_new_one_is_new() {
                 // TMDB has no date for that one: it aired by the next.
                 let saved = r.catalog(id)?.unwrap().episodes;
                 assert_eq!(next_episode(&saved, &watched), Some((9, 1)));
+                // What is left is the new season as well, and not the old.
+                let left = left(&saved, &watched, i64::MAX).unwrap();
+                assert_eq!(left.season, Some(9));
                 assert!(r.revisions(id)?.is_empty());
             }
             Ok(())

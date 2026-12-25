@@ -547,6 +547,7 @@ pub(crate) mod tests {
             title: None,
             next: Some((1, 2)),
             episode: "Lies".into(),
+            left: None,
             readiness: Readiness::Preparing {
                 done: 72,
                 total: 100,

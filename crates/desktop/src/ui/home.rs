@@ -626,6 +626,8 @@ pub struct Shell {
     /// around it do not take it as a shortcut.
     pub(crate) deferred: bool,
     pub(crate) started: Instant,
+    /// When the next episode of a series on Home airs.
+    airs: Option<i64>,
     bench: Option<Bench>,
     /// The card being played starts from its beginning, not where it was
     /// left. Read, and forgotten, as its session starts.
@@ -825,6 +827,7 @@ impl Shell {
             composing: None,
             deferred: false,
             started: Instant::now(),
+            airs: None,
             bench: None,
             follows_motion: false,
             from_start: false,
@@ -952,10 +955,11 @@ impl Shell {
         .detach();
     }
 
-    /// The pages count the days to what airs, and Torflix stays open for
-    /// days: once the viewer's day is another one, they are read again. The
-    /// time is looked at every minute, since the computer may sleep past
-    /// midnight or its clock be set.
+    /// The pages count the days to what airs and the episodes that aired, and
+    /// Torflix stays open for days: once the viewer's day is another one, or
+    /// an episode of a series they show airs, they are read again. The time is
+    /// looked at every minute, since the computer may sleep past midnight or
+    /// its clock be set.
     fn follow_the_day(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::ui::status::{now_ms, to_midnight, today};
         const LOOK: Duration = Duration::from_secs(60);
@@ -964,10 +968,13 @@ impl Shell {
             loop {
                 let wait = to_midnight(now_ms()).unwrap_or(LOOK).min(LOOK);
                 cx.background_executor().timer(wait).await;
-                let day = today(now_ms());
-                let moved = std::mem::replace(&mut shown, day) != day;
+                let now = now_ms();
+                let moved = std::mem::replace(&mut shown, today(now)) != today(now);
                 let applied = this.update_in(cx, |shell, window, cx| {
-                    if !moved {
+                    let title = shell.discover.title.as_mut();
+                    let open = title.and_then(|view| view.following.airs.take_if(|at| *at <= now));
+                    let aired = open.or(shell.airs.take_if(|at| *at <= now)).is_some();
+                    if !moved && !aired {
                         return;
                     }
                     if shell.page != Page::Home {
@@ -1050,6 +1057,9 @@ impl Shell {
             self.load_marks(cx);
             self.refresh_suggestions(window, cx);
             self.load_following(cx);
+            if self.page == Page::Activity {
+                self.reload_activity(false, cx);
+            }
         }
         self.sync_over();
         if self.page == Page::Settings {
@@ -1351,6 +1361,7 @@ impl Shell {
             .filter_map(|card| Some(card.open.as_ref()?.title.key()))
             .collect();
         self.marks.stopped = saved.stopped.clone();
+        self.airs = saved.airs;
         self.all_suggested = saved.recommended.clone();
         self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.
@@ -2052,7 +2063,11 @@ impl Shell {
                     .aria_orientation(Orientation::Horizontal)
                     .relative()
                     .w_full()
-                    .h(crate::ui::card::card_height(card, window.rem_size()))
+                    .h(crate::ui::card::card_height(
+                        card,
+                        window.rem_size(),
+                        shelf.works.iter().any(|w| w.left_of_series.is_some()),
+                    ))
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&shelf.scroll)

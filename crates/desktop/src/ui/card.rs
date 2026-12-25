@@ -24,9 +24,11 @@ fn poster_height(width: f32) -> f32 {
     (width * POSTER_HEIGHT / CARD_WIDTH).round()
 }
 
-/// The poster and, growing with the text size, the two lines under it.
-pub fn card_height(width: f32, rem: Pixels) -> Pixels {
-    px(poster_height(width)) + rem * (54. / 16.)
+/// The poster and, growing with the text size, the two lines under it, or
+/// three where a card says how much of its series is left.
+pub fn card_height(width: f32, rem: Pixels, left_of_series: bool) -> Pixels {
+    let lines = if left_of_series { 76. } else { 54. };
+    px(poster_height(width)) + rem * (lines / 16.)
 }
 
 /// A grid of cards in a row `room` wide: how many fit, and how wide each is
@@ -234,6 +236,7 @@ impl RenderOnce for PosterCard {
         let caption = fit(caption, rem * 0.75, FontWeight::NORMAL, room, window);
         let full = (whole != (title.clone(), caption.clone())).then_some(whole);
         let badge = self.work.badge.clone();
+        let left_of_series = self.work.left_of_series.clone();
         let art = match self.poster {
             Poster::Ready(image, fresh) => {
                 let art = img(image).size_full().object_fit(ObjectFit::Cover);
@@ -262,7 +265,7 @@ impl RenderOnce for PosterCard {
             .aria_size_of_set(self.count)
             .when(self.selected, |card| card.aria_active_descendant())
             .w(px(width))
-            .h(card_height(width, rem))
+            .h(card_height(width, rem, left_of_series.is_some()))
             .flex()
             .flex_col()
             .gap_2()
@@ -498,7 +501,18 @@ impl RenderOnce for PosterCard {
                             .text_color(rgb(MUTED))
                             .truncate()
                             .child(caption),
-                    ),
+                    )
+                    .children(left_of_series.map(|left| {
+                        div()
+                            .debug_selector({
+                                let place = self.position;
+                                move || format!("card-left-{place}")
+                            })
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .truncate()
+                            .child(left)
+                    })),
             );
         if let Some(handler) = self.on_click {
             card = card.on_click(handler);

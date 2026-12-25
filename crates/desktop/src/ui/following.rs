@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, rgb};
 use torflix_core::catalog::{CatalogEpisode, TitleKind};
-use torflix_core::policy::follow::{Number, regular};
+use torflix_core::policy::follow::{Left, Number, left, next_airing, next_episode, regular};
 use torflix_store::Follow;
 
 use crate::background::Command as BackgroundCommand;
@@ -27,6 +27,10 @@ pub struct Following {
     pub show: Option<Show>,
     /// The episode to watch next, followed or not.
     pub next: Option<Number>,
+    /// How many aired episodes there are from it on, followed or not.
+    pub left: Option<Left>,
+    /// When its next episode airs, and there is one more.
+    pub airs: Option<i64>,
     /// Episodes in the library: saved position and duration, milliseconds.
     pub progress: HashMap<Number, (u64, Option<u64>)>,
     /// Episodes with a confident source found by background searches.
@@ -129,14 +133,16 @@ impl Shell {
             };
             let watched = r.watched_episodes(profile, catalog)?;
             let saved = r.catalog(catalog)?;
-            let next = saved.as_ref().and_then(|saved| {
-                torflix_core::policy::follow::next_episode(&saved.episodes, &watched)
-            });
+            let episodes = saved.as_ref().map_or(&[][..], |saved| &saved.episodes);
+            let next = next_episode(episodes, &watched);
+            let left = left(episodes, &watched, now_ms());
             let following = Following {
                 follow,
                 watched,
                 show,
                 next,
+                left,
+                airs: next_airing(episodes, now_ms()),
                 progress: r
                     .episode_progress(profile, catalog)?
                     .into_iter()

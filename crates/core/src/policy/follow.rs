@@ -56,6 +56,51 @@ pub fn next_episode(episodes: &[CatalogEpisode], watched: &HashSet<Number>) -> O
         .find(|n| !watched.contains(n))
 }
 
+/// How many episodes a profile has left to watch, at least one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Left {
+    pub episodes: usize,
+    /// The season all of them are in. `None` when they span several.
+    pub season: Option<u32>,
+}
+
+impl Left {
+    /// "8 left in season 2", or "23 episodes left" across seasons.
+    pub fn label(&self) -> String {
+        match self.season {
+            Some(season) => format!("{} left in season {season}", self.episodes),
+            None => format!("{} episodes left", self.episodes),
+        }
+    }
+}
+
+/// The episodes that aired by `now`, from the one [`next_episode`] gives on.
+/// Like it, this passes over a gap before the last one watched, so a profile
+/// without a next episode has none left. `None` when none are.
+pub fn left(episodes: &[CatalogEpisode], watched: &HashSet<Number>, now: i64) -> Option<Left> {
+    let next = next_episode(episodes, watched)?;
+    let seasons: Vec<u32> = regular(episodes)
+        .into_iter()
+        .filter(|e| (e.season, e.number.unwrap_or_default()) >= next)
+        .filter(|e| available_from(e).is_some_and(|at| at <= now))
+        .map(|e| e.season)
+        .collect();
+    let (first, last) = (seasons.first()?, seasons.last()?);
+    Some(Left {
+        episodes: seasons.len(),
+        season: (first == last).then_some(*first),
+    })
+}
+
+/// When the first regular episode airs after `now`.
+pub fn next_airing(episodes: &[CatalogEpisode], now: i64) -> Option<i64> {
+    regular(episodes)
+        .into_iter()
+        .filter_map(available_from)
+        .filter(|at| *at > now)
+        .min()
+}
+
 /// The regular episode right after `number`, watched or not, crossing
 /// season boundaries. `None` after the last one listed.
 pub fn episode_after(episodes: &[CatalogEpisode], number: Number) -> Option<Number> {
@@ -274,6 +319,41 @@ mod tests {
         assert_eq!(episode_after(&episodes, (1, 2)), Some((2, 1)));
         assert_eq!(episode_after(&episodes, (2, 2)), None);
         assert_eq!(episode_after(&episodes, (9, 9)), None);
+    }
+
+    #[test]
+    fn what_is_left_starts_at_the_next_episode_and_has_aired() {
+        let now = date_ms("2025-02-01").unwrap();
+        let mut episodes = show();
+        episodes.push(episode(2, Some(3), Some("2025-02-01")));
+        episodes.push(episode(2, Some(4), Some("2025-02-02")));
+        let said = |watched: &[Number], now| {
+            let watched = watched.iter().copied().collect();
+            left(&episodes, &watched, now).map(|left| left.label())
+        };
+        // S2 E2 has no date here: `Repo::catalog` gives it the next one's.
+        // The special, the unnumbered one and tomorrow's do not count.
+        assert_eq!(said(&[], now).as_deref(), Some("4 episodes left"));
+        assert_eq!(said(&[(1, 1)], now).as_deref(), Some("3 episodes left"));
+        assert_eq!(said(&[(1, 2)], now).as_deref(), Some("2 left in season 2"));
+        // A gap before the last one watched is never next, nor left.
+        assert_eq!(said(&[(2, 1)], now).as_deref(), Some("1 left in season 2"));
+        assert_eq!(said(&[(2, 3)], now), None, "the next one airs tomorrow");
+        assert_eq!(said(&[(1, 1), (2, 4)], now), None, "caught up");
+        assert_eq!(said(&[(0, 1)], now), said(&[], now));
+        // It airs: one more is left, from that moment.
+        let tomorrow = next_airing(&episodes, now).unwrap();
+        assert_eq!(tomorrow, date_ms("2025-02-02").unwrap());
+        assert_eq!(said(&[(2, 3)], tomorrow - 1), None);
+        assert_eq!(
+            said(&[(2, 3)], tomorrow).as_deref(),
+            Some("1 left in season 2")
+        );
+        assert_eq!(next_airing(&episodes, tomorrow), None);
+        // The dates `Repo::catalog` fills in count.
+        crate::catalog::date_by_next(&mut episodes);
+        let all = left(&episodes, &HashSet::new(), now).unwrap();
+        assert_eq!(all.label(), "5 episodes left");
     }
 
     #[test]

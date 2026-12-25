@@ -10,8 +10,8 @@ Shelves appear in this order, and only when they have cards. Library is always s
 
 While Home is in front of the viewer, news changes what cards say but not where they are: nothing scrolls, a new card goes in beside its neighbour, and cards take their own order the next time Home comes up. A card that leaves its shelf hands the selection to the next one there.
 
-- **Continue Watching**: titles started and not finished, as before.
-- **Up Next**: the next episode of each series the profile has started or follows, once it has aired. An episode in the library plays from its card. Otherwise Enter opens its page at that episode, and the card shows its readiness from stage 5 or **Find sources**. A card of a series that is not followed says **Not followed**: nothing prepares its episodes, and Play looks for a source when it is pressed. Episodes that play at once come first, then the ones being made ready, then the ones of series that are not followed, then the ones whose source gave out or was never found. An episode already in Continue Watching is not repeated.
+- **Continue Watching**: titles started and not finished, as before. An episode's card also says [how many are left](following-preparation.md#episodes-left) of its series.
+- **Up Next**: the next episode of each series the profile has started or follows, once it has aired. An episode in the library plays from its card. Otherwise Enter opens its page at that episode, and the card shows its readiness from stage 5 or **Find sources**. A card of a series that is not followed says **Not followed**: nothing prepares its episodes, and Play looks for a source when it is pressed. Episodes that play at once come first, then the ones being made ready, then the ones of series that are not followed, then the ones whose source gave out or was never found. An episode already in Continue Watching is not repeated. The last line of each card says [how many episodes are left](following-preparation.md#episodes-left), such as **8 left in season 2**, and so does the title Home leads with.
 - **Newly Available**: episodes of followed series that aired in the last 14 days and have a source found, apart from the next one and those already watched. The card names the quality found.
 - **Watchlist**: titles kept for later with **V**, the ones added last first. A film leaves it once it is watched, and a series once an episode of it is, when Up Next takes over. One put back after that stays until it is watched again.
 - **Coming Soon**: next episodes that have not aired yet, soonest first, with the [day they air](following-preparation.md#days-to-an-episode): **Tomorrow**, **In 4 days**, or the date.
@@ -48,7 +48,7 @@ A profile that has never played anything and has not seen it yet gets a welcome 
 - **L** adds the title to Favorites, as does its **Favorite** button.
 - **V** puts it on the watchlist, as does its **Watchlist** button.
 - **Y** rates it, as does its **Rate** button. The menu of an episode rates that episode, and its row shows the rating.
-- A series' episode list marks the next episode with ▶ and watched ones with ✓, and names each episode's state: **Watched**, **Next · 40% watched**, **In the library** or **Source found**.
+- A series' episode list marks the next episode with ▶ and watched ones with ✓, and names each episode's state: **Watched**, **Next · 40% watched**, **In the library** or **Source found**. Beside the list's heading is [how many episodes are left](following-preparation.md#episodes-left).
 - **Up** and **Down** choose an episode, **[** and **]** change season, **F** finds sources, **B** plays the best one, and **Enter** plays the selected episode from the library or finds sources for it.
 - On the results page, **Down** from the search field moves into the results, **Up** and **Down** choose one and **Enter** opens it.
 

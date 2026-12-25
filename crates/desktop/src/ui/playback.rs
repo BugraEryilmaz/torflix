@@ -1126,6 +1126,10 @@ impl Shell {
                             if shell.page == Page::Title {
                                 shell.load_following(cx);
                             }
+                            // Activity says how many are left.
+                            if shell.page == Page::Activity {
+                                shell.reload_activity(false, cx);
+                            }
                             if let Some(work) = finished {
                                 if !asks {
                                     shell.offer_next(work, stayed, opening, visit, window, cx);

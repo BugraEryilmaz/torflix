@@ -35,7 +35,9 @@ use crate::ui::home::{Page, Retry, Shell, button_style};
 use crate::ui::menu::{Command, MenuItem};
 use crate::ui::motion;
 use crate::ui::seasons::{Offer, can_download, offer};
-use crate::ui::settings::{TMDB, choices, note, plain_chip as chip, section, setting};
+use crate::ui::settings::{
+    TMDB, choices, note, plain_chip as chip, section, section_beside, setting,
+};
 use crate::ui::status::{ahead, episode_day, now_ms, today};
 use crate::ui::style;
 
@@ -6362,7 +6364,19 @@ impl Shell {
         }
         // The rows play on a click, as their play marks say, and each has
         // its menu: nothing is left to explain.
-        section("Episodes")
+        let left = view.following.left.map(|left| {
+            let left = SharedString::from(left.label());
+            div()
+                .id("episodes-left")
+                .debug_selector(|| "episodes-left".into())
+                .role(Role::Paragraph)
+                .aria_label(left.clone())
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child(left)
+                .into_any_element()
+        });
+        section_beside("Episodes", left)
             .child(
                 div()
                     .flex()
