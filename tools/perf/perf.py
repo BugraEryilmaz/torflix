@@ -90,6 +90,9 @@ kernel.CreateFileW.restype = w.HANDLE
 kernel.OpenProcess.restype = w.HANDLE
 kernel.OpenThread.restype = w.HANDLE
 kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
+kernel.GetCurrentThread.restype = w.HANDLE
+kernel.QueryThreadCycleTime.argtypes = [w.HANDLE, ctypes.POINTER(ctypes.c_uint64)]
+kernel.QueryProcessCycleTime.argtypes = [w.HANDLE, ctypes.POINTER(ctypes.c_uint64)]
 
 DESKTOP = f"torflix-perf-{os.getpid()}"
 
@@ -104,7 +107,8 @@ def private_desktop():
 
 
 def spawn(command, printed):
-    """Start `command` on the private desktop, printing to a file."""
+    """Start `command` on the private desktop, printing to a file. Its priority
+    is below normal: whoever uses the computer meanwhile goes first."""
     environment = dict(os.environ)
     for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]:
         environment[name] = "http://127.0.0.1:9"
@@ -117,7 +121,7 @@ def spawn(command, printed):
     info = ProcessInfo()
     made = kernel.CreateProcessW(
         None, ctypes.create_unicode_buffer(subprocess.list2cmdline(command)), None, None, True,
-        0x400 | 0x08000000, ctypes.create_unicode_buffer(block, len(block)), None,
+        0x400 | 0x08000000 | 0x4000, ctypes.create_unicode_buffer(block, len(block)), None,
         ctypes.byref(start), ctypes.byref(info),
     )
     kernel.CloseHandle(w.HANDLE(output))
@@ -141,6 +145,23 @@ def seconds(times):
     return sum(t.dwHighDateTime << 32 | t.dwLowDateTime for t in times) / 1e7
 
 
+def cycles_a_second():
+    """What the counters below count in a second: they go with the processor's
+    time stamp, whichever core a thread is on. The times Windows keeps are
+    sampled 64 times a second, which a thread that wakes with every frame of
+    the display slips through or is caught by each time."""
+    now, most = ctypes.c_uint64(), 0
+    for _ in range(40):
+        kernel.QueryThreadCycleTime(kernel.GetCurrentThread(), ctypes.byref(now))
+        first, began = now.value, time.perf_counter()
+        while (took := time.perf_counter() - began) < 0.001:
+            pass
+        kernel.QueryThreadCycleTime(kernel.GetCurrentThread(), ctypes.byref(now))
+        # Less where something else had the core for a part of it.
+        most = max(most, (now.value - first) / took)
+    return most
+
+
 def computer():
     """Seconds of processor time all programs took so far, and all there was."""
     idle, kernels, users = w.FILETIME(), w.FILETIME(), w.FILETIME()
@@ -162,6 +183,9 @@ def driver():
         table = ctypes.cast(thing, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
         ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(table[2])(thing)
     return round((time.perf_counter() - began) * 1000)
+
+
+RATE = cycles_a_second()
 
 
 class App:
@@ -220,9 +244,9 @@ class App:
 
     def cpu(self):
         """Seconds of processor time so far."""
-        times = [w.FILETIME() for _ in range(4)]
-        kernel.GetProcessTimes(self.process, *map(ctypes.byref, times))
-        return seconds(times[2:])
+        cycles = ctypes.c_uint64()
+        kernel.QueryProcessCycleTime(self.process, ctypes.byref(cycles))
+        return cycles.value / RATE
 
     def threads(self):
         """The processor time of each thread so far, with its name."""
@@ -232,11 +256,11 @@ class App:
         while more:
             if entry.pid == self.info.pid:
                 thread = w.HANDLE(kernel.OpenThread(0x0840, False, entry.tid))
-                times, name = [w.FILETIME() for _ in range(4)], ctypes.c_wchar_p()
-                kernel.GetThreadTimes(thread, *map(ctypes.byref, times))
+                cycles, name = ctypes.c_uint64(), ctypes.c_wchar_p()
+                kernel.QueryThreadCycleTime(thread, ctypes.byref(cycles))
                 kernel.GetThreadDescription(thread, ctypes.byref(name))
                 window = entry.tid == user.GetWindowThreadProcessId(w.HWND(self.hwnd), None)
-                found[entry.tid] = ("window" if window else name.value or "unnamed", seconds(times[2:]))
+                found[entry.tid] = ("window" if window else name.value or "unnamed", cycles.value / RATE)
                 kernel.CloseHandle(thread)
             more = kernel.Thread32Next(snapshot, ctypes.byref(entry))
         kernel.CloseHandle(snapshot)
@@ -376,8 +400,7 @@ def launch(start, options):
 
 
 def idle(start, options):
-    """Each page left alone, and the window hidden. The clock of processor
-    time ticks every 15.6 ms: over 30 s that is a twentieth of a percent."""
+    """Each page left alone, and the window hidden."""
     found = {}
     with start() as app:
         app.window()
@@ -534,7 +557,7 @@ def seeding(options, address):
         return
     seeder = subprocess.Popen(
         [options.seed.resolve(), options.video.resolve(), "--listen", address, "--rate", "200"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=0x08000000, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=0x08000000 | 0x4000, text=True,
     )
     try:
         # It checks the file first.
@@ -766,7 +789,7 @@ def main():
         warm = 1 if options.what in ("launch", "play") else 0
         for turn in range(options.runs + warm):
             for program, folder in zip(options.programs, folders):
-                if options.what in ("play", "quit") and turn:
+                if options.what in ("play", "drops", "quit") and turn:
                     # From the same place each time, not where the last ended.
                     library(options.data, folder, art=False)
                 start = lambda *args, **more: App(desktop, program.resolve(), folder, *args, **more)

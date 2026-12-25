@@ -12,7 +12,7 @@ cargo test --release --locked -p torflix-desktop perf:: -- --ignored --nocapture
 
 "Read" lines are one transaction each, as the store runs them. "Frame" lines are the interface's part of a frame: building, layout and paint commands, without the graphics card. A frame at 120 Hz has 8.3 ms for all of it. `full_pages` draws the pages at their fullest: 300 downloads, 200 notifications, 400 results, a season of 1,000 episodes, 200 sources. `more_series_than_are_kept` reads Home with 500, 1,500, 2,500 and 3,500 series begun; the store keeps 657 of them in memory, and between the others it says what each further one costs, by the quickest reading of each.
 
-**In the app, on Windows.** `tools/perf/perf.py` runs the program on a Windows desktop of its own: nothing shows, takes the focus or reaches the desktop in use. It works on a copy of the library and a dead proxy keeps it off the network. Windows keeps programs that show nothing on the desktop in use to the slow cores of a processor that has two kinds, which doubles most times; Torflix in use is in front, so the tool asks for the fast ones, as the test does. First keep the library of that test, its posters and a video that is first in Continue Watching:
+**In the app, on Windows.** `tools/perf/perf.py` runs the program on a Windows desktop of its own: nothing shows, takes the focus or reaches the desktop in use. It works on a copy of the library and a dead proxy keeps it off the network. Windows keeps programs that show nothing on the desktop in use to the slow cores of a processor that has two kinds, which doubles most times; Torflix in use is in front, so the tool asks for the fast ones, as the test does. The programs run at a priority below normal, so that whoever uses the computer goes first. First keep the library of that test, its posters and a video that is first in Continue Watching:
 
 ```powershell
 ffmpeg -f lavfi -i testsrc2=s=1920x1080:r=24 -f lavfi -i sine=440 -t 120 -c:v libx264 -g 48 -pix_fmt yuv420p -c:a aac C:/perf/film.mkv
@@ -34,7 +34,7 @@ python tools/perf/perf.py session --data C:/perf --runs 1 --minutes 30 --films 3
 python tools/perf/perf.py drops --data C:/perf --runs 1 --video C:/perf/uhd-hdr.mkv new.exe
 ```
 
-`empty` runs the example `empty_window` (`cargo build --release --locked -p torflix-desktop --example empty_window`): what is left of `idle` beyond it is Torflix's. `session` plays the first `--films` cards of Continue Watching in turn; with `--seed` and `--video` as for `quit` below, one of them comes from a seeder.
+`empty` runs the example `empty_window` (`cargo build --release --locked -p torflix-desktop --example empty_window`): what is left of `idle` beyond it is Torflix's. Build the program by itself: made together with an example it takes in what tests need of GPUI. `session` plays the first `--films` cards of Continue Watching in turn, and `play --films 3` the third of them; with `--seed` and `--video` as for `quit` below, one of them comes from a seeder. A session plays each film for five seconds every one and a half minutes or so and goes on where it was, so each has to last a few minutes.
 
 `launch` with `recommender.safetensors` and `catalog` copied into the folder measures a start with the recommendation model. The first of each program makes the day's suggestions and reads it; the others do not.
 
@@ -48,7 +48,7 @@ cargo test --release --locked -p torflix-desktop perf::a_large_library -- --igno
 python tools/perf/perf.py quit --data C:/perf --seed target/release/torflix-seed.exe --video C:/perf/Arriving.S01E02.1080p.WEB.mkv new.exe
 ```
 
-Several programs take turns, so that whatever else the computer does falls on each alike. The first launch and the first film of each fill the file cache; they do not count and are printed beside the others as "first of all". Every run is a line of JSON in `%TEMP%\torflix-perf\runs.jsonl`, those that failed too; a program that has to be ended counts as failed.
+Several programs take turns, so that whatever else the computer does falls on each alike. The first launch and the first film of each fill the file cache; they do not count and are printed beside the others as "first of all". Every run is a line of JSON in `%TEMP%\torflix-perf\runs.jsonl`, those that failed too; a program that has to be ended counts as failed. Each line says what the run ran beside: how much of the computer all programs took, and how long the graphics driver takes to make a device, before and after. One that is far from the others of its kind is pointed out with that. Processor time is counted in cycles and comes by thread. The clock Windows keeps for it is sampled 64 times a second, and threads that wake with the display's frames are caught by it each time or never: by it the same film took anything from 1 to 24 % of a core, and by cycles 5.7 in every five seconds.
 
 **On macOS** the log has the same lines, and Instruments or `ps -o %cpu,rss` the rest. There a window that is hidden, covered or on a dark display draws no frames, and the lines come once it does.
 
@@ -78,20 +78,21 @@ Other programs that start or end can also hold the graphics driver, and with it 
 
 ## Where it stands
 
-On 25 December 2026, in turns with 0.7.1 on the same computer. The library is the large one above; with 40 films and 12 series the first frame takes 206 ms, and took 217.
+On 25 December 2026, in turns with 0.7.1 on the same computer. The library is the large one above; with 40 films and 12 series the first frame takes 230 ms, and took 232.
 
 | | 0.7.1 | Now |
 | --- | --- | --- |
-| First frame, from the process | 298 ms | 220 ms |
-| Processor time 2.5 s later | 1,164 ms | 704 ms |
-| The same 8 s later, with the recommendation model | 2,672 ms | 922 ms |
-| Most memory at that launch | 617 MB | 229 MB, and 517 MB for the first one of a day |
-| First picture of a file | 862 ms | 154 ms, and 282 ms for the first film after an install |
-| Window gone after closing it, and quit | 71 ms | 2 ms, and 15 ms |
-| Window gone while a file plays, and quit | 166 ms | 2 ms, and 154 ms |
-| Quit while an episode arrives | not measured | 182 ms |
+| First frame, from the process | 324 ms | 238 ms |
+| Processor time 2.5 s later | 1,245 ms | 723 ms |
+| The same 8 s later, with the recommendation model | 2,626 ms | 863 ms |
+| Most memory at that launch | 616 MB | 204 MB, and 520 MB for the first one of a day |
+| First picture of a file | 865 ms | 142 ms, and 327 ms for the first film after an install |
+| First picture of a torrent, from a seeder beside it | not measured | 196 ms |
+| Window gone after closing it, and quit | 76 ms | 3 ms, and 11 ms |
+| Window gone while a file plays, and quit | 157 ms | 2 ms, and 88 ms |
+| Quit while an episode arrives, and while a torrent plays | not measured | 404 ms, and 211 ms |
 
-Frames came every 8.3 ms, 99 of 100 within 8.7, with shelves, Home and Activity scrolled and pages changed. The first frame of a page was over 16 ms after it was asked for, two frames of the display, and what was read for it was there within 25. In 30 minutes of 497 rounds of browsing and 63 plays, private memory stayed between 256 and 274 MB from the second minute on. Of a 4K HDR film of 30 Mbit/s no frame was dropped in six runs of 20 s, and 8 in a seventh. Each series past the store's cache costs 52 µs, at 2,000 as at 3,000 of them. A window in view takes some 1 % of a core at rest, of which an empty GPUI window takes 0.7; hidden, 0.5 and 0.3.
+Frames came every 8.3 ms, 99 of 100 within 9, with shelves, Home and Activity scrolled and pages changed. The first frame of a page was over 16 ms after it was asked for, two frames of the display, and what was read for it was there within 25. The interface's own part of a frame is 0.8 ms for Home, 0.4 for 300 downloads or 200 notifications, 0.7 for 400 results, and 1.0 for a season of 1,000 episodes. SESSION A 1080p film takes a steady 5.7 % of a core, as it did, and a 4K HDR one of 30 Mbit/s 16 %, with no frame dropped in three runs of 20 s. Each series past the store's cache costs 52 µs, at 2,000 as at 3,000 of them. IDLE
 
 ## What keeps it there
 
@@ -107,7 +108,9 @@ Frames came every 8.3 ms, 99 of 100 within 8.7, with shelves, Home and Activity 
 
 **Quitting.** The window goes first, also while a film plays. The film and a transfer are told to stop at the same time, and what a transfer's engine leaves behind ends on a thread of its own. Quitting waits at most ten seconds for both. Then it goes on without them: how far the film came is saved, and what the transfer had written is checked again when it is used next, as after a crash. Should even the window's own thread be held, by a graphics driver or a drive that does not answer, the program ends itself after thirty seconds. Torflix started again meanwhile waits for the lock on the data folder.
 
-**At rest** Torflix does nothing on any page. What a visible window still costs is GPUI's loop, which looks at each window once a frame of the display.
+**At rest** Torflix does nothing on any page. What a window still costs is GPUI's loop, which looks at each window once a frame of the display, on the window's thread and one called `VSyncProvider`: an empty GPUI window costs the same.
+
+**Memory.** Any launch with the large library takes some 210 MB at most, of which an empty GPUI window has 80. The first of a day has the index of series beside that, about 100 MB of names and dates made of a file of 54, the model, 190 to 200 for a file of 204, and some 20 for the scores. The two are needed together, to choose among films and series at once, and both are gone seconds later.
 
 ## Release settings
 
@@ -122,4 +125,13 @@ The release profile is Cargo's own. Thin link-time optimization was measured aga
 | Program | 45.9 MB | 46.5 MB |
 | Build of everything / of the app's crate | 229 s / 46 s | 241 s / 108 s |
 
-It buys nothing that can be told from chance, for a build that takes longer. With `codegen-units = 1` as well, rustc 1.100.1 crashed (0xc0000409) on the app's own crate, so that was not measured.
+It buys nothing that can be told from chance, for a build that takes longer. Neither do other settings of the app's own crate:
+
+| | Cargo's default | the app as one unit | the app at `opt-level = "s"` |
+| --- | --- | --- | --- |
+| First frame, from the process (median of 6) | 235 ms | 242 ms | 239 ms |
+| Processor time 2.5 s later | 844 ms | 836 ms | 1,016 ms |
+| Program | 46.7 MB | 46.0 MB | 42.6 MB |
+| Build of the app's crate | 89 to 105 s | 140 s | 38 s |
+`panic = "abort"` is out for what it does, not for what it saves: a panic on a thread of its own, such as one that reads a subtitle or asks a provider, ends that work and nothing else, and would end Torflix.
+
