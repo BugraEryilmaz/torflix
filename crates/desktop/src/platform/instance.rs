@@ -1,13 +1,14 @@
-//! One Torflix process per data folder. A second launch finds the lock held
-//! and exits, so two schedulers never write the same database or cache.
-//! The operating system releases the lock when the process ends, including
-//! after a crash.
+//! One Torflix process per data folder. A second launch finds the lock held,
+//! asks the first to show its window and exits, so two schedulers never write
+//! the same database or cache. The operating system releases the lock when
+//! the process ends, including after a crash.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
 pub struct Instance {
     _lock: File,
+    shows: Option<shows::Listener>,
 }
 
 #[derive(Debug)]
@@ -25,22 +26,146 @@ impl std::fmt::Display for Error {
     }
 }
 
-pub fn acquire(data: &Path) -> Result<Instance, Error> {
-    let file = OpenOptions::new()
+fn open_lock(data: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(data.join("torflix.lock"))
-        .map_err(Error::Io)?;
+}
+
+pub fn acquire(data: &Path) -> Result<Instance, Error> {
+    let file = open_lock(data).map_err(Error::Io)?;
     match file.try_lock() {
-        Ok(()) => Ok(Instance { _lock: file }),
+        Ok(()) => {
+            // From here on a second launch is heard, even before `on_show`.
+            let shows = shows::Listener::new(data, &file)
+                .inspect_err(|e| log::warn!("A second launch cannot show this window: {e}"))
+                .ok();
+            Ok(Instance { _lock: file, shows })
+        }
         Err(TryLockError::WouldBlock) => Err(Error::AlreadyRunning),
         Err(TryLockError::Error(e)) => Err(Error::Io(e)),
     }
 }
 
+impl Instance {
+    /// Call `show` on a thread of its own whenever a second launch asks for
+    /// the window, until it returns false.
+    pub fn on_show(&mut self, show: impl Fn() -> bool + Send + 'static) {
+        let Some(shows) = self.shows.take() else {
+            return;
+        };
+        std::thread::spawn(move || while shows.wait() && show() {});
+    }
+}
+
+/// Ask the process that holds this data folder's lock to show its window.
+pub fn show_running(data: &Path) -> std::io::Result<()> {
+    shows::request(data)
+}
+
+/// A named event, called after the lock file's identity on its volume, so it
+/// is the same however the data folder's path is written and never that of
+/// another data folder.
+#[cfg(windows)]
+mod shows {
+    use std::fs::File;
+    use std::io::{Error, Result};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    use windows::Win32::System::Threading::{
+        CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    use windows::core::HSTRING;
+
+    pub struct Listener(OwnedHandle);
+
+    fn name(lock: &File) -> Result<HSTRING> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The handle is open, and the call fills the struct it is given.
+        unsafe { GetFileInformationByHandle(HANDLE(lock.as_raw_handle()), &mut info) }?;
+        Ok(HSTRING::from(format!(
+            "Local\\Torflix-show-{:08x}-{:08x}{:08x}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        )))
+    }
+
+    impl Listener {
+        pub fn new(_data: &Path, lock: &File) -> Result<Self> {
+            // Resets itself when a wait ends. The new handle is ours to close.
+            unsafe {
+                let event = CreateEventW(None, false, false, &name(lock)?)?;
+                Ok(Self(OwnedHandle::from_raw_handle(event.0)))
+            }
+        }
+
+        /// Wait for a request. False if none can come any more.
+        pub fn wait(&self) -> bool {
+            // The event stays open as long as this listener.
+            let waited = unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), INFINITE) };
+            waited == WAIT_OBJECT_0
+        }
+    }
+
+    pub fn request(data: &Path) -> Result<()> {
+        let name = name(&super::open_lock(data)?)?;
+        // The new handle is ours to close.
+        let event = unsafe {
+            let event = OpenEventW(EVENT_MODIFY_STATE, false, &name)?;
+            OwnedHandle::from_raw_handle(event.0)
+        };
+        unsafe {
+            // Only the process the viewer just started may take the
+            // foreground. Pass that on before the first one tries.
+            if let Err(e) = AllowSetForegroundWindow(ASFW_ANY) {
+                log::warn!("The running Torflix may stay behind other windows: {e}");
+            }
+            SetEvent(HANDLE(event.as_raw_handle())).map_err(Error::from)
+        }
+    }
+}
+
+/// A socket in the data folder. Connecting is the whole request.
+#[cfg(target_os = "macos")]
+mod shows {
+    use std::fs::File;
+    use std::io::Result;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
+
+    pub struct Listener(UnixListener);
+
+    impl Listener {
+        pub fn new(data: &Path, _lock: &File) -> Result<Self> {
+            let path = data.join("torflix.sock");
+            // Left by the last process. This one holds the lock.
+            let _ = std::fs::remove_file(&path);
+            Ok(Self(UnixListener::bind(path)?))
+        }
+
+        /// Wait for a request. False if none can come any more.
+        pub fn wait(&self) -> bool {
+            self.0.accept().is_ok()
+        }
+    }
+
+    pub fn request(data: &Path) -> Result<()> {
+        UnixStream::connect(data.join("torflix.sock")).map(drop)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -50,5 +175,24 @@ mod tests {
         assert!(matches!(acquire(dir.path()), Err(Error::AlreadyRunning)));
         drop(first);
         assert!(acquire(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn a_second_launch_reaches_only_the_instance_of_its_data_folder() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert!(show_running(dir.path()).is_err());
+        let mut first = acquire(dir.path()).unwrap();
+        let mut stranger = acquire(other.path()).unwrap();
+        // Asked while the first is still starting, and by another spelling.
+        show_running(&dir.path().join(".")).unwrap();
+        let (send, shown) = mpsc::channel();
+        let to = send.clone();
+        first.on_show(move || to.send("first").is_ok());
+        stranger.on_show(move || send.send("stranger").is_ok());
+        let wait = Duration::from_secs(10);
+        assert_eq!(shown.recv_timeout(wait), Ok("first"));
+        show_running(dir.path()).unwrap();
+        assert_eq!(shown.recv_timeout(wait), Ok("first"));
+        assert!(shown.recv_timeout(Duration::from_millis(200)).is_err());
     }
 }
