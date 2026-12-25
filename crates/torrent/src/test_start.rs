@@ -18,9 +18,10 @@
 //! and the owner uses it meanwhile. So they run at idle priority: whatever
 //! else wants a processor gets it first. Priority does not help a program
 //! that shares a core with them, so they also stay off the first third of
-//! the processors, which are performance cores where there are two kinds.
+//! the processors, which are performance cores on the owner's desktop.
 //!
-//! What this changes holds for the running test program and what it starts.
+//! What this changes holds for the running test program. What it starts
+//! inherits the priority and the processors.
 use std::io::IsTerminal;
 
 use windows::Win32::System::Console::FreeConsole;
