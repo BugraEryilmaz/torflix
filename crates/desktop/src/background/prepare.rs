@@ -193,9 +193,10 @@ pub(super) fn rank(store: &Store, folder: &Path, done: Option<torflix_core::Work
 /// episode there is no room for any more goes, and so does all but the start
 /// of one that was left alone. When the cache is over the limit, more of a
 /// file than is planned goes next: until then it stays, since a viewer may be
-/// in the middle of it. Then the rest gives way as it is ranked. Entries in
-/// use are left alone. Nothing else may open one meanwhile.
-pub(super) fn tidy(env: &Env, limit: u64) {
+/// in the middle of it. Then the rest gives way as it is ranked, but for the
+/// entry `kept`. Entries in use are left alone and do not count. Nothing else
+/// may open one meanwhile.
+pub(super) fn tidy(env: &Env, limit: u64, kept: Option<&str>) {
     let folder = env.config.folder();
     if !folder.is_dir() {
         return;
@@ -232,16 +233,39 @@ pub(super) fn tidy(env: &Env, limit: u64) {
             log::warn!("Cannot give cache space back: {e:#}");
         }
     }
-    // Opening it trims it.
-    if used(&folder) > limit
-        && let Err(e) = Cache::open(&folder, limit)
-    {
-        log::warn!("Cache trim failed: {e}");
+    let cut = used(&folder);
+    if cut > limit {
+        // What is held is not counted: its room is taken off the limit.
+        let hold = kept.and_then(|key| Cache::hold(&folder, key));
+        let here = hold.as_ref().map_or(0, |entry| entry.size().unwrap_or(0));
+        // Opening it trims it.
+        if let Err(e) = Cache::open(&folder, limit.saturating_sub(here)) {
+            log::warn!("Cache trim failed: {e}");
+        }
     }
     let after = used(&folder);
     if after < before {
         log::info!("The media cache gave back {} MB", megabytes(before - after));
-        recheck(env);
+    }
+    cleared(env);
+}
+
+/// Episodes [`tidy`] took from the cache are not here any more. The ones it
+/// cut down still hold all that is planned of them.
+fn cleared(env: &Env) {
+    let folder = env.config.folder();
+    let marked = env.store.run_blocking(move |r| {
+        for plan in r.plans()? {
+            let entry = folder.join(&plan.info_hash);
+            let gone = !entry.is_dir() || (plan.rank.is_none() && !Cache::in_use(&entry));
+            if gone && matches!(plan.state, PlanState::Ready | PlanState::Partial) {
+                r.set_plan_state(&plan.info_hash, plan.file, PlanState::Stale, 0, 0, None)?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = marked {
+        log::warn!("Cannot check prepared episodes: {e:#}");
     }
 }
 
@@ -498,7 +522,7 @@ pub(super) fn prepare(
     // checked before it counts as ready.
     let playing = companion.playing.clone();
     let (done, _) = measure(env, &plan, &metainfo, playing.as_ref(), false);
-    if let Err(why) = make_room(env, &plan, plan.plan.bytes.saturating_sub(done)) {
+    if let Err(why) = make_room(env, &plan, &metainfo, plan.plan.bytes.saturating_sub(done)) {
         let state = if deep {
             PlanState::Ready
         } else {
@@ -540,10 +564,12 @@ pub(super) fn prepare(
     }
     let (done, assessment) = measure(env, &plan, &metainfo, playing.as_ref(), fetched.is_ok());
     drop(playing);
-    // The part that plays at once counts once its header was checked, now
-    // or when it became ready. Whatever stopped the rest, it stays ready.
+    // Checked now, or when it became ready.
+    let header_ok = header_ok || deep;
+    // The part that plays at once counts once its header was checked.
+    // Whatever stopped the rest, it stays ready.
     let (assessment, plays) = match assessment {
-        Assessment::Starts { .. } if header_ok || deep => (assessment, true),
+        Assessment::Starts { .. } if header_ok => (assessment, true),
         Assessment::Starts { seconds } => (Assessment::Partial { seconds }, false),
         other => (other, false),
     };
@@ -605,7 +631,7 @@ pub(super) fn prepare(
         Err(Stop::Failed(e)) => Err(e),
         Ok(()) => Ok(()),
     };
-    // Cached bytes alone never make it ready: this run must have read and
+    // Cached bytes alone never make it ready: a run must have read and
     // checked the header.
     if assessment == Assessment::Ready && !header_ok {
         set(PlanState::Waiting, done, None);
@@ -661,14 +687,20 @@ pub(super) fn prepare(
 /// Make room for `missing` more bytes of `plan`: the cache never holds more
 /// than its target for something that does not play yet. Says why when the
 /// disk has no room for them.
-fn make_room(env: &Env, plan: &PrefetchPlan, missing: u64) -> Result<(), String> {
+fn make_room(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], missing: u64) -> Result<(), String> {
     let folder = env.config.folder();
-    // What is here of it stays, and counts.
-    let hold = Cache::hold(&folder, &plan.info_hash);
-    let here = hold.as_ref().map_or(0, |entry| entry.size().unwrap_or(0));
+    let entry = folder.join(&plan.info_hash);
     let limit = target(env).min(free(env).unwrap_or(u64::MAX));
-    tidy(env, limit.saturating_sub(here + missing));
-    drop(hold);
+    let limit = limit.saturating_sub(missing);
+    // What is here of it stays, and counts. Of a season pack that plays only
+    // its own file does: what plays may exceed the target.
+    if Cache::in_use(&entry) {
+        let sizes = torflix_torrent::on_disk(&entry, metainfo).unwrap_or_default();
+        let here = sizes.get(plan.file).copied().unwrap_or(0);
+        tidy(env, limit.saturating_sub(here), None);
+    } else {
+        tidy(env, limit, Some(&plan.info_hash));
+    }
     match free_space(&folder) {
         Ok(free) if free < floor(env) + missing => Err(low(free)),
         _ => Ok(()),
@@ -1167,7 +1199,7 @@ fn fetch(
         while Cache::in_use(&entry) && !cancel.is_cancelled() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
-        tidy(env, target(env));
+        tidy(env, target(env), None);
     }
     // A swarm that never answered is told by all the time it was asked,
     // over its turns.

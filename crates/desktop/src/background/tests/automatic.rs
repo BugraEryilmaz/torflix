@@ -141,6 +141,9 @@ impl Place {
                     id: catalog,
                     episode: Some((1, n)),
                 };
+                if let Some(work) = r.work_for(&link)? {
+                    return Ok(work.id.0);
+                }
                 // Only its place in the library matters: any torrent will do.
                 let hash = format!("{:040x}", catalog * 1000 + i64::from(n));
                 let source = NewSource {
@@ -384,6 +387,69 @@ fn episodes_after_the_next_come_one_at_a_time() {
     assert_eq!(place.ready(row), [whole(3), whole(4), whole(5)]);
     assert_eq!(most, 3);
     assert_eq!(place.searches.searches.load(Ordering::SeqCst), 3);
+    block_on(background.stop());
+}
+
+/// With room for two of the three episodes that are coming, the third does
+/// not take the second one's: it would be dropped with it, and both fetched
+/// over and over.
+#[test]
+fn a_later_episode_never_takes_the_room_of_the_one_before() {
+    let mut place = Place::new();
+    let row = place.series("Row", &[400; 6], 2, false);
+    let hash = |i: usize| place.listings[i].info_hash.clone().unwrap();
+    assert!(
+        hash(1) > hash(2),
+        "the third sorts before the second, or this proves nothing: {} {}",
+        hash(1),
+        hash(2)
+    );
+    place.played(row, 1, 26);
+    place.played(row, 2, 2);
+    // 60 MiB for what is prepared.
+    let background = place.start(Place::device(80));
+    let whole = |n: u32| (n, "whole".to_owned());
+    until("two episodes to be here", || {
+        place.ready(row) == [whole(3), whole(4)]
+    });
+    for _ in 0..20 {
+        background.send(Command::Reconcile);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(place.ready(row), [whole(3), whole(4)]);
+        assert_eq!(place.plans(row).len(), 2);
+    }
+    assert!(place.cached() <= 80 * MIB);
+    block_on(background.stop());
+}
+
+/// Watching on through a season pack: its watched episodes make room for the
+/// next ones, and not what is prepared of another series.
+#[test]
+fn a_pack_s_watched_episodes_go_before_another_series() {
+    let mut place = Place::new();
+    let row = place.series("Row", &[400; 8], 2, true);
+    let other = place.series("Usual", &[400, 390], 1, false);
+    place.touched(other, 10);
+    place.played(row, 1, 26);
+    place.played(row, 2, 2);
+    let background = place.start(Place::device(110));
+    let whole = |n: u32| (n, "whole".to_owned());
+    until("three episodes and the other series to be here", || {
+        place.ready(row) == [whole(3), whole(4), whole(5)] && place.all_filled()
+    });
+    for n in 3..=5 {
+        place.played(row, n, 1);
+    }
+    background.send(Command::Reconcile);
+    until("the next three to be here", || {
+        assert!(
+            !place.ready(other).is_empty(),
+            "the other series keeps its start: {:?}",
+            place.plans(other)
+        );
+        place.ready(row) == [whole(6), whole(7), whole(8)] && place.all_filled()
+    });
+    assert!(place.cached() <= 110 * MIB, "{}", place.cached());
     block_on(background.stop());
 }
 

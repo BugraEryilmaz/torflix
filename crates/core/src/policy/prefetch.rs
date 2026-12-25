@@ -147,8 +147,9 @@ pub struct Want {
     pub rank: Rank,
     /// What is ready of it already.
     pub held: Option<Amount>,
-    /// It plays right now: its room is not counted.
-    pub playing: bool,
+    /// Its room is not counted: it plays right now, or it is not going to
+    /// be fetched.
+    pub free: bool,
 }
 
 /// How much what is prepared may take of a cache of `target` bytes, with
@@ -177,7 +178,7 @@ pub fn allot(wants: &[Want], room: u64) -> Vec<Option<Plan>> {
         if plan.bytes < had {
             return true;
         }
-        let more = if want.playing { 0 } else { plan.bytes - had };
+        let more = if want.free { 0 } else { plan.bytes - had };
         if more > left {
             return false;
         }
@@ -380,7 +381,7 @@ mod tests {
             amount,
             rank,
             held: None,
-            playing: false,
+            free: false,
         }
     }
 
@@ -390,7 +391,7 @@ mod tests {
         let used: u64 = wants
             .iter()
             .zip(&plans)
-            .filter(|(want, _)| !want.playing)
+            .filter(|(want, _)| !want.free)
             .filter_map(|(_, plan)| plan.as_ref())
             .map(|plan| plan.bytes)
             .sum();
@@ -474,7 +475,7 @@ mod tests {
     #[test]
     fn the_episode_that_plays_takes_no_room() {
         let playing = Want {
-            playing: true,
+            free: true,
             ..want(Rank::Next, Amount::Whole)
         };
         let next = want(Rank::Next, Amount::Whole);

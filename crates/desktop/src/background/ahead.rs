@@ -108,8 +108,7 @@ impl Watching {
 
 /// Keeps a prepared start in the cache for a moment.
 pub(super) struct Held {
-    pub entry: Entry,
-    pub cache: Cache,
+    pub _entry: Entry,
     pub until: Instant,
 }
 
@@ -286,8 +285,8 @@ impl Ready {
             return;
         };
         // A season pack is one cache entry. With the episode that was just
-        // watched in it, it can be far over the target, and it would grow
-        // by one with each episode: only the next one and what else is
+        // watched in it, it can take the cache far over its target, and it would
+        // grow by one with each episode: only the next one and what else is
         // prepared of it is kept.
         let (work, over) = (self.work, self.over);
         let pack = store.run_blocking({
@@ -309,7 +308,10 @@ impl Ready {
             }
         });
         if let Ok(Some((metainfo, mut kept))) = pack
-            && entry.size().is_ok_and(|size| size > cache.target())
+            && let Ok(others) = Cache::idle_at(cache.root())
+            && entry
+                .size()
+                .is_ok_and(|size| size + others > cache.target())
         {
             kept.push(file);
             let kept: Vec<_> = kept.into_iter().map(|f| (f, vec![(0, u64::MAX)])).collect();
@@ -318,8 +320,7 @@ impl Ready {
             }
         }
         *self.shared.held.lock().unwrap() = Some(Held {
-            entry,
-            cache,
+            _entry: entry,
             until: Instant::now() + HOLD,
         });
         let _ = self.commands.send(Command::Wake);
@@ -327,21 +328,15 @@ impl Ready {
 }
 
 impl Shared {
-    /// Let go of a start that nobody played in time, and trim what it kept.
+    /// Let go of a start that nobody played in time. Planning then brings the
+    /// cache back to its target, in the order things give way.
     pub(super) fn release_held(&self, commands: &std::sync::mpsc::Sender<Command>) {
         let mut held = self.held.lock().unwrap();
         let over = held.take_if(|held| Instant::now() >= held.until);
         drop(held);
-        if let Some(Held { entry, cache, .. }) = over {
-            let commands = commands.clone();
-            std::thread::spawn(move || {
-                drop(entry);
-                if let Err(e) = cache.trim() {
-                    log::warn!("Cache trim failed: {e}");
-                }
-                // The trim may have taken prepared starts.
-                let _ = commands.send(Command::Recheck);
-            });
+        if over.is_some() {
+            drop(over);
+            let _ = commands.send(Command::Reconcile);
         }
     }
 }

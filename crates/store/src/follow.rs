@@ -843,14 +843,19 @@ impl Repo<'_> {
                     params![info_hash, file as i64, work.0, plan.seconds],
                 )?;
             }
-            Some(_) => {
+            Some(saved) => {
+                // More of the file for the same seconds, once its runtime is
+                // known better: what was all of it is not any more.
+                let saved: Vec<(u64, u64)> = serde_json::from_str(&saved)?;
+                let start = |ranges: &[(u64, u64)]| ranges.first().map_or(0, |range| range.1);
+                let grown = start(&plan.ranges) > start(&saved);
                 self.tx.execute(
                     "UPDATE prefetch_plans SET work_id = ?3, ranges = ?4, bytes = ?5,
                          seconds = ?6,
                          state = CASE WHEN state IN ('ready', 'stale') THEN state
                              ELSE 'waiting' END,
                          done = CASE state WHEN 'ready' THEN min(done, ?7) ELSE 0 END,
-                         ready_seconds = CASE state WHEN 'ready' THEN min(ready_seconds, ?6)
+                         ready_seconds = CASE state WHEN 'ready' THEN min(ready_seconds, ?6 - ?9)
                              ELSE 0 END,
                          updated_ms = CASE state WHEN 'stale' THEN updated_ms ELSE ?8 END,
                          error = NULL
@@ -863,7 +868,8 @@ impl Repo<'_> {
                         plan.bytes as i64,
                         plan.seconds,
                         plan.length() as i64,
-                        now
+                        now,
+                        grown
                     ],
                 )?;
             }
@@ -1518,6 +1524,17 @@ mod tests {
             assert_eq!((saved.state, saved.ready_seconds), (PlanState::Ready, 180));
             assert!(!saved.filled());
             assert_eq!(saved.rank, Some(Rank::Next));
+            // Its runtime is known better, and the same minutes are more of it.
+            r.set_plan_state(&hash, 0, PlanState::Ready, 400, 300, None)?;
+            let measured = Plan {
+                ranges: vec![(0, 350), (900, 1000)],
+                bytes: 450,
+                seconds: 300,
+            };
+            r.save_plan(work, &hash, 0, &measured, Some(Rank::Next), &[b])?;
+            let saved = r.plan(&hash, 0)?.unwrap();
+            assert!(!saved.filled(), "{saved:?}");
+            r.set_plan_state(&hash, 0, PlanState::Ready, 200, 180, None)?;
             // Less of it is: all of that is here.
             r.save_plan(work, &hash, 0, &plan, Some(Rank::Other), &[b])?;
             let saved = r.plan(&hash, 0)?.unwrap();

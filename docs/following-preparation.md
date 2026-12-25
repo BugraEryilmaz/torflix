@@ -93,7 +93,7 @@ Migration 16 moved every profile to Automatic, whatever number it had. Whether a
 What is prepared shares three quarters of the media cache target, and never more than the disk has above the free space to keep (`prefetch::allot`):
 
 1. Every series gets 3 minutes of its next episode, so whole episodes never cost another series its start.
-2. Then each gets what it wants: the next episode of a series watched in a row first, then a new episode, then the later ones of a series watched in a row, then the usual starts. A whole episode that does not fit gets the usual 10 minutes, and a later one is not begun. So a small cache holds starts.
+2. Then each gets what it wants: the next episode of a series watched in a row first, then a new episode, then the later ones of a series watched in a row, in their order, then the usual starts. A whole episode that does not fit gets the usual 10 minutes, and a later one is not begun. So a small cache holds starts.
 3. Series left alone get their 5 minutes from what is left.
 4. What is here already and is not wanted any more, such as a new episode a month later, stays while there is room.
 
@@ -133,7 +133,7 @@ A search that found nothing a while ago is tried once more now.
 - **Room.** It counts towards the three quarters of the cache that prepared episodes may use, but the episode that plays does not. When there is no room for it, only the source is ready.
 - **Telling.** The viewer is not notified of the source or the start in the middle of the episode before it. Others who follow the series are, as always.
 
-**Afterwards.** When the episode ends or the viewer leaves, the transfer and a search still running for it stop. What arrived stays in the cache for at least 2 minutes, whatever the cache trims, so the next episode begins from it. Of a season pack that is over the cache target by itself, only the next episode and others that are planned are kept, and the watched episode goes. After that it is a prepared start like any other if the profile follows and prepares the series and this is its next episode, and otherwise an ordinary cache entry. The source stays the episode's library title.
+**Afterwards.** When the episode ends or the viewer leaves, the transfer and a search still running for it stop. What arrived stays in the cache for at least 2 minutes, whatever the cache trims, so the next episode begins from it. When the cache is over its target with the season pack that played, only the next episode and others that are planned are kept, and the watched episode goes. After that it is a prepared start like any other if the profile follows and prepares the series and this is its next episode, and otherwise an ordinary cache entry. The source stays the episode's library title.
 
 ## Activity
 

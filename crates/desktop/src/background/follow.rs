@@ -247,6 +247,8 @@ struct Wanted {
     /// The most any of them wants of it, and the best reason for it.
     amount: Amount,
     rank: Rank,
+    /// How far after the next episode it comes.
+    after: usize,
     owners: BTreeSet<ProfileId>,
     priority: i64,
 }
@@ -428,12 +430,16 @@ pub fn reconcile(env: &Env) -> Result<()> {
                                 runtime,
                                 amount: Amount::Seconds(0),
                                 rank: Rank::Untouched,
+                                after: usize::MAX,
                                 owners: BTreeSet::new(),
                                 priority: i64::MIN,
                             });
                     for person in preparers {
                         entry.owners.insert(person.profile);
-                        let later = person.coming.first() != Some(&number);
+                        let after = person.coming.iter().position(|n| *n == number);
+                        let after = after.unwrap_or_default();
+                        let later = after > 0;
+                        entry.after = entry.after.min(after);
                         entry.amount = entry.amount.max(person.amount);
                         entry.rank = entry.rank.max(person.habit.rank(later));
                         let recent = person
@@ -454,12 +460,18 @@ pub fn reconcile(env: &Env) -> Result<()> {
                 keep.insert(job.key());
             }
             let mut planned: BTreeSet<(String, usize)> = BTreeSet::new();
-            // The more urgent of equal rank gets room first.
+            // Of equal rank the more urgent gets room first. An episode goes
+            // before the ones after it whatever its urgency: they are only
+            // wanted while it is here whole, so they must not take its room.
             let mut wanted: Vec<((String, usize), Wanted)> = wanted.into_iter().collect();
-            wanted.sort_by_key(|(_, want)| std::cmp::Reverse(want.priority));
+            wanted.sort_by_key(|(_, want)| (want.after, std::cmp::Reverse(want.priority)));
             let mut wants = Vec::new();
             for ((info_hash, file), want) in &wanted {
                 let held = r.plan(info_hash, *file)?;
+                // The start of a series nobody touches is not fetched again
+                // once it had to go.
+                let gone = want.rank == Rank::Untouched
+                    && held.as_ref().is_some_and(|p| p.state == PlanState::Stale);
                 wants.push(Want {
                     size: want.size,
                     runtime: want.runtime,
@@ -472,7 +484,7 @@ pub fn reconcile(env: &Env) -> Result<()> {
                             true => Amount::Whole,
                             false => Amount::Seconds(p.ready_seconds),
                         }),
-                    playing: playing == Some(want.work),
+                    free: gone || playing == Some(want.work),
                 });
             }
             let granted = allot(&wants, room);
@@ -520,8 +532,7 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     }
                     _ => {}
                 }
-                // Nothing is fetched without room. And the start of a series
-                // nobody touches is not fetched again once it had to go.
+                // Nothing is fetched without room, nor for nobody.
                 let left_alone = want.rank == Rank::Untouched && saved.state == PlanState::Stale;
                 if rank.is_none() || left_alone {
                     continue;
@@ -589,7 +600,7 @@ pub fn reconcile(env: &Env) -> Result<()> {
             // What the plans say now holds for the cache as well. While
             // something uses it, that is done when it stops.
             if let Some(_quiet) = env.shared.quiet() {
-                prepare::tidy(env, limit);
+                prepare::tidy(env, limit, None);
             }
         })
 }
