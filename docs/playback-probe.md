@@ -60,6 +60,31 @@ Both fixtures repeat a four-second sequence for ten minutes at 24 fps. A line tr
 
 Redirect stdout to a local file for half-second samples. Compare elapsed playback time, A/V offset, video output and decoder drop counts at the start and end. Source and renderer target are separate readings. A PQ target is **not proof of physical HDR**. Check active OS color mode and swapchain signaling, then inspect the pattern on the panel. Keep OS settings unchanged.
 
+## Dolby Vision only
+
+Many 2160p web releases are Dolby Vision profile 5: the picture is stored in Dolby's IPT colours, with no HDR10 version under it, and metadata (the RPU) in every frame says how to turn it into light. A player that ignores the metadata shows purple and green. libmpv reads it, and its renderer turns the picture into BT.2020 PQ before anything else, so from there on it is an ordinary HDR10 picture: shown as such on an HDR display, tone mapped on an SDR one. Torflix sends no Dolby Vision signal to a display.
+
+`tools/dolby_vision.py` generates a profile 5 clip of 16 patches of known colour, the same patches as HDR10, the clip without its metadata and one whose metadata breaks half way. The metadata's curves are bent much further than an encoder would, so that ignoring any of them shows. They are fixtures of the player's tests ([README](../crates/player/tests/fixtures/README.md)).
+
+| Set-up | Decoder | Rendered, against the true light | Shown, against the HDR10 copy | The same without metadata |
+| --- | --- | --- | --- | --- |
+| Windows 11, RTX 4070 Ti, display in HDR | D3D11VA | 1.4 cd/m² | 1.1 cd/m² | 253 of 255 off |
+| The same | software | 1.4 cd/m² | 1.1 cd/m² | 253 of 255 off |
+| The same, output set to SDR | D3D11VA, software | 1.4 cd/m² | 1.7 of 255 | 175 of 255 off |
+| Windows Server 2025 without a GPU (WARP), SDR display | software | 1.4 cd/m² | 1.6 of 255 | 160 of 255 off |
+| M2 MacBook Air, macOS, HDR layer | VideoToolbox, software | 1.6 cd/m² | 3.5 cd/m² | 350 of 1023 PQ codes off |
+| The same, output set to SDR | VideoToolbox | – | 1.5 of 255 | 167 of 255 off |
+
+These are the worst differences in any colour of the 14 patches up to 80 cd/m², or of all 16 where the unit is steps of 255. "Rendered" is libmpv's 16-bit PQ screenshot, "shown" a `PrintWindow` capture of the video window, which is 8-bit and cannot tell what is brighter than about 80 cd/m². On the Mac it is what libmpv handed to its Metal layer, read back at 10 bits. In the 16-bit screenshot the two brightest patches, of 600 and 900 cd/m², are within 5 of 1023 PQ codes of the HDR10 copy. The HDR10 copy itself is up to 4.3 cd/m² from the true light, which is libmpv's peak detection drawing it a little too dark: without that both clips are within 0.6 cd/m² on the Mac. Changing the output from HDR to SDR and back while it played, which is what a move between two displays does, gave the same figures; a move between two real displays was not tried.
+
+What decides it is whether the metadata is in the frames: D3D11VA, VideoToolbox and software decoding all carry it. The player checks. `video-dec-params/colormatrix` reads `dolbyvision` when the metadata was there, so a file that says it is profile 5 is black from before its first frame is decoded until that frame is out and reads so. It is given up, with a message and the way to another source, when the metadata is missing from the start or after a seek, or cannot be read. A switch to such a file goes back to the one before. A frame without metadata of its own after one that had it is drawn with that one's, as FFmpeg hands it on. A file that does not say it is profile 5 and has no metadata either cannot be told from an ordinary one.
+
+`cargo test -p torflix-player` checks all of it, on Windows the colours too, in a window that is never shown. The CI runner is a Windows service, where Direct3D gets no swapchain, so there the colours are checked through Vulkan with the same renderer, and with D3D11VA's frames copied. That leaves out Direct3D's own drawing and decoding without a copy, so run it on a desktop too when libmpv is updated.
+
+On the Mac the display was asleep. The profile 5 clip and its HDR10 copy got the same layer (`ITUR_2100_PQ`, BGR10A2, EDR on, HDR10 metadata up to 1,000 cd/m²) and nearly the same pixels, so macOS has the same to show for both; that it does was not seen on the lit panel. To see it, play `dolby-vision.mkv` and `dolby-vision-hdr10.mkv` from the fixtures there: they should look alike, red, green, blue and cyan in the top row.
+
+Not measured: a clip made by Dolby's own encoder, since no published one with clear terms was found, AV1 in Dolby Vision only (profile 10), and AMD and Intel graphics.
+
 ## Evidence and limits
 
 - Windows 11 Education build 26300, DWM, RTX 4070 Ti driver 32.0.16.1692, Dell AW3423DW at 3440×1440 and 119 Hz. DxDiag reported active HDR and DXGI RGB full G2084 P2020. D3D11VA and gpu-next reported a BT.2020/PQ target for both PQ and SDR input. Tested the generated MKVs, tail-index MP4, seeking, pause, fullscreen, crop, Fit, Fill, zoom, pan, caption lift, reset and close.

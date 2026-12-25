@@ -939,9 +939,11 @@ fn score(
                 )),
             },
         }
-        if hdr == Hdr::DolbyVision {
+        // HEVC's was measured to play in its right colours wherever Torflix
+        // runs (docs/playback-probe.md). AV1's was not.
+        if hdr == Hdr::DolbyVision && t.codec == Some(Codec::Av1) {
             score -= 60;
-            let why = "Dolby Vision alone may not play correctly: an HDR10 release is safer";
+            let why = "Dolby Vision alone in AV1 may not play correctly: an HDR10 release is safer";
             note(&mut reasons, &mut notes, why.into());
         }
     } else if prefs.hdr == HdrChoice::Prefer && capability.hdr_output == Some(true) {
@@ -1537,6 +1539,34 @@ mod tests {
         assert_eq!(ranked[0].index, 0);
         assert!(matches!(ranked[1].tier, Tier::Rejected(_)));
         assert!(matches!(ranked[2].tier, Tier::Rejected(_)));
+    }
+
+    #[test]
+    fn dolby_vision_alone_is_marked_down_only_in_av1() {
+        let candidates = [
+            listing("t", "Film 2160p WEB-DL DV H.265", magnet('1')),
+            listing("t", "Film 2160p WEB-DL HDR10 H.265", magnet('2')),
+            listing("t", "Film 2160p WEB-DL DV", magnet('3')),
+            listing("t", "Film 2160p WEB-DL DV AV1", magnet('4')),
+            listing("t", "Film 2160p WEB-DL DV HDR10 AV1", magnet('5')),
+            listing("t", "Film 1080p WEB-DL H.264", magnet('6')),
+        ];
+        let capability = Capability {
+            display_height: Some(2160),
+            ..Default::default()
+        };
+        let auto = Preferences::default();
+        let ranked = rank(&candidates, &auto, &capability, &Want::default());
+        let of = |index: usize| ranked.iter().find(|r| r.index == index).unwrap();
+        let doubted = |index| of(index).notes.iter().any(|n| n.contains("Dolby Vision"));
+
+        assert_eq!(of(0).score, of(1).score, "as good as HDR10");
+        assert!(of(0).score > of(5).score, "and above 1080p");
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(doubted),
+            [false, false, false, true, false, false]
+        );
+        assert_eq!(of(4).score - of(3).score, 60);
     }
 
     #[test]

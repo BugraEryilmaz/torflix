@@ -31,3 +31,9 @@ clip bars-none 320x180 "$night" $x264
 clip bars-changing 320x180 "drawbox=h=22:color=black:t=fill:enable='not(between(t,30,37))',drawbox=y=158:h=22:color=black:t=fill:enable='not(between(t,30,37))',drawbox=h=4:color=black:t=fill,drawbox=y=176:h=4:color=black:t=fill" $x264
 clip bars-hdr 320x136 "$night,pad=320:180:0:22,format=yuv420p10le" -c:v libx265 -preset veryslow -crf 30 -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -x265-params "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited"
 ```
+
+`dolby-vision*.mkv` and `bars-dolby-vision.mkv` are for `../dolby_vision.rs` and `../../src/colours.rs`: flat patches of known colour, made by `tools/dolby_vision.py`, with no third-party content. `dolby-vision.mkv` is Dolby Vision profile 5, two seconds long. `dolby-vision-hdr10.mkv` has the same patches as HDR10, `dolby-vision-stripped.mkv` says it is profile 5 and has no metadata, and that of `dolby-vision-damaged.mkv` cannot be read from its second second on. `bars-dolby-vision.mkv` is a minute of patches with bars of 22 lines above and below. Regenerate them with NumPy and FFmpeg from the repository root:
+
+```sh
+python tools/dolby_vision.py crates/player/tests/fixtures
+```
