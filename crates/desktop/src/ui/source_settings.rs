@@ -506,6 +506,8 @@ impl Shell {
                     .debug_selector(|| "sources-settings-status".into())
                     .role(Role::Status)
                     .aria_label(fields.status.clone())
+                    // A long one wraps.
+                    .max_w_full()
                     .text_sm()
                     .text_color(rgb(0xff956b))
                     .child(fields.status.clone()),

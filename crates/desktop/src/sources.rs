@@ -320,8 +320,8 @@ impl Saved {
                 }
             }
         }
-        let mut at = new_at.unwrap_or(kept.len());
-        for indexer in listed.iter().filter(|i| !seen.contains(&i.id)) {
+        let new = listed.iter().filter(|i| !seen.contains(&i.id));
+        for (at, indexer) in (new_at.unwrap_or(kept.len())..).zip(new) {
             let label = free_label(&indexer.name, &kept);
             changes.added.push(label.clone());
             let endpoint = SavedEndpoint {
@@ -330,7 +330,6 @@ impl Saved {
                 ..Default::default()
             };
             kept.insert(at, endpoint);
-            at += 1;
         }
         self.torznab = kept;
         changes

@@ -126,7 +126,7 @@ fn a_connected_jackett_replaces_what_was_entered_by_hand(cx: &mut TestAppContext
                 Outcome::Failed("No answer within 60 s".into()),
             ),
         ] {
-            let mut health = Health::new(&format!("torznab:{label}"));
+            let mut health = Health::new(format!("torznab:{label}"));
             health.record(&outcome, 1);
             s.health.insert(health.provider.clone(), health);
         }
@@ -318,12 +318,21 @@ fn a_program_is_set_up_from_the_keyboard_at_every_text_size(cx: &mut TestAppCont
                 "{part} at {text_size}: {bounds:?}"
             );
         }
+        // What came of it wraps, however long it is.
+        shell.update(cx, |s, _| {
+            connected(&["1337x", "old", "all"]).save(&mut s.credentials);
+        });
+        connect(&shell, cx, ROOT, KEY);
+        assert!(status(&shell, cx).contains("twice: all."));
+        let said = cx.debug_bounds("sources-settings-status").expect("said");
+        assert!(said.right() <= px(900.), "at {text_size}: {said:?}");
         // From the address to the key to Connect, which Enter presses.
         shell.update(cx, |s, _| {
             let fields = &mut s.settings_page.sources;
             fields.program_url.text = ROOT.into();
             fields.program_key.text = "wrong".into();
         });
+        shell.update_in(cx, |s, window, cx| s.add_an_indexer(window, cx));
         cx.simulate_keystrokes("tab");
         cx.update(|window, cx| {
             let fields = &shell.read(cx).settings_page.sources;
