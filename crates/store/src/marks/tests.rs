@@ -489,15 +489,23 @@ fn a_rating_is_asked_of_what_was_finished_here() {
 
         // A no is for good for the movie, and until a later season ends for
         // the series.
-        r.decline_rating(ada, film, None)?;
-        r.decline_rating(ada, show, Some(1))?;
+        let decline = |id, season| -> Result<()> {
+            r.decline_rating(ada, id, season)?;
+            // What is finished next is later by the clock too.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        };
+        decline(film, None)?;
+        decline(show, Some(1))?;
         play(ada, reel, true)?;
         play(ada, parts[1], true)?;
         assert_eq!(asked(ada)?, [], "they were watched again");
         play(ada, parts[2], true)?;
         assert_eq!(asked(ada)?, [(show, Some(2))]);
-        r.decline_rating(ada, show, Some(2))?;
-        r.decline_rating(ada, show, Some(1))?;
+        // Asked after the first season's end, watched again since, the no
+        // is for the second's too: it was there to be answered.
+        play(ada, parts[1], true)?;
+        decline(show, Some(1))?;
         assert_eq!(asked(ada)?, []);
 
         // A rating answers, from wherever it came, and stays an answer once

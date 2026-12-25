@@ -222,7 +222,8 @@ impl Repo<'_> {
                  JOIN progress p ON p.profile_id = e.profile_id AND p.work_id = e.work_id
                  LEFT JOIN rating_declines d
                      ON d.profile_id = e.profile_id AND d.catalog_id = w.catalog_id
-             WHERE e.profile_id = ?1 AND e.kind = 'completed' AND e.at_ms > ?2 AND p.watched = 1
+             WHERE e.profile_id = ?1 AND e.kind = 'completed' AND p.watched = 1
+                 AND e.at_ms > max(?2, ifnull(d.at_ms, 0))
                  AND NOT EXISTS (SELECT 1 FROM title_marks m JOIN catalog_ids i
                          ON i.title_id = c.id AND i.value = CAST(m.tmdb_id AS TEXT)
                          AND i.provider = CASE c.kind WHEN 'movie' THEN 'tmdb-movie'
@@ -240,7 +241,8 @@ impl Repo<'_> {
         let mut asked = HashSet::new();
         let mut unrated = Vec::new();
         for (id, number, declined) in finished {
-            // Only the end of a later season asks again.
+            // Of what was finished since, only the end of a later season
+            // asks again.
             let season = number.map(|(season, _)| season);
             if declined.is_some_and(|d| season.is_none_or(|s| i64::from(s) <= d)) {
                 continue;
