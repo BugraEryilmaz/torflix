@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::catalog::TitleKind;
 use crate::policy::taste::Says;
 use crate::settings::Format;
@@ -14,8 +16,40 @@ use crate::settings::Format;
 /// A TMDB title: its kind and number.
 pub type Key = (TitleKind, u64);
 
-/// Titles of the history named as the reason.
-const NAMES: usize = 3;
+/// What ties a suggestion to the titles of the history that are its reason.
+/// A card claims no more than is known.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Tie {
+    /// They are alike by what they are.
+    #[default]
+    Alike,
+    /// The model learned that people who like the one watch the other.
+    Audience,
+    /// TMDB lists the one as related to the other, and does not say why.
+    Listed,
+}
+
+impl Tie {
+    /// As a card says it, before the names.
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::Alike => "Like",
+            Self::Audience => "Watched by fans of",
+            Self::Listed => "TMDB relates it to",
+        }
+    }
+}
+
+/// Titles of the history given as reasons, to choose from.
+const NAMES: usize = 8;
+/// Titles from which on a history says enough by itself, and how much being
+/// popular or of a genre that is watched then counts for what none of them
+/// speaks for.
+const ENOUGH: usize = 3;
+const ALONE: f64 = 0.3;
 
 /// A title of the profile's history, and how it counts.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +85,33 @@ pub struct Candidate {
     pub related: Vec<(Key, usize)>,
     /// Its place in the popular list, if listed.
     pub popular: Option<usize>,
+    /// What it is rated, from 1 to 10, and by how many people.
+    pub rating: Option<(f32, u32)>,
+    /// How much its being related to the history counts: 1, or less for one
+    /// of no genre the viewer watches.
+    pub counts: f64,
+}
+
+/// How far what people rate a title is from the usual, believed as much as
+/// there are of them.
+pub fn away((rating, votes): (f32, u32)) -> f64 {
+    /// The usual rating, and how many votes it takes to believe another.
+    const USUAL: f64 = 6.8;
+    const FEW: f64 = 200.;
+    let votes = f64::from(votes);
+    (f64::from(rating) - USUAL) * votes / (votes + FEW)
+}
+
+impl Candidate {
+    /// How much what speaks for it counts, by what most people think of it:
+    /// 1 for the usual rating and where nobody says.
+    fn standing(&self) -> f64 {
+        let Some(away) = self.rating.map(away) else {
+            return 1.;
+        };
+        // A poor one is seldom liked; the best do not suit everyone either.
+        1. + if away < 0. { 0.35 } else { 0.15 } * away.clamp(-2., 2.)
+    }
 }
 
 /// What the profile watched and what it should not be shown.
@@ -68,10 +129,9 @@ pub struct Taste {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Suggestion {
     pub key: Key,
-    /// The titles of the history that speak for it most, strongest first.
-    pub because: Vec<String>,
-    /// How many of them there are in all.
-    pub speak: usize,
+    /// The titles of the history that speak for it most, strongest first,
+    /// with how much each does.
+    pub because: Vec<(String, f64)>,
     /// Why, for one that no title of the history speaks for.
     pub note: Option<String>,
     pub score: f64,
@@ -116,7 +176,8 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
                 Some((past.weight() / (1. + *rank as f64 / 5.), *past))
             })
             .collect();
-        let related: f64 = speak.iter().map(|(part, _)| part).sum();
+        let related = speak.iter().map(|(part, _)| part).sum::<f64>();
+        let related = related * candidate.standing() * candidate.counts;
         speak.retain(|(part, _)| *part > 0.);
         speak.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.key.1.cmp(&b.1.key.1)));
         let liked: f64 = candidate
@@ -126,8 +187,12 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
             .sum();
         let popular = candidate
             .popular
-            .map_or(0., |r| 0.3 / (1. + r as f64 / 10.));
-        let score = related + 0.8 * (liked * 2.).min(1.) + popular;
+            .map_or(0., |r| 0.3 / (1. + r as f64 / 10.) * candidate.standing());
+        // Being popular and of a genre that is watched is said of many. Once
+        // there are titles to go by, what one of them speaks for comes first.
+        let enough = taste.history.len() >= ENOUGH && speak.is_empty();
+        let by_kind = if enough { ALONE } else { 1. };
+        let score = related + by_kind * (0.8 * (liked * 2.).min(1.) + popular);
         if score <= 0. {
             continue;
         }
@@ -139,7 +204,10 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
             .cloned();
         // What another device sent may have no name here.
         let named = speak.iter().filter(|(_, p)| !p.name.is_empty());
-        let because: Vec<String> = named.take(NAMES).map(|(_, p)| p.name.clone()).collect();
+        let because: Vec<(String, f64)> = named
+            .take(NAMES)
+            .map(|(part, p)| (p.name.clone(), *part))
+            .collect();
         let note = match (speak.is_empty(), chosen) {
             (false, _) => because
                 .is_empty()
@@ -152,7 +220,6 @@ pub fn recommend(candidates: &[Candidate], taste: &Taste, limit: usize) -> Vec<S
             Suggestion {
                 key: candidate.key,
                 because,
-                speak: speak.len(),
                 note,
                 score,
             },
@@ -231,6 +298,8 @@ mod tests {
                 .map(|(id, rank)| (movie(*id), *rank))
                 .collect(),
             popular,
+            rating: None,
+            counts: 1.,
         }
     }
 
@@ -254,8 +323,10 @@ mod tests {
         ];
         let picked = recommend(&candidates, &taste, 10);
         assert_eq!(ids(&picked), [101, 100]);
-        assert_eq!(picked[0].speak, 10);
-        assert_eq!(picked[0].because, ["Film 1", "Film 2", "Film 3"]);
+        let names: Vec<&str> = picked[0].because.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names.len(), NAMES, "of ten");
+        assert_eq!(names[..3], ["Film 1", "Film 2", "Film 3"]);
+        assert!(picked[0].because.is_sorted_by(|a, b| a.1 >= b.1));
         assert_eq!(picked[0].note, None);
     }
 
@@ -270,8 +341,8 @@ mod tests {
             candidate(101, &[], &[(1, 5)], None),
         ];
         let picked = recommend(&candidates, &taste, 10);
-        assert_eq!((picked[0].because.len(), picked[0].speak), (1, 2));
-        assert_eq!(picked[0].because, ["Named"]);
+        assert_eq!(picked[0].because.len(), 1);
+        assert_eq!(picked[0].because[0].0, "Named");
         assert!(picked[1].because.is_empty() && picked[1].note.is_some());
     }
 
@@ -315,7 +386,8 @@ mod tests {
         ];
         let picked = recommend(&candidates, &taste, 10);
         assert_eq!(ids(&picked), [11], "{picked:?}");
-        assert_eq!(picked[0].because, ["Night Train"]);
+        assert_eq!(picked[0].because.len(), 1);
+        assert_eq!(picked[0].because[0].0, "Night Train");
     }
 
     #[test]

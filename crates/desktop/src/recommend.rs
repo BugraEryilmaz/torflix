@@ -142,6 +142,10 @@ struct Input {
     shown: HashMap<Key, u32>,
     /// TMDB's numbers for IMDb's: see [`Fetch::Number`].
     numbers: HashMap<u32, u64>,
+    /// Of what genres films are, as far as their cards say.
+    films: HashMap<Key, Vec<String>>,
+    /// What TMDB's visitors rate titles, and how many did.
+    ratings: HashMap<Key, (f32, u32)>,
     now: i64,
 }
 
@@ -164,13 +168,21 @@ impl Input {
         let mut releases = Vec::new();
         for (seed, _) in RELEASED {
             for row in r.suggestions(&[seed.into()])? {
-                if let Some(card) = r.card(row.title.key())? {
-                    releases.push(Release {
-                        key: row.title.key(),
-                        name: card.title.name.clone(),
-                        told: described(&card),
-                    });
-                }
+                let told = match r.card(row.title.key())? {
+                    Some(card) => described(&card),
+                    // The list tells the most of it until its card is here.
+                    None => Described {
+                        overview: row.title.overview,
+                        genres: row.title.genres,
+                        year: row.title.year,
+                        ..Described::default()
+                    },
+                };
+                releases.push(Release {
+                    key: (row.title.kind, row.title.tmdb_id),
+                    name: row.title.name,
+                    told,
+                });
             }
         }
         let carded = r.carded()?;
@@ -180,6 +192,8 @@ impl Input {
             explore: settings.explore,
             shown: r.exposures(profile, now)?,
             numbers: r.imdb_links()?,
+            films: r.film_genres()?,
+            ratings: r.ratings()?,
             carded: history.iter().filter(|t| carded.contains(&t.key)).count(),
             exclude: left_out(r, profile, &history)?,
             genres: settings.genres,
@@ -209,11 +223,15 @@ impl Input {
             self.format,
             self.explore,
             self.numbers.len(),
+            self.films.len(),
+            self.ratings.len(),
         )
             .hash(&mut hash);
         format!("{:?} {:?}", self.history, self.genres).hash(&mut hash);
         for release in &self.releases {
-            (release.key.0.as_str(), release.key.1).hash(&mut hash);
+            // Its card tells more of it than the list did.
+            let told = release.told.makers.len() + release.told.cast.len();
+            (release.key.0.as_str(), release.key.1, told).hash(&mut hash);
         }
         hash.finish()
     }
@@ -231,9 +249,20 @@ impl Input {
     }
 }
 
-/// Titles that could be suggested without a model: those TMDB lists as
-/// related to any title of the history, and the popular ones.
-fn candidates(r: &Repo, input: &Input) -> Result<(Vec<Candidate>, Taste, HashMap<Key, TitleRef>)> {
+/// Titles that could be suggested without a model.
+#[derive(Default)]
+struct Lists {
+    /// Those TMDB lists as related to any title of the history, and the
+    /// popular ones.
+    found: Vec<Candidate>,
+    /// Those that came out lately.
+    fresh: Vec<Candidate>,
+    taste: Taste,
+    titles: HashMap<Key, TitleRef>,
+}
+
+fn candidates(r: &Repo, input: &Input) -> Result<Lists> {
+    let ratings = &input.ratings;
     let mut names: Vec<String> = input.history.iter().map(|t| seed_name(t.key)).collect();
     names.push(POPULAR.into());
     let mut titles: HashMap<Key, TitleRef> = HashMap::new();
@@ -247,6 +276,8 @@ fn candidates(r: &Repo, input: &Input) -> Result<(Vec<Candidate>, Taste, HashMap
                 genres: row.title.genres.clone(),
                 related: Vec::new(),
                 popular: None,
+                rating: ratings.get(&key).copied(),
+                counts: 1.,
             });
             found.len() - 1
         });
@@ -255,6 +286,21 @@ fn candidates(r: &Repo, input: &Input) -> Result<(Vec<Candidate>, Taste, HashMap
             None => found[at].popular = Some(row.position),
         }
         titles.entry(key).or_insert(row.title);
+    }
+    let mut fresh = Vec::new();
+    for (seed, _) in RELEASED {
+        for row in r.suggestions(&[seed.into()])? {
+            let key = row.title.key();
+            fresh.push(Candidate {
+                key,
+                genres: row.title.genres.clone(),
+                related: Vec::new(),
+                popular: Some(row.position),
+                rating: ratings.get(&key).copied(),
+                counts: 1.,
+            });
+            titles.entry(key).or_insert(row.title);
+        }
     }
     let mut history = Vec::new();
     for (title, says) in input.history.iter().zip(input.says()) {
@@ -276,7 +322,12 @@ fn candidates(r: &Repo, input: &Input) -> Result<(Vec<Candidate>, Taste, HashMap
         exclude: input.exclude.clone(),
         format: input.format,
     };
-    Ok((found, taste, titles))
+    Ok(Lists {
+        found,
+        fresh,
+        taste,
+        titles,
+    })
 }
 
 /// A shelf as it is saved: its name, what it is called, and what is on it.
@@ -290,6 +341,8 @@ fn saved(shelves: Vec<Shelf>) -> Vec<Kept> {
         because: Because {
             names: choice.why.names,
             speak: choice.why.speak,
+            tie: choice.why.tie,
+            kind: choice.why.kind,
             note: choice.why.note,
             line: choice.why.line,
             detail: choice
@@ -376,18 +429,19 @@ struct Tools {
     model: Option<Model>,
     index: Option<Index>,
     told: HashMap<Key, Described>,
-    lists: (Vec<Candidate>, Taste, HashMap<Key, TitleRef>),
+    lists: Lists,
 }
 
 impl Tools {
-    fn listed_only(&self, format: Format) -> Vec<Shelf> {
-        let (found, taste, titles) = &self.lists;
+    fn listed_only(&self, format: Format, index: Option<&Index>) -> Vec<Shelf> {
+        let lists = &self.lists;
         let taste = Taste {
             format,
-            ..taste.clone()
+            ..lists.taste.clone()
         };
-        let name = |key| titles.get(&key).map(|t| (t.name.clone(), t.year));
-        shelves::from_lists(found, &taste, name)
+        let name = |key| lists.titles.get(&key).map(|t| (t.name.clone(), t.year));
+        let history = &self.input.history;
+        shelves::from_lists(&lists.found, &lists.fresh, &taste, history, index, name)
     }
 
     /// The shelves, and IMDb's numbers of series that still lack TMDB's.
@@ -407,25 +461,31 @@ impl Tools {
             format: input.format,
             explore: input.explore,
             shown: &input.shown,
+            films: &input.films,
+            ratings: &input.ratings,
         };
         let Some(index) = index else {
             let made = match model {
                 Some(model) => shelves::from_model(model, &request, &self.told),
-                None => self.listed_only(input.format),
+                None => self.listed_only(input.format, None),
             };
             return (made, Vec::new());
         };
         let mut listed = Listed::default();
         if model.is_none() {
-            let of = |format| {
-                let first = self.listed_only(format).into_iter().next();
-                first.map_or(Vec::new(), |s| s.choices)
-            };
             if input.format.allows(TitleKind::Movie) {
-                listed.for_you = of(Format::Movies);
+                for shelf in self.listed_only(Format::Movies, Some(index)) {
+                    match shelf.id {
+                        NEW => listed.new = shelf.choices,
+                        FOR_YOU => listed.for_you = shelf.choices,
+                        _ => listed.lesser_known = shelf.choices,
+                    }
+                }
             }
             if input.format.allows(TitleKind::Series) {
-                listed.series = of(Format::Series);
+                let made = self.listed_only(Format::Series, Some(index)).into_iter();
+                let mut first = made.filter(|s| s.id == FOR_YOU);
+                listed.series = first.next().map_or(Vec::new(), |s| s.choices);
             }
         }
         let numberless = RefCell::new(Vec::new());
@@ -515,9 +575,16 @@ async fn gather(
     // What a title is comes from the index where it can.
     let mut told: HashMap<Key, Described> = HashMap::new();
     let mut unknown: Vec<Key> = Vec::new();
+    // The model knows who watches a film, but not what it is.
+    let mut films: Vec<Key> = Vec::new();
     for title in &input.history {
-        let known = model.as_ref().is_some_and(|m| m.find(title.key).is_some());
-        if known || title.verdict(now).is_none() {
+        if title.verdict(now).is_none() {
+            continue;
+        }
+        if model.as_ref().is_some_and(|m| m.find(title.key).is_some()) {
+            if title.key.0 == TitleKind::Movie {
+                films.push(title.key);
+            }
             continue;
         }
         match index
@@ -533,7 +600,7 @@ async fn gather(
     let (input, more, lists) = store
         .run(move |r| {
             let mut told = HashMap::new();
-            for key in asked {
+            for key in asked.into_iter().chain(films) {
                 if let Some(described) = describe(r, key)? {
                     told.insert(key, described);
                 }
@@ -873,10 +940,10 @@ pub fn due(
     if with.model || with.index {
         wanted.extend(with.unknown.iter().map(|key| Fetch::Card(*key)));
     }
+    if (films || !with.index) && old(RELEASED[0].0, LISTS_EVERY_MS)? {
+        wanted.push(Fetch::Released);
+    }
     if with.model {
-        if (films || !with.index) && old(RELEASED[0].0, LISTS_EVERY_MS)? {
-            wanted.push(Fetch::Released);
-        }
         let carded = r.carded()?;
         for (seed, _) in RELEASED {
             let listed = r.suggestions(&[seed.into()])?.into_iter();
@@ -924,13 +991,17 @@ pub struct Fetched {
     pub failure: Option<String>,
 }
 
+fn kind_of(kind: Kind) -> TitleKind {
+    match kind {
+        Kind::Movie => TitleKind::Movie,
+        Kind::Series => TitleKind::Series,
+    }
+}
+
 pub fn title_ref(suggested: tmdb::Suggested) -> TitleRef {
     let hit = suggested.hit;
     TitleRef {
-        kind: match hit.kind {
-            Kind::Movie => TitleKind::Movie,
-            Kind::Series => TitleKind::Series,
-        },
+        kind: kind_of(hit.kind),
         tmdb_id: hit.id,
         name: hit.name,
         year: hit.year,
@@ -944,10 +1015,7 @@ fn card(details: tmdb::Title) -> Card {
     let (makers, cast) = (details.makers(), details.cast());
     Card {
         title: TitleRef {
-            kind: match details.kind {
-                Kind::Movie => TitleKind::Movie,
-                Kind::Series => TitleKind::Series,
-            },
+            kind: kind_of(details.kind),
             tmdb_id: details.id,
             name: details.name,
             year: year(details.date.as_deref()),
@@ -976,21 +1044,28 @@ fn days_ago(now: i64, days: i64) -> String {
 }
 
 fn ask(http: &Http, key: &str, store: &Store, fetch: Fetch) -> Result<(), Trouble> {
-    let list = |listed: Vec<tmdb::Suggested>| -> Vec<TitleRef> {
-        listed.into_iter().map(title_ref).collect()
+    let save = |seed: String, listed: Vec<tmdb::Suggested>| {
+        store.run_blocking(move |r| {
+            let ratings = listed.iter().map(|s| (kind_of(s.hit.kind), s));
+            let ratings = ratings.map(|(kind, s)| ((kind, s.hit.id), s.rating, s.votes));
+            r.save_ratings(&ratings.collect::<Vec<_>>())?;
+            let titles: Vec<TitleRef> = listed.into_iter().map(title_ref).collect();
+            r.save_suggestions(&seed, &titles)
+        })
     };
     match fetch {
-        Fetch::Popular => {
-            let titles = list(meta::popular(http, key)?);
-            store.run_blocking(move |r| r.save_suggestions(POPULAR, &titles))?;
-        }
+        Fetch::Popular => save(POPULAR.into(), meta::popular(http, key)?)?,
         Fetch::Related((kind, id)) => {
-            let titles = list(meta::related(http, key, kind, id)?);
-            store.run_blocking(move |r| r.save_suggestions(&seed_name((kind, id)), &titles))?;
+            save(seed_name((kind, id)), meta::related(http, key, kind, id)?)?
         }
         Fetch::Card((kind, id)) => {
-            let card = card(meta::details(http, key, tmdb_kind(kind), id)?);
-            store.run_blocking(move |r| r.save_card(&card))?;
+            let details = meta::details(http, key, tmdb_kind(kind), id)?;
+            let rating = ((kind, details.id), details.rating, details.votes);
+            let card = card(details);
+            store.run_blocking(move |r| {
+                r.save_ratings(&[rating])?;
+                r.save_card(&card)
+            })?;
         }
         Fetch::Number(imdb) => {
             let id = format!("tt{imdb:07}");
@@ -1000,7 +1075,7 @@ fn ask(http: &Http, key: &str, store: &Store, fetch: Fetch) -> Result<(), Troubl
         Fetch::Released => {
             let now = torflix_store::now_ms();
             for ((seed, kind), days) in RELEASED.into_iter().zip(NEW_DAYS) {
-                let mut titles: Vec<TitleRef> = Vec::new();
+                let mut titles: Vec<tmdb::Suggested> = Vec::new();
                 for page in 1..=PAGES {
                     let found = meta::released(
                         http,
@@ -1016,12 +1091,12 @@ fn ask(http: &Http, key: &str, store: &Store, fetch: Fetch) -> Result<(), Troubl
                         page,
                     )?;
                     let last = found.len() < 20;
-                    titles.extend(list(found));
+                    titles.extend(found);
                     if last {
                         break;
                     }
                 }
-                store.run_blocking(move |r| r.save_suggestions(seed, &titles))?;
+                save(seed.into(), titles)?;
             }
         }
     }
@@ -1091,8 +1166,11 @@ pub fn why(r: &Repo, profile: ProfileId, key: Key) -> Result<Option<String>> {
         let Some(pick) = picks.into_iter().find(|p| p.key == key) else {
             continue;
         };
-        if let Some(line) = &pick.because.line {
-            return Ok(Some(format!("Suggested for you: {}", first_small(line))));
+        // On a shelf named after a title a card says no more than of what kind
+        // it is.
+        let told = |line: &&String| Some(*line) != pick.because.kind.as_ref();
+        if let Some(line) = pick.because.line.as_ref().filter(told) {
+            return Ok(Some(format!("Suggested for you: {}", lower(line))));
         }
         let names = pick.because.names.len();
         return Ok((names > 0).then(|| {
@@ -1100,36 +1178,38 @@ pub fn why(r: &Repo, profile: ProfileId, key: Key) -> Result<Option<String>> {
                 true => " titles of your history",
                 false => ", from your history",
             };
-            format!(
-                "Suggested for you: {}{more}",
-                lower(&reason(&pick.because, 3))
-            )
+            let because = Because {
+                line: None,
+                ..pick.because.clone()
+            };
+            format!("Suggested for you: {}{more}", lower(&reason(&because, 3)))
         }));
     }
     Ok(None)
 }
 
-fn first_small(text: &str) -> String {
-    text.replacen("The ", "the ", 1)
-}
-
+/// A reason as it goes on after other words. TMDB keeps its capitals, and so
+/// does what is named after a people or a place.
 fn lower(text: &str) -> String {
-    text.replacen("Like", "like", 1)
+    let first = text.split([' ', ',']).next().unwrap_or_default();
+    if first == "TMDB" || first == "Western" || shelves::is_from(first) {
+        return text.to_owned();
+    }
+    let mut rest = text.chars();
+    let first = rest.next().map(|c| c.to_lowercase().to_string());
+    first.unwrap_or_default() + rest.as_str()
 }
 
-/// Why a title was suggested, in a sentence part: "Like Dark, Severance and
-/// 12 more". `most` limits the names.
+/// Why a title was suggested, in a sentence part: "Crime drama, like The Wire
+/// and 12 more", "Watched by fans of Dark". `most` limits the names.
 pub fn reason(because: &Because, most: usize) -> String {
-    if let Some(line) = because.line.as_ref().filter(|_| most > 1) {
+    if let Some(line) = &because.line {
         return line.clone();
     }
     let names = &because.names[..because.names.len().min(most)];
-    let more = because.speak.saturating_sub(names.len());
-    match (names, more) {
-        ([], _) => because.note.clone().unwrap_or_default(),
-        ([one], 0) => format!("Like {one}"),
-        ([all @ .., last], 0) => format!("Like {} and {last}", all.join(", ")),
-        (names, more) => format!("Like {} and {more} more", names.join(", ")),
+    match names {
+        [] => because.note.clone().unwrap_or_default(),
+        names => shelves::named(names, because.speak, because.tie, because.kind.as_deref()),
     }
 }
 
@@ -1140,11 +1220,16 @@ mod tests {
 
     use super::*;
 
-    fn listed(tmdb_id: u64) -> TitleRef {
+    fn listed(nth: u64) -> TitleRef {
+        // With a number alone they would be parts of one story.
+        const NAMES: [&str; 8] = [
+            "Amber", "Coral", "Garnet", "Jade", "Onyx", "Opal", "Pearl", "Topaz",
+        ];
         TitleRef {
             kind: TitleKind::Movie,
-            tmdb_id,
-            name: format!("Film {tmdb_id}"),
+            // No real film is of such a number.
+            tmdb_id: 900_000_000 + nth,
+            name: NAMES[nth as usize - 1].into(),
             year: Some(2020),
             overview: String::new(),
             poster: None,

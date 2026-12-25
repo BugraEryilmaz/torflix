@@ -116,19 +116,25 @@ impl Features {
         }
     }
 
+    /// What a title that is not in the index has of the features there are,
+    /// in order, scaled as a series is. `about` are the terms of what it is
+    /// about.
+    pub fn told(&self, told: &Described, about: &[&str]) -> Vec<(u32, f32)> {
+        let mut names = facts(told);
+        names.extend(about.iter().map(|t| format!("trait:{t}")));
+        let some = names.iter().filter_map(|n| self.places.get(n).copied());
+        let mut some: Vec<(u32, f32)> = some.map(|f| (f, self.rarity[f as usize])).collect();
+        some.sort_unstable_by_key(|(f, _)| *f);
+        some.dedup_by_key(|(f, _)| *f);
+        let long = some.iter().map(|(_, r)| r * r).sum::<f32>().sqrt();
+        some.iter_mut().for_each(|(_, r)| *r /= long.max(1e-6));
+        some
+    }
+
     /// The same for a title that is not in the index.
-    pub fn want_told(&self, told: &Described, weight: f32, wants: &mut [f32]) {
-        let names = facts(told);
-        let some: Vec<u32> = names
-            .iter()
-            .filter_map(|n| self.places.get(n).copied())
-            .collect();
-        let long = some
-            .iter()
-            .map(|f| self.rarity[*f as usize].powi(2))
-            .sum::<f32>();
-        for f in some {
-            wants[f as usize] += weight * self.rarity[f as usize] / long.sqrt().max(1e-6);
+    pub fn want_told(&self, told: &Described, about: &[&str], weight: f32, wants: &mut [f32]) {
+        for (f, w) in self.told(told, about) {
+            wants[f as usize] += weight * w;
         }
     }
 
@@ -138,19 +144,27 @@ impl Features {
 
     /// From 0 for nothing in common to 1 for the same facts.
     pub fn alike(&self, a: usize, b: usize) -> f32 {
-        let (mut a, mut b) = (self.own(a).peekable(), self.own(b).peekable());
-        let mut sum = 0.;
-        while let (Some((x, v)), Some((y, w))) = (a.peek(), b.peek()) {
-            match x.cmp(y) {
-                std::cmp::Ordering::Less => drop(a.next()),
-                std::cmp::Ordering::Greater => drop(b.next()),
-                std::cmp::Ordering::Equal => {
-                    sum += v * w;
-                    a.next();
-                    b.next();
-                }
+        both(self.own(a), self.own(b))
+    }
+
+    pub fn alike_told(&self, a: usize, told: &[(u32, f32)]) -> f32 {
+        both(self.own(a), told.iter().copied())
+    }
+}
+
+fn both(a: impl Iterator<Item = (u32, f32)>, b: impl Iterator<Item = (u32, f32)>) -> f32 {
+    let (mut a, mut b) = (a.peekable(), b.peekable());
+    let mut sum = 0.;
+    while let (Some((x, v)), Some((y, w))) = (a.peek(), b.peek()) {
+        match x.cmp(y) {
+            std::cmp::Ordering::Less => drop(a.next()),
+            std::cmp::Ordering::Greater => drop(b.next()),
+            std::cmp::Ordering::Equal => {
+                sum += v * w;
+                a.next();
+                b.next();
             }
         }
-        sum
     }
+    sum
 }

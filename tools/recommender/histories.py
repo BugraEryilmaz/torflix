@@ -6,7 +6,8 @@ Writes three files that `torflix-evaluate` reads:
 
 people.jsonl   one person a line: what they played and rated, with when. They
                are numbered; no name is read or written.
-titles.jsonl   the titles the model knows, with their genres.
+titles.jsonl   the titles the model knows, with their genres, and what
+               Letterboxd's members rate films in place of TMDB's visitors.
 lists.jsonl    what stands in for TMDB's lists of related and popular titles,
                which may not be used here: the 20 titles most watched by the
                same people. It flatters whatever is made from them.
@@ -53,13 +54,24 @@ def people(work):
     print(f"{len(events)} people")
 
 
+def ratings(work):
+    """What Letterboxd's members rate films, from 1 to 10, and about how many
+    do on TMDB: it stands in for what TMDB's visitors rate them."""
+    films = pd.read_parquet(work / "lb_films.parquet", columns=["film_slug", "letterboxd_rating", "letterboxd_rating_count"])
+    films = films.dropna(subset=["letterboxd_rating", "letterboxd_rating_count"])
+    rows = zip(films.film_slug, films.letterboxd_rating, films.letterboxd_rating_count)
+    return {slug: [round(2 * float(rating), 1), int(count / 50)] for slug, rating, count in rows}
+
+
 def titles(work, all_titles):
-    vocab = all_titles.vocab
+    vocab, rated = all_titles.vocab, ratings(work)
     with open(work / "titles.jsonl", "w", encoding="utf-8") as out:
         for i, t in enumerate(vocab.itertuples()):
             names = [all_titles.names[f] for f in all_titles.feature[all_titles.at[i] : all_titles.at[i + 1]]]
             genres = [n[6:].title() for n in names if n.startswith("genre:")]
             row = dict(kind=t.kind, tmdb=int(t.tmdb), name=t.title, year=int(t.year), genres=genres, people=float(t.people))
+            if t.kind == "m" and t.film_slug in rated:
+                row["rating"] = rated[t.film_slug]
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 

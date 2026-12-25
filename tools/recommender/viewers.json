@@ -1,0 +1,85 @@
+[
+ {
+  "name": "Two tastes: gentle comedy and hard science fiction",
+  "format": "series",
+  "history": [
+   {"kind": "s", "name": "Ted Lasso", "year": 2020, "rating": 9.0, "days": 20},
+   {"kind": "s", "name": "Parks and Recreation", "year": 2009, "rating": 9.0, "days": 40},
+   {"kind": "s", "name": "Schitt's Creek", "year": 2015, "rating": 10.0, "days": 60},
+   {"kind": "s", "name": "The Good Place", "year": 2016, "rating": 8.0, "days": 80},
+   {"kind": "s", "name": "Abbott Elementary", "year": 2021, "rating": 8.0, "days": 100},
+   {"kind": "s", "name": "Detectorists", "year": 2014, "rating": 9.0, "days": 120},
+   {"kind": "s", "name": "The Expanse", "year": 2015, "rating": 10.0, "days": 140},
+   {"kind": "s", "name": "For All Mankind", "year": 2019, "rating": 9.0, "days": 160},
+   {"kind": "s", "name": "Battlestar Galactica", "year": 2004, "rating": 9.0, "days": 180},
+   {"kind": "s", "name": "Severance", "year": 2022, "rating": 9.0, "days": 200},
+   {"kind": "s", "name": "Dark", "year": 2017, "rating": 8.0, "days": 220},
+   {"kind": "s", "name": "Two and a Half Men", "year": 2003, "rating": 3.0, "days": 240},
+   {"kind": "s", "name": "Euphoria", "year": 2019, "days": 200, "stopped": true, "episodes": 2}
+  ]
+ },
+ {
+  "name": "A long history of films and series",
+  "format": "mixed",
+  "history": [
+   {"kind": "m", "name": "The Dark Knight", "year": 2008, "rating": 10.0, "days": 20},
+   {"kind": "m", "name": "Inception", "year": 2010, "rating": 9.0, "days": 40},
+   {"kind": "m", "name": "Interstellar", "year": 2014, "rating": 9.0, "days": 60},
+   {"kind": "m", "name": "The Lord of the Rings: The Fellowship of the Ring", "year": 2001, "rating": 9.0, "days": 80},
+   {"kind": "m", "name": "Iron Man", "year": 2008, "rating": 8.0, "days": 100},
+   {"kind": "m", "name": "The Avengers", "year": 2012, "rating": 8.0, "days": 120},
+   {"kind": "m", "name": "John Wick", "year": 2014, "rating": 8.0, "days": 140},
+   {"kind": "m", "name": "Dune", "year": 2021, "rating": 9.0, "days": 160},
+   {"kind": "m", "name": "Mad Max: Fury Road", "year": 2015, "rating": 9.0, "days": 180},
+   {"kind": "m", "name": "Knives Out", "year": 2019, "rating": 8.0, "days": 200},
+   {"kind": "m", "name": "Spirited Away", "year": 2001, "rating": 9.0, "days": 220},
+   {"kind": "m", "name": "La La Land", "year": 2016, "rating": 5.0, "days": 240},
+   {"kind": "m", "name": "Cats", "year": 2019, "rating": 2.0, "days": 260},
+   {"kind": "s", "name": "Breaking Bad", "year": 2008, "rating": 10.0, "days": 280},
+   {"kind": "s", "name": "Game of Thrones", "year": 2011, "rating": 9.0, "days": 300},
+   {"kind": "s", "name": "Stranger Things", "year": 2016, "rating": 8.0, "days": 320},
+   {"kind": "s", "name": "The Boys", "year": 2019, "rating": 8.0, "days": 340},
+   {"kind": "s", "name": "Arcane", "year": 2021, "rating": 10.0, "days": 360},
+   {"kind": "s", "name": "The Last of Us", "year": 2023, "rating": 9.0, "days": 380},
+   {"kind": "s", "name": "House of the Dragon", "year": 2022, "rating": 8.0, "days": 400},
+   {"kind": "s", "name": "Brooklyn Nine-Nine", "year": 2013, "rating": 8.0, "days": 420},
+   {"kind": "s", "name": "Emily in Paris", "year": 2020, "rating": 3.0, "days": 440}
+  ]
+ },
+ {
+  "name": "Three series only",
+  "format": "series",
+  "history": [
+   {"kind": "s", "name": "The Crown", "year": 2016, "rating": 9.0, "days": 20},
+   {"kind": "s", "name": "Downton Abbey", "year": 2010, "rating": 9.0, "days": 40},
+   {"kind": "s", "name": "Bridgerton", "year": 2020, "rating": 7.0, "days": 60}
+  ]
+ },
+ {
+  "name": "Crime, and tired of superheroes",
+  "format": "mixed",
+  "history": [
+   {"kind": "s", "name": "The Wire", "year": 2002, "rating": 10.0, "days": 20},
+   {"kind": "s", "name": "True Detective", "year": 2014, "rating": 9.0, "days": 40},
+   {"kind": "s", "name": "Happy Valley", "year": 2014, "rating": 9.0, "days": 60},
+   {"kind": "s", "name": "Broadchurch", "year": 2013, "rating": 8.0, "days": 80},
+   {"kind": "s", "name": "Mindhunter", "year": 2017, "rating": 9.0, "days": 100},
+   {"kind": "s", "name": "Better Call Saul", "year": 2015, "rating": 10.0, "days": 120},
+   {"kind": "s", "name": "The Bridge", "year": 2011, "rating": 9.0, "days": 140},
+   {"kind": "s", "name": "Arrow", "year": 2012, "rating": 2.0, "days": 160},
+   {"kind": "s", "name": "The Flash", "year": 2014, "rating": 3.0, "days": 180},
+   {"kind": "s", "name": "Gotham", "year": 2014, "rating": 4.0, "days": 200},
+   {"kind": "m", "name": "Heat", "year": 1995, "rating": 9.0, "days": 220},
+   {"kind": "m", "name": "Prisoners", "year": 2013, "rating": 9.0, "days": 240},
+   {"kind": "m", "name": "Zodiac", "year": 2007, "rating": 9.0, "days": 260},
+   {"kind": "m", "name": "Se7en", "year": 1995, "rating": 9.0, "days": 280},
+   {"kind": "m", "name": "Fargo", "year": 1996, "rating": 8.0, "days": 300}
+  ]
+ },
+ {
+  "name": "A new profile that only chose genres",
+  "format": "mixed",
+  "genres": ["Comedy", "Mystery"],
+  "history": []
+ }
+]

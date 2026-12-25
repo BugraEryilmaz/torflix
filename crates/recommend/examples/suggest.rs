@@ -63,14 +63,10 @@ fn main() -> Result<()> {
     for (name, picks) in shelves {
         println!("\n{name}");
         for pick in picks {
-            let because: Vec<&str> = pick.because.iter().map(|r| r.name.as_str()).collect();
+            let because = pick.because.iter().take(3);
+            let because: Vec<&str> = because.map(|r| r.name.as_str()).collect();
             let year = pick.year.map(|y| format!(" ({y})")).unwrap_or_default();
-            println!(
-                "  {}{year}: like {}, of {}",
-                pick.name,
-                because.join(", "),
-                pick.speak
-            );
+            println!("  {}{year}: like {}", pick.name, because.join(", "));
         }
     }
     Ok(())

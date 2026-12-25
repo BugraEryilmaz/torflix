@@ -626,7 +626,8 @@ fn suggestions_give_reasons_and_take_feedback(cx: &mut TestAppContext) {
     cx.simulate_accessibility_activation();
     assert_eq!(shelf_titles(&shell, cx), ["Recommended", "Library"]);
     let wing = label(&shell, cx, "Recommended", "Wing It");
-    assert!(wing.contains("Like Coastline"), "{wing}");
+    // A comedy is not like a drama for being on its list.
+    assert!(wing.contains("TMDB relates it to Coastline"), "{wing}");
     assert!(label(&shell, cx, "Recommended", "Spring").contains("Popular now"));
     assert!(card(&shell, cx, "Recommended", "Coastline").is_none());
 

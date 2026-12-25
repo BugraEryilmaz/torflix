@@ -6,7 +6,8 @@
 Changes one weight at a time and keeps what does better on the `val` people.
 What is made better is NDCG@20, plus the share of little-known series found,
 plus how much more often than by chance a wanted series is worth more than one
-as well known, over the replayed, the hidden and the simulated short histories
+as well known, plus the share of wanted series among the first cards of all
+shelves, over the replayed, the hidden and the simulated short histories
 alike: the first alone would settle on whatever is popular. The `test` people
 are never looked at here.
 """
@@ -26,9 +27,15 @@ STEPS = {
     "listed": [3, 6, 12, 24],
     "liked": [0, 0.1, 0.3, 0.6, 1],
     "fame": [0, 0.1, 0.3, 0.7, 1.5, 3],
+    "poor": [0, 1, 1.5, 2.5],
+    "habit": [0, 0.05, 0.1, 0.2],
     "against": [0, 0.1, 0.2, 0.5],
+    "dislike": [0, 0.1, 0.2, 0.4],
     "guess": [0.5, 0.8, 1],
-    "alike": [0, 0.25, 0.5, 1],
+    "alike": [0, 0.2, 0.5, 1],
+    "worthy": [0.25, 0.5, 1],
+    "usual": [0.25, 0.5, 1],
+    "close": [0, 0.2, 0.4, 0.8],
 }
 
 
@@ -62,7 +69,7 @@ def main():
         kinds = {}
         for row in rows:
             value = row["ndcg20"]["mean"] + row["little_known"]["mean"]
-            value += 0.5 * (row["fair"]["mean"] - 0.5)
+            value += 0.5 * (row["fair"]["mean"] - 0.5) + row["found"]["mean"]
             kinds.setdefault(row["task"].split()[0], []).append(value)
         return sum(sum(v) / len(v) for v in kinds.values()) / len(kinds)
 

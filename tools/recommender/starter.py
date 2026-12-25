@@ -1,5 +1,6 @@
 """Write crates/recommend/src/starter.json: the series a new viewer is asked
-about first, with TMDB and IMDb numbers taken from an index of the catalog.
+about first, with TMDB and IMDb numbers taken from an index of the catalog. And
+famous.json: the series most looked at there, none of which is little known.
 
     python starter.py INDEX
 
@@ -127,6 +128,10 @@ Rectify|2013|A man comes home after nineteen years on death row|redemption conte
 """
 
 
+# From how much looked at on, of 100, a series is not little known.
+FAMOUS = 88
+
+
 def index(path):
     raw = Path(path).read_bytes()
     size = struct.unpack("<Q", raw[:8])[0]
@@ -179,6 +184,10 @@ def main():
     lines = ",\n".join(json.dumps(o, ensure_ascii=False) for o in out)
     path.write_text(f"[\n{lines}\n]\n", encoding="utf-8", newline="\n")
     print(len(out), "series")
+    famous = sorted({s["tmdb"] for s in shows if s.get("tmdb") and s["fame"] >= FAMOUS})
+    path = traits.parent / "famous.json"
+    path.write_text(json.dumps(famous, separators=(",", ":")) + "\n", encoding="utf-8", newline="\n")
+    print(len(famous), "famous")
 
 
 if __name__ == "__main__":

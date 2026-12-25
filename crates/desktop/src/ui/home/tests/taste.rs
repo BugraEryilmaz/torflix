@@ -152,7 +152,7 @@ fn a_rating_from_a_card_changes_what_is_suggested(cx: &mut TestAppContext) {
     assert_eq!(said(&store, ada), [(movie, 1, None, What::Rating, 9)]);
     let now = labels(&shell, cx, "Recommended");
     assert!(
-        now[0].contains("Wing It Again") && now[0].contains("Like Wing It"),
+        now[0].contains("Wing It Again") && now[0].contains("TMDB relates it to Wing It"),
         "{now:?}"
     );
     assert_eq!(now.len(), 3, "it is not suggested itself: {now:?}");

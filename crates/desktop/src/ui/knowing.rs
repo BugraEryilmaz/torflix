@@ -18,7 +18,7 @@ use torflix_core::policy::suggest::Key;
 use torflix_core::policy::taste::{Opinion, SERIES_TRIED};
 use torflix_providers::Kind;
 use torflix_recommend::blend::{Detail, Origin};
-use torflix_recommend::{Index, quiz};
+use torflix_recommend::{Index, quiz, shelves};
 use torflix_store::{Comparison, Mark, Picked, Side, Vote, What};
 
 use crate::history::Found;
@@ -259,9 +259,15 @@ fn origin_name(origin: Origin) -> &'static str {
 /// How a suggestion came to be, in a line or two.
 fn explain(pick: &Picked) -> (String, String) {
     let because = &pick.because;
-    let why = match (&because.line, because.names.is_empty(), &because.note) {
-        (Some(line), ..) => format!("{line}. Goes with {}", because.names.join(", ")),
-        (None, false, _) => format!("Goes with {}", because.names.join(", ")),
+    let kind = because.kind.as_deref();
+    let named = || shelves::named(&because.names, because.names.len(), because.tie, kind);
+    let line = because
+        .line
+        .as_ref()
+        .filter(|line| Some(*line) != because.kind.as_ref());
+    let why = match (line, because.names.is_empty(), &because.note) {
+        (Some(line), ..) => format!("{line}. {}", named()),
+        (None, false, _) => named(),
         (None, true, Some(note)) => note.clone(),
         (None, true, None) => String::new(),
     };

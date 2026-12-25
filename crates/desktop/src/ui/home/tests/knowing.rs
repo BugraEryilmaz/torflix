@@ -28,7 +28,7 @@ fn catalog() -> Vec<u8> {
     let mut shows = Vec::new();
     let mut vectors = Vec::new();
     for (group, (genre, term)) in [
-        ("Mystery", "time-travel"),
+        ("Fantasy", "time-travel"),
         ("Comedy", "workplace"),
         ("Western", "frontier"),
     ]
@@ -60,10 +60,11 @@ fn catalog() -> Vec<u8> {
         tmdb: Some(OBSCURE),
         name: "The Hollow Clock".into(),
         premiered: Some("1994-01-01".into()),
-        genres: vec!["Mystery".into()],
+        genres: vec!["Fantasy".into()],
         traits: vec!["time-travel".into()],
         form: "Scripted".into(),
-        language: "is".into(),
+        language: "en".into(),
+        rating: Some(7.6),
         fame: 2,
         ..Show::default()
     });
@@ -124,8 +125,8 @@ fn an_obscure_series_reaches_the_viewer_it_suits(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     let folder = with_catalog(&shell, cx, "obscure");
-    watched_whole(&store, ada, 10_000, "Mystery 0");
-    watched_whole(&store, ada, 10_004, "Mystery 4");
+    watched_whole(&store, ada, 10_000, "Fantasy 0");
+    watched_whole(&store, ada, 10_004, "Fantasy 4");
     remake(&shell, cx);
     let key = (TitleKind::Series, OBSCURE);
     assert!(on_shelves(&shell, cx).contains(&key));
@@ -158,7 +159,7 @@ fn an_obscure_series_reaches_the_viewer_it_suits(cx: &mut TestAppContext) {
     let times = on_shelves(&shell, cx).iter().filter(|k| **k == key).count();
     assert_eq!(times, 1, "on one shelf only");
     let line = why[0].because.line.as_deref();
-    assert_eq!(line, Some("The time travel of Mystery 0"));
+    assert_eq!(line, Some("The time travel of Fantasy 0"));
 
     // Opened, it is looked up by its own number.
     shell.update_in(cx, |s, _, _| {
@@ -225,7 +226,7 @@ fn series_only_keeps_films_off_every_shelf(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     let folder = with_catalog(&shell, cx, "formats");
-    watched_whole(&store, ada, 10_000, "Mystery 0");
+    watched_whole(&store, ada, 10_000, "Fantasy 0");
     remake(&shell, cx);
     let has =
         |cx: &mut VisualTestContext, kind| on_shelves(&shell, cx).iter().any(|(k, _)| *k == kind);
@@ -324,13 +325,13 @@ fn a_few_answers_are_kept_and_count(cx: &mut TestAppContext) {
     }
 
     // A series of the catalog, found by name and rated before.
-    watched_whole(&store, ada, 10_000, "Mystery 0");
+    watched_whole(&store, ada, 10_000, "Fantasy 0");
     shell.update_in(cx, |s, window, cx| {
         s.load_marks(cx);
         s.knowing.query.focus.focus(window, cx);
     });
     cx.run_until_parked();
-    cx.simulate_input("mystery 0");
+    cx.simulate_input("fantasy 0");
     cx.run_until_parked();
     let hit = cx.debug_bounds("knowing-hit-0").expect("a result");
     cx.simulate_click(hit.center(), gpui::Modifiers::none());
@@ -460,7 +461,7 @@ fn lists_are_compared_blindly(cx: &mut TestAppContext) {
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     cx.simulate_accessibility_activation();
     let folder = with_catalog(&shell, cx, "compare");
-    watched_whole(&store, ada, 10_000, "Mystery 0");
+    watched_whole(&store, ada, 10_000, "Fantasy 0");
     remake(&shell, cx);
     let before = said(&store, ada);
     let picks = move |r: &torflix_store::Repo| r.picks(ada, recommend::FOR_YOU);
@@ -525,7 +526,7 @@ fn what_stood_in_sight_is_noted_until_it_is_opened(cx: &mut TestAppContext) {
     let (store, ada) = ada_store(false);
     let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
     let folder = with_catalog(&shell, cx, "shown");
-    watched_whole(&store, ada, 10_000, "Mystery 0");
+    watched_whole(&store, ada, 10_000, "Fantasy 0");
     remake(&shell, cx);
     let tomorrow = torflix_store::now_ms() + 86_400_000;
     let shown = || {

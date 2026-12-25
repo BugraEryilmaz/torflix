@@ -36,7 +36,7 @@ Keys on Home:
 
 Suggestions are made on this computer from the profile's whole history: every movie and series it watched here or elsewhere, how it rated them, and what it gave up on. [Recommendations](recommendations.md) describes what counts, how the shelves are filled from the [series catalog](catalog.md) and the model that can be chosen, and what they are made from without either.
 
-There are up to six shelves. **Recommended** is always there, and the others where there is a catalog or a model and enough to put on them. No title is on two of them. Each card says which titles of the history speak for it, such as **Like Dark, Severance and 12 more**, and the title's own page says so too.
+There are up to six shelves. **Recommended** is always there, and the others where there is enough to put on them. No title is on two of them. Each card says which titles of the history speak for it, such as **Like Dark, Severance and 2 more** or **Watched by fans of Dark**, and the title's own page says so too.
 
 They are saved when they are made, so Home shows the same ones offline. Favorites, titles on the watchlist, titles turned down and everything watched are left out. Favorites, the watchlist and dismissals are kept per profile in `title_feedback` by TMDB identity, so they apply whether or not the title is saved. Discover's results page shows the same suggestions under **Suggested for you** before anything is searched.
 
