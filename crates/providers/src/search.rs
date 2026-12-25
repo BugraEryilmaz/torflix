@@ -782,7 +782,7 @@ fn feed_source(http: &Http, feed: &FeedSource, request: &Request) -> Result<Vec<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -806,11 +806,11 @@ mod tests {
     }
 
     /// A response: status, extra header lines and body.
-    type Response = (u16, Vec<String>, Vec<u8>);
+    pub(crate) type Response = (u16, Vec<String>, Vec<u8>);
 
     /// Serve requests on a local port until the test ends. `route` sees
     /// the path and the whole request head.
-    fn serve(route: impl Fn(&str, &str) -> Response + Send + Sync + 'static) -> String {
+    pub(crate) fn serve(route: impl Fn(&str, &str) -> Response + Send + Sync + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let route = Arc::new(route);

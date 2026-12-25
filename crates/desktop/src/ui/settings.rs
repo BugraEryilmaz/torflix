@@ -529,6 +529,7 @@ impl Shell {
         }
         self.navigate(Page::Settings);
         self.reload_sources();
+        self.read_programs(None, cx);
         self.reload_sync(window, cx);
         self.load_taste(cx);
         self.settings_page.focus.focus(window, cx);
@@ -556,13 +557,14 @@ impl Shell {
         cx.notify();
     }
 
-    /// The steps to an indexer and the form for it, ready to be typed in.
+    /// The steps to the viewer's indexers and the form for them, ready to be
+    /// typed in.
     pub(crate) fn add_an_indexer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_page.unfolded.insert("add-indexer");
+        self.settings_page.unfolded.insert("add-program");
         self.settings_page.steps.show(&self.settings_page.scroll, 0);
         self.settings_page
             .sources
-            .torznab_label
+            .program_url
             .focus
             .focus(window, cx);
         cx.notify();
@@ -1181,7 +1183,7 @@ impl Shell {
             let unfolded = &mut this.settings_page.unfolded;
             if !unfolded.remove(id) {
                 unfolded.insert(id);
-                if id == "add-indexer" {
+                if matches!(id, "add-program" | "add-indexer") {
                     let page = &this.settings_page;
                     page.steps.show(&page.scroll, 0);
                 }

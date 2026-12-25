@@ -2,15 +2,24 @@
 //! preferences, and this device's providers. Torznab endpoints and feeds
 //! can carry keys in their addresses, so they live in the credential store
 //! and the page shows only their labels and hosts.
+//!
+//! The indexers of a Jackett or Prowlarr are read from it when it is
+//! connected, when Settings opens, on request, and by themselves a minute
+//! after Torflix starts and every hour from then on.
+
+use std::collections::HashMap;
+use std::time::Duration;
 
 use gpui::{
     App, Context, FocusHandle, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px, rgb,
 };
 use torflix_core::settings::{PEERTUBE_HOSTS_MAX, valid_host};
 use torflix_core::{HdrChoice, Quality};
+use torflix_providers::Failure;
+use torflix_providers::indexers::{self, Listing, Program};
 
 use crate::platform::credentials::Storage;
-use crate::sources::{self, Saved, SavedEndpoint, SavedFeed};
+use crate::sources::{self, Changes, Saved, SavedEndpoint, SavedFeed, SavedProgram};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::Shell;
@@ -34,9 +43,18 @@ const REGIONS: &[(&str, &str)] = &[
     ("JP", "Japan"),
 ];
 
+/// Programs are read this long after Torflix starts, which they never delay.
+const READ_AFTER: Duration = Duration::from_secs(60);
+/// And this often while it is open.
+const READ_EVERY: Duration = Duration::from_secs(60 * 60);
+/// Settings opened again within this time reads nothing.
+const READ_LATELY_MS: i64 = 60_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
     PeerTube,
+    ProgramUrl,
+    ProgramKey,
     TorznabLabel,
     TorznabUrl,
     TorznabKey,
@@ -48,6 +66,14 @@ pub struct SourceFields {
     pub peertube: Field,
     /// The first of the ways to something to play, where setup leads.
     pub choice: FocusHandle,
+    /// Shown as it is typed, but kept from screen readers as every address
+    /// here: one pasted can hold a key.
+    pub program_url: Field,
+    pub program_key: Field,
+    /// A program is being connected.
+    pub connecting: bool,
+    /// What reading each connected program last came to, by its address.
+    pub reads: HashMap<String, ProgramRead>,
     pub torznab_label: Field,
     pub torznab_url: Field,
     pub torznab_key: Field,
@@ -70,6 +96,45 @@ pub struct SourceFields {
     /// One per Torznab row, so the trust order can be changed from the
     /// keyboard.
     pub order: Vec<FocusHandle>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProgramRead {
+    reading: bool,
+    /// When it was last asked, and when it last answered.
+    asked_ms: i64,
+    read_ms: Option<i64>,
+    /// Why it did not answer the last time.
+    trouble: Option<&'static str>,
+    /// The last that changed in its list.
+    news: String,
+}
+
+/// Reads which indexers the program at an address has, with its key. Tests
+/// answer without the network.
+pub type ReadIndexers =
+    fn(&torflix_providers::Http, &str, &str) -> torflix_providers::Result<Listing>;
+
+#[cfg(not(test))]
+pub fn read_indexers(
+    http: &torflix_providers::Http,
+    root: &str,
+    key: &str,
+) -> torflix_providers::Result<Listing> {
+    indexers::read(http, root, key)
+}
+
+#[cfg(test)]
+pub fn read_indexers(
+    _: &torflix_providers::Http,
+    _: &str,
+    _: &str,
+) -> torflix_providers::Result<Listing> {
+    Err(torflix_providers::Error {
+        provider: "indexers",
+        failure: Failure::Network("tests use no network".into()),
+        body: String::new(),
+    })
 }
 
 /// Asks an indexer whether it answers. Tests answer without the network.
@@ -95,8 +160,7 @@ pub fn check_indexer(
 }
 
 /// Why an indexer did not answer, and what to look at.
-fn indexer_said(failure: &torflix_providers::Failure) -> &'static str {
-    use torflix_providers::Failure;
+fn indexer_said(failure: &Failure) -> &'static str {
     match failure {
         Failure::Unauthorized => "it refused the API key.",
         Failure::RateLimited(_) => "it has had too many requests for now.",
@@ -105,6 +169,65 @@ fn indexer_said(failure: &torflix_providers::Failure) -> &'static str {
         Failure::Timeout(_) => "it took too long to answer.",
         Failure::Status(_) => "it answered with an error.",
         Failure::Parse(_) => "what answers at that address is not an indexer.",
+    }
+}
+
+/// Why a program's indexers could not be read.
+fn program_said(failure: &Failure) -> &'static str {
+    match failure {
+        Failure::NotFound | Failure::Status(_) | Failure::Parse(_) => {
+            "what answers at that address is neither Jackett nor Prowlarr."
+        }
+        other => indexer_said(other),
+    }
+}
+
+/// Up to three of `labels`, and how many more there are.
+fn some_of(labels: &[String]) -> String {
+    let named = labels.iter().take(3).cloned().collect::<Vec<_>>();
+    match labels.len().saturating_sub(3) {
+        0 => named.join(", "),
+        more => format!("{} and {more} more", named.join(", ")),
+    }
+}
+
+/// What a program's list changed, for the viewer.
+fn told(changes: &Changes, program: Program) -> String {
+    let name = program.name();
+    let mut said = Vec::new();
+    if !changes.gone.is_empty() {
+        said.push(format!(
+            "Not asked any more, as {name} does not list them: {}.",
+            some_of(&changes.gone)
+        ));
+    }
+    if !changes.back.is_empty() {
+        said.push(format!("Asked again: {}.", some_of(&changes.back)));
+    }
+    if !changes.twice.is_empty() {
+        said.push(format!(
+            "Left out, as they asked the same indexers twice: {}.",
+            some_of(&changes.twice)
+        ));
+    }
+    said.join(" ")
+}
+
+fn indexers_count(count: usize) -> String {
+    match count {
+        1 => "1 indexer".into(),
+        n => format!("{n} indexers"),
+    }
+}
+
+/// Why an endpoint is not asked now, if so. `program` lists it.
+fn unasked(endpoint: &SavedEndpoint, program: Option<Program>) -> Option<&'static str> {
+    match (endpoint.gone, program) {
+        (true, Some(Program::Prowlarr)) => {
+            Some("Removed or turned off in Prowlarr: not asked until it is back")
+        }
+        (true, _) => Some("Removed from Jackett: not asked until it is back"),
+        (false, _) => endpoint.off.then_some("Turned off: not asked"),
     }
 }
 
@@ -125,6 +248,10 @@ impl SourceFields {
         Self {
             peertube: Field::new(cx.focus_handle(), 253, false),
             choice: cx.focus_handle(),
+            program_url: Field::new(cx.focus_handle(), 2048, false).private(),
+            program_key: Field::new(cx.focus_handle(), 256, true),
+            connecting: false,
+            reads: HashMap::new(),
             torznab_label: Field::new(cx.focus_handle(), 40, false),
             torznab_url: Field::new(cx.focus_handle(), 2048, true),
             torznab_key: Field::new(cx.focus_handle(), 256, true),
@@ -144,6 +271,8 @@ impl SourceFields {
     pub(crate) fn field(&mut self, input: Input) -> &mut Field {
         match input {
             Input::PeerTube => &mut self.peertube,
+            Input::ProgramUrl => &mut self.program_url,
+            Input::ProgramKey => &mut self.program_key,
             Input::TorznabLabel => &mut self.torznab_label,
             Input::TorznabUrl => &mut self.torznab_url,
             Input::TorznabKey => &mut self.torznab_key,
@@ -409,6 +538,229 @@ impl Shell {
         fields.status = format!("{label} {tried}{kept}").into();
     }
 
+    /// Connect the Jackett or Prowlarr typed in, once its indexers are read.
+    pub(crate) fn connect_program(&mut self, cx: &mut Context<Self>) {
+        if self.settings_page.sources.connecting {
+            return;
+        }
+        self.said_under("add-program");
+        let fields = &mut self.settings_page.sources;
+        let typed = [&fields.program_url, &fields.program_key].map(|f| f.text.clone());
+        let key = typed[1].trim().to_owned();
+        let Some(root) = indexers::root(&typed[0]) else {
+            fields.status = "Type the address the browser shows for Jackett or Prowlarr, such as \
+                             http://127.0.0.1:9117"
+                .into();
+            cx.notify();
+            return;
+        };
+        if key.is_empty() {
+            fields.status = "Paste its API key too".into();
+            cx.notify();
+            return;
+        }
+        fields.connecting = true;
+        fields.status = "Reading its indexers…".into();
+        let (http, read) = (self.http.clone(), self.read_indexers);
+        let reading = cx.background_spawn(async move { (read(&http, &root, &key), key) });
+        cx.spawn(async move |this, cx| {
+            let (answer, key) = reading.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.settings_page.sources.connecting = false;
+                shell.connected_program(answer, key, typed);
+                shell.said_under("add-program");
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn connected_program(
+        &mut self,
+        answer: torflix_providers::Result<Listing>,
+        key: String,
+        typed: [String; 2],
+    ) {
+        let listing = match answer {
+            Ok(listing) => listing,
+            Err(e) => {
+                self.settings_page.sources.status =
+                    format!("Not connected: {}", program_said(&e.failure)).into();
+                return;
+            }
+        };
+        let name = listing.program.name();
+        if listing.indexers.is_empty() {
+            self.settings_page.sources.status = match listing.program {
+                Program::Jackett => {
+                    "Not connected: Jackett answers, but it has no indexers. Add some there, then \
+                     press Connect again."
+                }
+                Program::Prowlarr => {
+                    "Not connected: Prowlarr answers, but it has no torrent indexer that is \
+                     turned on. Add one there, then press Connect again."
+                }
+            }
+            .into();
+            return;
+        }
+        let Some(changes) = self.take_listing(&listing, key) else {
+            return;
+        };
+        let fields = &mut self.settings_page.sources;
+        let kept = match fields.status.starts_with("Kept until") {
+            true => format!(" {}", fields.status),
+            false => String::new(),
+        };
+        let news = told(&changes, listing.program);
+        let read = ProgramRead {
+            asked_ms: torflix_store::now_ms(),
+            read_ms: Some(torflix_store::now_ms()),
+            ..Default::default()
+        };
+        fields.reads.insert(listing.root, read);
+        fields.status = format!(
+            "{name} is connected. Titles are looked for with its {} from now on. {news}{kept}",
+            indexers_count(listing.indexers.len()),
+        )
+        .trim_end()
+        .to_owned()
+        .into();
+        if [&fields.program_url.text, &fields.program_key.text] == [&typed[0], &typed[1]] {
+            fields.program_url.text.clear();
+            fields.program_key.text.clear();
+        }
+    }
+
+    /// Bring the saved endpoints in step with what a program lists, and what
+    /// that changed. None if the store cannot be read, which is said.
+    fn take_listing(&mut self, listing: &Listing, key: String) -> Option<Changes> {
+        self.reload_sources();
+        if self.settings_page.sources.unreadable.is_some() {
+            return None;
+        }
+        let mut saved = self.settings_page.sources.saved.clone();
+        let program = SavedProgram {
+            program: listing.program,
+            url: listing.root.clone(),
+            key,
+        };
+        let changes = saved.connect(program, &listing.indexers);
+        if saved != self.settings_page.sources.saved {
+            self.save_sources(saved);
+        }
+        Some(changes)
+    }
+
+    /// Read the connected programs again: the one at `only`, or all that were
+    /// not asked lately. Searches use what is saved, and never wait for this.
+    pub(crate) fn read_programs(&mut self, only: Option<&str>, cx: &mut Context<Self>) {
+        let now = torflix_store::now_ms();
+        for program in Saved::load(&self.credentials).programs {
+            let state = self
+                .settings_page
+                .sources
+                .reads
+                .entry(program.url.clone())
+                .or_default();
+            let due = match only {
+                Some(url) => url == program.url,
+                None => now - state.asked_ms >= READ_LATELY_MS,
+            };
+            if state.reading || !due {
+                continue;
+            }
+            state.reading = true;
+            state.asked_ms = now;
+            let asked = only.is_some();
+            let (http, read) = (self.http.clone(), self.read_indexers);
+            let reading = cx.background_spawn(async move {
+                let answer = read(&http, &program.url, &program.key);
+                (answer, program)
+            });
+            cx.spawn(async move |this, cx| {
+                let (answer, program) = reading.await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.program_read(answer, program, asked);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// `asked`: the viewer did.
+    fn program_read(
+        &mut self,
+        answer: torflix_providers::Result<Listing>,
+        program: SavedProgram,
+        asked: bool,
+    ) {
+        // Disconnected, or given another key, while it was asked.
+        let connected = Saved::load(&self.credentials).programs.contains(&program);
+        let fields = &mut self.settings_page.sources;
+        if !connected {
+            if let Some(state) = fields.reads.get_mut(&program.url) {
+                state.reading = false;
+            }
+            return;
+        }
+        let listing = answer.map_err(|e| program_said(&e.failure));
+        let listing = listing.and_then(|l| match l.program == program.program {
+            true => Ok(l),
+            false => Err("another program answers at that address."),
+        });
+        let before = fields.status.clone();
+        let changes = match &listing {
+            Ok(listing) => {
+                let changes = self.take_listing(listing, program.key);
+                // Its own line says what came of it, not the last form.
+                let fields = &mut self.settings_page.sources;
+                if fields.unreadable.is_none() && !fields.status.starts_with("Kept until") {
+                    fields.status = before;
+                }
+                changes
+            }
+            Err(_) => None,
+        };
+        let state = self.settings_page.sources.reads.entry(program.url);
+        let state = state.or_default();
+        state.reading = false;
+        state.trouble = listing.err();
+        if let Some(changes) = changes {
+            state.read_ms = Some(torflix_store::now_ms());
+            let mut news = told(&changes, program.program);
+            if !changes.added.is_empty() {
+                news = format!("New: {}. {news}", some_of(&changes.added));
+            }
+            // What the viewer has not seen yet stands until something else
+            // changes, or they ask.
+            if asked || !news.is_empty() {
+                state.news = news.trim_end().to_owned();
+            }
+        }
+    }
+
+    /// Read the programs by themselves now and then, but not in timed runs.
+    pub(crate) fn follow_programs(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut wait = READ_AFTER;
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = READ_EVERY;
+                if this.update(cx, |s, cx| s.read_programs(None, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Add the indexer typed in, once it has answered: one that does not is
     /// said here, with what was typed still there to correct.
     pub(crate) fn add_torznab(&mut self, cx: &mut Context<Self>) {
@@ -439,7 +791,22 @@ impl Shell {
             return;
         }
         let key = Some(fields.torznab_key.text.trim().to_owned()).filter(|k| !k.is_empty());
-        let endpoint = SavedEndpoint { label, url, key };
+        let endpoint = SavedEndpoint {
+            label,
+            url,
+            key,
+            ..Default::default()
+        };
+        if let Some(program) = fields.saved.program_of(&endpoint) {
+            let name = program.program.name();
+            self.settings_page.sources.status = format!(
+                "Not added: {name} is connected, and its indexers are read from it. Press Read \
+                 again above if this one is missing."
+            )
+            .into();
+            cx.notify();
+            return;
+        }
         let fields = &mut self.settings_page.sources;
         fields.silent = None;
         fields.status = format!("Asking {} whether it answers…", endpoint.label).into();
@@ -545,6 +912,7 @@ impl Shell {
         match self.settings_page.sources.field(input).key(event, cx) {
             Outcome::Submit => match input {
                 Input::PeerTube => self.add_peertube(window, cx),
+                Input::ProgramUrl | Input::ProgramKey => self.connect_program(cx),
                 Input::TorznabLabel | Input::TorznabUrl | Input::TorznabKey => self.add_torznab(cx),
                 Input::FeedLabel | Input::FeedUrl => self.add_feed(cx),
             },
@@ -691,7 +1059,17 @@ impl Shell {
             this.change_device(|d| d.torrents_allowed = !d.torrents_allowed, w, cx)
         }));
         let now = torflix_store::now_ms();
-        let mut health: Vec<_> = self.health.values().cloned().collect();
+        // An indexer that is not asked any more has nothing to say here.
+        let indexers = &self.settings_page.sources.saved;
+        let mut health: Vec<_> = self
+            .health
+            .values()
+            .filter(|h| match h.provider.strip_prefix("torznab:") {
+                Some(label) => indexers.asked().any(|e| e.label == label),
+                None => true,
+            })
+            .cloned()
+            .collect();
         // Those with something wrong first.
         health.sort_by(|a, b| (a.failures == 0, &a.provider).cmp(&(b.failures == 0, &b.provider)));
         let mut status = div().flex().flex_col().gap_1().text_sm();
@@ -787,6 +1165,109 @@ impl Shell {
             .child(short_setting("Working now", health))
     }
 
+    /// A connected Jackett or Prowlarr: how reading its indexers went, a
+    /// button to read them again and one to disconnect it.
+    fn program_row(
+        &self,
+        at: usize,
+        program: &SavedProgram,
+        saved: &Saved,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let state = self.settings_page.sources.reads.get(&program.url);
+        let state = state.cloned().unwrap_or_default();
+        let name = program.program.name();
+        let title = format!("{name} · {}", sources::host(&program.url));
+        let listed = saved
+            .torznab
+            .iter()
+            .filter(|e| !e.gone && program.holds(e).is_some())
+            .count();
+        let count = indexers_count(listed);
+        let ago = |ms| crate::ui::status::ago(ms, torflix_store::now_ms());
+        let mut said = match (state.reading, state.trouble, state.read_ms) {
+            (true, ..) => "Reading its indexers…".to_owned(),
+            (_, Some(why), _) => format!(
+                "Its list could not be read {}: {why} Those known are still asked.",
+                ago(state.asked_ms)
+            ),
+            (_, _, Some(read)) => format!("{count}, read {}.", ago(read)),
+            _ => format!("{count}."),
+        };
+        if !state.reading && !state.news.is_empty() {
+            said = format!("{said} {}", state.news);
+        }
+        let caution = !state.reading && state.trouble.is_some();
+        let url = program.url.clone();
+        let again = match state.reading {
+            true => style::busy(
+                "read-program",
+                "Reading…",
+                "Unavailable while its indexers are read",
+            ),
+            false => button_style(false)
+                .id(("read-program", at))
+                .debug_selector(move || format!("read-program-{at}"))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "Read the indexers of {title} again"
+                )))
+                .child("Read again")
+                .on_click(cx.listener(move |this, _, _, cx| this.read_programs(Some(&url), cx))),
+        };
+        let url = program.url.clone();
+        let disconnect = button_style(false)
+            .id(("disconnect-program", at))
+            .debug_selector(move || format!("disconnect-program-{at}"))
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!(
+                "Disconnect {title} and remove its indexers"
+            )))
+            .text_sm()
+            .child("Disconnect")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let mut saved = this.settings_page.sources.saved.clone();
+                saved.disconnect(&url);
+                this.settings_page.sources.said_at = "";
+                if this.save_sources(saved) {
+                    this.settings_page.sources.reads.remove(&url);
+                    this.settings_page.sources.status =
+                        format!("{name} is disconnected, and its indexers are removed").into();
+                }
+                cx.notify();
+            }));
+        div()
+            .id(("program-row", at))
+            .debug_selector(move || format!("program-row-{at}"))
+            .role(Role::Group)
+            .aria_label(SharedString::from(title.clone()))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(style::ROW))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .child(div().child(title))
+                    .child(
+                        div()
+                            .id(("program-status", at))
+                            .role(Role::Status)
+                            .aria_label(SharedString::from(said.clone()))
+                            .text_sm()
+                            .text_color(rgb(if caution { style::CAUTION } else { MUTED }))
+                            .child(said),
+                    ),
+            )
+            .child(again.flex_none().text_sm())
+            .child(disconnect.flex_none())
+    }
+
     /// The viewer's own sources: what is added in sight, and each form for
     /// another behind its button.
     pub(crate) fn own_sources_section(
@@ -842,6 +1323,8 @@ impl Shell {
         }
         for (i, endpoint) in saved.torznab.iter().enumerate() {
             let text = format!("{} · {}", endpoint.label, sources::host(&endpoint.url));
+            let program = saved.program_of(endpoint).map(|p| p.program);
+            let unasked = unasked(endpoint, program);
             let order =
                 |id: &'static str, glyph: &'static str, what: &str, by: isize, can: bool| {
                     let label = SharedString::from(format!("Move {} {what}", endpoint.label));
@@ -881,7 +1364,10 @@ impl Shell {
                     .id(("torznab-row", i))
                     .debug_selector(move || format!("torznab-row-{i}"))
                     .role(Role::ListItem)
-                    .aria_label(SharedString::from(format!("{}. {text}", i + 1)))
+                    .aria_label(SharedString::from(match unasked {
+                        Some(why) => format!("{}. {text}. {why}", i + 1),
+                        None => format!("{}. {text}", i + 1),
+                    }))
                     .aria_position_in_set(i + 1)
                     .aria_size_of_set(count)
                     .aria_keyshortcuts("Alt+Up Alt+Down")
@@ -919,17 +1405,39 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
                             .text_sm()
-                            .child(text.clone()),
+                            .when(unasked.is_some(), |row| row.text_color(rgb(MUTED)))
+                            .child(div().truncate().child(text.clone()))
+                            .children(unasked.map(|why| div().text_xs().child(why))),
                     )
                     .when(count > 1, |row| {
                         row.child(order("torznab-up", "↑", "up", -1, i > 0))
                             .child(order("torznab-down", "↓", "down", 1, i + 1 < count))
                     })
-                    .child(
-                        button_style(false)
+                    .child(match program {
+                        // Removed here, it would be back with the next read.
+                        Some(_) if !endpoint.gone => {
+                            let does = if endpoint.off { "Turn on" } else { "Turn off" };
+                            button_style(false)
+                                .id(("turn-torznab", i))
+                                .debug_selector(move || format!("turn-torznab-{i}"))
+                                .role(Role::Button)
+                                .aria_label(SharedString::from(format!("{does} {text}")))
+                                .text_sm()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut saved = this.settings_page.sources.saved.clone();
+                                    if let Some(endpoint) = saved.torznab.get_mut(i) {
+                                        this.settings_page.sources.said_at = "";
+                                        endpoint.off = !endpoint.off;
+                                    }
+                                    let _ = this.save_sources(saved);
+                                    cx.notify();
+                                }))
+                                .child(does)
+                        }
+                        _ => button_style(false)
                             .id(("remove-torznab", i))
+                            .debug_selector(move || format!("remove-torznab-{i}"))
                             .role(Role::Button)
                             .aria_label(SharedString::from(format!("Remove {text}")))
                             .text_sm()
@@ -943,9 +1451,15 @@ impl Shell {
                                 cx.notify();
                             }))
                             .child("Remove"),
-                    ),
+                    }),
             );
         }
+        let programs: Vec<_> = saved
+            .programs
+            .iter()
+            .enumerate()
+            .map(|(i, program)| self.program_row(i, program, &saved, cx))
+            .collect();
         let mut feeds = div().flex().flex_col().gap_2();
         for (i, feed) in saved.feeds.iter().enumerate() {
             let text = format!("{} · {}", feed.label, sources::host(&feed.url));
@@ -974,6 +1488,22 @@ impl Shell {
                     ),
             );
         }
+        let program_url = self.input(
+            Input::ProgramUrl,
+            "program-url",
+            "Address of Jackett or Prowlarr",
+            "http://127.0.0.1:9117",
+            window,
+            cx,
+        );
+        let program_key = self.input(
+            Input::ProgramKey,
+            "program-key",
+            "API key of Jackett or Prowlarr",
+            "API key",
+            window,
+            cx,
+        );
         let torznab_label = self.input(
             Input::TorznabLabel,
             "torznab-label",
@@ -1022,8 +1552,12 @@ impl Shell {
                 .child("Add")
         };
         let open = |id: &str| self.settings_page.unfolded.contains(id);
-        let (host_open, indexer_open, feed_open) =
-            (open("add-site"), open("add-indexer"), open("add-rss"));
+        let (host_open, program_open, indexer_open, feed_open) = (
+            open("add-site"),
+            open("add-program"),
+            open("add-indexer"),
+            open("add-rss"),
+        );
         // What each kind of viewer needs, before any form.
         let way = |id: &'static str, what: &'static str, needs: &'static str| {
             div()
@@ -1111,7 +1645,7 @@ impl Shell {
                         does(
                             "way-indexer-add",
                             "Show me how",
-                            "Show how to add an indexer",
+                            "Show how to add your indexers",
                         )
                         .on_click(cx.listener(|this, _, w, cx| this.add_an_indexer(w, cx))),
                     )
@@ -1148,7 +1682,7 @@ impl Shell {
                     .child(
                         // The form it unfolds to has the whole line.
                         folding_setting(
-                            indexer_open || count > 0,
+                            program_open || indexer_open || count > 0 || !programs.is_empty(),
                             "Torrent indexers",
                             // Takes the rest of the line, so the note wraps inside it.
                             div()
@@ -1157,45 +1691,82 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
+                                .children(programs)
                                 .child(torznab)
-                                .child(choices().child(self.fold(
-                                    "add-indexer",
-                                    "Add an indexer",
-                                    cx,
-                                )))
+                                .child(
+                                    choices()
+                                        .child(self.fold(
+                                            "add-program",
+                                            "Connect Jackett or Prowlarr",
+                                            cx,
+                                        ))
+                                        .child(self.fold("add-indexer", "Add one by hand", cx)),
+                                )
+                                .children(program_open.then(|| {
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(indexer_step(
+                                                    1,
+                                                    "Install Prowlarr or Jackett, both free, and \
+                                                     add the sites it should search.",
+                                                ))
+                                                .child(indexer_step(
+                                                    2,
+                                                    "Copy its address from the browser it opens \
+                                                     in. On this computer that is \
+                                                     http://127.0.0.1:9117 for Jackett and \
+                                                     http://127.0.0.1:9696 for Prowlarr.",
+                                                ))
+                                                .child(indexer_step(
+                                                    3,
+                                                    "Copy its API key. Jackett: at the top of its \
+                                                     page. Prowlarr: under Settings, General.",
+                                                ))
+                                                .child(indexer_step(
+                                                    4,
+                                                    "Paste both here. Torflix then asks each of \
+                                                     its indexers, and follows what you add or \
+                                                     remove there.",
+                                                )),
+                                        )
+                                        .child(program_url.min_w(px(190.)).flex_1())
+                                        .child(program_key.min_w(px(190.)).flex_1())
+                                        .child(match self.settings_page.sources.connecting {
+                                            true => crate::ui::style::busy(
+                                                "connect-program",
+                                                "Connecting…",
+                                                "Unavailable while its indexers are read",
+                                            ),
+                                            false => does(
+                                                "connect-program",
+                                                "Connect",
+                                                "Connect Jackett or Prowlarr",
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.connect_program(cx)
+                                            })),
+                                        })
+                                        .children(self.sources_said("add-program", cx))
+                                }))
                                 .children(indexer_open.then(|| {
                                     div()
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(indexer_step(
-                                            1,
-                                            "Install Prowlarr or Jackett, both free, and add the \
-                                             sites it should search.",
-                                        ))
-                                        .child(indexer_step(
-                                            2,
-                                            "Copy its address. Jackett: Copy Torznab Feed beside \
-                                             the site. Prowlarr: the Torznab address in the \
-                                             site's details.",
-                                        ))
-                                        .child(indexer_step(
-                                            3,
-                                            "Copy its API key. Jackett: at the top of the same \
-                                             page. Prowlarr: under Settings, General.",
-                                        ))
-                                        .child(indexer_step(
-                                            4,
-                                            "Paste both here, with a name to know it by. Add asks it \
-                                             for an answer first.",
-                                        )),
-                                )
+                                .child(div().w_full().child(note(
+                                    "add-indexer-note",
+                                    "For an indexer that is not in a Jackett or Prowlarr of \
+                                     yours: its Torznab address and API key, with a name to know \
+                                     it by. Add asks it for an answer first.",
+                                )))
                                 .child(torznab_label.min_w(px(120.)).w(px(130.)))
                                 .child(torznab_url.min_w(px(190.)).flex_1())
                                 .child(torznab_key.min_w(px(190.)).flex_1())
@@ -1249,11 +1820,17 @@ impl Shell {
                     .gap_2()
                     .child(hosts.child(self.fold("add-site", "Add a site", cx)))
                     .children(host_open.then(|| {
-                        div().flex().flex_wrap().gap_2().child(add_host).child(
-                            add("add-peertube", "Add PeerTube instance")
-                                .on_click(cx.listener(|this, _, w, cx| this.add_peertube(w, cx))),
-                        )
-                        .children(self.sources_said("add-site", cx))
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(add_host)
+                            .child(
+                                add("add-peertube", "Add PeerTube instance").on_click(
+                                    cx.listener(|this, _, w, cx| this.add_peertube(w, cx)),
+                                ),
+                            )
+                            .children(self.sources_said("add-site", cx))
                     })),
             ))
             .children(self.sources_said("", cx))
