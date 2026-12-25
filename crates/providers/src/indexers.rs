@@ -117,8 +117,8 @@ pub fn root(address: &str) -> Option<String> {
     }
     // Either may be served under a path of the viewer's own: it ends where
     // one of the program's pages begins.
-    const PAGES: [&str; 8] = [
-        "ui", "api", "add", "history", "indexers", "search", "settings", "system",
+    const PAGES: [&str; 9] = [
+        "ui", "api", "add", "history", "indexers", "login", "search", "settings", "system",
     ];
     let path = segments(&url);
     let own = path
@@ -143,10 +143,13 @@ pub fn place(url: &str) -> Option<Place> {
         && path.get(start + 4) == Some(&"results")
     {
         let id = path[start + 3];
-        return Some(Place {
+        let many =
+            id == "all" || id.contains([':', '!']) || id.to_ascii_lowercase().contains("%3a");
+        // Another ID that is not read from the list is left as it is.
+        return (many || valid_id(id)).then(|| Place {
             program: Program::Jackett,
             root: at(&url, &path[..start]),
-            id: (valid_id(id) && id != "all").then(|| id.to_owned()),
+            id: (!many).then(|| id.to_owned()),
             key,
         });
     }
@@ -206,6 +209,7 @@ pub fn read(http: &Http, root: &str, key: &str) -> Result<Listing> {
             if matches!(
                 e.failure,
                 Failure::Unauthorized
+                    | Failure::Status(500..)
                     | Failure::RateLimited(_)
                     | Failure::Network(_)
                     | Failure::Timeout(_)
@@ -420,6 +424,8 @@ mod tests {
             let e = read(&http, &root, "k3y").unwrap_err();
             let said = format!("{e} {e:?}");
             assert!(!said.contains("s3cret") && !said.contains("k3y"), "{said}");
+            // Trouble there is not taken for another program.
+            assert_eq!(matches!(e.failure, Failure::Status(500)), status == 500);
         }
         // Nothing listens there.
         let e = read(&http, "http://127.0.0.1:1", "k3y").unwrap_err();
@@ -451,6 +457,10 @@ mod tests {
                 "http://nas:9117/jackett",
             ),
             ("http://nas/prowlarr/12/api", "http://nas/prowlarr"),
+            (
+                "http://127.0.0.1:9696/login?returnUrl=/",
+                "http://127.0.0.1:9696",
+            ),
             (
                 "https://nas/prowlarr/settings/general",
                 "https://nas/prowlarr",
@@ -492,6 +502,11 @@ mod tests {
                 Some((Program::Prowlarr, nas(), Some("7".into()), Some("k".into())))
             );
         }
+        // One that Torflix does not list is not taken for many.
+        assert_eq!(
+            of("http://nas:9117/api/v2.0/indexers/my.own/results/torznab/"),
+            None
+        );
         // Prowlarr's stub, and addresses of neither.
         assert_eq!(of("http://nas:9117/0/api"), None);
         assert_eq!(of("https://idx.example/api?apikey=k"), None);

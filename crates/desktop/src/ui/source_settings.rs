@@ -175,7 +175,7 @@ fn indexer_said(failure: &Failure) -> &'static str {
 /// Why a program's indexers could not be read.
 fn program_said(failure: &Failure) -> &'static str {
     match failure {
-        Failure::NotFound | Failure::Status(_) | Failure::Parse(_) => {
+        Failure::NotFound | Failure::Parse(_) => {
             "what answers at that address is neither Jackett nor Prowlarr."
         }
         other => indexer_said(other),

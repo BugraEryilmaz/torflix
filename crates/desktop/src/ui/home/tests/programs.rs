@@ -198,7 +198,7 @@ fn what_went_wrong_is_said_and_nothing_is_saved(cx: &mut TestAppContext) {
     cx.simulate_accessibility_activation();
     at_sources(&shell, cx, Saved::default());
     type Case = (fn(&Http, &str, &str) -> Result<Listing>, &'static str);
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
         (
             |_, _, _| failed(Failure::Network("refused".into())),
             "Not connected: nothing answers at that address. Is Prowlarr or Jackett running?",
@@ -206,6 +206,10 @@ fn what_went_wrong_is_said_and_nothing_is_saved(cx: &mut TestAppContext) {
         (
             |_, _, _| failed(Failure::Unauthorized),
             "Not connected: it refused the API key.",
+        ),
+        (
+            |_, _, _| failed(Failure::Status(500)),
+            "Not connected: it answered with an error.",
         ),
         (
             |_, _, _| failed(Failure::Parse("x".into())),
