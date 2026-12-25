@@ -647,6 +647,7 @@ impl Shell {
             Some((season, number)) => format!("S{season} E{number} · {}", show.episode),
             None => String::new(),
         };
+        let left = show.left.map(|left| left.label()).unwrap_or_default();
         let mut detail = said.detail.clone();
         if let Some(from) = &show.moved_from {
             detail = format!("{detail} It moved from {from}.").trim().to_owned();
@@ -663,6 +664,7 @@ impl Shell {
             said.short.as_str(),
             detail.as_str(),
             arriving.as_str(),
+            left.as_str(),
         ]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -779,6 +781,9 @@ impl Shell {
                                 .truncate()
                                 .child(episode),
                         )
+                    })
+                    .when(!left.is_empty(), |words| {
+                        words.child(div().text_xs().text_color(rgb(0xd2d1e4)).child(left))
                     })
                     .when(!detail.is_empty(), |words| {
                         words.child(div().text_xs().text_color(rgb(MUTED)).child(detail))

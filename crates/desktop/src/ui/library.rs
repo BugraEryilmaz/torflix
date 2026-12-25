@@ -80,6 +80,9 @@ pub struct Work {
     pub badge: Option<Badge>,
     /// The finished download whose own file is to play, and nothing else.
     pub copy: Option<i64>,
+    /// How many episodes of its series are left to watch, on the card of the
+    /// one the viewer is at: "8 left in season 2".
+    pub left_of_series: Option<SharedString>,
 }
 
 /// What a card stands for on its shelf.
@@ -169,6 +172,9 @@ impl Work {
         if let Some(progress) = self.progress().filter(|p| *p > 0.) {
             label += &format!(", {:.0}% watched", progress * 100.);
         }
+        if let Some(left) = &self.left_of_series {
+            label += &format!(", {left}");
+        }
         if self.watched {
             label += ", watched";
         }
@@ -203,6 +209,7 @@ impl Work {
             suggestion: false,
             badge: None,
             copy: None,
+            left_of_series: None,
         }
     }
 
@@ -233,6 +240,7 @@ impl Work {
             suggestion: false,
             badge: None,
             copy: None,
+            left_of_series: None,
         }
     }
 }
@@ -257,6 +265,10 @@ pub struct Saved {
     /// How ready a followed series' episode is to go on, for the cards of
     /// Continue Watching.
     pub badges: std::collections::HashMap<WorkId, Badge>,
+    /// How many episodes are left to watch of each series that has any.
+    pub left: std::collections::HashMap<CatalogId, SharedString>,
+    /// When the next episode of a started or followed series airs.
+    pub airs: Option<i64>,
     pub up_next: Vec<Work>,
     pub newly: Vec<Work>,
     pub coming: Vec<Work>,
@@ -309,6 +321,7 @@ fn sample(id: u64, title: &str, detail: String) -> Work {
         suggestion: false,
         badge: None,
         copy: None,
+        left_of_series: None,
     }
 }
 
@@ -397,6 +410,11 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
             None => true,
         }
     });
+    for work in &mut continuing {
+        let open = work.open.as_ref().filter(|open| open.episode.is_some());
+        let catalog = open.and_then(|open| open.catalog);
+        work.left_of_series = catalog.and_then(|id| saved.left.get(&id).cloned());
+    }
     let (library, folded) = one_per_series(saved.library.iter().map(card).collect());
     let mut shelves = Vec::new();
     if samples == 0 {

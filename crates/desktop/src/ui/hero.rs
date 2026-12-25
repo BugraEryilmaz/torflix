@@ -161,8 +161,10 @@ impl Shell {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_3()
+                    .gap_x_3()
+                    .gap_y_1()
                     .child(
                         div()
                             .text_xs()
@@ -172,7 +174,14 @@ impl Shell {
                     )
                     .when_some(work.badge.clone(), |row, badge| {
                         row.child(style::pill(badge.text, badge.tone))
-                    }),
+                    })
+                    .children(work.left_of_series.clone().map(|left| {
+                        div()
+                            .debug_selector(|| "lead-left".into())
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(left)
+                    })),
             )
             .child(
                 div()

@@ -3,7 +3,9 @@
 //! follows, finds, jobs and prepared starts.
 
 use torflix_core::policy::download::State as DownloadState;
-use torflix_core::policy::follow::{Number, Readiness, available_from, find, next_episode};
+use torflix_core::policy::follow::{
+    Left, Number, Readiness, available_from, find, left, next_episode,
+};
 use torflix_core::policy::jobs::Job;
 use torflix_core::policy::prefetch;
 use torflix_core::{DeviceSettings, ProfileId, WorkId};
@@ -18,6 +20,8 @@ pub struct Show {
     /// The episode to watch next.
     pub next: Option<Number>,
     pub episode: String,
+    /// How many aired episodes it is behind.
+    pub left: Option<Left>,
     pub readiness: Readiness,
     /// The library title of the next episode, which Play opens.
     pub work: Option<WorkId>,
@@ -56,6 +60,7 @@ pub fn shows(
             title: TitleRef::of_catalog(&catalog.title),
             next,
             episode: episode.map(|e| e.name.clone()).unwrap_or_default(),
+            left: left(&catalog.episodes, &watched, now),
             readiness: Readiness::CaughtUp,
             work: None,
             moved_from: next.and_then(|n| r.revisions(catalog.id).ok()?.remove(&n)),

@@ -148,14 +148,25 @@ impl Shell {
             Page::Home => self.show_home(window, cx),
             Page::Profiles => self.show_profiles(window, cx),
             page => {
-                self.page = page;
                 if page == Page::Discover {
                     self.discover.status = SharedString::default();
                 }
-                self.restore_focus(window, cx);
+                self.return_to(page, window, cx);
             }
         }
         cx.notify();
+    }
+
+    /// Show a page left open again. What was watched since, or aired, changed
+    /// how many episodes it says are left.
+    pub(crate) fn return_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        match page {
+            Page::Activity => self.reload_activity(false, cx),
+            Page::Title => self.load_following(cx),
+            _ => {}
+        }
+        self.restore_focus(window, cx);
     }
 
     /// The bar at the top of every page but the player's.

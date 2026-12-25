@@ -359,6 +359,14 @@ pub(crate) fn note(id: &'static str, text: impl Into<SharedString>) -> gpui::Sta
 }
 
 pub(crate) fn section(title: &'static str) -> gpui::Stateful<gpui::Div> {
+    section_beside(title, None)
+}
+
+/// A [`section`] with a few words beside its heading.
+pub(crate) fn section_beside(
+    title: &'static str,
+    beside: Option<gpui::AnyElement>,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(title)
         .role(Role::Group)
@@ -371,13 +379,21 @@ pub(crate) fn section(title: &'static str) -> gpui::Stateful<gpui::Div> {
         .bg(rgb(0x16152a))
         .child(
             div()
-                .id("heading")
-                .role(Role::Heading)
-                .aria_level(2)
-                .aria_label(title)
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x_3()
+                .child(
+                    div()
+                        .id("heading")
+                        .role(Role::Heading)
+                        .aria_level(2)
+                        .aria_label(title)
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .children(beside),
         )
 }
 

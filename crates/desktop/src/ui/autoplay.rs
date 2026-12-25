@@ -536,8 +536,8 @@ impl Shell {
                         if playable {
                             shell.handoff = false;
                             if shell.session.is_none() && shell.page == Page::Player {
-                                shell.page = shell.previous();
-                                shell.restore_focus(window, cx);
+                                let page = shell.previous();
+                                shell.return_to(page, window, cx);
                             }
                         }
                     }
@@ -638,12 +638,12 @@ impl Shell {
             // Up next card: that stops, and the viewer goes back.
             self.cancel_autoplay_start(cx);
             self.next_fullscreen = false;
-            self.page = self.previous();
-            self.restore_focus(window, cx);
+            let page = self.previous();
+            self.return_to(page, window, cx);
         } else if self.session.is_none() && self.page == Page::Player {
             self.drop_opening();
-            self.page = self.previous();
-            self.restore_focus(window, cx);
+            let page = self.previous();
+            self.return_to(page, window, cx);
         }
         if window.is_fullscreen() {
             window.toggle_fullscreen();
