@@ -120,7 +120,9 @@ fn played(serving: Serving, stop: Option<Duration>) -> (Result<End, String>, Vec
 fn the_picture_and_the_sound_come_from_two_playlists() {
     let (ended, seen) = played(Serving::Whole, None);
     assert_eq!(ended, Ok(End::Natural));
-    let playing = seen.iter().rfind(|s| s.presented).expect("it played");
+    // At its very end the player says nothing of the file any more.
+    let mut told = seen.iter().filter(|s| s.presented && s.width.is_some());
+    let playing = told.next_back().expect("it played");
     assert_eq!((playing.width, playing.height), (Some(160), Some(90)));
     assert!(playing.duration.is_some_and(|d| (d - 12.).abs() < 0.5));
     let sound: Vec<_> = playing
