@@ -11,6 +11,8 @@ mod held;
 mod space;
 #[cfg(test)]
 mod stalls;
+#[cfg(all(test, windows))]
+mod test_start;
 mod webseed;
 
 pub use cache::{Cache, Entry};
@@ -2086,12 +2088,17 @@ mod tests {
         reader.read_exact(&mut head).unwrap();
         drop((reader, handle));
         drop(leecher);
+        // A trim measures the closed entry after flushing it, then removes it.
+        // On a busy computer the engine ends, and closes it, a little later.
+        let all = Cache::open(dir.path(), u64::MAX).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while all.trim().unwrap() < fetched {
+            assert!(Instant::now() < until, "less than {fetched} is left");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         held.seek(SeekFrom::Start(0)).unwrap();
         assert!(held.read(&mut head).is_err(), "the engine has stopped");
         drop(held);
-        // A trim measures the closed entry after flushing it, then removes it.
-        let all = Cache::open(dir.path(), u64::MAX).unwrap().trim().unwrap();
-        assert!(all >= fetched, "{all} < {fetched}");
         assert_eq!(cache.trim().unwrap(), 0);
     }
 

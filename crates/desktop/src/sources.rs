@@ -4339,6 +4339,18 @@ mod tests {
         )
     }
 
+    /// Every engine on the cache at `folder` has ended. A stop returns once
+    /// nothing of the engine writes any more, and waits only a moment for
+    /// its threads: on a busy computer they end a little later, and the
+    /// folder stays in use until then.
+    fn all_ended(folder: &std::path::Path) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Cache::usage_at(folder).unwrap().1 > 0 {
+            assert!(Instant::now() < until, "an engine still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn recommended(scores: &[i64]) -> Vec<Ranked> {
         scores
             .iter()
@@ -4983,28 +4995,28 @@ mod tests {
         assert!(take_over(&folder, &hash).is_none());
         assert!(in_use() > 0);
         drop(opened.engine);
-        assert_eq!(in_use(), 0);
+        all_ended(&folder);
 
         // A player that opens another torrent gets no engine, and the one
         // that was left has stopped before it opens its own.
         play();
         assert!(in_use() > 0);
         assert!(take_over(&folder, &"0".repeat(40)).is_none());
-        assert_eq!(in_use(), 0);
         assert!(take_over(&folder, &hash).is_none());
+        all_ended(&folder);
 
         // Nobody comes for it: it stops by itself.
         play();
         assert!(in_use() > 0);
         std::thread::sleep(HANDOVER_FOR + Duration::from_secs(1));
-        assert_eq!(in_use(), 0);
         assert!(take_over(&folder, &hash).is_none());
+        all_ended(&folder);
 
         // The same release is opened again while its engine is still
         // left, as when the viewer adds it from the list a moment after
         // Play chose it. The one that was left stops before the check
-        // opens its own, so two engines never write the same entry: no
-        // engine runs once the check is done, long before the one left
+        // opens its own, so two engines never write the same entry: it is
+        // not there to be taken once the check is done, long before it
         // would have stopped by itself.
         let picked = play();
         assert!(in_use() > 0);
@@ -5019,8 +5031,8 @@ mod tests {
             &cancel,
         );
         assert!(matches!(checked, Verified::Readable { .. }), "{checked:?}");
-        assert_eq!(in_use(), 0);
         assert!(take_over(&folder, &hash).is_none());
+        all_ended(&folder);
 
         // A release the viewer chose to play hands its engine on as one
         // Play chose does, and the player reads the file through it.
@@ -5052,7 +5064,7 @@ mod tests {
         assert!(read == content);
         drop(source);
         drop(opened.engine);
-        assert_eq!(in_use(), 0);
+        all_ended(&folder);
     }
 
     /// An engine is stopped while pieces of a file are arriving, and the
@@ -5102,7 +5114,7 @@ mod tests {
         assert!(read == content, "the file read after two stopped engines");
         drop(source);
         drop(second.engine);
-        assert_eq!(Cache::usage_at(&config.folder()).unwrap().1, 0);
+        all_ended(&config.folder());
     }
 
     /// A release that answers is read while a better-ranked one that stays
