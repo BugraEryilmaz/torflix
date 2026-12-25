@@ -1594,6 +1594,7 @@ impl Shell {
                 // Opened, so not passed over. Home said before that it was shown.
                 drop(self.store.run(move |r| r.opened(profile, title.key())));
             }
+            self.touch_series(cx);
             self.discover.focus.focus(window, cx);
         }
         self.discover

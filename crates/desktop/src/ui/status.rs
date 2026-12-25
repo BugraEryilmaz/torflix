@@ -134,10 +134,12 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
                 "It is ready when its first minute is saved on this computer.",
             )
         }
-        Readiness::Ready { seconds } => Said::new(
+        Readiness::Ready { seconds, whole } => Said::new(
             "Ready to play",
             Tone::Good,
-            if *seconds < 120 {
+            if *whole {
+                "The whole episode is saved on this computer.".to_owned()
+            } else if *seconds < 120 {
                 "Its first minute is saved on this computer.".to_owned()
             } else {
                 format!("Its first {} are saved on this computer.", span(*seconds))
@@ -151,7 +153,7 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
         Readiness::Stale => Said::new(
             "Available",
             Tone::Quiet,
-            "Its saved start was cleared to free space. It is saved again later.",
+            "What was saved of it was cleared to free space. It still plays from its source.",
         ),
         Readiness::Unavailable(_) if replacing(readiness) => {
             let Readiness::Unavailable(why) = readiness else {
@@ -208,7 +210,7 @@ pub fn plain(why: &str) -> String {
     } else if has("no source listed") {
         "No source is listed for it yet. Torflix keeps looking.".into()
     } else if has("waiting for room") {
-        "Waiting for room: saved starts use at most half of the media cache.".into()
+        "Waiting for room: other episodes take what the media cache has for them.".into()
     } else if has("did not verify") || has("header was not read") || has("only part of the start") {
         "Its start did not arrive whole. Torflix tries again.".into()
     } else if why.is_empty() {
@@ -465,7 +467,13 @@ pub(crate) mod tests {
     #[test]
     fn every_state_is_said_in_a_few_plain_words() {
         let now = 10 * 3_600_000;
-        let ready = said(&Readiness::Ready { seconds: 300 }, now);
+        let ready = said(
+            &Readiness::Ready {
+                seconds: 300,
+                whole: false,
+            },
+            now,
+        );
         assert_eq!(ready.short, "Ready to play");
         assert_eq!(ready.tone, Tone::Good);
         assert!(ready.detail.contains("first 5 min"), "{}", ready.detail);
@@ -506,10 +514,31 @@ pub(crate) mod tests {
         let paused = said(&Readiness::Waiting("background work is paused".into()), now);
         assert_eq!(paused.short, "Available");
         // A start that plays at once is ready, however much more follows.
-        let minute = said(&Readiness::Ready { seconds: 60 }, now);
+        let minute = said(
+            &Readiness::Ready {
+                seconds: 60,
+                whole: false,
+            },
+            now,
+        );
         assert_eq!(minute.short, "Ready to play");
         assert!(minute.detail.starts_with("Its first minute is saved"));
-        let five = said(&Readiness::Ready { seconds: 300 }, now);
+        let whole = Readiness::Ready {
+            seconds: 2700,
+            whole: true,
+        };
+        assert_eq!(
+            said(&whole, now).detail,
+            "The whole episode is saved on this computer."
+        );
+        assert_eq!(whole.label(), "Whole episode ready");
+        let five = said(
+            &Readiness::Ready {
+                seconds: 300,
+                whole: false,
+            },
+            now,
+        );
         assert!(five.detail.starts_with("Its first 5 min are saved"));
         // A source that gave out is not called available.
         for gone in [
@@ -576,7 +605,10 @@ pub(crate) mod tests {
         show.readiness = Readiness::Waiting("queued".into());
         assert_eq!(of(&show, 0).short, "Getting ready · new source");
         // Once it plays at once it is ready like any other.
-        show.readiness = Readiness::Ready { seconds: 60 };
+        show.readiness = Readiness::Ready {
+            seconds: 60,
+            whole: false,
+        };
         assert_eq!(of(&show, 0).short, "Ready to play");
         // With no source yet, the viewer is told when one is looked for
         // again: in minutes, and never as a time that has passed.

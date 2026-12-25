@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use rusqlite::{OptionalExtension, Row, params};
 use torflix_core::policy::follow::Number;
 use torflix_core::policy::jobs::Job;
-use torflix_core::policy::prefetch::Plan;
+use torflix_core::policy::prefetch::{Plan, Rank};
 use torflix_core::{ProfileId, WorkId};
 
 use crate::catalog::{CatalogId, CatalogLink};
@@ -113,7 +113,22 @@ pub struct PrefetchPlan {
     pub ready_seconds: u32,
     pub error: Option<String>,
     pub updated_ms: i64,
+    /// What gives way first when room is short. `None` while there is no
+    /// room for it at all: nothing is fetched, and what is here goes.
+    pub rank: Option<Rank>,
     pub owners: Vec<ProfileId>,
+}
+
+impl PrefetchPlan {
+    /// All of it is here, as far as the last check goes.
+    pub fn filled(&self) -> bool {
+        self.state == PlanState::Ready && self.ready_seconds >= self.plan.seconds
+    }
+
+    /// The whole episode is here.
+    pub fn whole(&self) -> bool {
+        self.filled() && self.plan.whole()
+    }
 }
 
 fn follow(row: &Row) -> rusqlite::Result<Follow> {
@@ -357,6 +372,57 @@ impl Repo<'_> {
         )?)
     }
 
+    /// The profile opened a series' page. Returns whether it follows it: only
+    /// then is that kept.
+    pub fn open_follow(&self, profile: ProfileId, catalog: CatalogId) -> Result<bool> {
+        let kept = self.tx.execute(
+            "UPDATE follows SET opened_ms = ?3 WHERE profile_id = ?1 AND catalog_id = ?2",
+            params![profile.0, catalog, now_ms()],
+        )?;
+        Ok(kept > 0)
+    }
+
+    /// When this profile last had anything to do with a series: played or
+    /// marked an episode, followed it or opened its page. What it did on
+    /// another device counts, as far as that is shared.
+    pub fn last_touched(&self, profile: ProfileId, catalog: CatalogId) -> Result<Option<i64>> {
+        Ok(self.tx.query_row(
+            "SELECT max(at) FROM (
+                 SELECT max(ifnull(p.last_played_ms, 0), ifnull(p.watched_ms, 0)) AS at
+                 FROM progress p JOIN works w ON w.id = p.work_id
+                 WHERE p.profile_id = ?1 AND w.catalog_id = ?2
+                 UNION ALL
+                 SELECT marked_ms FROM episode_marks
+                 WHERE profile_id = ?1 AND catalog_id = ?2
+                 UNION ALL
+                 SELECT max(added_ms, ifnull(opened_ms, 0)) FROM follows
+                 WHERE profile_id = ?1 AND catalog_id = ?2)",
+            params![profile.0, catalog],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// When each of the last two episodes that this profile played to their
+    /// end was last played, the latest first. `but` is not looked at.
+    pub fn last_finished(
+        &self,
+        profile: ProfileId,
+        catalog: CatalogId,
+        but: Option<Number>,
+    ) -> Result<Vec<i64>> {
+        let (season, number) = but.unzip();
+        let mut query = self.tx.prepare_cached(
+            "SELECT max(p.last_played_ms) AS at FROM progress p JOIN works w ON w.id = p.work_id
+             WHERE p.profile_id = ?1 AND w.catalog_id = ?2 AND p.watched = 1
+                 AND p.last_played_ms IS NOT NULL AND w.episode IS NOT NULL
+                 AND NOT (w.season IS ?3 AND w.episode IS ?4)
+             GROUP BY w.season, w.episode ORDER BY at DESC LIMIT 2",
+        )?;
+        Ok(query
+            .query_map(params![profile.0, catalog, season, number], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Dates episodes were listed with before they moved.
     pub fn revisions(&self, catalog: CatalogId) -> Result<HashMap<Number, String>> {
         let mut query = self.tx.prepare_cached(
@@ -442,9 +508,10 @@ impl Repo<'_> {
     }
 
     /// Claim the most urgent due job of the transfer lane or the other one,
-    /// leasing it until `now + lease`. A start that already plays at once
+    /// leasing it until `now + lease`. An episode that already plays at once
     /// comes after every one that does not yet: the rest of it can wait.
-    /// Claim the most urgent due job of a lane. The jobs in `behind` count
+    /// Those take turns, the one that has waited longest first, so that a
+    /// whole episode does not hold up the others. The jobs in `behind` count
     /// as `by` less urgent than they are queued.
     pub fn claim(
         &self,
@@ -480,7 +547,8 @@ impl Repo<'_> {
                     "SELECT {JOB_COLUMNS} FROM jobs
                      WHERE {lane} AND next_ms <= ?1
                          AND (lease_until_ms IS NULL OR lease_until_ms < ?1)
-                     ORDER BY {PLAYS}, {urgency} DESC, next_ms, key LIMIT 1"
+                     ORDER BY {PLAYS}, CASE WHEN {PLAYS} THEN next_ms END,
+                         {urgency} DESC, next_ms, key LIMIT 1"
                 ),
                 rusqlite::params_from_iter(values),
                 queued,
@@ -739,15 +807,18 @@ impl Repo<'_> {
 
     // Prepared starts
 
-    /// Create or update the plan for a torrent file, wanted by `owners`. A
-    /// plan whose ranges change starts over. Its job is queued by the
-    /// caller.
+    /// Create or update the plan for a torrent file, wanted by `owners`,
+    /// with the room it has by `rank`. When its ranges change, one that
+    /// plays at once still does: every plan begins with the same minute and
+    /// the end of the file. One that was cleared stays cleared. Any other
+    /// starts over. Its job is queued by the caller.
     pub fn save_plan(
         &self,
         work: WorkId,
         info_hash: &str,
         file: usize,
         plan: &Plan,
+        rank: Option<Rank>,
         owners: &[ProfileId],
     ) -> Result<()> {
         let ranges = serde_json::to_string(&plan.ranges)?;
@@ -767,16 +838,27 @@ impl Repo<'_> {
                 self.tx.execute(
                     "UPDATE prefetch_plans SET work_id = ?3, seconds = ?4,
                          ready_seconds = CASE WHEN state = 'ready' AND ready_seconds = seconds
-                             THEN ?4 ELSE ready_seconds END
+                             THEN ?4 ELSE min(ready_seconds, ?4) END
                      WHERE info_hash = ?1 AND file_index = ?2",
                     params![info_hash, file as i64, work.0, plan.seconds],
                 )?;
             }
-            Some(_) => {
+            Some(saved) => {
+                // More of the file for the same seconds, once its runtime is
+                // known better: what was all of it is not any more.
+                let saved: Vec<(u64, u64)> = serde_json::from_str(&saved)?;
+                let start = |ranges: &[(u64, u64)]| ranges.first().map_or(0, |range| range.1);
+                let grown = start(&plan.ranges) > start(&saved);
                 self.tx.execute(
                     "UPDATE prefetch_plans SET work_id = ?3, ranges = ?4, bytes = ?5,
-                         seconds = ?6, state = 'waiting', done = 0, ready_seconds = 0,
-                         error = NULL, updated_ms = ?7
+                         seconds = ?6,
+                         state = CASE WHEN state IN ('ready', 'stale') THEN state
+                             ELSE 'waiting' END,
+                         done = CASE state WHEN 'ready' THEN min(done, ?7) ELSE 0 END,
+                         ready_seconds = CASE state WHEN 'ready' THEN min(ready_seconds, ?6 - ?9)
+                             ELSE 0 END,
+                         updated_ms = CASE state WHEN 'stale' THEN updated_ms ELSE ?8 END,
+                         error = NULL
                      WHERE info_hash = ?1 AND file_index = ?2",
                     params![
                         info_hash,
@@ -785,7 +867,9 @@ impl Repo<'_> {
                         ranges,
                         plan.bytes as i64,
                         plan.seconds,
-                        now
+                        plan.length() as i64,
+                        now,
+                        grown
                     ],
                 )?;
             }
@@ -806,6 +890,10 @@ impl Repo<'_> {
                 )?;
             }
         }
+        self.tx.execute(
+            "UPDATE prefetch_plans SET rank = ?3 WHERE info_hash = ?1 AND file_index = ?2",
+            params![info_hash, file as i64, rank.map(|rank| rank as u8)],
+        )?;
         self.tx.execute(
             "DELETE FROM prefetch_owners WHERE info_hash = ?1 AND file_index = ?2",
             params![info_hash, file as i64],
@@ -841,7 +929,7 @@ impl Repo<'_> {
             .tx
             .prepare(&format!(
                 "SELECT info_hash, file_index, work_id, ranges, bytes, seconds, state, done,
-                        ready_seconds, error, updated_ms
+                        ready_seconds, error, updated_ms, rank
                  FROM prefetch_plans {filter} ORDER BY updated_ms, info_hash, file_index"
             ))?
             .query_map(values, |r| {
@@ -855,13 +943,23 @@ impl Repo<'_> {
                     r.get::<_, String>(6)?,
                     (r.get::<_, i64>(7)? as u64, r.get::<_, u32>(8)?),
                     r.get::<_, Option<String>>(9)?,
-                    r.get::<_, i64>(10)?,
+                    (r.get::<_, i64>(10)?, r.get::<_, Option<u8>>(11)?),
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut plans = Vec::new();
-        for (info_hash, file, work, ranges, bytes, seconds, state, (done, ready), error, updated) in
-            rows
+        for (
+            info_hash,
+            file,
+            work,
+            ranges,
+            bytes,
+            seconds,
+            state,
+            (done, ready),
+            error,
+            (updated, rank),
+        ) in rows
         {
             let state =
                 PlanState::parse(&state).ok_or_else(|| anyhow!("Unknown plan state {state}"))?;
@@ -880,6 +978,7 @@ impl Repo<'_> {
                 ready_seconds: ready,
                 error,
                 updated_ms: updated,
+                rank: rank.and_then(Rank::parse),
             });
         }
         Ok(plans)
@@ -939,18 +1038,6 @@ impl Repo<'_> {
             info_hash: info_hash.to_owned(),
             file,
         })
-    }
-
-    /// Cache bytes reserved by every other prepared start.
-    pub fn reserved_bytes(&self, info_hash: &str, file: usize) -> Result<u64> {
-        let total: i64 = self.tx.query_row(
-            "SELECT ifnull(sum(bytes), 0) FROM prefetch_plans
-             WHERE state IN ('running', 'ready', 'partial')
-                 AND NOT (info_hash = ?1 AND file_index = ?2)",
-            params![info_hash, file as i64],
-            |r| r.get(0),
-        )?;
-        Ok(total as u64)
     }
 }
 
@@ -1231,6 +1318,106 @@ mod tests {
         .unwrap();
     }
 
+    /// What a viewer did with a series is what they last played, marked,
+    /// followed or opened of it. Only episodes played to their end count as
+    /// finished, each once.
+    #[test]
+    fn a_series_knows_when_it_was_last_touched_and_finished() {
+        let mut db = Db::open_in_memory().unwrap();
+        let show = series(&mut db, ["2024-01-01", "2024-01-08", "2024-01-15"]);
+        db.transaction(|r| {
+            let (a, b) = (r.create_profile("A")?.id, r.create_profile("B")?.id);
+            assert_eq!(r.last_touched(a, show)?, None);
+            assert!(!r.open_follow(a, show)?, "only a followed one is kept");
+            r.follow(a, show)?;
+            r.tx.execute("UPDATE follows SET added_ms = 1000", [])?;
+            assert_eq!(r.last_touched(a, show)?, Some(1000));
+            let played = |n: u32, letter: char, at: i64, watched: bool| -> Result<()> {
+                let link = CatalogLink {
+                    id: show,
+                    episode: Some((1, n)),
+                };
+                let work = r
+                    .add_catalog_torrent(&link, "E", &source(letter, 0))?
+                    .work()
+                    .id;
+                r.tx.execute(
+                    "INSERT INTO progress (profile_id, work_id, watched, watched_ms, last_played_ms)
+                     VALUES (?1, ?2, ?3, CASE WHEN ?3 THEN ?4 END, ?4)",
+                    params![a.0, work.0, watched, at],
+                )?;
+                Ok(())
+            };
+            played(1, 'a', 2000, true)?;
+            played(2, 'b', 3000, true)?;
+            played(3, 'c', 4000, false)?;
+            assert_eq!(r.last_touched(a, show)?, Some(4000));
+            assert_eq!(r.last_finished(a, show, None)?, [3000, 2000]);
+            assert_eq!(r.last_finished(a, show, Some((1, 2)))?, [2000]);
+            let before = now_ms();
+            assert!(r.open_follow(a, show)?);
+            assert!(r.last_touched(a, show)?.unwrap() >= before);
+            // Marking a season watched touches it, and finishes nothing.
+            r.mark_episodes(b, show, &[(1, 1), (1, 2)], true)?;
+            assert!(r.last_touched(b, show)?.unwrap() >= before);
+            assert!(r.last_finished(b, show, None)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Episodes that play at once are filled in turns: the one that waited
+    /// longest goes next, however urgent the others are. One that does not
+    /// play yet goes before all of them.
+    #[test]
+    fn episodes_that_play_already_take_turns() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.transaction(|r| {
+            let start = |letter: char| Job::Prepare {
+                info_hash: letter.to_string().repeat(40),
+                file: 0,
+            };
+            let plan = Plan {
+                ranges: vec![(0, 100)],
+                bytes: 100,
+                seconds: 600,
+            };
+            for (letter, urgency) in [('a', 900), ('b', 800), ('c', 100)] {
+                let link = CatalogLink {
+                    id: i64::from(u32::from(letter)),
+                    episode: None,
+                };
+                r.tx.execute(
+                    "INSERT INTO catalog_titles (id, kind, name, refreshed_ms)
+                     VALUES (?1, 'series', 'Show', 0)",
+                    [link.id],
+                )?;
+                let work = r
+                    .add_catalog_torrent(&link, "E", &source(letter, 0))?
+                    .work()
+                    .id;
+                let hash = letter.to_string().repeat(40);
+                r.save_plan(work, &hash, 0, &plan, Some(Rank::Other), &[])?;
+                r.set_plan_state(&hash, 0, PlanState::Ready, 10, 60, None)?;
+                r.enqueue(&start(letter), 0, urgency)?;
+            }
+            let mut order = Vec::new();
+            for turn in 0..6 {
+                let now = 1000 + turn * 120;
+                let job = r.claim(true, now, 1000, &[], 0)?.unwrap().job;
+                // As one that gives its turn away: it is due again soon.
+                r.yield_job(&job, now + 60, None)?;
+                order.push(job);
+            }
+            let round = [start('a'), start('b'), start('c')];
+            assert_eq!(order, [round.clone(), round].concat());
+            r.enqueue(&start('d'), 2000, 1)?;
+            assert_eq!(r.claim(true, 2000, 1000, &[], 0)?.unwrap().job, start('d'));
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// The most urgent start goes first, unless its swarm has not answered
     /// yet: then it counts as that much less urgent, behind the ones about
     /// as urgent and still ahead of the ones far behind.
@@ -1298,7 +1485,7 @@ mod tests {
                 bytes: 200,
                 seconds: 180,
             };
-            r.save_plan(work, &hash, 0, &plan, &[a, b])?;
+            r.save_plan(work, &hash, 0, &plan, Some(Rank::New), &[a, b])?;
             r.enqueue(
                 &Job::Prepare {
                     info_hash: hash.clone(),
@@ -1309,31 +1496,62 @@ mod tests {
             )?;
             r.set_plan_state(&hash, 0, PlanState::Ready, 200, 180, None)?;
             // The same ranges keep their state. New owners replace the old.
-            r.save_plan(work, &hash, 0, &plan, &[b])?;
+            r.save_plan(work, &hash, 0, &plan, None, &[b])?;
             let saved = r.plan(&hash, 0)?.unwrap();
             assert_eq!(
                 (saved.state, saved.owners.clone()),
                 (PlanState::Ready, vec![b])
             );
             assert_eq!(r.plan_for_work(work)?.unwrap(), saved);
-            assert_eq!(r.reserved_bytes("x", 0)?, 200);
-            assert_eq!(r.reserved_bytes(&hash, 0)?, 0);
+            assert_eq!(saved.rank, None, "no room for it now");
             // The same bytes for more minutes, as a small file whole.
             let minutes = Plan {
                 seconds: 600,
                 ..plan.clone()
             };
-            r.save_plan(work, &hash, 0, &minutes, &[b])?;
+            r.save_plan(work, &hash, 0, &minutes, None, &[b])?;
             let saved = r.plan(&hash, 0)?.unwrap();
             assert_eq!((saved.plan.seconds, saved.ready_seconds), (600, 600));
-            // Other ranges start over.
+            // More of it is wanted: it still plays at once.
             let longer = Plan {
                 ranges: vec![(0, 300), (900, 1000)],
                 bytes: 400,
                 seconds: 300,
             };
-            r.save_plan(work, &hash, 0, &longer, &[b])?;
-            assert_eq!(r.plan(&hash, 0)?.unwrap().state, PlanState::Waiting);
+            r.set_plan_state(&hash, 0, PlanState::Ready, 200, 180, None)?;
+            r.save_plan(work, &hash, 0, &longer, Some(Rank::Next), &[b])?;
+            let saved = r.plan(&hash, 0)?.unwrap();
+            assert_eq!((saved.state, saved.ready_seconds), (PlanState::Ready, 180));
+            assert!(!saved.filled());
+            assert_eq!(saved.rank, Some(Rank::Next));
+            // Its runtime is known better, and the same minutes are more of it.
+            r.set_plan_state(&hash, 0, PlanState::Ready, 400, 300, None)?;
+            let measured = Plan {
+                ranges: vec![(0, 350), (900, 1000)],
+                bytes: 450,
+                seconds: 300,
+            };
+            r.save_plan(work, &hash, 0, &measured, Some(Rank::Next), &[b])?;
+            let saved = r.plan(&hash, 0)?.unwrap();
+            assert!(!saved.filled(), "{saved:?}");
+            r.set_plan_state(&hash, 0, PlanState::Ready, 200, 180, None)?;
+            // Less of it is: all of that is here.
+            r.save_plan(work, &hash, 0, &plan, Some(Rank::Other), &[b])?;
+            let saved = r.plan(&hash, 0)?.unwrap();
+            assert_eq!((saved.done, saved.ready_seconds), (200, 180));
+            assert!(saved.filled() && !saved.whole());
+            // Other ranges of one that does not play yet start over, and of
+            // one that was cleared it is not here again.
+            for (was, is) in [
+                (PlanState::Partial, PlanState::Waiting),
+                (PlanState::Stale, PlanState::Stale),
+            ] {
+                r.set_plan_state(&hash, 0, was, 50, 20, None)?;
+                r.save_plan(work, &hash, 0, &longer, Some(Rank::Other), &[b])?;
+                let saved = r.plan(&hash, 0)?.unwrap();
+                assert_eq!((saved.state, saved.done, saved.ready_seconds), (is, 0, 0));
+                r.save_plan(work, &hash, 0, &plan, Some(Rank::Other), &[b])?;
+            }
             r.drop_plan(&hash, 0)?;
             assert!(r.plans()?.is_empty());
             assert!(r.jobs()?.is_empty(), "its job goes with it");

@@ -4214,7 +4214,7 @@ fn clearing_the_cache_asks_first(cx: &mut TestAppContext) {
     assert!(question.right() <= px(900.), "{question:?}");
     let tree = a11y(cx);
     assert!(
-        tree.contains("Delete 3.2 GB of cached video, 1.1 GB of it saved starts?"),
+        tree.contains("Delete 3.2 GB of cached video, 1.1 GB of it saved ahead?"),
         "{tree}"
     );
     shell.read_with(cx, |s, _| {

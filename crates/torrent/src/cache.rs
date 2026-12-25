@@ -2,8 +2,9 @@
 //!
 //! The playing entry borrows disk beyond the target. Inactive entries are
 //! trimmed to the target when the cache opens and after playback stops.
-//! Trimming keeps the most recently used entries that fit and deletes the
-//! rest whole. It never touches or counts the playing entry, so pieces are
+//! Trimming keeps the entries that fit and deletes the rest whole: first what
+//! ranks lowest (see [`Cache::rank`]), and of equal rank what was used least
+//! recently. It never touches or counts the playing entry, so pieces are
 //! not removed behind a live engine. Only folders that Torflix created are
 //! entries. Anything else in the cache folder is left alone and not counted.
 //! Only one Torflix process uses a cache at a time.
@@ -14,8 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
-/// Marks a folder as an entry and records when it was last used.
+/// Marks a folder as an entry and records when it was last used. It holds
+/// the entry's rank as a digit, or nothing for [`ORDINARY`].
 const MARKER: &str = ".torflix-entry";
+
+/// The rank of an entry nobody has ranked: what was played, or read to check
+/// a source.
+pub const ORDINARY: u8 = 1;
 
 /// How many entries hold each folder.
 type Active = Arc<Mutex<HashMap<PathBuf, usize>>>;
@@ -116,11 +122,18 @@ impl Cache {
         }
     }
 
-    /// Keep `key`'s entry from being trimmed for as long as what this returns
-    /// lives, without opening it. None when there is no such entry.
-    pub fn hold(&self, key: &str) -> Option<Entry> {
-        self.root.join(key).join(MARKER).is_file().then_some(())?;
-        self.entry(key).ok()
+    /// Keep `key`'s entry under `root` from being trimmed for as long as what
+    /// this returns lives, without opening it. None when there is no such
+    /// entry.
+    pub fn hold(root: &Path, key: &str) -> Option<Entry> {
+        root.join(key).join(MARKER).is_file().then_some(())?;
+        // Its target does not matter: nothing is trimmed with it.
+        let cache = Self {
+            root: root.to_owned(),
+            target: u64::MAX,
+            active: ACTIVE.clone(),
+        };
+        cache.entry(key).ok()
     }
 
     /// Where `key`'s folder is, or would be.
@@ -167,6 +180,21 @@ impl Cache {
         Ok((idle, used))
     }
 
+    /// Disk space of the entries under `root` that are not in use, with what
+    /// was written to them last: it is brought to the disk first.
+    pub fn idle_at(root: &Path) -> io::Result<u64> {
+        let cache = Self {
+            root: root.to_owned(),
+            target: u64::MAX,
+            active: ACTIVE.clone(),
+        };
+        let sizes = cache.idle()?;
+        Ok(sizes
+            .iter()
+            .map(|path| allocated(path, true).unwrap_or_default())
+            .sum())
+    }
+
     /// Disk space allocated by entries not in use. NTFS reports written data
     /// only once it reaches the disk, so this can lag by seconds after a file
     /// closes and much longer while it is open. Callers count the playing
@@ -179,15 +207,68 @@ impl Cache {
             .sum())
     }
 
-    /// Deletes inactive entries until they fit the target, keeping the most
-    /// recently used ones. Returns their usage afterwards. An entry that
-    /// cannot be measured or deleted is reported and skipped.
+    /// Give the entries under `root` the ranks in `ranks`, by key, and every
+    /// other one [`ORDINARY`]. The lowest rank goes first when the cache is
+    /// trimmed. It is kept with the entry, so every trim follows it, also the
+    /// first one of the next run.
+    pub fn rank(root: &Path, ranks: &HashMap<String, u8>) -> io::Result<()> {
+        let items = match fs::read_dir(root) {
+            Ok(items) => items,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for item in items {
+            let item = item?;
+            let marker = item.path().join(MARKER);
+            if !marker.is_file() {
+                continue;
+            }
+            let rank = ranks.get(item.file_name().to_string_lossy().as_ref());
+            let rank = rank.copied().unwrap_or(ORDINARY);
+            if ranked(&marker) == rank {
+                continue;
+            }
+            let used = fs::metadata(&marker)?.modified()?;
+            fs::write(&marker, rank.to_string())?;
+            File::options()
+                .write(true)
+                .open(&marker)?
+                .set_modified(used)?;
+        }
+        Ok(())
+    }
+
+    /// Whether something in this process has the entry `folder` open.
+    pub fn in_use(folder: &Path) -> bool {
+        ACTIVE.lock().unwrap().contains_key(folder)
+    }
+
+    /// Delete the entry `folder`, unless something has it open.
+    pub fn delete(folder: &Path) -> io::Result<()> {
+        // Held while deleting, so nothing opens it meanwhile.
+        let active = ACTIVE.lock().unwrap();
+        match active.contains_key(folder) {
+            true => Ok(()),
+            false => remove(folder),
+        }
+    }
+
+    /// The folder its entries are in.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Deletes inactive entries until they fit the target, keeping the ones
+    /// of the highest rank, and of those the most recently used. Returns
+    /// their usage afterwards. An entry that cannot be measured or deleted is
+    /// reported and skipped.
     pub fn trim(&self) -> io::Result<u64> {
         let mut idle = Vec::new();
         for path in self.idle()? {
-            let measured = fs::metadata(path.join(MARKER))
+            let marker = path.join(MARKER);
+            let measured = fs::metadata(&marker)
                 .and_then(|m| m.modified())
-                .and_then(|used| Ok((used, allocated(&path, true)?)));
+                .and_then(|used| Ok(((ranked(&marker), used), allocated(&path, true)?)));
             match measured {
                 Ok((used, size)) => idle.push((used, size, path)),
                 Err(e) => eprintln!("Cache: skipped {}: {e}", path.display()),
@@ -200,13 +281,8 @@ impl Cache {
                 kept += size;
                 continue;
             }
-            // Checked again under the lock, held while deleting, so an entry
-            // opened since the scan is never removed.
-            let active = self.active.lock().unwrap();
-            if active.contains_key(&path) {
-                continue;
-            }
-            if let Err(e) = remove(&path) {
+            // One opened since the scan stays.
+            if let Err(e) = Self::delete(&path) {
                 eprintln!("Cache: could not delete {}: {e}", path.display());
                 kept += size;
             }
@@ -234,6 +310,12 @@ impl Cache {
             }
         )
     }
+}
+
+/// The rank an entry's marker holds.
+fn ranked(marker: &Path) -> u8 {
+    let text = fs::read_to_string(marker).unwrap_or_default();
+    text.trim().parse().unwrap_or(ORDINARY)
 }
 
 /// Deletes an entry's data, then its marker and folder. If any data remains,
@@ -266,7 +348,7 @@ fn remove(folder: &Path) -> io::Result<()> {
 /// Bytes actually allocated on disk. Cache files are sparse, so their
 /// length overstates what they use. `flush` first writes cached data of
 /// idle files to disk, so the count includes it.
-fn allocated(path: &Path, flush: bool) -> io::Result<u64> {
+pub(crate) fn allocated(path: &Path, flush: bool) -> io::Result<u64> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
         let mut total = 0;
@@ -385,6 +467,40 @@ mod tests {
         assert!(!dir.path().join("foreign").join(MARKER).exists());
         assert!(kept <= cache.target(), "{kept}");
         assert_eq!(kept, cache.idle_usage().unwrap());
+    }
+
+    /// What ranks lowest goes first, whenever it was used, then what nobody
+    /// ranked. The ranks stay with the entries, and so does when they were
+    /// used.
+    #[test]
+    fn trim_removes_the_lowest_rank_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = Cache::open(dir.path(), u64::MAX).unwrap();
+        for (key, age) in [("new", 400), ("start", 300), ("played", 200), ("left", 100)] {
+            entry(&all, key, 100 << 10, age);
+        }
+        let ranks =
+            HashMap::from([("new", 4), ("start", 2), ("left", 0)].map(|(k, r)| (k.into(), r)));
+        Cache::rank(dir.path(), &ranks).unwrap();
+        for (kib, left) in [
+            (450, vec!["left", "new", "played", "start"]),
+            (350, vec!["new", "played", "start"]),
+            (250, vec!["new", "start"]),
+            (150, vec!["new"]),
+            (0, vec![]),
+        ] {
+            // Another run of the app reads the ranks from the entries.
+            let cache = Cache::open(dir.path(), kib << 10).unwrap();
+            assert_eq!(names(&cache), left, "{kib} KiB");
+        }
+        // Without ranks, whatever was used last stays, as it was used then.
+        entry(&all, "old", 100 << 10, 300);
+        entry(&all, "recent", 100 << 10, 100);
+        let first = HashMap::from([("old".to_owned(), 5)]);
+        Cache::rank(dir.path(), &first).unwrap();
+        Cache::rank(dir.path(), &HashMap::new()).unwrap();
+        let cache = Cache::open(dir.path(), 150 << 10).unwrap();
+        assert_eq!(names(&cache), ["recent"]);
     }
 
     #[test]

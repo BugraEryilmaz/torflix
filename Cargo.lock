@@ -7721,6 +7721,7 @@ dependencies = [
  "objc2-media-player",
  "objc2-quartz-core 0.3.2",
  "raw-window-handle",
+ "rusqlite",
  "semver",
  "serde",
  "serde_json",

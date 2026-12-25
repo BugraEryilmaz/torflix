@@ -80,5 +80,7 @@ embed-resource = "3"
 [dev-dependencies]
 # Headless windows, simulated input and the AccessKit tree for tests.
 gpui = { version = "=0.3.0", features = ["test-support"] }
+# Lets months pass in the background tests.
+rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
 torflix-sync-server = { path = "../sync-server" }

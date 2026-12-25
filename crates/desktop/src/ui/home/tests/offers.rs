@@ -137,6 +137,30 @@ fn following_is_offered_after_two_episodes_and_waits(cx: &mut TestAppContext) {
     assert!(super::focused(&shell, cx).is_some(), "a shelf has the keys");
 }
 
+/// Opening the page of a series the viewer follows is kept: it is not left
+/// alone then, and as much of it is prepared as of any other.
+#[gpui::test]
+fn opening_a_followed_series_touches_it(cx: &mut TestAppContext) {
+    let (store, ada) = ada_store(false);
+    let (id, _) = show(&store, ada, "Coastline", 0);
+    store.run_blocking(move |r| r.follow(ada, id)).unwrap();
+    let touched = || {
+        store
+            .run_blocking(move |r| r.last_touched(ada, id))
+            .unwrap()
+    };
+    let followed = touched();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    assert_eq!(touched(), followed);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let saved = store.run_blocking(move |r| r.catalog(id)).unwrap().unwrap();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_title(saved, None, false, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(touched() > followed);
+}
+
 /// No is kept for the profile and series, through a restart too, while an
 /// offer that was not answered comes back.
 #[gpui::test]

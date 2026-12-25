@@ -3,14 +3,15 @@
 //! torrent to play, how releases rank, whether a provider is healthy,
 //! whether two encodes can be switched between, how two listings number the
 //! same episodes, which episode of a followed
-//! series comes next, where its intro and credits are, how background jobs
-//! retry, what to prepare and when to do so for the episode after the one
-//! that plays.
+//! series comes next, how it is watched, where its intro and credits are, how
+//! background jobs retry, what to prepare, what gives way when room is short,
+//! and when to prepare the episode after the one that plays.
 
 pub mod ahead;
 pub mod availability;
 pub mod download;
 pub mod follow;
+pub mod habit;
 pub mod health;
 pub mod jobs;
 pub mod marks;
