@@ -37,3 +37,11 @@ clip bars-hdr 320x136 "$night,pad=320:180:0:22,format=yuv420p10le" -c:v libx265 
 ```sh
 python tools/dolby_vision.py crates/player/tests/fixtures
 ```
+
+`web-video` and `web-audio` (`.m3u8`, and `.ts` for their pieces) are for `../web.rs`: HLS playlists of twelve seconds of `testsrc2` without sound and of a 330 Hz tone. Regenerate them with:
+
+```sh
+hls="-hls_time 6 -hls_playlist_type vod -map_metadata -1 -fflags +bitexact"
+ffmpeg -y -f lavfi -i "testsrc2=s=160x90:r=24:d=12" -c:v libx264 -profile:v main -pix_fmt yuv420p -g 24 -crf 34 $hls -hls_segment_filename web-video%d.ts web-video.m3u8
+ffmpeg -y -f lavfi -i "sine=f=330:d=12:r=44100" -c:a aac -b:a 24k $hls -hls_segment_filename web-audio%d.ts web-audio.m3u8
+```

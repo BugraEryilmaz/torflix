@@ -40,6 +40,10 @@ OutputBaseFilename=torflix-{#AppVersion}-windows-x86_64-setup
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
 
+[InstallDelete]
+; Files of an older yt-dlp must not mix with the new one's.
+Type: filesandordirs; Name: "{app}\yt-dlp"
+
 [Files]
 Source: "{#Source}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

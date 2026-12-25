@@ -1,0 +1,11 @@
+{
+  "version": "2026.12.12",
+  "windows": {
+    "file": "yt-dlp_win.zip",
+    "sha256": "838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7"
+  },
+  "macos": {
+    "file": "yt-dlp_macos.zip",
+    "sha256": "29148ce37b511c90c7df1972b0c42746b20eef22dfc307224a1364ca3b5e1991"
+  }
+}

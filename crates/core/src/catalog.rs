@@ -8,8 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::policy::follow::Number;
 use crate::policy::numbering::{Listed, renumbered};
+use crate::settings::normalize_language;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleKind {
@@ -152,6 +155,85 @@ pub struct CatalogTitle {
     pub network: Option<String>,
     /// IANA timezone of the broadcaster, when known.
     pub timezone: Option<String>,
+    /// Its trailers and teasers on YouTube. None while TMDB was not asked.
+    pub videos: Option<Vec<Video>>,
+}
+
+/// What a video of a title is. Clips, featurettes and the like are not kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoKind {
+    Trailer,
+    Teaser,
+}
+
+/// A trailer or teaser on YouTube, as TMDB lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Video {
+    /// YouTube's ID of it: see [`Video::known`].
+    pub key: String,
+    pub kind: VideoKind,
+    /// The studio or broadcaster published it.
+    pub official: bool,
+    /// ISO 639-1. None when TMDB names none.
+    pub language: Option<String>,
+    /// When it was published, as an ISO 8601 instant.
+    pub published: String,
+}
+
+impl Video {
+    /// Whether `key` can be a YouTube ID. It goes into addresses and to
+    /// another program, so nothing else is let through.
+    pub fn known(key: &str) -> bool {
+        key.len() == 11
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
+
+    /// Its page on YouTube.
+    pub fn page(key: &str) -> String {
+        format!("https://www.youtube.com/watch?v={key}")
+    }
+}
+
+/// The trailer to offer. One in a language of `languages`, best first, or in
+/// the `original` one goes before any other. Among those, trailers go before
+/// teasers, official ones before the rest, then the languages in their order
+/// (one without a language last), then the newest.
+pub fn choose_trailer<'a>(
+    videos: &'a [Video],
+    languages: &[String],
+    original: Option<&str>,
+) -> Option<&'a Video> {
+    let mut wanted: Vec<String> = Vec::new();
+    for language in languages.iter().map(String::as_str).chain(original) {
+        let language = match language {
+            crate::settings::ORIGINAL => original.unwrap_or_default(),
+            language => language,
+        };
+        let language = normalize_language(language);
+        if !language.is_empty() && !wanted.contains(&language) {
+            wanted.push(language);
+        }
+    }
+    videos.iter().min_by_key(|video| {
+        // Without a language there is seldom anything said in it.
+        let place = match &video.language {
+            Some(language) => {
+                let language = normalize_language(language);
+                wanted.iter().position(|w| *w == language)
+            }
+            None => Some(wanted.len()),
+        };
+        (
+            place.is_none(),
+            video.kind,
+            !video.official,
+            place,
+            std::cmp::Reverse(&video.published),
+        )
+    })
 }
 
 impl CatalogTitle {
@@ -454,6 +536,47 @@ mod tests {
     }
 
     #[test]
+    fn a_trailer_is_official_understood_and_new() {
+        use VideoKind::*;
+        let video = |key: &str, kind, official, language: &str, published: &str| Video {
+            key: key.into(),
+            kind,
+            official,
+            language: (!language.is_empty()).then(|| language.into()),
+            published: published.into(),
+        };
+        let mut videos = vec![
+            video("newest-de", Trailer, true, "de", "2024-09"),
+            video("teaser-en", Teaser, true, "en", "2024-08"),
+            video("fan-en", Trailer, false, "en", "2024-07"),
+            video("first-en", Trailer, true, "en", "2024-01"),
+            video("final-en", Trailer, true, "en", "2024-06"),
+            video("own-ko", Trailer, true, "ko", "2024-08"),
+            video("teaser-tr", Teaser, false, "tr", "2024-02"),
+        ];
+        let chosen = |videos: &[Video], languages: &[&str], original| {
+            let languages: Vec<String> = languages.iter().map(|l| (*l).to_owned()).collect();
+            choose_trailer(videos, &languages, original).map(|v| v.key.clone())
+        };
+        assert_eq!(chosen(&videos, &["en"], Some("ko")).unwrap(), "final-en");
+        assert_eq!(chosen(&videos, &["ko", "en"], None).unwrap(), "own-ko");
+        // The original stands where the profile puts it.
+        assert_eq!(
+            chosen(&videos, &["original", "en"], Some("ko")).unwrap(),
+            "own-ko"
+        );
+        // Nothing in the profile's language but a teaser: the original's
+        // trailer, not one dubbed into a third language.
+        assert_eq!(chosen(&videos, &["tr"], Some("ko")).unwrap(), "own-ko");
+        videos.retain(|v| v.kind == Teaser);
+        assert_eq!(chosen(&videos, &["fr"], Some("tr")).unwrap(), "teaser-tr");
+        assert_eq!(chosen(&videos, &["fr"], None).unwrap(), "teaser-en");
+        assert_eq!(chosen(&[], &["en"], None), None);
+        assert!(Video::known("Way9Dexny3w") && Video::known("-_abcdefghi"));
+        assert!(!Video::known("--exec=calc") && !Video::known("short"));
+    }
+
+    #[test]
     fn seasons_split_differently_are_the_catalogs() {
         let scheduled = vec![
             ep("tvmaze", 1, Some(1), "One", Some("2024-01-05")),
@@ -577,6 +700,7 @@ mod tests {
             seasons: Vec::new(),
             network: None,
             timezone: None,
+            videos: None,
         };
         let us: Vec<_> = title
             .releases_in(Some("US"))

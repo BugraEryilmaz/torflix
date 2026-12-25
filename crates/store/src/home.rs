@@ -477,6 +477,7 @@ mod tests {
                 seasons: vec![1],
                 network: None,
                 timezone: None,
+                videos: None,
             },
             vec![episode(1, 1), episode(1, 2)],
         )

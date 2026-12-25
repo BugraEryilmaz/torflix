@@ -16,6 +16,7 @@ on:
       - "crates/update/**"
       - "tools/mpv-macos/**"
       - "tools/windows/**"
+      - "tools/yt-dlp/**"
       - ".cargo/config.toml"
       - "crates/sync-server/**"
       - "crates/sync-protocol/**"
@@ -69,6 +70,22 @@ jobs:
             if (-not $env:KEYS) { throw "Set the TORFLIX_UPDATE_KEYS variable before releasing" }
           }
           "TORFLIX_VERSION=$version" >> $env:GITHUB_ENV
+
+      # Trailers. YouTube changes, so a release carries the newest yt-dlp.
+      # Runners keep the checked and unpacked copy.
+      - name: yt-dlp
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:REF_TYPE -eq 'tag') { ./tools/yt-dlp/renew.ps1 -Check }
+          $key = (Get-FileHash tools/yt-dlp/pin.json -Algorithm SHA256).Hash.Substring(0, 8) + (Get-FileHash tools/yt-dlp/fetch.ps1 -Algorithm SHA256).Hash.Substring(0, 8)
+          $dir = Join-Path (Split-Path $env:RUNNER_TEMP -Parent) "torflix-tools/yt-dlp-$key"
+          New-Item -ItemType Directory -Force (Split-Path $dir -Parent) | Out-Null
+          ./tools/yt-dlp/fetch.ps1 -Out $dir
+          "YT_DLP_DIR=$dir" >> $env:GITHUB_ENV
 
       # The tested development archive from docs/playback-probe.md, as in CI.
       - name: Windows libmpv
@@ -156,7 +173,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $bin = Join-Path $env:CARGO_TARGET_DIR 'release'
           $tool = Join-Path $bin ($IsWindows ? 'torflix-release.exe' : 'torflix-release')
-          & $tool bundle --version $env:TORFLIX_VERSION --bin $bin --mpv $env:MPV_DIR --icon assets/torflix.icns --out dist
+          & $tool bundle --version $env:TORFLIX_VERSION --bin $bin --mpv $env:MPV_DIR --yt-dlp $env:YT_DLP_DIR --icon assets/torflix.icns --out dist
           if ($LASTEXITCODE) { throw "bundle failed: $LASTEXITCODE" }
 
       # Unpack into an empty folder and start it with no development
@@ -180,7 +197,15 @@ jobs:
           foreach ($file in 'torflix-update-helper.exe', 'libmpv-2.dll', 'torflix-package.json') {
             if (-not (Test-Path (Join-Path $dir "Torflix/$file"))) { throw "$file is missing" }
           }
-          & ./tools/windows/check-imports.ps1 -Paths (Get-ChildItem (Join-Path $dir 'Torflix') -Include *.exe, *.dll -Recurse).FullName
+          # It finds the program its trailers need, and that starts here too.
+          $p = Start-Process (Join-Path $dir 'Torflix/torflix-desktop.exe') -ArgumentList '--trailer-program' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out
+          $fetcher = (Get-Content $out -Raw).Trim()
+          $pinned = "yt-dlp $((Get-Content tools/yt-dlp/pin.json -Raw | ConvertFrom-Json).version)"
+          if ($p.ExitCode -or $fetcher -ne $pinned) { throw "Expected $pinned, got: $fetcher" }
+          Write-Output $fetcher
+          # yt-dlp brings the runtime it needs in its own folder.
+          if (-not (Test-Path (Join-Path $dir 'Torflix/yt-dlp/_internal/VCRUNTIME140.dll'))) { throw "yt-dlp has no VCRUNTIME140.dll" }
+          & ./tools/windows/check-imports.ps1 -Paths (Get-ChildItem (Join-Path $dir 'Torflix/*') -Include *.exe, *.dll -File).FullName
           if ($LASTEXITCODE) { throw "the package needs the Visual C++ redistributable" }
           Write-Output $text
 
@@ -197,10 +222,19 @@ jobs:
           grep -q '"../../../Frameworks/libMoltenVK.dylib"' "$app/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json"
           test -f "$app/Contents/Frameworks/libMoltenVK.dylib"
           find "$app/Contents" -type f \( -perm -u+x -o -name '*.dylib' \) | while read -r file; do
-            if otool -L "$file" | tail -n +2 | grep -Ev '^\s+(/usr/lib/|/System/|@executable_path/)'; then
+            # yt-dlp's libraries find each other from where they are.
+            case "$file" in
+              */Resources/yt-dlp/*) allowed='@rpath/|@loader_path/|@executable_path/' ;;
+              *) allowed='@executable_path/' ;;
+            esac
+            if otool -L "$file" | tail -n +2 | grep -v ':$' | grep -Ev "^\s+(/usr/lib/|/System/|$allowed)"; then
               echo "$file loads a library outside the bundle" && exit 1
             fi
           done
+          # It finds the program its trailers need, and that starts here too.
+          fetcher=$(env -i PATH=/usr/bin:/bin HOME="$HOME" "$app/Contents/MacOS/torflix-desktop" --trailer-program)
+          test "$fetcher" = "yt-dlp $(plutil -extract version raw tools/yt-dlp/pin.json)" || { echo "Unexpected: $fetcher"; exit 1; }
+          echo "$fetcher"
           text=$(env -i PATH=/usr/bin:/bin HOME="$HOME" "$app/Contents/MacOS/torflix-desktop" --version)
           test "$text" = "Torflix $TORFLIX_VERSION" || { echo "Unexpected version: $text"; exit 1; }
           echo "$text"

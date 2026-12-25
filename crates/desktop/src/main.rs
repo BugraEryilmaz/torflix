@@ -27,6 +27,7 @@ mod sync;
 #[path = "../../torrent/src/test_start.rs"]
 mod test_start;
 mod torrents;
+mod trailers;
 mod ui;
 mod updates;
 
@@ -39,7 +40,8 @@ use ui::home::{Services, Shell, Start};
 const USAGE: &str = "Usage: torflix-desktop [<video file|file.torrent|magnet:...>]... \
                      [--profile NAME] [--data-dir DIR] [--play] [--peer ADDR]... [--cache DIR] \
                      [--cache-limit MIB] [--samples N] [--artwork-delay MS] [--no-tray] \
-                     [--background] [--hidden] [--bench-scroll SECONDS] [--version]";
+                     [--background] [--hidden] [--bench-scroll SECONDS] [--version] \
+                     [--trailer-program]";
 
 /// Where torrents are cached and which peers they use.
 #[derive(Clone)]
@@ -129,6 +131,14 @@ fn args() -> Result<Args, String> {
                 println!("Torflix {}", updates::VERSION);
                 std::process::exit(0);
             }
+            // Whether an installed copy finds the program its trailers need.
+            "--trailer-program" => match trailers::version() {
+                Ok(version) => {
+                    println!("yt-dlp {version}");
+                    std::process::exit(0);
+                }
+                Err(e) => fail(e, 1),
+            },
             "--background" => parsed.background = true,
             #[cfg(windows)]
             "--hidden" => (parsed.background, parsed.hidden) = (true, true),

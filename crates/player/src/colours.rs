@@ -76,7 +76,7 @@ fn shown(name: &str, hardware_decoding: bool) -> [[u8; 3]; 16] {
             interrupt: source.interrupt,
             failed: ReadFailure::default(),
         };
-        let mpv = Mpv::new(input, &settings).unwrap();
+        let mpv = Mpv::new(Some(input), &settings).unwrap();
         mpv.command(&["loadfile", stream::URI]).unwrap();
         let until = Instant::now() + Duration::from_secs(30);
         loop {

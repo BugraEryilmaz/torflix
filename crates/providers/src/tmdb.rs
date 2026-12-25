@@ -2,7 +2,8 @@
 //! Accepts either a v3 API key or an API read access token.
 use serde::Deserialize;
 use torflix_core::catalog::{
-    self, CatalogTitle, Credit, ExternalId, ProviderEpisode, RegionalRelease, TitleKind, ids,
+    self, CatalogTitle, Credit, ExternalId, ProviderEpisode, RegionalRelease, TitleKind, Video,
+    VideoKind, ids,
 };
 
 use crate::{Episode, Http, Kind, Result};
@@ -74,6 +75,7 @@ pub struct Title {
     pub network: Option<String>,
     /// Cast in billing order, then directors, writers and creators.
     pub credits: Vec<Credit>,
+    pub videos: Vec<Video>,
 }
 
 /// A search result.
@@ -192,6 +194,26 @@ struct Details {
     #[serde(default)]
     created_by: Vec<Named>,
     credits: Option<Credits>,
+    videos: Option<Videos>,
+}
+
+#[derive(Deserialize)]
+struct Videos {
+    results: Vec<RawVideo>,
+}
+
+#[derive(Deserialize)]
+struct RawVideo {
+    key: String,
+    #[serde(default)]
+    site: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    official: bool,
+    iso_639_1: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -293,14 +315,32 @@ impl<'a> Tmdb<'a> {
         let d: Details = match kind {
             Kind::Movie => self.get(
                 &format!("/movie/{id}"),
-                &[("append_to_response", "external_ids,release_dates,credits")],
+                &[
+                    (
+                        "append_to_response",
+                        "external_ids,release_dates,credits,videos",
+                    ),
+                    VIDEO_LANGUAGES,
+                ],
             )?,
             Kind::Series => self.get(
                 &format!("/tv/{id}"),
-                &[("append_to_response", "external_ids,credits")],
+                &[
+                    ("append_to_response", "external_ids,credits,videos"),
+                    VIDEO_LANGUAGES,
+                ],
             )?,
         };
         Ok(convert(kind, d))
+    }
+
+    /// The trailers and teasers of a title, as [`Self::details`] brings them.
+    pub fn videos(&self, kind: Kind, id: u64) -> Result<Vec<Video>> {
+        let path = match kind {
+            Kind::Movie => format!("/movie/{id}/videos"),
+            Kind::Series => format!("/tv/{id}/videos"),
+        };
+        Ok(videos(self.get(&path, &[VIDEO_LANGUAGES])?))
     }
 
     /// Movies and series matching `query`, in TMDB's order, at most 20.
@@ -565,6 +605,36 @@ fn year(date: Option<&str>) -> Option<i32> {
     date?.get(..4)?.parse().ok()
 }
 
+/// TMDB lists only English videos unless it is told which languages to list.
+/// The title's own is not known before it answers, and every profile chooses
+/// among what is saved, so these are the languages Settings offers and those
+/// most other films are made in. `null` is for videos without one.
+const VIDEO_LANGUAGES: (&str, &str) = (
+    "include_video_language",
+    "en,fr,de,es,it,pt,nl,tr,ja,ko,zh,ar,cs,da,el,fa,fi,he,hi,hu,no,pl,ro,ru,sv,ta,te,th,uk,null",
+);
+
+fn videos(found: Videos) -> Vec<Video> {
+    found
+        .results
+        .into_iter()
+        .filter(|v| v.site == "YouTube" && Video::known(&v.key))
+        .filter_map(|v| {
+            Some(Video {
+                kind: match v.kind.as_str() {
+                    "Trailer" => VideoKind::Trailer,
+                    "Teaser" => VideoKind::Teaser,
+                    _ => return None,
+                },
+                key: v.key,
+                official: v.official,
+                language: v.iso_639_1.filter(|l| !l.is_empty()),
+                published: v.published_at.unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
 /// Crew jobs worth showing on a title page.
 const JOBS: &[&str] = &["Director", "Writer", "Screenplay", "Creator", "Showrunner"];
 
@@ -667,6 +737,7 @@ pub fn catalog_title(title: &Title) -> CatalogTitle {
         seasons: title.seasons.clone(),
         network: title.network.clone(),
         timezone: None,
+        videos: Some(title.videos.clone()),
     }
 }
 
@@ -724,6 +795,7 @@ fn convert(kind: Kind, d: Details) -> Title {
         original_name: d.original_title.or(d.original_name),
         network: d.networks.into_iter().next().map(|n| n.name),
         credits: credits(d.credits, d.created_by),
+        videos: d.videos.map(videos).unwrap_or_default(),
     }
 }
 
@@ -786,6 +858,25 @@ mod tests {
             .map(|c| (c.name.as_str(), c.cast))
             .collect();
         assert_eq!(roles, [("Ada Actor", true), ("Dee Director", false)]);
+        // Trailers and teasers on YouTube alone, and no ID that is not one.
+        let videos: Vec<_> = t
+            .videos
+            .unwrap()
+            .into_iter()
+            .map(|v| (v.key, v.kind, v.official, v.language))
+            .collect();
+        assert_eq!(
+            videos,
+            [
+                (
+                    "aaaaaaaaaa1".into(),
+                    VideoKind::Trailer,
+                    true,
+                    Some("en".into())
+                ),
+                ("aaaaaaaaaa2".into(), VideoKind::Teaser, false, None),
+            ]
+        );
         let d: Details =
             crate::parse(NAME, include_bytes!("../tests/fixtures/tmdb-movie.json")).unwrap();
         let title = convert(Kind::Movie, d);

@@ -372,6 +372,7 @@ mod tests {
                 seasons: Vec::new(),
                 network: None,
                 timezone: None,
+                videos: None,
             })
         };
         use ReleaseKind::*;
