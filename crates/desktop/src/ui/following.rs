@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, rgb};
 use torflix_core::catalog::{CatalogEpisode, TitleKind};
 use torflix_core::policy::follow::{Number, regular};
-use torflix_store::{Follow, now_ms};
+use torflix_store::Follow;
 
 use crate::background::Command as BackgroundCommand;
 use crate::background::readiness::{Show, shows};
@@ -15,7 +15,7 @@ use crate::ui::card::MUTED;
 use crate::ui::home::Shell;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::settings::{choices, note, plain_chip as chip, setting};
-use crate::ui::status::of;
+use crate::ui::status::{now_ms, of};
 use crate::ui::style;
 
 /// The active profile's follow of the open series.

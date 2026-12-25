@@ -60,12 +60,18 @@ Prepared starts are checked again against the cache when playback or a download 
 
 **A** on Home, or **Activity** in the header, opens the Activity page:
 
-- **Following**: each followed series, its next episode and its readiness: caught up, no date announced, airs on a date in local time, aired and looking for a source with when it last looked, source found, waiting and why, preparing with its percentage, ready with how many minutes, partly prepared, cleared from the cache, unavailable and why, or downloaded. A ready, partly prepared or downloaded episode has **Play**.
+- **Following**: each followed series, its next episode and its readiness: caught up, no date announced, [airs](#days-to-an-episode) tomorrow, in some days or on a date, aired and looking for a source with when it last looked, source found, waiting and why, preparing with its percentage, ready with how many minutes, partly prepared, cleared from the cache, unavailable and why, or downloaded. A ready, partly prepared or downloaded episode has **Play**.
 - **Preparing**: the running preparation with its bytes and rate, or why none runs, and every prepared start with its state and size.
 - **Pause background work** and **Clear media cache**. Clearing deletes every cache entry not in use, prepared starts included, and never touches downloads.
 - **Disk space**: the media cache against its target with what prepared starts hold, how far a playing or preparing title is over the target, which it shrinks back from when it stops, and the downloads, counted apart.
 - **Queue**: every background job, when it runs next and its last error.
 - **Notifications**.
+
+## Days to an episode
+
+Wherever Torflix says when an episode airs, it counts the days up to 30 days ahead: **today**, **tomorrow**, **in 4 days**. A day further away is a date, and so is one that has passed. The hour stays beside it where the broadcast instant is known: **Airs tomorrow at 21:00**. A film's release date is said the same way.
+
+These are calendar days in this computer's time zone: at 23:00, an episode at 01:00 airs tomorrow. An episode known only by its date airs on that date in every time zone. The open pages are read again when midnight passes, also while Torflix is hidden in the tray.
 
 ## Tray and closing
 

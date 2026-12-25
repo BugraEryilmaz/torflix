@@ -419,7 +419,13 @@ pub(crate) fn load_saved(r: &torflix_store::Repo, profile: ProfileId) -> anyhow:
         ..Default::default()
     };
     let settings = r.profile_settings(profile)?;
-    crate::ui::suggestions::load(r, profile, &settings, &mut saved, torflix_store::now_ms())?;
+    crate::ui::suggestions::load(
+        r,
+        profile,
+        &settings,
+        &mut saved,
+        crate::ui::status::now_ms(),
+    )?;
     Ok(saved)
 }
 
@@ -873,6 +879,7 @@ impl Shell {
         shell.listen_background(window, cx);
         shell.listen_sync(window, cx);
         shell.listen_updates(window, cx);
+        shell.follow_the_day(window, cx);
         // A control with the keys can go while they are on it (the card
         // over a stalled picture, once it plays): the player keeps them.
         cx.on_focus_lost(window, |this, window, cx| {
@@ -937,6 +944,38 @@ impl Shell {
             while let Ok(synced) = events.recv().await {
                 let applied =
                     this.update_in(cx, |shell, window, cx| shell.synced(synced, window, cx));
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The pages count the days to what airs, and Torflix stays open for
+    /// days: once the viewer's day is another one, they are read again. The
+    /// time is looked at every minute, since the computer may sleep past
+    /// midnight or its clock be set.
+    fn follow_the_day(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::status::{now_ms, to_midnight, today};
+        const LOOK: Duration = Duration::from_secs(60);
+        let mut shown = today(now_ms());
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let wait = to_midnight(now_ms()).unwrap_or(LOOK).min(LOOK);
+                cx.background_executor().timer(wait).await;
+                let day = today(now_ms());
+                let moved = std::mem::replace(&mut shown, day) != day;
+                let applied = this.update_in(cx, |shell, window, cx| {
+                    if !moved {
+                        return;
+                    }
+                    if shell.page != Page::Home {
+                        shell.refresh(None, window, cx);
+                    }
+                    shell.background_changed(window, cx);
+                    cx.notify();
+                });
                 if applied.is_err() {
                     break;
                 }

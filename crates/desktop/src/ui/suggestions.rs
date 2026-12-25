@@ -18,7 +18,7 @@ use crate::recommend;
 use crate::ui::home::Shell;
 use crate::ui::library::{Badge, Open, Saved, TRANSIENT, Work};
 use crate::ui::settings::TMDB;
-use crate::ui::status::{day, of};
+use crate::ui::status::{air_day, capital, day, of};
 use crate::ui::style::Tone;
 use crate::ui::taste::TurnDown;
 
@@ -196,8 +196,9 @@ pub(crate) fn load(
                         name,
                         open(number),
                     );
-                    card.badge = Some(Badge::new(day(at), Tone::Quiet));
-                    coming.push((at, card));
+                    let dated = episode.stamp_ms.is_none();
+                    card.badge = Some(Badge::new(capital(&day(at, dated, now)), Tone::Quiet));
+                    coming.push(((air_day(at, dated), at), card));
                 }
                 None => {}
             }

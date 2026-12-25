@@ -3,7 +3,9 @@
 //! sentence. Stored errors are put in the viewer's words: what it means for
 //! the episode and what Torflix does about it, never the engine's own text.
 
-use torflix_core::policy::follow::Readiness;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use torflix_core::policy::follow::{Readiness, date_ms};
 use torflix_core::policy::prefetch::{NO_DATA, TOO_SLOW};
 
 use crate::background::readiness::Show;
@@ -84,7 +86,7 @@ pub fn said(readiness: &Readiness, now: i64) -> Said {
             "The next episode has no air date yet.",
         ),
         Readiness::Scheduled { at_ms, date_only } => Said::new(
-            format!("Airs {}", day(*at_ms)),
+            format!("Airs {}", day(*at_ms, *date_only, now)),
             Tone::Quiet,
             if *date_only {
                 String::new()
@@ -213,12 +215,17 @@ pub fn plain(why: &str) -> String {
         "Something went wrong. Torflix tries again later.".into()
     } else {
         let head = why.split(": ").next().unwrap_or(why).trim();
-        let mut letters = head.trim_end_matches('.').chars();
-        let head: String = match letters.next() {
-            Some(first) => first.to_uppercase().chain(letters).collect(),
-            None => String::new(),
-        };
+        let head = capital(head.trim_end_matches('.'));
         format!("{head}. Torflix tries again later.")
+    }
+}
+
+/// `text` as it starts a line of its own: "Tomorrow".
+pub(crate) fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => String::new(),
     }
 }
 
@@ -233,14 +240,88 @@ fn span(seconds: u32) -> String {
 
 fn local(ms: i64) -> Option<jiff::Zoned> {
     let at = jiff::Timestamp::from_millisecond(ms).ok()?;
-    Some(at.to_zoned(jiff::tz::TimeZone::system()))
+    Some(at.to_zoned(TimeZone::system()))
 }
 
-/// A day in local time: "Thu 14 Jan".
-pub fn day(ms: i64) -> String {
-    local(ms)
-        .map(|z| z.strftime("%a %-d %b").to_string())
+/// The time now. A test moves it on with [`tests::Clock`].
+pub(crate) fn now_ms() -> i64 {
+    #[cfg(test)]
+    let moved = tests::MOVED_MS.get();
+    #[cfg(not(test))]
+    let moved = 0;
+    torflix_store::now_ms() + moved
+}
+
+/// The viewer's day at `now`.
+pub(crate) fn today(now: i64) -> Date {
+    local(now).map(|z| z.date()).unwrap_or_default()
+}
+
+/// How long after `now` the viewer's next day begins.
+pub(crate) fn to_midnight(now: i64) -> Option<std::time::Duration> {
+    let next = today(now).tomorrow().ok()?;
+    let begins = next.to_zoned(TimeZone::system()).ok()?.timestamp();
+    let left = begins.as_millisecond() - now;
+    Some(std::time::Duration::from_millis(left.max(0) as u64))
+}
+
+/// A day the viewer counts to rather than looks up, up to 30 days ahead:
+/// "today", "tomorrow", "in 4 days". Nothing for any other day, which is
+/// said by its date.
+pub(crate) fn ahead(day: Date, today: Date) -> Option<String> {
+    match (day - today).get_days() {
+        0 => Some("today".into()),
+        1 => Some("tomorrow".into()),
+        days @ 2..=30 => Some(format!("in {days} days")),
+        _ => None,
+    }
+}
+
+/// The viewer's day of an air time. One known only by its date is kept as
+/// that date's midnight UTC, and is that date wherever the viewer is.
+pub(crate) fn air_day(at_ms: i64, date_only: bool) -> Date {
+    air_day_in(at_ms, date_only, TimeZone::system())
+}
+
+fn air_day_in(at_ms: i64, date_only: bool, zone: TimeZone) -> Date {
+    let zone = if date_only { TimeZone::UTC } else { zone };
+    jiff::Timestamp::from_millisecond(at_ms)
+        .map(|at| at.to_zoned(zone).date())
         .unwrap_or_default()
+}
+
+/// The day of an air time ahead of `now`: "tomorrow", "in 4 days", or
+/// "Thu 14 Jan" once it is more than 30 days away.
+pub fn day(at_ms: i64, date_only: bool, now: i64) -> String {
+    let day = air_day(at_ms, date_only);
+    ahead(day, today(now)).unwrap_or_else(|| day.strftime("%a %-d %b").to_string())
+}
+
+/// When an episode airs or aired, for its row: "Airs tomorrow at 21:00",
+/// "Aired 8 Jan 2020". One with only a date has aired once Torflix looks
+/// for it, from that date's midnight UTC, and never before the viewer's day.
+pub(crate) fn episode_day(date: Option<&str>, stamp_ms: Option<i64>, now: i64) -> String {
+    episode_day_in(date, stamp_ms, now, TimeZone::system())
+}
+
+fn episode_day_in(date: Option<&str>, stamp_ms: Option<i64>, now: i64, zone: TimeZone) -> String {
+    let Some(at) = stamp_ms.or_else(|| date.and_then(date_ms)) else {
+        return date.unwrap_or("Date not announced").to_owned();
+    };
+    let day = air_day_in(at, stamp_ms.is_none(), zone.clone());
+    let today = air_day_in(now, false, zone.clone());
+    if at <= now && (stamp_ms.is_some() || day <= today) {
+        return format!("Aired {}", day.strftime("%-d %b %Y"));
+    }
+    let time = stamp_ms
+        .and_then(|at| jiff::Timestamp::from_millisecond(at).ok())
+        .map(|at| at.to_zoned(zone).strftime("%H:%M").to_string());
+    match (ahead(day, today), time) {
+        (Some(day), Some(time)) => format!("Airs {day} at {time}"),
+        (Some(day), None) => format!("Airs {day}"),
+        (None, Some(time)) => format!("Airs {}, {time}", day.strftime("%a %-d %b %Y")),
+        (None, None) => format!("Airs {}", day.strftime("%a %-d %b %Y")),
+    }
 }
 
 /// A time of day in local time: "21:00".
@@ -264,8 +345,122 @@ pub fn ago(ms: i64, now: i64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// How far this test's time is ahead of the computer's.
+        pub(super) static MOVED_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Time that a test sets and moves on, until it is dropped.
+    pub(crate) struct Clock;
+
+    impl Clock {
+        /// It is noon today.
+        pub(crate) fn noon() -> Self {
+            let noon = today(torflix_store::now_ms()).at(12, 0, 0, 0);
+            let noon = noon.to_zoned(TimeZone::system()).unwrap().timestamp();
+            MOVED_MS.set(noon.as_millisecond() - torflix_store::now_ms());
+            Self
+        }
+
+        pub(crate) fn pass(&self, time: std::time::Duration) {
+            MOVED_MS.set(MOVED_MS.get() + time.as_millis() as i64);
+        }
+    }
+
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            MOVED_MS.set(0);
+        }
+    }
+
+    fn at(time: &str) -> i64 {
+        time.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+    }
+
+    fn zone(name: &str) -> TimeZone {
+        TimeZone::get(name).unwrap()
+    }
+
+    /// Up to 30 days ahead a day is counted to, and any other is a date.
+    #[test]
+    fn a_day_soon_is_counted_to() {
+        let today: Date = "2026-12-25".parse().unwrap();
+        let said = |day: &str| ahead(day.parse().unwrap(), today);
+        assert_eq!(said("2026-12-24"), None);
+        assert_eq!(said("2026-12-25").as_deref(), Some("today"));
+        assert_eq!(said("2026-12-26").as_deref(), Some("tomorrow"));
+        assert_eq!(said("2026-12-27").as_deref(), Some("in 2 days"));
+        assert_eq!(said("2027-01-24").as_deref(), Some("in 30 days"));
+        assert_eq!(said("2027-01-25"), None);
+        assert_eq!(said("2027-12-25"), None);
+    }
+
+    /// Days are the viewer's calendar days, not blocks of 24 hours.
+    #[test]
+    fn a_broadcast_is_on_the_viewers_day() {
+        let row = |stamp: &str, now: &str, name: &str| {
+            episode_day_in(None, Some(at(stamp)), at(now), zone(name))
+        };
+        // 23:00 in Zurich, and it airs at 01:00.
+        let (stamp, now) = ("2026-12-26T00:00:00Z", "2026-12-25T22:00:00Z");
+        assert_eq!(row(stamp, now, "Europe/Zurich"), "Airs tomorrow at 01:00");
+        // The same moments are one evening in New York.
+        assert_eq!(row(stamp, now, "America/New_York"), "Airs today at 19:00");
+        // A day of 23 hours is a day: the clocks go forward on 28 March.
+        let (stamp, now) = ("2027-03-28T21:30:00Z", "2027-03-27T22:45:00Z");
+        assert_eq!(row(stamp, now, "Europe/Zurich"), "Airs tomorrow at 23:30");
+        let (stamp, now) = ("2027-01-25T20:00:00Z", "2026-12-25T11:00:00Z");
+        assert_eq!(
+            row(stamp, now, "Europe/Zurich"),
+            "Airs Mon 25 Jan 2027, 21:00"
+        );
+        // Out since an hour ago: a past date reads as it did.
+        let (stamp, now) = ("2026-12-25T10:00:00Z", "2026-12-25T11:00:00Z");
+        assert_eq!(row(stamp, now, "Europe/Zurich"), "Aired 25 Dec 2026");
+    }
+
+    /// An episode with only a date is on that date in every zone.
+    #[test]
+    fn a_date_is_the_same_day_everywhere() {
+        let row = |date: &str, now: &str, name: &str| {
+            episode_day_in(Some(date), None, at(now), zone(name))
+        };
+        // Midday on the 25th for each viewer.
+        for (name, now) in [
+            ("America/Los_Angeles", "2026-12-25T20:00:00Z"),
+            ("UTC", "2026-12-25T12:00:00Z"),
+            ("Asia/Tokyo", "2026-12-25T03:00:00Z"),
+        ] {
+            assert_eq!(row("2026-12-26", now, name), "Airs tomorrow", "{name}");
+            assert_eq!(row("2026-12-29", now, name), "Airs in 4 days", "{name}");
+            assert_eq!(row("2027-01-24", now, name), "Airs in 30 days", "{name}");
+            assert_eq!(
+                row("2027-01-25", now, name),
+                "Airs Mon 25 Jan 2027",
+                "{name}"
+            );
+            assert_eq!(row("2026-12-24", now, name), "Aired 24 Dec 2026", "{name}");
+            let stored = date_ms("2026-12-26").unwrap();
+            let day = air_day_in(stored, true, zone(name));
+            assert_eq!(day.to_string(), "2026-12-26", "{name}");
+        }
+        // Tokyo's 26th has begun, and the search waits for UTC's.
+        let now = "2026-12-25T18:00:00Z";
+        assert_eq!(row("2026-12-26", now, "Asia/Tokyo"), "Airs today");
+        // In Los Angeles the 25th is not over once UTC's 26th has begun.
+        let now = "2026-12-26T02:00:00Z";
+        assert_eq!(
+            row("2026-12-26", now, "America/Los_Angeles"),
+            "Airs tomorrow"
+        );
+        assert_eq!(
+            episode_day_in(None, None, at(now), TimeZone::UTC),
+            "Date not announced"
+        );
+    }
 
     #[test]
     fn every_state_is_said_in_a_few_plain_words() {
@@ -407,6 +602,37 @@ mod tests {
         );
         show.again_ms = Some(now - 1_000);
         assert!(of(&show, now).detail.ends_with("It is looking again now."));
+    }
+
+    /// The pill counts the days, and the hour stays beside it.
+    #[test]
+    fn a_scheduled_episode_counts_the_days() {
+        let clock = Clock::noon();
+        let now = now_ms();
+        let stamp = |days: i64| {
+            let day = today(now).saturating_add(jiff::Span::new().days(days));
+            let nine = day.at(21, 0, 0, 0).to_zoned(TimeZone::system()).unwrap();
+            nine.timestamp().as_millisecond()
+        };
+        let pill = |days| {
+            let scheduled = Readiness::Scheduled {
+                at_ms: stamp(days),
+                date_only: false,
+            };
+            said(&scheduled, now)
+        };
+        assert_eq!(pill(0).short, "Airs today");
+        assert_eq!(pill(1).short, "Airs tomorrow");
+        assert_eq!(pill(1).detail, "At 21:00 your time.");
+        assert_eq!(pill(30).short, "Airs in 30 days");
+        let far = today(now).saturating_add(jiff::Span::new().days(31));
+        assert_eq!(pill(31).short, far.strftime("Airs %a %-d %b").to_string());
+        // Eleven hours on it is still tomorrow, and an hour later today.
+        clock.pass(std::time::Duration::from_secs(11 * 3_600));
+        assert_eq!(day(stamp(1), false, now_ms()), "tomorrow");
+        assert!(to_midnight(now_ms()).unwrap() <= std::time::Duration::from_secs(3_600));
+        clock.pass(std::time::Duration::from_secs(3_601));
+        assert_eq!(day(stamp(1), false, now_ms()), "today");
     }
 
     #[test]
