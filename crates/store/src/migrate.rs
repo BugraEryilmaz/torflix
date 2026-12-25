@@ -19,6 +19,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011_title_marks.sql"),
     include_str!("../migrations/0012_taste.sql"),
     include_str!("../migrations/0013_release_numbers.sql"),
+    include_str!("../migrations/0014_follow_offers.sql"),
 ];
 
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
@@ -250,6 +251,35 @@ mod tests {
             .query_row("SELECT count(*) FROM title_marks", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0, "they go with their profile");
+    }
+
+    /// A series that had an episode announced and is not followed any more
+    /// was stopped on purpose, before stopping was kept.
+    #[test]
+    fn the_follow_offer_migration_keeps_what_was_stopped() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        apply(&mut conn, None, &MIGRATIONS[..13]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO profiles (id, name, created_ms) VALUES (1, 'Ada', 0), (2, 'Bo', 0);
+             INSERT INTO catalog_titles (id, kind, name, refreshed_ms) VALUES
+                 (7, 'series', 'Dark', 0), (71, 'series', 'Harbour', 0), (8, 'series', 'Tide', 0);
+             INSERT INTO follows (profile_id, catalog_id, added_ms) VALUES (1, 71, 0);
+             INSERT INTO notifications (profile_id, key, kind, title, body, created_ms) VALUES
+                 (1, 'release:7:1:1', 'release', '', '', 3), (1, 'ready:7:1:1', 'ready', '', '', 4),
+                 (1, 'release:71:1:1', 'release', '', '', 5),
+                 (2, 'release:71:1:1', 'release', '', '', 6);",
+        )
+        .unwrap();
+        run(&mut conn, None).unwrap();
+        let declined: Vec<(i64, i64)> = conn
+            .prepare("SELECT profile_id, catalog_id FROM follow_declines ORDER BY 1, 2")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(declined, [(1, 7), (2, 71)]);
     }
 
     #[test]

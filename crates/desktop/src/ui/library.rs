@@ -267,6 +267,8 @@ pub struct Saved {
     pub badges: std::collections::HashMap<WorkId, Badge>,
     /// How many episodes are left to watch of each series that has any.
     pub left: std::collections::HashMap<CatalogId, SharedString>,
+    /// Series to offer following of, the one played last first.
+    pub follow_offers: Vec<(CatalogId, String)>,
     /// When the next episode of a started or followed series airs.
     pub airs: Option<i64>,
     pub up_next: Vec<Work>,

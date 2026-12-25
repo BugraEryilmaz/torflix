@@ -14,9 +14,21 @@ A series' page in Discover has a **Following** section:
 - The next episode and its readiness, and the date it was listed with before, if a provider moved it.
 - **Watched** corrects history for the selected episode: **Mark watched** or **Mark unwatched**, **Watched up to here**, which marks every regular episode up to it, and **Mark season watched**. Watched episodes show ✓ in the list.
 
+Once a profile has watched two episodes of a series it does not follow, Torflix [offers to follow it](#the-offer-to-follow).
+
 Marks are kept in `episode_marks` by catalog title and episode, so an episode can be marked before Torflix has any source for it. An episode with a library title is also marked like **M** on Home, so its resume position clears. An episode counts as watched if either its history or its mark says so.
 
 The next episode is the first regular episode after the last one watched, crossing into the next season. Specials and unnumbered episodes are never next. A profile that has watched nothing starts at the first episode. Each profile has its own next episode.
+
+## The offer to follow
+
+A profile that has played two episodes of a series to their end is asked once whether to follow it: **Follow “Coastline”?**, with **Follow** and **No thanks**. The question is part of Home, above the large title, and scrolls with the page. It is never over the picture, and nothing waits for the answer. It is about one series at a time, the one played last first, and comes after the next episode while that is offered there. The series' own page does not ask: Follow is beside Play there, with what it is for.
+
+The question stays, also after a restart, until it is answered. **Follow** does what Follow on the series' page does, with the profile's own choices for preparing and notifying. **No thanks** is kept for that profile and series, and so is stopping to follow one: neither is asked about again, and Follow stays on the series' page. Tab reaches both buttons from the bar at the top of the page, and Enter or Space presses them.
+
+Only episodes finished by playing them in Torflix count, from the `completed` entries of `watch_events`, and only while they are still marked watched. Episodes marked watched, an imported history, what was seen elsewhere and what another device played do not. A title that is not matched to the catalog, or a series the viewer said they stopped, is not asked about.
+
+Migration 14 adds `follow_declines`, the series each profile said no to. It takes in the series that had an episode announced to a profile that no longer follows them: those were stopped before stopping was kept.
 
 ## Schedules, feeds and searches
 
@@ -90,6 +102,7 @@ Settings › Following holds, for the profile: preparation on or off, minutes to
 ## Evidence and limits
 
 - The stage's pass criterion runs headless: `crates/desktop/src/background/tests.rs` starts the background runner with no window on a database file. A series has an episode announced 3 seconds ahead, two profiles follow it with preparation on, and two fake providers list the same release as a `.torrent` seeded by a local engine. Nothing is searched before it airs. It is then found by one search, saved as one library title and prepared by one transfer into one cache entry, owned by both profiles, and both read "3 min ready". Each profile gets one new-episode and one ready notification, the one not on screen in generic words. Unfollowing removes a profile from the plan, deleting the cache entry turns it stale, turning preparation off drops it, turning it on prepares it again without new notifications, and quitting leaves nothing marked running. A restart prepares it again from the queue.
+- Window tests watch episodes in a row and find [the offer to follow](#the-offer-to-follow) once the next episode is no longer offered, answer it from the keyboard, restart, and check that it fits at every text size. Store tests cover what counts and what is a no.
 - Window tests follow a series from its page, mark episodes and see the next one move, set per-series preparation and notifications, read the Activity page and pause background work.
 - Core tests cover the next-episode order, readiness labels, plans, the quota, the readiness slack, job keys and backoff. Store tests cover follows, marks, finds, job claiming, leases, recovery, notification de-duplication and plans. The test of the pass criterion found that a file smaller than two pieces counted as prepared with nothing cached. That is fixed.
 - Not yet checked: the new pages and real notifications on a display, macOS at all, including battery detection and notification center permissions, a public swarm, and a real sleep and wake.

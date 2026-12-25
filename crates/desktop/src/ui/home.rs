@@ -628,6 +628,8 @@ pub struct Shell {
     pub(crate) started: Instant,
     /// When the next episode of a series on Home airs.
     airs: Option<i64>,
+    /// Series to offer following of, by name, the one played last first.
+    pub(crate) follow_offers: Vec<(torflix_store::CatalogId, String)>,
     bench: Option<Bench>,
     /// The card being played starts from its beginning, not where it was
     /// left. Read, and forgotten, as its session starts.
@@ -828,6 +830,7 @@ impl Shell {
             deferred: false,
             started: Instant::now(),
             airs: None,
+            follow_offers: Vec::new(),
             bench: None,
             follows_motion: false,
             from_start: false,
@@ -1362,6 +1365,7 @@ impl Shell {
             .collect();
         self.marks.stopped = saved.stopped.clone();
         self.airs = saved.airs;
+        self.follow_offers = saved.follow_offers.clone();
         self.all_suggested = saved.recommended.clone();
         self.filter_results();
         // Generated sample shelves are for layout checks, not a profile.
@@ -2107,6 +2111,11 @@ impl Shell {
         let welcome = self.welcome_view(window, cx);
         let next = self.offer_line(cx);
         let offer = self.update_offer_view(window, cx);
+        // One question at a time: the next episode goes first.
+        let follow = match self.follow_offers.first().cloned() {
+            Some((id, name)) if next.is_none() => Some(self.follow_offer(id, &name, cx)),
+            _ => None,
+        };
         let lead = self.lead_view(window, cx);
         // A shelf the lead stands in for has no row of its own.
         let stood_in = self.lead().filter(|(_, solo)| *solo).map(|(i, _)| i);
@@ -2298,6 +2307,7 @@ impl Shell {
                         .flex_col()
                         .gap_6()
                         .children(welcome.map(|welcome| hold.part("welcome", welcome)))
+                        .children(follow.map(|follow| hold.part("follow-offer", follow)))
                         .children(lead.map(|lead| hold.part("lead", lead)))
                         .children(shelves),
                 ),

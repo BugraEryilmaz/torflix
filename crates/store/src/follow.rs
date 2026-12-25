@@ -179,13 +179,50 @@ impl Repo<'_> {
         Ok(())
     }
 
-    /// Stop following. The profile's marks and history stay.
+    /// Stop following, which following is not offered after. The profile's
+    /// marks and history stay.
     pub fn unfollow(&self, profile: ProfileId, catalog: CatalogId) -> Result<()> {
-        self.tx.execute(
+        let followed = self.tx.execute(
             "DELETE FROM follows WHERE profile_id = ?1 AND catalog_id = ?2",
             params![profile.0, catalog],
         )?;
+        if followed > 0 {
+            self.decline_follow(profile, catalog)?;
+        }
         Ok(())
+    }
+
+    /// The profile does not want to follow this series: it is not offered.
+    pub fn decline_follow(&self, profile: ProfileId, catalog: CatalogId) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO follow_declines (profile_id, catalog_id, at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT DO NOTHING",
+            params![profile.0, catalog, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The series to offer following of: the profile played two episodes or
+    /// more to their end here, does not follow it and never said no. Marks,
+    /// imports and other devices leave no `completed` event, so they do not
+    /// count, and neither does an episode marked unwatched since.
+    pub fn follow_offers(&self, profile: ProfileId) -> Result<HashSet<CatalogId>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT w.catalog_id FROM watch_events e
+                 JOIN works w ON w.id = e.work_id
+                 JOIN catalog_titles c ON c.id = w.catalog_id AND c.kind = 'series'
+                 JOIN progress p ON p.profile_id = e.profile_id AND p.work_id = e.work_id
+             WHERE e.profile_id = ?1 AND e.kind = 'completed' AND p.watched = 1
+                 AND NOT EXISTS (SELECT 1 FROM follows f
+                     WHERE f.profile_id = ?1 AND f.catalog_id = w.catalog_id)
+                 AND NOT EXISTS (SELECT 1 FROM follow_declines d
+                     WHERE d.profile_id = ?1 AND d.catalog_id = w.catalog_id)
+             GROUP BY w.catalog_id
+             HAVING count(DISTINCT w.season || ':' || w.episode) >= 2",
+        )?;
+        Ok(query
+            .query_map([profile.0], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn set_follow(
@@ -991,6 +1028,82 @@ mod tests {
             r.unfollow(a, show)?;
             assert!(r.all_follows()?.is_empty());
             assert!(r.follow(a, 999).is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Only two different episodes played to their end here set the offer
+    /// off, and any no is for good.
+    #[test]
+    fn following_is_offered_after_two_episodes_finished_here() {
+        use torflix_core::policy::watch::{Checkpoint, Reason};
+        let mut db = Db::open_in_memory().unwrap();
+        let show = series(&mut db, ["2024-01-01", "2024-01-08", "2024-01-15"]);
+        db.transaction(|r| {
+            let (a, b) = (r.create_profile("A")?.id, r.create_profile("B")?.id);
+            let add = |hash, number| {
+                let link = CatalogLink {
+                    id: show,
+                    episode: Some((1, number)),
+                };
+                let added = r.add_catalog_torrent(&link, "E", &source(hash, number as usize))?;
+                anyhow::Ok(added.work().id)
+            };
+            let works = [add('a', 1)?, add('a', 2)?, add('a', 3)?];
+            let finish = |who, work| {
+                let seen = Checkpoint {
+                    position_ms: 0,
+                    duration_ms: Some(1000),
+                    completed: true,
+                    reason: Reason::Completed,
+                };
+                r.checkpoint(who, work, r.progress(who, work)?.revision, &seen)
+            };
+            let none = HashSet::new();
+            let offered = HashSet::from([show]);
+
+            r.mark_episodes(a, show, &[(1, 1), (1, 2), (1, 3)], true)?;
+            r.mark(a, works[0], true)?;
+            assert_eq!(r.follow_offers(a)?, none, "marks do not count");
+            finish(a, works[0])?;
+            finish(a, works[0])?;
+            assert_eq!(r.follow_offers(a)?, none, "one episode, twice");
+            finish(a, works[1])?;
+            assert_eq!(r.follow_offers(a)?, offered);
+            assert_eq!(r.follow_offers(b)?, none, "another profile");
+            r.mark(a, works[1], false)?;
+            assert_eq!(r.follow_offers(a)?, none, "it was not watched after all");
+            r.mark(a, works[1], true)?;
+            assert_eq!(r.follow_offers(a)?, offered);
+
+            // Following answers it, and so does stopping again.
+            r.follow(a, show)?;
+            assert_eq!(r.follow_offers(a)?, none);
+            r.unfollow(a, show)?;
+            assert_eq!(r.follow_offers(a)?, none);
+            finish(a, works[2])?;
+            assert_eq!(r.follow_offers(a)?, none);
+
+            finish(b, works[0])?;
+            finish(b, works[1])?;
+            // Stopping what was not followed says nothing of following.
+            r.unfollow(b, show)?;
+            assert_eq!(r.follow_offers(b)?, offered);
+            r.decline_follow(b, show)?;
+            finish(b, works[2])?;
+            assert_eq!(r.follow_offers(b)?, none);
+
+            // An episode that is matched to nothing is of no series.
+            let c = r.create_profile("C")?.id;
+            r.tx.execute(
+                "UPDATE works SET catalog_id = NULL, season = NULL, episode = NULL",
+                [],
+            )?;
+            for work in works {
+                finish(c, work)?;
+            }
+            assert_eq!(r.follow_offers(c)?, none);
             Ok(())
         })
         .unwrap();

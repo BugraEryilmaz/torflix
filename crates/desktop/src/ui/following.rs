@@ -5,9 +5,10 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, rgb};
+use torflix_core::ProfileId;
 use torflix_core::catalog::{CatalogEpisode, TitleKind};
 use torflix_core::policy::follow::{Left, Number, left, next_airing, next_episode, regular};
-use torflix_store::Follow;
+use torflix_store::{CatalogId, Follow, Repo};
 
 use crate::background::Command as BackgroundCommand;
 use crate::background::readiness::{Show, shows};
@@ -201,24 +202,32 @@ impl Shell {
         .detach();
     }
 
-    /// Save a change to the open series' follow or marks, then read it
-    /// again and let background work and Home catch up.
+    /// Save a change to the open series' follow or marks.
     fn change_following(
         &mut self,
-        change: impl FnOnce(&torflix_store::Repo, torflix_core::ProfileId, i64) -> anyhow::Result<()>
-        + Send
-        + 'static,
+        change: impl FnOnce(&Repo, ProfileId, CatalogId) -> anyhow::Result<()> + Send + 'static,
         done: impl Into<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(profile), Some(view)) = (
-            self.profile.as_ref().map(|p| p.id),
-            self.discover.title.as_ref(),
-        ) else {
+        if let Some(view) = self.discover.title.as_ref() {
+            self.change_series(view.catalog.id, change, done, window, cx);
+        }
+    }
+
+    /// Save a change to a series' follow or marks, then read it again and
+    /// let background work and Home catch up.
+    fn change_series(
+        &mut self,
+        catalog: CatalogId,
+        change: impl FnOnce(&Repo, ProfileId, CatalogId) -> anyhow::Result<()> + Send + 'static,
+        done: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
             return;
         };
-        let catalog = view.catalog.id;
         let done = done.into();
         let reply = self.store.run(move |r| change(r, profile, catalog));
         cx.spawn_in(window, async move |this, cx| {
@@ -260,6 +269,99 @@ impl Shell {
                 cx,
             );
         }
+    }
+
+    /// The viewer answered the offer to follow a series: yes does what
+    /// Follow on its page does, and no is kept.
+    fn answer_follow(
+        &mut self,
+        (catalog, name): (CatalogId, &str),
+        yes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if yes {
+            let done = format!("Following “{name}”");
+            self.change_series(catalog, |r, p, id| r.follow(p, id), done, window, cx);
+        } else {
+            let done = format!("Not following “{name}”. Its page has Follow.");
+            self.change_series(
+                catalog,
+                |r, p, id| r.decline_follow(p, id),
+                done,
+                window,
+                cx,
+            );
+        }
+        // The button that had the keys goes.
+        self.restore_focus(window, cx);
+    }
+
+    /// The offer to follow a series the profile watched two episodes of:
+    /// part of Home until it is answered, and nothing waits for the answer.
+    /// The series' own page has Follow already, and says what it is for.
+    pub(crate) fn follow_offer(
+        &self,
+        catalog: CatalogId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const WHY: &str = "Torflix then looks for its new episodes and says when one is out.";
+        let ask = format!("Follow “{name}”?");
+        // Another series may be asked about next, in the same place: the
+        // second press of a double click must not answer for it.
+        let answer = |yes: bool| {
+            let name = name.to_owned();
+            cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
+                if event.click_count() < 2 {
+                    this.answer_follow((catalog, &name), yes, w, cx);
+                }
+            })
+        };
+        div()
+            .id("follow-offer")
+            .debug_selector(|| "follow-offer".into())
+            .role(Role::Status)
+            .aria_label(SharedString::from(format!("{ask} {WHY}")))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(style::PANEL))
+            .child(
+                div()
+                    .debug_selector(|| "follow-words".into())
+                    .flex_1()
+                    // Narrower than this, the buttons go below it.
+                    .min_w(gpui::rems(14.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(ask))
+                    .child(div().text_sm().text_color(rgb(MUTED)).child(WHY)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        style::button("follow-yes", "Follow", false)
+                            .aria_label(SharedString::from(format!("Follow “{name}”")))
+                            .on_click(answer(true)),
+                    )
+                    .child(
+                        style::quiet("follow-no", "No thanks")
+                            .debug_selector(|| "follow-no".into())
+                            .aria_label(SharedString::from(format!(
+                                "No thanks, do not follow “{name}”"
+                            )))
+                            .on_click(answer(false)),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn set_follow(
