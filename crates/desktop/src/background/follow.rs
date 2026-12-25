@@ -244,11 +244,12 @@ struct Wanted {
     work: torflix_core::WorkId,
     size: u64,
     runtime: Option<u64>,
-    /// The most any of them wants of it, and the best reason for it.
+    /// The most any of them wants of it as the next episode, and the best
+    /// reason for it.
     amount: Amount,
     rank: Rank,
-    /// How far after the next episode it comes.
-    after: usize,
+    /// How far after the next episode it comes for one who wants it then.
+    later: Option<usize>,
     owners: BTreeSet<ProfileId>,
     priority: i64,
 }
@@ -429,24 +430,30 @@ pub fn reconcile(env: &Env) -> Result<()> {
                                 size: *size,
                                 runtime,
                                 amount: Amount::Seconds(0),
-                                rank: Rank::Untouched,
-                                after: usize::MAX,
+                                rank: Rank::Later,
+                                later: None,
                                 owners: BTreeSet::new(),
                                 priority: i64::MIN,
                             });
                     for person in preparers {
                         entry.owners.insert(person.profile);
-                        let after = person.coming.iter().position(|n| *n == number);
-                        let after = after.unwrap_or_default();
-                        let later = after > 0;
-                        entry.after = entry.after.min(after);
-                        entry.amount = entry.amount.max(person.amount);
-                        entry.rank = entry.rank.max(person.habit.rank(later));
+                        let place = person.coming.iter().position(|n| *n == number);
+                        let later = place.filter(|place| *place > 0);
+                        if let Some(place) = later {
+                            entry.later = Some(entry.later.map_or(place, |l| l.min(place)));
+                        } else {
+                            let rank = person.habit.rank();
+                            entry.rank = match entry.amount {
+                                Amount::Seconds(0) => rank,
+                                _ => entry.rank.max(rank),
+                            };
+                            entry.amount = entry.amount.max(person.amount);
+                        }
                         let recent = person
                             .last_played
                             .or(available_from(episode))
                             .unwrap_or_default();
-                        let behind = if later { LATER_BEHIND } else { 0 };
+                        let behind = if later.is_some() { LATER_BEHIND } else { 0 };
                         entry.priority = entry.priority.max(urgency(recent, tried) - behind);
                     }
                 }
@@ -460,17 +467,16 @@ pub fn reconcile(env: &Env) -> Result<()> {
                 keep.insert(job.key());
             }
             let mut planned: BTreeSet<(String, usize)> = BTreeSet::new();
-            // Of equal rank the more urgent gets room first. An episode goes
-            // before the ones after it whatever its urgency: they are only
-            // wanted while it is here whole, so they must not take its room.
+            // Of equal rank the more urgent gets room first.
             let mut wanted: Vec<((String, usize), Wanted)> = wanted.into_iter().collect();
-            wanted.sort_by_key(|(_, want)| (want.after, std::cmp::Reverse(want.priority)));
+            wanted.sort_by_key(|(_, want)| std::cmp::Reverse(want.priority));
             let mut wants = Vec::new();
             for ((info_hash, file), want) in &wanted {
                 let held = r.plan(info_hash, *file)?;
                 // The start of a series nobody touches is not fetched again
                 // once it had to go.
                 let gone = want.rank == Rank::Untouched
+                    && want.later.is_none()
                     && held.as_ref().is_some_and(|p| p.state == PlanState::Stale);
                 wants.push(Want {
                     size: want.size,
@@ -478,6 +484,7 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     piece: torflix_torrent::piece_length(&r.metainfo(info_hash)?)?,
                     amount: want.amount,
                     rank: want.rank,
+                    later: want.later,
                     held: held
                         .filter(|p| p.state == PlanState::Ready)
                         .map(|p| match p.whole() {
@@ -495,7 +502,10 @@ pub fn reconcile(env: &Env) -> Result<()> {
                 if plan.is_none() && want.rank == Rank::Later {
                     continue;
                 }
-                let rank = plan.is_some().then_some(want.rank);
+                let rank = plan.as_ref().map(|plan| match want.later {
+                    Some(_) if plan.whole() => want.rank.max(Rank::Later),
+                    _ => want.rank,
+                });
                 let plan = plan.unwrap_or_else(|| {
                     let least = want.amount.min(LEAST);
                     prefetch::plan(sized.size, sized.runtime, sized.piece, least)
@@ -533,7 +543,7 @@ pub fn reconcile(env: &Env) -> Result<()> {
                     _ => {}
                 }
                 // Nothing is fetched without room, nor for nobody.
-                let left_alone = want.rank == Rank::Untouched && saved.state == PlanState::Stale;
+                let left_alone = rank == Some(Rank::Untouched) && saved.state == PlanState::Stale;
                 if rank.is_none() || left_alone {
                     continue;
                 }

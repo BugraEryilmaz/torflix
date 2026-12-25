@@ -93,7 +93,7 @@ Migration 16 moved every profile to Automatic, whatever number it had. Whether a
 What is prepared shares three quarters of the media cache target, and never more than the disk has above the free space to keep (`prefetch::allot`):
 
 1. Every series gets 3 minutes of its next episode, so whole episodes never cost another series its start.
-2. Then each gets what it wants: the next episode of a series watched in a row first, then a new episode, then the later ones of a series watched in a row, in their order, then the usual starts. A whole episode that does not fit gets the usual 10 minutes, and a later one is not begun. So a small cache holds starts.
+2. Then each gets what it wants: the next episode of a series watched in a row first, then a new episode, then the later ones of a series watched in a row, in their order, then the usual starts. A whole episode that does not fit gets the usual 10 minutes, and a later one is not begun. So a small cache holds starts. When a later episode for one profile is the next one of another, that one's start does not depend on it.
 3. Series left alone get their 5 minutes from what is left.
 4. What is here already and is not wanted any more, such as a new episode a month later, stays while there is room.
 

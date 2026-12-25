@@ -142,9 +142,13 @@ pub struct Want {
     pub runtime: Option<u64>,
     /// The length of its torrent's pieces.
     pub piece: u64,
-    /// The most any of its owners wants.
+    /// The most any of the owners wants for whom it is the next episode, and
+    /// the best reason for it. [`Rank::Later`] when it is nobody's next one.
     pub amount: Amount,
     pub rank: Rank,
+    /// An owner watches in a row and wants it whole as the first, second and
+    /// so on after the next episode: the nearest place.
+    pub later: Option<usize>,
     /// What is ready of it already.
     pub held: Option<Amount>,
     /// Its room is not counted: it plays right now, or it is not going to
@@ -164,9 +168,10 @@ pub fn room(target: u64, free: Option<u64>) -> u64 {
 ///
 /// First every series gets [`LEAST`] of its next episode, so that whole
 /// episodes never cost another series its start. Then each gets what it
-/// wants, highest rank first, or the usual start when that does not fit. An
-/// episode after the next one is prepared whole or not at all. Series nobody
-/// touches come after all of them. What room is left then goes to what is
+/// wants, highest rank first, or the usual start when that does not fit. As
+/// an episode after the next one it is prepared whole or left as it is, the
+/// nearest first: one is only wanted while those before it are here, so it
+/// must not take their room. Series nobody touches come after all of them. What room is left then goes to what is
 /// ready already and is not wanted any more: it is not deleted without need.
 pub fn allot(wants: &[Want], room: u64) -> Vec<Option<Plan>> {
     let mut granted: Vec<Option<Plan>> = vec![None; wants.len()];
@@ -196,18 +201,23 @@ pub fn allot(wants: &[Want], room: u64) -> Vec<Option<Plan>> {
             grant(i, wants[i].amount.min(LEAST));
         }
     }
-    for &i in &others {
-        let want = &wants[i];
-        if want.rank == Rank::Later {
-            grant(i, want.amount);
-        } else if !grant(i, want.amount) {
-            grant(i, want.amount.min(super::habit::START));
+    // As someone's next episode, and as one that comes after.
+    let next = others.iter().filter(|i| wants[**i].rank != Rank::Later);
+    let mut steps: Vec<(Rank, usize, usize)> = next.map(|&i| (wants[i].rank, 0, i)).collect();
+    let later = wants.iter().enumerate();
+    steps.extend(later.filter_map(|(i, want)| Some((Rank::Later, want.later?, i))));
+    steps.sort_by_key(|(rank, place, _)| (std::cmp::Reverse(*rank), *place));
+    for (rank, _, i) in steps {
+        if rank == Rank::Later {
+            grant(i, Amount::Whole);
+        } else if !grant(i, wants[i].amount) {
+            grant(i, wants[i].amount.min(super::habit::START));
         }
     }
     for i in untouched {
         grant(i, wants[i].amount);
     }
-    for i in others {
+    for i in others.into_iter().filter(|i| wants[*i].rank != Rank::Later) {
         if let Some(held) = wants[i].held.filter(|held| *held > wants[i].amount) {
             grant(i, held);
         }
@@ -380,6 +390,7 @@ mod tests {
             piece: MIB,
             amount,
             rank,
+            later: (rank == Rank::Later).then_some(1),
             held: None,
             free: false,
         }
@@ -470,6 +481,37 @@ mod tests {
             ..kept
         };
         assert_eq!(shared(&[left], 9_000 * MIB), [Some(300)]);
+    }
+
+    #[test]
+    fn what_comes_later_for_one_is_next_for_another() {
+        // One watches in a row and has the first two whole. The third is
+        // the next episode of another profile, which wants its start.
+        let next = want(Rank::Next, Amount::Whole);
+        let second = want(Rank::Later, Amount::Whole);
+        let third = Want {
+            later: Some(2),
+            ..want(Rank::Other, Amount::Seconds(600))
+        };
+        assert_eq!(
+            shared(&[third, second, next], 5_700 * MIB),
+            [Some(600), Some(2400), Some(2400)],
+            "it does not take the room of the one before it"
+        );
+        assert_eq!(
+            shared(&[third, second, next], 7_500 * MIB),
+            [Some(2400), Some(2400), Some(2400)]
+        );
+        // With room for one whole episode the other keeps the start of its
+        // next one.
+        let shared_second = Want {
+            later: Some(1),
+            ..third
+        };
+        assert_eq!(
+            shared(&[shared_second, next], 3_100 * MIB),
+            [Some(600), Some(2400)]
+        );
     }
 
     #[test]

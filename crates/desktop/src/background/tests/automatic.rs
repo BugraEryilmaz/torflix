@@ -422,6 +422,44 @@ fn a_later_episode_never_takes_the_room_of_the_one_before() {
     block_on(background.stop());
 }
 
+/// Ada watches in a row from the third episode on, and the fifth is the next
+/// one of Bo, who is further. There is room for two whole episodes and a
+/// start: Bo keeps his start, and Ada's wish for the fifth takes no room from
+/// the fourth, which it depends on.
+#[test]
+fn two_profiles_at_different_episodes_settle() {
+    let mut place = Place::new();
+    let row = place.series("Row", &[400; 6], 2, false);
+    place.played(row, 1, 26);
+    place.played(row, 2, 2);
+    place
+        .store
+        .run_blocking(move |r| {
+            let bo = r.create_profile("Bo")?.id;
+            let settings = ProfileSettings {
+                prepare: true,
+                ..Default::default()
+            };
+            r.save_profile_settings(bo, &settings)?;
+            r.follow(bo, row)?;
+            r.mark_episodes(bo, row, &[(1, 1), (1, 2), (1, 3), (1, 4)], true)
+        })
+        .unwrap();
+    // 60 MiB for what is prepared.
+    let background = place.start(Place::device(80));
+    let whole = |n: u32| (n, "whole".to_owned());
+    let settled = |place: &Place| {
+        place.ready(row) == [whole(3), whole(4), (5, "3".to_owned())] && place.all_filled()
+    };
+    until("both to have what they want", || settled(&place));
+    for _ in 0..20 {
+        background.send(Command::Reconcile);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(settled(&place), "{:?}", place.ready(row));
+    }
+    block_on(background.stop());
+}
+
 /// Watching on through a season pack: its watched episodes make room for the
 /// next ones, and not what is prepared of another series.
 #[test]

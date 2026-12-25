@@ -101,11 +101,10 @@ impl Habit {
         }
     }
 
-    /// What is prepared for it gives way in this order. `later` is an
-    /// episode after the next one.
-    pub fn rank(self, later: bool) -> Rank {
+    /// The next episode of a series watched like this gives way in this
+    /// order.
+    pub fn rank(self) -> Rank {
         match self {
-            _ if later => Rank::Later,
             Self::Untouched => Rank::Untouched,
             Self::Other => Rank::Other,
             Self::New => Rank::New,
@@ -205,7 +204,6 @@ mod tests {
         let new = weekly(5, 1);
         assert_eq!(habit(&new, 4, &[0.1, 0.2], Some(0), NOW), Habit::InARow);
         assert_eq!(Habit::InARow.episodes(), 3);
-        assert_eq!(Habit::InARow.rank(true), Rank::Later);
     }
 
     #[test]
@@ -216,6 +214,6 @@ mod tests {
         // Opening its page is enough.
         assert_eq!(habit(&old, 4, &[200.], Some(1), NOW), Habit::Other);
         assert!(Habit::Untouched.amount() < Habit::Other.amount());
-        assert!(Habit::Untouched.rank(false) < Habit::Other.rank(false));
+        assert!(Habit::Untouched.rank() < Habit::Other.rank());
     }
 }

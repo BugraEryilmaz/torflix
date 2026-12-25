@@ -693,10 +693,14 @@ fn make_room(env: &Env, plan: &PrefetchPlan, metainfo: &[u8], missing: u64) -> R
     let limit = target(env).min(free(env).unwrap_or(u64::MAX));
     let limit = limit.saturating_sub(missing);
     // What is here of it stays, and counts. Of a season pack that plays only
-    // its own file does: what plays may exceed the target.
+    // its own file does: what plays may exceed the target. One that is kept
+    // for a moment after it played counts whole.
     if Cache::in_use(&entry) {
         let sizes = torflix_torrent::on_disk(&entry, metainfo).unwrap_or_default();
-        let here = sizes.get(plan.file).copied().unwrap_or(0);
+        let here = match env.shared.playing() {
+            true => sizes.get(plan.file).copied().unwrap_or(0),
+            false => sizes.iter().sum(),
+        };
         tidy(env, limit.saturating_sub(here), None);
     } else {
         tidy(env, limit, Some(&plan.info_hash));
