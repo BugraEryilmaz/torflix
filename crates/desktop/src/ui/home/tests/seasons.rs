@@ -289,7 +289,7 @@ fn button(cx: &mut VisualTestContext) -> String {
 #[gpui::test]
 fn a_film_without_a_source_is_waited_for(cx: &mut TestAppContext) {
     use torflix_core::catalog::ReleaseKind::Digital;
-    let (shell, cx, store, saved) = harbour(cx, &[(Digital, "2021-10-29")]);
+    let (shell, cx, store, _) = harbour(cx, &[(Digital, "2021-10-29")]);
     assert_eq!(button(cx), "Download “Harbour” for offline viewing");
     // Reached with Tab and pressed with a key: a button acts on its release.
     let label = Some("Download “Harbour” for offline viewing");
@@ -339,21 +339,38 @@ fn a_film_without_a_source_is_waited_for(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
     cx.run_until_parked();
     assert_eq!(button(cx), "Download “Harbour” for offline viewing");
+}
 
-    // Asked for again, and found by the background while the page is open.
-    cx.simulate_keystrokes("w");
-    cx.run_until_parked();
-    add_source(&store, &saved);
-    let root = std::env::temp_dir().join("torflix-no-such-root");
-    store
-        .run_blocking(move |r| crate::seasons::settle(r, &root))
-        .unwrap();
-    shell.update_in(cx, |s, window, cx| s.background_changed(window, cx));
-    cx.run_until_parked();
-    assert_eq!(
-        button(cx),
-        "“Harbour”: Queued to download. Show or stop it in Downloads"
-    );
+/// The page says that a film was found whether it was open meanwhile or
+/// behind the Downloads page it led to.
+#[gpui::test]
+fn a_films_page_says_that_it_was_found(cx: &mut TestAppContext) {
+    for behind in [false, true] {
+        let (shell, cx, store, saved) = harbour(cx, &[]);
+        cx.simulate_keystrokes("w");
+        cx.run_until_parked();
+        if behind {
+            cx.simulate_keystrokes("w");
+            cx.run_until_parked();
+            shell.read_with(cx, |s, _| assert_eq!(s.page, Page::Downloads));
+        }
+        add_source(&store, &saved);
+        let root = std::env::temp_dir().join("torflix-no-such-root");
+        store
+            .run_blocking(move |r| crate::seasons::settle(r, &root))
+            .unwrap();
+        shell.update_in(cx, |s, window, cx| s.background_changed(window, cx));
+        cx.run_until_parked();
+        if behind {
+            shell.update_in(cx, |s, window, cx| s.go_back(window, cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            button(cx),
+            "“Harbour”: Queued to download. Show or stop it in Downloads",
+            "behind: {behind}"
+        );
+    }
 }
 
 /// With a source it is queued at once. The page follows the download, and
@@ -376,6 +393,20 @@ fn a_film_with_a_source_is_queued_at_once(cx: &mut TestAppContext) {
     };
     let items: Vec<String> = menu(cx);
     assert_eq!(items, ["Play", "Download for offline", "Choose a source…"]);
+    // A right click on the poster opens it too, and gives it the keys.
+    let poster = shell.read_with(cx, |s, _| {
+        s.card_bounds.borrow()[&crate::ui::menu::FILM_KEY].center()
+    });
+    let right = gpui::MouseButton::Right;
+    cx.simulate_mouse_down(poster, right, gpui::Modifiers::default());
+    cx.simulate_mouse_up(poster, right, gpui::Modifiers::default());
+    shell.read_with(cx, |s, _| assert!(s.menu.is_some()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(s.menu.is_none());
+        assert_eq!(s.page, Page::Title, "Escape closes the menu alone");
+    });
     shell.update_in(cx, |s, window, cx| s.menu_for_selection(window, cx));
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();

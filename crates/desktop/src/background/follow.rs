@@ -1129,9 +1129,10 @@ fn find_download(
     );
     let found = loop {
         match race.next(cancel) {
-            // A listing may not say what its file does.
+            // A listing may not say what its torrent does.
             Ok(Some((index, metainfo, file)))
-                if episode.is_none() && candidates[index].filmed(&metainfo.files[file].path) => {}
+                if episode.is_none()
+                    && candidates[index].filmed(&metainfo.name, &metainfo.files[file].path) => {}
             found => break found,
         }
     };

@@ -5718,6 +5718,8 @@ impl Shell {
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(|this, event: &gpui::MouseDownEvent, w, cx| {
+                            // The page would take the keys from the menu.
+                            cx.stop_propagation();
                             this.film_menu(event.position, w, cx)
                         }),
                     )

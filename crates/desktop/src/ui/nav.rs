@@ -140,6 +140,7 @@ impl Shell {
             if self.discover.title_back() {
                 self.discover.focus.focus(window, cx);
                 self.load_following(cx);
+                self.load_film(window, cx);
                 cx.notify();
                 return;
             }
@@ -163,7 +164,10 @@ impl Shell {
         self.page = page;
         match page {
             Page::Activity => self.reload_activity(false, cx),
-            Page::Title => self.load_following(cx),
+            Page::Title => {
+                self.load_following(cx);
+                self.load_film(window, cx);
+            }
             _ => {}
         }
         self.restore_focus(window, cx);

@@ -168,14 +168,16 @@ pub fn film_from(film: &CatalogTitle) -> Option<i64> {
         of_kind.filter_map(|r| date_ms(&r.date)).min()
     };
     let home = first(&[ReleaseKind::Digital, ReleaseKind::Physical, ReleaseKind::Tv]);
-    // A festival can be a year before the cinemas.
-    let cinema = first(&[ReleaseKind::Theatrical, ReleaseKind::Limited])
-        .or_else(|| first(&[ReleaseKind::Premiere]));
+    let cinema = first(&[ReleaseKind::Theatrical, ReleaseKind::Limited]);
+    let premiere = first(&[ReleaseKind::Premiere]);
     match (home, cinema) {
         (Some(home), Some(cinema)) => Some(home.min(cinema + LONG_OUT_MS)),
         (Some(home), None) => Some(home),
-        (None, Some(cinema)) => Some(cinema + CINEMA_MS),
-        (None, None) => matches!(film.status.as_str(), "" | "Released").then_some(0),
+        // A festival can be a year before the cinemas: it counts last.
+        (None, cinema) => match cinema.or(premiere) {
+            Some(shown) => Some(shown + CINEMA_MS),
+            None => matches!(film.status.as_str(), "" | "Released").then_some(0),
+        },
     }
 }
 
@@ -394,6 +396,14 @@ mod tests {
             ),
             date_ms("1994-06-30"),
             "an old film, whatever disc of it comes next"
+        );
+        assert_eq!(
+            from(
+                "Released",
+                &[(Premiere, "2026-01-20"), (Digital, "2026-11-01")]
+            ),
+            date_ms("2026-11-01"),
+            "a festival is not the cinemas"
         );
         assert_eq!(from("Released", &[]), Some(0));
         assert_eq!(from("In Production", &[]), None);
