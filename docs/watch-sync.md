@@ -1,6 +1,6 @@
 # Stage 7 Optional watch sync
 
-This is stage 7 of the [roadmap](roadmap.md#7-optional-watch-sync), built from the [sync proposal](sync.md). A profile can link to a sync space and continue on another computer where it left off. Linking is optional, and a profile that is not linked makes no requests. A profile that is linked keeps working with the service unreachable or gone.
+This is stage 7 of the [roadmap](roadmap.md#7-optional-watch-sync), built from the [sync proposal](sync.md). One press turns sync on for a profile, and a code from there lets the same profile go on, on another computer, where it left off. It is optional, and a profile without it makes no requests. What the service calls a space, the app calls sync. A profile that is linked keeps working with the service unreachable or gone.
 
 The work is in three new crates and the desktop:
 
@@ -26,7 +26,7 @@ Files, sources, magnets, hashes, searches, follows, favorites, the watchlist, di
 - A checkpoint applies when it was based on the current revision, so seeking backward sticks. A completion applies within the same generation even if it was not, so finishing on one device wins over ordinary checkpoints from another.
 - A change that does not apply comes back as **stale** with the current record. The device adopts it if it is a newer generation, a completion, or within 30 seconds of its own position. Otherwise the work becomes a **conflict**: both sides are kept, the work is held at this device's state and sends nothing, and Settings asks which to keep against the space's latest record. Other works keep syncing. A mark made while an earlier checkpoint was waiting for its answer is still sent. A record for an episode not yet in the library sets its series-page mark, and its position once the episode is added. A file played before it was matched keeps its own progress; if that differs from the space's record, the work becomes a conflict. Keeping this device's side drops checkpoints held during the conflict, since the kept state already includes them. An episode marked watched from its series page counts as watched even when its library title has no progress.
 
-Progress and its queued change are written in one transaction. Unsent checkpoints of a work collapse into the latest. A change once sent keeps its operation ID and base until answered. The service keeps a receipt of each operation for 30 days, so a request repeated after a lost answer gets the same answer and applies nothing twice. Records received from the space are applied without being queued again.
+Progress and its queued change are written in one transaction. Unsent checkpoints of a work collapse into the latest. A change once sent keeps its operation ID and base until answered. The service keeps a receipt of each operation for 30 days, up to the latest 5,000 of a space, so a request repeated after a lost answer gets the same answer and applies nothing twice. Records received from the space are applied without being queued again.
 
 ## Ratings and other marks
 
@@ -34,20 +34,24 @@ A rating, a title seen elsewhere and a stopped title are each one value, so they
 
 They have their own endpoint, `/v1/marks`, and their own revision in the space. `GET /v1/marks?after=<revision>` answers what changed since the device last read, and `POST /v1/marks` takes up to 200 at a time. A service from before them answers 404: watch state syncs as it did, and the marks wait on the device until the service is updated. A device from before them never asks.
 
-## Linking and the first merge
+## Turning sync on and the first merge
 
-In Settings › Watch sync, enter the server address, the invitation and a name for this device. The address must use HTTPS, except to this computer for testing. Redirects are refused, so the credential cannot be sent elsewhere. The credential goes to the system credential store, named after the space and device so profiles in other data folders cannot share it. If that store refuses it, the link lasts until Torflix quits and Settings says so.
+In Settings › Sync, **Turn on sync** makes a space with this device in it and uploads the profile's history. There is nothing to set up on the server. On another computer, **I have a code** takes the code that **Add a device** shows here. The form for a new profile offers it too.
 
-Nothing is uploaded until the first merge is reviewed. Episodes marked watched from a series page count as this device's history. Settings shows how many titles each side will add to the other, and for each title both sides have differently, its position on this device and in the space. The space's side is chosen unless the viewer picks this device's. An empty profile never clears a populated space. A profile can belong to one space at a time.
+The server address and this device's name are under Advanced, filled in. The address must use HTTPS, except to this computer for testing. Redirects are refused, so the credential cannot be sent elsewhere. The credential goes to the system credential store, named after the space and device so profiles in other data folders cannot share it. If that store refuses it, the link lasts until Torflix quits and Settings says so.
 
-Once linked, Settings shows the last sync, changes waiting, the last error and any conflicts, with:
+If the space or this device has no history yet, the first sync merges them at once. If both have one, nothing is uploaded until the merge is reviewed, even where the two agree: a code from another viewer's profile would mix the two for good. Episodes marked watched from a series page count as this device's history, and so do ratings and other marks. Settings shows how many titles each side will add to the other, and for each title both sides have differently, its position on this device and in the space. The space's side is chosen unless the viewer picks this device's. An empty profile never clears a populated space. A profile can belong to one space at a time.
+
+If the service has no room for another space, Settings says so and points to [running a server of one's own](sync-deploy.md#your-own-server).
+
+Once it is on, Settings shows the last sync, changes waiting, the last error and any conflicts, with:
 
 - **Sync now**, which ignores the retry backoff.
-- **Sync this profile**, to pause and resume sync without losing the queue.
-- **Invite a device**, for a single-use invitation valid one hour.
+- **Add a device**, for a single-use code valid one hour.
 - **Devices**, to list the space's devices and remove another one.
-- **Unlink**. This removes the link, its queue and its credential, keeps local history, and asks the service to remove this device. If the service cannot be reached, Settings says to remove the device from another linked device's list.
-- **Delete space**, which needs a second press. It deletes every record and every device's access. Each device keeps its own history.
+- **Turn off**. This removes the link, its queue and its credential, keeps local history, and asks the service to remove this device. The last device takes the space with it. If the service cannot be reached, Settings says to remove the device from another device's list.
+- Under Advanced, **Sync this profile**, to pause and resume sync without losing the queue.
+- Under Advanced, **Delete from the server**, which needs a second press. It deletes every record and every device's access. Each device keeps its own history.
 
 A device that was removed, or whose space was deleted, gets an answer that pauses its link with a message saying so.
 
@@ -65,14 +69,15 @@ After failures it waits 1, 2, 4 and up to 15 minutes. Quitting does not wait for
 ## The service
 
 ```text
-torflix-sync serve --data DIR [--listen 127.0.0.1:8650]
+torflix-sync serve --data DIR [--listen 127.0.0.1:8650] [--max-spaces 50]
 torflix-sync create-space --data DIR NAME   a space and its first invitation, valid 24 hours
 torflix-sync invite --data DIR SPACE        another invitation
-torflix-sync spaces --data DIR              spaces with their device and record counts
-torflix-sync backup --data DIR FILE         a consistent copy, taken while it runs
+torflix-sync spaces --data DIR              spaces with their devices, records and last use
+torflix-sync delete-space --data DIR SPACE  delete a space nobody uses
+torflix-sync backup --data DIR FILE         a consistent copy without receipts, taken while it runs
 ```
 
-There is no public registration. The operator makes a space per viewer and passes on its invitation. Credentials are random 256-bit tokens. Only their SHA-256 digests are stored, and every request's space comes from its credential. Every request must name protocol version 1 in the `torflix-sync` header. `GET /v1/state` answers 304 when the space's ETag is unchanged. Bodies are limited to 256 KiB and 200 changes. Pairing is limited to 20 attempts a minute, and each device to 120 requests a minute. The log line of a request has only its method, route template, status and duration: no credential, body, key or address. The [deployment checklist](sync-deploy.md) covers running it next to Thiscord.
+`POST /v1/spaces` makes a space with the calling device in it. There can be 50 spaces, 10 of them from one network address, which can try 5 times an hour, and each holds 200,000 records and marks. A space keeps the address it was made from while it exists, for that limit, with an IPv6 network as its first 64 bits. A space without a device or an open invitation is deleted. In a full space, what is there is still updated; a new title is refused and stays on its device. The operator can still make a space and pass on its invitation. Credentials are random 256-bit tokens. Only their SHA-256 digests are stored, and every request's space comes from its credential. Every request must name protocol version 1 in the `torflix-sync` header. `GET /v1/state` answers 304 when the space's ETag is unchanged. Bodies are limited to 256 KiB and 200 changes. Pairing is limited to 20 attempts a minute, and each device to 120 requests a minute. The log line of a request has only its method, route template, status and duration: no credential, body, key or address. The [deployment checklist](sync-deploy.md) covers running it next to Thiscord.
 
 ## Migration 7
 
@@ -84,6 +89,8 @@ Migration 11 adds the marks, in `title_marks`, and to `sync_links` the space's l
 
 - `torflix-sync-protocol` tests the merge rule: resets, stale checkpoints, seeks backward, completion and keys.
 - `torflix-sync-server` tests run the service over HTTP on a loopback port:
+  - spaces made by a device, their limits in all and per address, and the end of one with its last device;
+  - full spaces, and bounded receipts that backups leave out;
   - single-use and expiring invitations, and stored digests;
   - the version header and credentials, required on every request;
   - private spaces;
@@ -105,21 +112,22 @@ Migration 11 adds the marks, in `title_marks`, and to `sync_links` the space's l
   - the other viewer sees no record and no device;
   - both devices keep playing and marking while the service is stopped, then converge when it returns.
 - Further client tests cover:
+  - turning sync on, a new device that joins without a review, and one with a history that waits for it;
   - a lost answer resent and applied once;
   - ratings and other marks reaching every device, the last one standing whatever the clocks say, and a service that does not keep them yet;
   - disabled and unlinked profiles that make no connection at all;
   - revocation and deletion;
   - the service storing no source details or credentials.
-- A desktop window test links through Settings against the real service:
+- Desktop window tests turn sync on with one press, start a new profile from its code, and show what a full server says.
+- Another links through Settings against the real service:
   - it reviews the first merge, keeping one title from this device;
   - it uploads the rest and shows the status;
   - after Sync now, Home shows another device's position;
   - unlinking removes this device from the space's list and keeps the history.
-- Another test runs the sync thread itself: on request, and two seconds after a mark.
+- A third runs the sync thread itself: on request, and two seconds after a mark.
 
 Still open:
 
-- the deployment at `torflix.thiscord.com.tr`, with its TLS, and a check that Thiscord still works with the service stopped;
 - the Settings section on a real display;
 - macOS beyond CI;
 - waking or reconnecting has no immediate pass of its own and waits for the next minute.
