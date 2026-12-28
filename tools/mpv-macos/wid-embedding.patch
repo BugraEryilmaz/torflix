@@ -1,6 +1,6 @@
 --- a/video/out/mac/common.swift
 +++ b/video/out/mac/common.swift
-@@ -49,6 +49,18 @@
+@@ -49,6 +49,18 @@ class Common: NSObject {
          didSet { if let window = window { window.title = title } }
      }
  
@@ -19,7 +19,7 @@
      init(_ option: OptionHelper, _ log: LogHelper) {
          self.option = option
          self.log = log
-@@ -135,6 +147,25 @@
+@@ -135,6 +147,25 @@ class Common: NSObject {
          layer.delegate = view
      }
  
@@ -45,7 +45,7 @@
      func initWindowState() {
          if option.vo.fullscreen {
              DispatchQueue.main.async {
-@@ -188,7 +219,7 @@
+@@ -188,7 +219,7 @@ class Common: NSObject {
      }
  
      func updateDisplaylink() {
@@ -54,7 +54,7 @@
              log.warning("Couldn't update DisplayLink, no Screen or DisplayLink available")
              return
          }
-@@ -404,6 +435,9 @@
+@@ -404,6 +435,9 @@ class Common: NSObject {
      }
  
      func getCurrentScreen() -> NSScreen? {
@@ -64,7 +64,7 @@
           return window != nil ? window?.screen :
                                      getTargetScreen(forFullscreen: false) ??
                                      NSScreen.main
-@@ -565,6 +599,7 @@
+@@ -565,6 +599,7 @@ class Common: NSObject {
              let scaleFactor = data!.assumingMemoryBound(to: CDouble.self)
              let screen = getCurrentScreen()
              let factor = window?.backingScaleFactor ??
@@ -74,7 +74,7 @@
              return VO_TRUE
 --- a/video/out/mac/view.swift
 +++ b/video/out/mac/view.swift
-@@ -22,11 +22,15 @@
+@@ -22,11 +22,15 @@ class View: NSView, CALayerDelegate {
      var input: InputHelper? { return common.input }
  
      var tracker: NSTrackingArea?
@@ -89,9 +89,9 @@
 +    // An embedded view leaves keyboard input to the host.
 +    override var acceptsFirstResponder: Bool { return !isEmbedded }
  
-     init(frame: NSRect, common com: Common) {
-         common = com
-@@ -41,6 +45,52 @@
+     override var isOpaque: Bool {
+         if let metalLayer = layer as? MetalLayer {
+@@ -49,6 +53,52 @@ class View: NSView, CALayerDelegate {
          fatalError("init(coder:) has not been implemented")
      }
  
@@ -146,7 +146,7 @@
              removeTrackingArea(tracker)
 --- a/video/out/mac_common.swift
 +++ b/video/out/mac_common.swift
-@@ -53,10 +53,14 @@
+@@ -53,10 +53,14 @@ class MacCommon: Common {
                  exit(1)
              }
  
@@ -164,7 +164,7 @@
              }
  
              if forcePosition {
-@@ -110,7 +114,8 @@
+@@ -110,7 +114,8 @@ class MacCommon: Common {
      }
  
      @objc func isVisible() -> Bool {
@@ -174,7 +174,7 @@
                 option.vo.force_render ||
                 needsInitialDraw
      }
-@@ -167,7 +172,7 @@
+@@ -175,7 +180,7 @@ class MacCommon: Common {
      }
  
      override func windowDidChangeBackingProperties() {
@@ -185,7 +185,7 @@
  
 --- a/video/out/vulkan/context_mac.m
 +++ b/video/out/vulkan/context_mac.m
-@@ -114,10 +114,10 @@
+@@ -114,10 +114,10 @@ static bool resize(struct ra_ctx *ctx)
  {
      struct priv *p = ctx->priv;
  

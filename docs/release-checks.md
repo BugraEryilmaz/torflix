@@ -41,7 +41,7 @@ Stage 8 builds the [Windows and macOS packages](desktop-updates.md) on the runne
 Both packages include libmpv and the libraries it links, which include FFmpeg.
 
 - **Windows** uses the `mpv-dev-x86_64` build from [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake), pinned by URL and SHA-256 in the workflows (release 20261210, mpv git `afd386480c`). Its `libmpv-2.dll` links FFmpeg and its codec libraries statically.
-- **macOS** builds mpv 0.41.0 with [`tools/mpv-macos/build.sh`](../tools/mpv-macos/build.sh) (`-Dlibmpv=true -Dcplayer=false -Dvulkan=enabled -Dcocoa=enabled -Dswift-build=enabled -Dvideotoolbox-pl=enabled`, with a patch that embeds video in Torflix's window). FFmpeg, libplacebo, MoltenVK and the other libraries come from Homebrew, and the bundler copies them into `Contents/Frameworks`.
+- **macOS** builds mpv 0.42.0 with [`tools/mpv-macos/build.sh`](../tools/mpv-macos/build.sh) (`-Dlibmpv=true -Dcplayer=false -Dvulkan=enabled -Dcocoa=enabled -Dswift-build=enabled -Dvideotoolbox-pl=enabled`, with a patch that embeds video in Torflix's window). FFmpeg, libplacebo, MoltenVK and the other libraries come from Homebrew, and the bundler copies them into `Contents/Frameworks`.
 
 mpv is built with its default `gpl` option. Both FFmpeg builds are configured with `--enable-gpl --enable-version3` (the pinned Windows recipe and Homebrew's formula). The combined binaries are therefore distributed under the GPL, version 3 or later. Sharing them means:
 

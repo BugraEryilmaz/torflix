@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds libmpv 0.41.0 for macOS with Torflix's --wid embedding patch into
+# Builds libmpv 0.42.0 for macOS with Torflix's --wid embedding patch into
 # target/libmpv-mac. Upstream mpv ignores --wid on macOS and always opens its
 # own window. Dependencies come from Homebrew: `brew install meson ninja
 # pkgconf` plus the libraries of the mpv formula (`brew install --only-dependencies mpv`).
@@ -7,8 +7,8 @@
 # toolchain workarounds.
 set -eu
 
-version=0.41.0
-sha256=ee21092a5ee427353392360929dc64645c54479aefdb5babc5cfbb5fad626209
+version=0.42.0
+sha256=bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd
 root=$(cd "$(dirname "$0")/../.." && pwd)
 work="${TORFLIX_MPV_WORK:-$root/target/mpv-build}"
 prefix="${TORFLIX_MPV_PREFIX:-$root/target/libmpv-mac}"
