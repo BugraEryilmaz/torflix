@@ -285,8 +285,10 @@ fn one_press_turns_sync_on_and_a_code_starts_a_new_profile(cx: &mut TestAppConte
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("sync-server").is_none(), "folded away");
+    super::click(cx, "sync-advanced");
     super::click(cx, "sync-start");
     pass(&shell, &store, cx);
+    assert!(cx.debug_bounds("sync-delete").is_none(), "folded again");
     let tree = a11y(cx);
     assert!(tree.contains("Last synced just now."), "{tree}");
     let link = shell.read_with(cx, |s, _| s.settings_page.sync.link.clone().unwrap());
@@ -295,6 +297,8 @@ fn one_press_turns_sync_on_and_a_code_starts_a_new_profile(cx: &mut TestAppConte
     let code = shell.read_with(cx, |s, _| {
         s.settings_page.sync.invitation_value.clone().unwrap()
     });
+    let said = format!("First enter {} as the server", server.url());
+    assert!(a11y(cx).contains(&said), "another server than the usual");
 
     // The other computer has no profile yet.
     let fresh = memory_store();
@@ -322,6 +326,15 @@ fn one_press_turns_sync_on_and_a_code_starts_a_new_profile(cx: &mut TestAppConte
     let versions = other.read_with(cx, |s, _| s.settings_page.sync.link.clone().unwrap());
     assert!(!versions.reviewing, "nothing here to look at first");
     assert_eq!(versions.space, link.space);
+    // Off again, the next time is with the usual server.
+    super::click(cx, "sync-unlink");
+    cx.run_until_parked();
+    other.read_with(cx, |s, _| {
+        assert_eq!(
+            s.settings_page.sync.server.text,
+            crate::ui::sync_settings::DEFAULT_SERVER
+        )
+    });
     for shell in [&shell, &other] {
         shell.update(cx, |s, cx| s.quit(cx));
     }

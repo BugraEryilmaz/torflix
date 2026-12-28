@@ -46,9 +46,8 @@ pub struct SyncPanel {
     /// Works where the viewer keeps this device's side.
     pub keep_local: HashSet<String>,
     pub conflicts: Vec<Conflict>,
-    /// An invitation for another device: what the page shows, and the
-    /// code itself, which stays out of the accessibility tree; Copy code
-    /// hands it over.
+    /// A code for another device: what to do with it, and the code itself,
+    /// which stays out of the accessibility tree; Copy code hands it over.
     pub invitation_code: Option<SharedString>,
     pub(crate) invitation_value: Option<String>,
     pub devices: Option<Vec<Device>>,
@@ -155,7 +154,8 @@ pub(crate) fn trouble(error: &Error, ask: Ask) -> Trouble {
         ),
         Error::Refused { message, .. } if ask == Ask::Link => (
             "That code did not work. A code works once and only for an hour: press Add a device \
-             on the other computer for a new one, and check that all of it is here."
+             on the other computer for a new one, and check that all of it is here. If that \
+             device uses another sync server, enter its address under Advanced first."
                 .into(),
             None,
             message.as_str(),
@@ -264,6 +264,9 @@ impl SyncPanel {
         self.trouble = None;
         self.error_open = false;
         self.invitation.text.clear();
+        // Folded away, another server would be used unseen.
+        self.server.text = DEFAULT_SERVER.into();
+        self.server.select_all();
     }
 
     pub(crate) fn field(&mut self, which: SyncField) -> &mut Field {
@@ -635,7 +638,10 @@ impl Shell {
                     shell.sync_command(Command::Now(profile));
                     return;
                 }
-                shell.settings_page.sync.invitation.text.clear();
+                let panel = &mut shell.settings_page.sync;
+                panel.invitation.text.clear();
+                panel.have_code = false;
+                panel.advanced = false;
                 shell.sync_and_say("Sync is on. Syncing…", window, cx);
                 if let Storage::Session { reason } = storage {
                     shell.fail(
@@ -747,14 +753,17 @@ impl Shell {
             |shell, invitation, _, cx| match invitation {
                 Ok(invitation) => {
                     let minutes = ((invitation.expires_ms - now_ms()) / 60_000).max(1);
-                    shell.settings_page.sync.invitation_code = Some(
-                        format!(
-                            "Code {}: on the other device, open Settings › Sync, choose I have a code and enter it within {minutes} min. It works once.",
-                            invitation.code
-                        )
-                        .into(),
+                    let panel = &mut shell.settings_page.sync;
+                    let mut said = format!(
+                        "On the other device, open Settings › Sync, choose I have a code and \
+                         enter this one within {minutes} min. It works once."
                     );
-                    shell.settings_page.sync.invitation_value = Some(invitation.code.clone());
+                    if let Some(link) = panel.link.as_ref().filter(|l| l.server != DEFAULT_SERVER) {
+                        said +=
+                            &format!(" First enter {} as the server under Advanced.", link.server);
+                    }
+                    panel.invitation_code = Some(said.into());
+                    panel.invitation_value = Some(invitation.code.clone());
                 }
                 Err(e) => shell.sync_failed(&e, Ask::Invite, cx),
             },
@@ -1135,7 +1144,7 @@ impl Shell {
                     part.child(note(
                         "sync-code-note",
                         "On the device that already syncs, open Settings › Sync and press Add a \
-                         device. Enter the code it shows here.",
+                         device. Then type the code from that screen into this field.",
                     ))
                     .child(setting(
                         "Code",
@@ -1152,8 +1161,7 @@ impl Shell {
                             ),
                     ))
                 })
-                .child(status)
-                .child(choices().child(fold))
+                .child(status.child(choices().child(fold)))
                 .when(advanced, |part| {
                     part.child(setting(
                         "Server",
@@ -1395,7 +1403,11 @@ impl Shell {
                     .on_click(cx.listener(|this, _, w, cx| this.unlink_sync(w, cx))),
                 ),
         );
-        if let Some(code) = &panel.invitation_code {
+        if let Some((said, code)) = panel
+            .invitation_code
+            .clone()
+            .zip(panel.invitation_value.clone())
+        {
             part = part.child(
                 div()
                     .id("sync-invitation-code")
@@ -1411,7 +1423,7 @@ impl Shell {
                     .flex_wrap()
                     .items_center()
                     .gap_3()
-                    .child(code.clone())
+                    .child(div().text_2xl().child(code))
                     .child(
                         button_style(false)
                             .id("sync-copy-code")
@@ -1430,6 +1442,7 @@ impl Shell {
                             .child("Copy code"),
                     ),
             );
+            part = part.child(note("sync-code-use", said));
         }
         if let Some(devices) = &panel.devices {
             for device in devices {
@@ -1459,8 +1472,7 @@ impl Shell {
             }
         }
         let server = link.server.clone();
-        part.child(status)
-            .child(choices().child(fold))
+        part.child(status.child(choices().child(fold)))
             .when(advanced, |part| {
                 part.child(
                     choices()

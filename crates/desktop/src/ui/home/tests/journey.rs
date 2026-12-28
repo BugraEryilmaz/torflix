@@ -3440,14 +3440,14 @@ fn pairing_codes_stay_out_of_the_accessibility_tree(cx: &mut TestAppContext) {
             pending: 0,
             marks: 0,
         });
-        sync.invitation_code =
-            Some("Invitation ZZ9-CODE-7781: enter it on the other device within 9 min.".into());
+        sync.invitation_code = Some("Enter it on the other device within 9 min.".into());
         sync.invitation_value = Some("ZZ9-CODE-7781".into());
         cx.notify();
     });
     let tree = a11y(cx);
     assert!(!tree.contains("ZZ9-CODE-7781"), "{tree}");
     assert!(tree.contains("Copy the code"), "{tree}");
+    assert!(tree.contains("within 9 min"), "{tree}");
     let copy = cx.debug_bounds("sync-copy-code").expect("Copy code");
     cx.simulate_click(copy.center(), gpui::Modifiers::default());
     assert_eq!(
