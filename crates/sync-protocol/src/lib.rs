@@ -349,6 +349,14 @@ pub struct Results {
     pub revision: u64,
 }
 
+/// `POST /v1/spaces`: make a space with this device in it. The answer is
+/// [`Paired`], as for an invitation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewSpace {
+    /// The device's name, shown on the others' device lists.
+    pub device: String,
+}
+
 /// `POST /v1/pair`: redeem an invitation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pair {

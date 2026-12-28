@@ -1,7 +1,8 @@
-//! Settings › Watch sync: link the active profile to a sync space, review
-//! the first merge, settle conflicts, and see the link's status. A linked
-//! device can invite another, list and remove devices, unlink, or delete
-//! the space.
+//! Settings › Watch sync: turn sync on for the active profile with one
+//! press, or join another device's with its code, settle conflicts, and see
+//! how it goes. From there another device is added, devices are listed and
+//! removed, and sync is turned off or deleted from the server. What the
+//! service calls a space is never named here.
 //!
 //! Requests run on their own threads. An answer that arrives after the
 //! viewer switched profiles is dropped.
@@ -12,7 +13,7 @@ use gpui::{Context, KeyDownEvent, Role, SharedString, Window, div, prelude::*, p
 use torflix_core::ProfileId;
 use torflix_store::{Conflict, Preview, SyncLink, now_ms};
 use torflix_sync_client::{Client, Error};
-use torflix_sync_protocol::{Device, Key, MAX_NAME, Record};
+use torflix_sync_protocol::{Device, Key, MAX_NAME, Paired, Record};
 
 use crate::platform::credentials::Storage;
 use crate::sync::{Command, credential_name};
@@ -25,10 +26,19 @@ use crate::ui::style::tab_button_style as button_style;
 /// The service Torflix's own builds offer by default.
 pub const DEFAULT_SERVER: &str = "https://torflix.thiscord.com.tr";
 
+/// How to run a sync server of one's own.
+pub const OWN_SERVER: &str =
+    "https://github.com/BugraEryilmaz/torflix/blob/master/docs/sync-deploy.md#your-own-server";
+
 pub struct SyncPanel {
     pub server: Field,
     pub invitation: Field,
     pub name: Field,
+    /// The field for another device's code is shown.
+    pub have_code: bool,
+    /// What is seldom needed is unfolded: the server, this device's name,
+    /// pausing and deleting.
+    pub advanced: bool,
     pub status: SharedString,
     pub link: Option<SyncLink>,
     /// What finishing the first merge would do, while reviewing.
@@ -70,6 +80,7 @@ pub(crate) struct Trouble {
 /// What a press asks of the sync service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ask {
+    Start,
     Link,
     Invite,
     Devices,
@@ -77,10 +88,12 @@ pub(crate) enum Ask {
     Unlink,
     Delete,
     Now,
+    /// Read how to run a sync server.
+    OwnServer,
 }
 
 /// What went wrong, in plain words, and what helps: the same again, or
-/// unlinking when this device is no longer in the space.
+/// turning sync off when this device was removed from it.
 pub(crate) fn trouble(error: &Error, ask: Ask) -> Trouble {
     let (said, again, detail) = match error {
         Error::Address(why) => (format!("{}.", why.trim_end_matches('.')), None, ""),
@@ -90,11 +103,47 @@ pub(crate) fn trouble(error: &Error, ask: Ask) -> Trouble {
             why.as_str(),
         ),
         Error::Revoked => (
-            "This device was removed from the sync space, or the space was deleted. Unlink it \
-             here; your history stays."
+            "This device was removed from sync, or sync was deleted for every device. Turn it \
+             off here; your history stays."
                 .into(),
             Some(Ask::Unlink),
             "",
+        ),
+        Error::Full if ask == Ask::Start => (
+            "This sync server is full and takes nobody new. You can run your own sync server and \
+             enter its address under Advanced."
+                .into(),
+            Some(Ask::OwnServer),
+            "",
+        ),
+        Error::Full => (FULL.into(), None, ""),
+        Error::Refused {
+            status: 403,
+            message,
+        } if ask == Ask::Start => (
+            "Sync was turned on too many times from your network. Turn it off for a profile that \
+             does not need it, or run your own sync server."
+                .into(),
+            Some(Ask::OwnServer),
+            message.as_str(),
+        ),
+        Error::Refused {
+            status: 429,
+            message,
+        } if ask == Ask::Start => (
+            "Sync was turned on too often from your network. Try again in an hour.".into(),
+            Some(ask),
+            message.as_str(),
+        ),
+        Error::Refused {
+            status: 404,
+            message,
+        } if ask == Ask::Start => (
+            "This sync server is older than this Torflix, and sync cannot be turned on until it \
+             is updated."
+                .into(),
+            Some(ask),
+            message.as_str(),
         ),
         Error::Refused {
             status: 429,
@@ -105,8 +154,8 @@ pub(crate) fn trouble(error: &Error, ask: Ask) -> Trouble {
             message.as_str(),
         ),
         Error::Refused { message, .. } if ask == Ask::Link => (
-            "That did not link. An invitation works once and only for a few minutes: ask for a \
-             new one, and check that the whole code is here."
+            "That code did not work. A code works once and only for an hour: press Add a device \
+             on the other computer for a new one, and check that all of it is here."
                 .into(),
             None,
             message.as_str(),
@@ -130,12 +179,16 @@ pub(crate) fn trouble(error: &Error, ask: Ask) -> Trouble {
     }
 }
 
+const FULL: &str = "The sync server keeps no more history for this profile.";
+
 /// How the last sync failed, in plain words, from what was saved of it.
 fn plain_failure(error: &str) -> &'static str {
     if error.starts_with("The sync service is unreachable") {
         "The sync service cannot be reached."
     } else if error.starts_with("This device is no longer") {
-        "This device was removed from the sync space, or the space was deleted: unlink it here."
+        "This device was removed from sync, or sync was deleted for every device: turn it off here."
+    } else if error.starts_with("The sync service is full") {
+        FULL
     } else if error.starts_with("The sync service refused") {
         "The sync service did not accept the last changes."
     } else {
@@ -172,6 +225,8 @@ impl SyncPanel {
             // A pairing code grants access: kept out of the tree.
             invitation: Field::new(cx.focus_handle(), 32, false).private(),
             name,
+            have_code: false,
+            advanced: false,
             status: SharedString::default(),
             link: None,
             preview: None,
@@ -193,6 +248,8 @@ impl SyncPanel {
     /// Forget what was shown for the previous profile.
     pub fn reset(&mut self) {
         self.generation += 1;
+        self.have_code = false;
+        self.advanced = false;
         self.status = SharedString::default();
         self.link = None;
         self.preview = None;
@@ -344,11 +401,20 @@ impl Shell {
 
     /// The action beside what went wrong.
     pub(crate) fn sync_ask(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+        if ask == Ask::OwnServer {
+            // What went wrong stays, with the field for the address.
+            self.settings_page.sync.advanced = true;
+            cx.open_url(OWN_SERVER);
+            cx.notify();
+            return;
+        }
         self.settings_page.sync.trouble = None;
         // The button that was pressed goes with the trouble.
         self.settings_page.focus.focus(window, cx);
         match ask {
+            Ask::Start => self.turn_sync_on(window, cx),
             Ask::Link => self.link_sync(window, cx),
+            Ask::OwnServer => {}
             Ask::Invite => self.invite_device(window, cx),
             Ask::Devices => self.list_sync_devices(window, cx),
             Ask::Revoke(id) => self.revoke_sync_device(id, window, cx),
@@ -470,29 +536,74 @@ impl Shell {
         cx.notify();
     }
 
+    /// Settings with the field for another device's code, ready to be typed
+    /// in.
+    pub(crate) fn enter_sync_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings_at(crate::ui::settings::Category::Sync, window, cx);
+        let panel = &mut self.settings_page.sync;
+        panel.have_code = true;
+        panel.invitation.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Turn sync on: the server makes this profile a place of its own, and
+    /// what it has goes there.
+    pub(crate) fn turn_sync_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.join_sync(
+            Ask::Start,
+            "Turning sync on…",
+            Client::new_space,
+            window,
+            cx,
+        );
+    }
+
+    /// Join the sync of the device that gave out the code.
     pub(crate) fn link_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = &mut self.settings_page.sync;
+        let invitation = panel.invitation.text.trim().to_owned();
+        if invitation.is_empty() {
+            panel.status = "Enter the code from the other device".into();
+            cx.notify();
+            return;
+        }
+        let pair = move |client: &Client, name: &str| client.pair(&invitation, name);
+        self.join_sync(Ask::Link, "Connecting…", pair, window, cx);
+    }
+
+    /// Get this device a credential with `pair`, given its name, and link
+    /// the active profile with it. The first sync does the rest.
+    fn join_sync(
+        &mut self,
+        ask: Ask,
+        busy: &str,
+        pair: impl FnOnce(&Client, &str) -> Result<Paired, Error> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.active_profile() else {
             return;
         };
         let panel = &mut self.settings_page.sync;
         let server = panel.server.text.trim().to_owned();
-        let invitation = panel.invitation.text.trim().to_owned();
-        let name = panel.name.text.trim().to_owned();
-        if invitation.is_empty() || name.is_empty() {
-            panel.status = "Enter the invitation code and a name for this device".into();
-            cx.notify();
-            return;
+        let mut name = panel.name.text.trim().to_owned();
+        if name.is_empty() {
+            name = device_name();
+            panel.name.text = name.clone();
         }
         let client = match Client::new(&server, None) {
             Ok(client) => client,
-            Err(e) => return self.sync_failed(&e, Ask::Link, cx),
+            Err(e) => {
+                self.settings_page.sync.advanced = true;
+                return self.sync_failed(&e, ask, cx);
+            }
         };
         let store = self.store.clone();
         self.sync_request(
-            "Linking…",
+            busy,
             true,
             move || {
-                let paired = client.pair(&invitation, &name)?;
+                let paired = pair(&client, &name)?;
                 let (space, device) = (paired.space.clone(), paired.device);
                 store
                     .run_blocking(move |r| r.link_sync(profile, &server, &space, device))
@@ -505,7 +616,10 @@ impl Shell {
                     Ok(paired) => paired,
                     Err(e) => {
                         if active {
-                            shell.sync_failed(&e, Ask::Link, cx);
+                            // With a server of one's own as the way on, its
+                            // address is asked for right here.
+                            shell.settings_page.sync.advanced |= e == Error::Full;
+                            shell.sync_failed(&e, ask, cx);
                         }
                         return;
                     }
@@ -522,10 +636,11 @@ impl Shell {
                     return;
                 }
                 shell.settings_page.sync.invitation.text.clear();
-                shell.sync_and_say("Linked. Reading the space…", window, cx);
+                shell.sync_and_say("Sync is on. Syncing…", window, cx);
                 if let Storage::Session { reason } = storage {
                     shell.fail(
-                        "Linked until Torflix quits: this computer would not keep the key.".into(),
+                        "Sync is on until Torflix quits: this computer would not keep the key."
+                            .into(),
                         crate::ui::home::Retry::Nothing,
                         reason,
                         cx,
@@ -549,12 +664,12 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match finished {
                 Ok(()) => {
                     shell.settings_page.sync.preview = None;
-                    shell.sync_and_say("Linked. Syncing…", window, cx);
+                    shell.sync_and_say("Syncing…", window, cx);
                     shell.reload_sync(window, cx);
                     shell.refresh(None, window, cx);
                     shell.refresh_suggestions(window, cx);
                 }
-                Err(e) => shell.report(format!("Cannot finish linking: {e:#}"), cx),
+                Err(e) => shell.report(format!("Cannot finish turning sync on: {e:#}"), cx),
             });
         })
         .detach();
@@ -626,7 +741,7 @@ impl Shell {
             Err(e) => return self.sync_failed(&e, Ask::Invite, cx),
         };
         self.sync_request(
-            "Asking for an invitation…",
+            "Asking for a code…",
             false,
             move || client.invite(),
             |shell, invitation, _, cx| match invitation {
@@ -634,7 +749,7 @@ impl Shell {
                     let minutes = ((invitation.expires_ms - now_ms()) / 60_000).max(1);
                     shell.settings_page.sync.invitation_code = Some(
                         format!(
-                            "Invitation {}: enter it on the other device within {minutes} min. It works once.",
+                            "Code {}: on the other device, open Settings › Sync, choose I have a code and enter it within {minutes} min. It works once.",
                             invitation.code
                         )
                         .into(),
@@ -679,7 +794,7 @@ impl Shell {
                 Ok(devices) => {
                     shell.settings_page.sync.devices = Some(devices);
                     shell.settings_page.sync.status =
-                        "Removed. It can no longer read or change this space.".into();
+                        "Removed. It no longer syncs with this one.".into();
                 }
                 Err(e) => shell.sync_failed(&e, Ask::Revoke(id), cx),
             },
@@ -688,7 +803,8 @@ impl Shell {
         );
     }
 
-    /// Unlink here, after removing this device from the space if possible.
+    /// Turn sync off here, after removing this device from the server if
+    /// possible.
     pub(crate) fn unlink_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(link) = self.settings_page.sync.link.clone() else {
             return;
@@ -696,7 +812,7 @@ impl Shell {
         let client = self.sync_client();
         let name = self.settings_page.sync.name.text.clone();
         self.sync_request(
-            "Unlinking…",
+            "Turning sync off…",
             true,
             move || match client {
                 Ok(client) => client.revoke(link.device),
@@ -704,10 +820,12 @@ impl Shell {
             },
             move |shell, revoked, window, cx| {
                 let note = match revoked {
-                    Ok(()) | Err(Error::Revoked) => "Unlinked. Your history here is kept.".into(),
+                    Ok(()) | Err(Error::Revoked) => {
+                        "Sync is off here. Your history is kept.".into()
+                    }
                     Err(_) => format!(
-                        "Unlinked here, and your history is kept. The space could not be told, so \
-                         remove “{name}” from another linked device's list."
+                        "Sync is off here, and your history is kept. The server could not be told, \
+                         so remove “{name}” under Devices on another of your devices."
                     ),
                 };
                 shell.forget_sync_link(&link, note, window, cx);
@@ -733,14 +851,13 @@ impl Shell {
         };
         let space = link.space.clone();
         self.sync_request(
-            "Deleting the space…",
+            "Deleting from the server…",
             true,
             move || client.delete_space(&space),
             move |shell, deleted, window, cx| match deleted {
                 Ok(()) => shell.forget_sync_link(
                     &link,
-                    "The space and its devices' access are deleted. Your history here is kept."
-                        .into(),
+                    "Deleted from the server, and sync is off. Your history here is kept.".into(),
                     window,
                     cx,
                 ),
@@ -786,7 +903,7 @@ impl Shell {
                 }
                 if shell.active_profile() != Some(profile) {
                     if let Err(e) = unlinked {
-                        shell.report(format!("Cannot unlink: {e:#}"), cx);
+                        shell.report(format!("Cannot turn sync off: {e:#}"), cx);
                     }
                     return;
                 }
@@ -798,7 +915,7 @@ impl Shell {
                     }
                     // Linked again since; that link stays.
                     Ok(false) => {}
-                    Err(e) => shell.report(format!("Cannot unlink: {e:#}"), cx),
+                    Err(e) => shell.report(format!("Cannot turn sync off: {e:#}"), cx),
                 }
                 shell.reload_sync(window, cx);
             });
@@ -820,9 +937,9 @@ impl Shell {
         cx.stop_propagation();
         match self.settings_page.sync.field(which).key(event, cx) {
             Outcome::Submit => match which {
-                SyncField::Server => self.settings_page.sync.invitation.focus.focus(window, cx),
-                SyncField::Invitation => self.settings_page.sync.name.focus.focus(window, cx),
-                SyncField::Name => self.link_sync(window, cx),
+                SyncField::Invitation => self.link_sync(window, cx),
+                SyncField::Server => self.settings_page.sync.name.focus.focus(window, cx),
+                SyncField::Name => self.settings_page.focus.focus(window, cx),
             },
             Outcome::Cancel => self.settings_page.focus.focus(window, cx),
             Outcome::Changed => {
@@ -878,7 +995,11 @@ impl Shell {
                         )
                         .when_some(trouble.again, |row, ask| {
                             let (text, said) = match ask {
-                                Ask::Unlink => ("Unlink", "Unlink this profile"),
+                                Ask::Unlink => ("Turn off", "Turn sync off for this profile"),
+                                Ask::OwnServer => (
+                                    "Run your own server",
+                                    "Read how to run your own sync server",
+                                ),
                                 _ => ("Try again", "Try that again"),
                             };
                             row.child(button("sync-again", text, said, true).text_sm().on_click(
@@ -933,6 +1054,24 @@ impl Shell {
         // Said first, where the eyes are, and not under every button.
         let status = div().flex().flex_col().child(status).children(failed);
         let mut part = section("Watch sync");
+        let advanced = panel.advanced;
+        let fold = crate::ui::style::quiet(
+            "sync-advanced",
+            if advanced {
+                "Hide advanced"
+            } else {
+                "Advanced"
+            },
+        )
+        .debug_selector(|| "sync-advanced".into())
+        .aria_expanded(advanced)
+        .text_sm()
+        .on_click(cx.listener(|this, _, _, cx| {
+            let panel = &mut this.settings_page.sync;
+            panel.advanced = !panel.advanced;
+            panel.confirm_delete = false;
+            cx.notify();
+        }));
         let Some(link) = &panel.link else {
             let field = |which: SyncField, id: &'static str, name: &str, hint: &str| {
                 let field = match which {
@@ -951,81 +1090,137 @@ impl Shell {
                         cx.notify();
                     }))
             };
+            let have_code = panel.have_code;
             return part
                 .child(note(
                     "sync-note",
-                    "Optional. Continue on another computer where you left off. A sync space \
-                     shares, for each movie and episode with a TMDB match, its position, length, \
-                     watched state and when it changed, and your ratings and which titles you saw \
-                     elsewhere or stopped, with a history you brought in. Files, sources, \
-                     searches, follows, settings and keys stay here. The space's operator can see \
-                     what this profile watches and how it is rated.",
-                ))
-                .child(setting(
-                    "Server",
-                    field(
-                        SyncField::Server,
-                        "sync-server",
-                        "Sync server address",
-                        DEFAULT_SERVER,
-                    ),
-                ))
-                .child(setting(
-                    "Invitation",
-                    field(
-                        SyncField::Invitation,
-                        "sync-invitation",
-                        "Invitation code",
-                        "XXXX-XXXX-XXXX",
-                    ),
-                ))
-                .child(setting(
-                    "This device's name",
-                    field(SyncField::Name, "sync-name", "This device's name", "Laptop"),
+                    "Optional. Continue on another computer where you left off. Shared for this \
+                     profile: which movies and episodes with a TMDB match you watched, how far \
+                     and when, and your ratings and other marks. Files, sources, searches, \
+                     follows, settings and keys stay here. Whoever runs the sync server can see \
+                     what is shared, and the network address sync was turned on from. The server's \
+                     copy is deleted once sync is off on every device.",
                 ))
                 .child(
-                    choices().child(
-                        button(
-                            "sync-link",
-                            "Link this profile",
-                            "Link this profile to the sync space",
-                            true,
+                    choices()
+                        .child(
+                            button(
+                                "sync-start",
+                                "Turn on sync",
+                                "Turn on sync for this profile",
+                                !have_code,
+                            )
+                            .on_click(cx.listener(|this, _, w, cx| this.turn_sync_on(w, cx))),
                         )
-                        .on_click(cx.listener(|this, _, w, cx| this.link_sync(w, cx))),
-                    ),
+                        .child(
+                            button(
+                                "sync-have-code",
+                                "I have a code",
+                                "Enter a code from another device",
+                                false,
+                            )
+                            .aria_expanded(have_code)
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let panel = &mut this.settings_page.sync;
+                                panel.have_code = !panel.have_code;
+                                match panel.have_code {
+                                    true => panel.invitation.focus.focus(w, cx),
+                                    false => this.settings_page.focus.focus(w, cx),
+                                }
+                                cx.notify();
+                            })),
+                        ),
                 )
-                .child(status);
+                .when(have_code, |part| {
+                    part.child(note(
+                        "sync-code-note",
+                        "On the device that already syncs, open Settings › Sync and press Add a \
+                         device. Enter the code it shows here.",
+                    ))
+                    .child(setting(
+                        "Code",
+                        choices()
+                            .child(field(
+                                SyncField::Invitation,
+                                "sync-invitation",
+                                "Code from the other device",
+                                "XXXX-XXXX-XXXX",
+                            ))
+                            .child(
+                                button("sync-link", "Connect", "Connect with this code", true)
+                                    .on_click(cx.listener(|this, _, w, cx| this.link_sync(w, cx))),
+                            ),
+                    ))
+                })
+                .child(status)
+                .child(choices().child(fold))
+                .when(advanced, |part| {
+                    part.child(setting(
+                        "Server",
+                        field(
+                            SyncField::Server,
+                            "sync-server",
+                            "Sync server address",
+                            DEFAULT_SERVER,
+                        ),
+                    ))
+                    .child(setting(
+                        "This device's name",
+                        field(SyncField::Name, "sync-name", "This device's name", "Laptop"),
+                    ))
+                });
         };
 
         if link.reviewing {
-            part = part.child(note(
-                "sync-review-note",
-                "Nothing is uploaded until you finish linking. Titles on only one side are added \
-                 to the other. For titles both sides have differently, choose which to keep. Of \
-                 two ratings of one title, the later one stays.",
-            ));
             match &panel.preview {
                 // How reading it goes is told under this.
                 None if waits || panel.trouble.is_some() || link.last_success_ms.is_some() => {}
                 None => {
-                    part = part.child(
-                        choices().child(
-                            button("sync-read", "Read the space", "Read the space again", true)
-                                .on_click(cx.listener(|this, _, w, cx| this.sync_now(w, cx))),
-                        ),
-                    )
+                    part = part
+                        .child(note(
+                            "sync-unfinished",
+                            "Sync is not on yet: this device has not reached the sync server.",
+                        ))
+                        .child(
+                            choices()
+                                .child(
+                                    button("sync-read", "Try again", "Try again", true).on_click(
+                                        cx.listener(|this, _, w, cx| this.sync_now(w, cx)),
+                                    ),
+                                )
+                                .child(
+                                    button(
+                                        "sync-cancel",
+                                        "Cancel",
+                                        "Cancel turning sync on",
+                                        false,
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.unlink_sync(w, cx)),
+                                    ),
+                                ),
+                        )
                 }
                 Some(preview) => {
+                    part = part.child(note(
+                        "sync-review-note",
+                        "This profile and your other devices both have a history. Merging them \
+                         cannot be undone, so press Cancel if the code is from another viewer's \
+                         profile. Nothing here is shared until you press Merge. For titles that \
+                         differ, choose which to keep. Of two ratings of one title, the later \
+                         one stays.",
+                    ));
                     let mut text = format!(
-                        "{} from this device will be shared. {} from the space will be added here. {} differ.",
+                        "{} from this device will be added to the others. {} from the others \
+                         will be added here. {} differ.",
                         preview.upload,
                         preview.download,
                         preview.conflicts.len()
                     );
                     match link.marks {
                         0 => {}
-                        1 => text += " 1 rating or other mark is shared with it.",
-                        n => text += &format!(" {n} ratings and other marks are shared with it."),
+                        1 => text += " 1 rating or other mark goes with it.",
+                        n => text += &format!(" {n} ratings and other marks go with it."),
                     }
                     let text = SharedString::from(text);
                     part = part.child(
@@ -1063,7 +1258,10 @@ impl Shell {
                                 .child(
                                     choice(
                                         format!("sync-review-{i}-remote"),
-                                        format!("The space: {}", describe_remote(&conflict.remote)),
+                                        format!(
+                                            "Other devices: {}",
+                                            describe_remote(&conflict.remote)
+                                        ),
                                         !keep,
                                     )
                                     .on_click(cx.listener(
@@ -1078,7 +1276,7 @@ impl Shell {
                     part = part.child(
                         choices()
                             .child(
-                                button("sync-finish", "Finish linking", "Finish linking", true)
+                                button("sync-finish", "Merge", "Merge both histories", true)
                                     .on_click(
                                         cx.listener(|this, _, w, cx| {
                                             this.finish_sync_review(w, cx)
@@ -1086,9 +1284,10 @@ impl Shell {
                                     ),
                             )
                             .child(
-                                button("sync-cancel", "Cancel", "Cancel linking", false).on_click(
-                                    cx.listener(|this, _, w, cx| this.unlink_sync(w, cx)),
-                                ),
+                                button("sync-cancel", "Cancel", "Cancel without merging", false)
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.unlink_sync(w, cx)),
+                                    ),
                             ),
                     );
                 }
@@ -1169,12 +1368,8 @@ impl Shell {
         part = part.child(
             choices()
                 .child(if !enabled {
-                    crate::ui::style::unavailable(
-                        "sync-now",
-                        "Sync now",
-                        "Turn on Sync this profile first",
-                    )
-                    .debug_selector(|| "sync-now".into())
+                    crate::ui::style::unavailable("sync-now", "Sync now", "Sync is paused")
+                        .debug_selector(|| "sync-now".into())
                 } else if panel.syncing.is_some() {
                     crate::ui::style::busy("sync-now", "Syncing…", "A sync is under way")
                         .debug_selector(|| "sync-now".into())
@@ -1183,63 +1378,23 @@ impl Shell {
                         .on_click(cx.listener(|this, _, w, cx| this.sync_now(w, cx)))
                 })
                 .child(
-                    crate::ui::settings::chip(
-                        "sync-enabled".into(),
-                        "Sync this profile".into(),
-                        Role::CheckBox,
-                        enabled,
-                    )
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.set_sync_enabled(!enabled, w, cx)),
-                    ),
+                    button("sync-invite", "Add a device", "Add another device", false)
+                        .on_click(cx.listener(|this, _, w, cx| this.invite_device(w, cx))),
+                )
+                .child(
+                    button("sync-devices", "Devices", "List your devices", false)
+                        .on_click(cx.listener(|this, _, w, cx| this.list_sync_devices(w, cx))),
                 )
                 .child(
                     button(
-                        "sync-invite",
-                        "Invite a device",
-                        "Invite another device",
+                        "sync-unlink",
+                        "Turn off",
+                        "Turn sync off for this profile here",
                         false,
                     )
-                    .on_click(cx.listener(|this, _, w, cx| this.invite_device(w, cx))),
-                )
-                .child(
-                    button(
-                        "sync-devices",
-                        "Devices",
-                        "List this space's devices",
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, w, cx| this.list_sync_devices(w, cx))),
-                )
-                .child(
-                    button("sync-unlink", "Unlink", "Unlink this profile", false)
-                        .on_click(cx.listener(|this, _, w, cx| this.unlink_sync(w, cx))),
-                )
-                .child(
-                    button(
-                        "sync-delete",
-                        if panel.confirm_delete {
-                            "Confirm: delete the space"
-                        } else {
-                            "Delete space"
-                        },
-                        if panel.confirm_delete {
-                            "Confirm deleting the space for every device"
-                        } else {
-                            "Delete the space"
-                        },
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, w, cx| this.delete_sync_space(w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.unlink_sync(w, cx))),
                 ),
         );
-        if panel.confirm_delete {
-            part = part.child(note(
-                "sync-delete-note",
-                "Deleting removes every record in the space and every device's access. Each \
-                 device keeps its own history. Press it again to confirm.",
-            ));
-        }
         if let Some(code) = &panel.invitation_code {
             part = part.child(
                 div()
@@ -1249,8 +1404,8 @@ impl Shell {
                     // The code itself is shown, never said: Copy code hands
                     // it to the other device's screen reader user.
                     .aria_label(
-                        "An invitation is ready: it is shown on screen and works once. Copy \
-                         code puts it on the clipboard.",
+                        "A code for the other device is ready: it is shown on screen and works \
+                         once. Copy code puts it on the clipboard.",
                     )
                     .flex()
                     .flex_wrap()
@@ -1262,14 +1417,13 @@ impl Shell {
                             .id("sync-copy-code")
                             .debug_selector(|| "sync-copy-code".into())
                             .role(Role::Button)
-                            .aria_label("Copy the invitation code")
+                            .aria_label("Copy the code")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(code) = &this.settings_page.sync.invitation_value {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         code.clone(),
                                     ));
-                                    this.settings_page.sync.status =
-                                        "Invitation code copied".into();
+                                    this.settings_page.sync.status = "Code copied".into();
                                     cx.notify();
                                 }
                             }))
@@ -1304,7 +1458,49 @@ impl Shell {
                 part = part.child(row);
             }
         }
+        let server = link.server.clone();
         part.child(status)
+            .child(choices().child(fold))
+            .when(advanced, |part| {
+                part.child(
+                    choices()
+                        .items_center()
+                        .child(
+                            crate::ui::settings::chip(
+                                "sync-enabled".into(),
+                                "Sync this profile".into(),
+                                Role::CheckBox,
+                                enabled,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, w, cx| this.set_sync_enabled(!enabled, w, cx),
+                            )),
+                        )
+                        .child(
+                            button(
+                                "sync-delete",
+                                match panel.confirm_delete {
+                                    true => "Confirm: delete from the server",
+                                    false => "Delete from the server",
+                                },
+                                match panel.confirm_delete {
+                                    true => "Confirm deleting it for every device",
+                                    false => "Delete this profile's history from the server",
+                                },
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, w, cx| this.delete_sync_space(w, cx))),
+                        ),
+                )
+                .when(panel.confirm_delete, |part| {
+                    part.child(note(
+                        "sync-delete-note",
+                        "This deletes the server's copy and turns sync off on every device. Each \
+                         device keeps its own history. Press it again to confirm.",
+                    ))
+                })
+                .child(label(format!("Server: {server}")))
+            })
     }
 }
 
@@ -1421,16 +1617,22 @@ mod tests {
         assert!(offline.detail.contains("dns"));
         let gone = trouble(&Error::Revoked, Ask::Invite);
         assert_eq!(gone.again, Some(Ask::Unlink));
+        let full = trouble(&Error::Full, Ask::Start);
+        assert!(full.said.contains("run your own"), "{}", full.said);
+        assert_eq!(full.again, Some(Ask::OwnServer));
+        assert_eq!(trouble(&Error::Full, Ask::Now).again, None);
         let refused = |status, ask| {
             let message = "credential revoked or unknown".to_owned();
             trouble(&Error::Refused { status, message }, ask)
         };
         let code = refused(404, Ask::Link);
-        assert!(code.said.contains("invitation") && code.again.is_none());
+        assert!(code.said.contains("code") && code.again.is_none());
+        assert!(refused(404, Ask::Start).said.contains("older"));
+        assert_eq!(refused(403, Ask::Start).again, Some(Ask::OwnServer));
         assert_eq!(refused(429, Ask::Link).again, Some(Ask::Link));
         assert!(!refused(400, Ask::Invite).said.contains("credential"));
         let saved = Error::Offline("timed out".into()).to_string();
         assert_eq!(plain_failure(&saved), "The sync service cannot be reached.");
-        assert!(plain_failure(&Error::Revoked.to_string()).contains("unlink"));
+        assert!(plain_failure(&Error::Revoked.to_string()).contains("turn it off"));
     }
 }

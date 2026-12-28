@@ -3401,6 +3401,7 @@ fn pairing_codes_stay_out_of_the_accessibility_tree(cx: &mut TestAppContext) {
     cx.simulate_accessibility_activation();
     shell.update_in(cx, |s, window, cx| {
         s.show_settings_at(crate::ui::settings::Category::Sync, window, cx);
+        s.settings_page.sync.have_code = true;
         s.settings_page.sync.invitation.text = "QX7-PAIR-2219".into();
     });
     let tree = a11y(cx);
@@ -3446,7 +3447,7 @@ fn pairing_codes_stay_out_of_the_accessibility_tree(cx: &mut TestAppContext) {
     });
     let tree = a11y(cx);
     assert!(!tree.contains("ZZ9-CODE-7781"), "{tree}");
-    assert!(tree.contains("Copy the invitation code"), "{tree}");
+    assert!(tree.contains("Copy the code"), "{tree}");
     let copy = cx.debug_bounds("sync-copy-code").expect("Copy code");
     cx.simulate_click(copy.center(), gpui::Modifiers::default());
     assert_eq!(

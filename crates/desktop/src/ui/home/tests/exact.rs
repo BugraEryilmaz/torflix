@@ -239,6 +239,8 @@ fn settings_stay_inside_their_page_at_large_text(cx: &mut TestAppContext) {
     shell.update_in(cx, |s, window, cx| {
         s.settings.text_size = 175;
         s.show_settings(window, cx);
+        s.settings_page.sync.have_code = true;
+        s.settings_page.sync.advanced = true;
     });
     for (width, height) in [(900., 640.), (1280., 820.), (640., 480.)] {
         cx.simulate_resize(size(px(width), px(height)));
@@ -249,6 +251,7 @@ fn settings_stay_inside_their_page_at_large_text(cx: &mut TestAppContext) {
             (Category::Recommendations, "setting-From other services"),
             (Category::Sources, "setting-Torrents"),
             (Category::Following, "setting-Notify me of"),
+            (Category::Sync, "setting-Code"),
             (Category::Sync, "setting-Server"),
         ] {
             shell.update(cx, |s, cx| s.choose_category(category, cx));

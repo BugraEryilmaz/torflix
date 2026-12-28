@@ -16,8 +16,8 @@ use serde::de::DeserializeOwned;
 use torflix_core::ProfileId;
 use torflix_store::Store;
 use torflix_sync_protocol::{
-    self as protocol, Change, DeleteSpace, Device, Invitation, Mark, Marks, Pair, Paired, Results,
-    State,
+    self as protocol, Change, DeleteSpace, Device, Invitation, Mark, Marks, NewSpace, Pair, Paired,
+    Results, State,
 };
 
 /// How a request to the sync service failed.
@@ -29,6 +29,8 @@ pub enum Error {
     Offline(String),
     /// This device's credential was revoked or its space deleted.
     Revoked,
+    /// The service has no room: for another space, or for more in this one.
+    Full,
     /// The service refused the request.
     Refused { status: u16, message: String },
     /// The local database failed.
@@ -43,6 +45,7 @@ impl fmt::Display for Error {
             Error::Revoked => f.write_str(
                 "This device is no longer in the sync space. It was removed, or the space was deleted.",
             ),
+            Error::Full => f.write_str("The sync service is full"),
             Error::Refused { message, .. } => write!(f, "The sync service refused: {message}"),
             Error::Local(why) => write!(f, "{why}"),
         }
@@ -137,6 +140,9 @@ impl Client {
         if status == StatusCode::UNAUTHORIZED {
             return Err(Error::Revoked);
         }
+        if status == StatusCode::INSUFFICIENT_STORAGE {
+            return Err(Error::Full);
+        }
         if status.is_server_error() || status.is_redirection() {
             return Err(Error::Offline(format!("the service answered {status}")));
         }
@@ -154,6 +160,14 @@ impl Client {
         response
             .json()
             .map_err(|e| Error::Offline(format!("an unreadable answer: {}", e.without_url())))
+    }
+
+    /// Make a space with this device in it.
+    pub fn new_space(&self, device: &str) -> Result<Paired, Error> {
+        let request = self.request(Method::POST, "/v1/spaces").json(&NewSpace {
+            device: device.trim().into(),
+        });
+        Self::json(Self::send(request)?)
     }
 
     /// Redeem an invitation for a credential.
@@ -239,7 +253,7 @@ impl Client {
 }
 
 /// Batches sent in one pass at most, so a long queue cannot hold it.
-const MAX_BATCHES: usize = 20;
+const MAX_BATCHES: usize = 40;
 
 /// Sync a profile once, recording the outcome on its link. Returns whether
 /// local progress changed. A profile without an enabled link sends nothing.
@@ -274,6 +288,28 @@ fn pass(
     client: &Client,
     etag: Option<String>,
 ) -> Result<bool, Error> {
+    let mut changed = send_changes(store, profile, client)?;
+    if let Some((state, etag)) = client.state(etag.as_deref())? {
+        changed |= store
+            .run_blocking(move |r| r.sync_merge(profile, &state, etag.as_deref()))
+            .map_err(local)?;
+    }
+    // A first merge with nothing to choose needs no review: it is done at
+    // once, and what this device has goes with it.
+    if store
+        .run_blocking(move |r| r.finish_plain_review(profile))
+        .map_err(local)?
+    {
+        send_changes(store, profile, client)?;
+        changed = true;
+    }
+    changed |= pass_marks(store, profile, client)?;
+    Ok(changed)
+}
+
+/// Send what waits, in batches. Returns whether an answer changed local
+/// progress.
+fn send_changes(store: &Store, profile: ProfileId, client: &Client) -> Result<bool, Error> {
     let mut changed = false;
     for _ in 0..MAX_BATCHES {
         let changes = store
@@ -298,12 +334,6 @@ fn pass(
             .run_blocking(move |r| r.sync_answered(profile, &answers))
             .map_err(local)?;
     }
-    if let Some((state, etag)) = client.state(etag.as_deref())? {
-        changed |= store
-            .run_blocking(move |r| r.sync_merge(profile, &state, etag.as_deref()))
-            .map_err(local)?;
-    }
-    changed |= pass_marks(store, profile, client)?;
     Ok(changed)
 }
 

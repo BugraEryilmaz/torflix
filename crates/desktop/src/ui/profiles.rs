@@ -137,7 +137,17 @@ impl Shell {
         }
     }
 
+    /// Create the profile being named, then enter a code from another
+    /// device to go on with its history.
+    fn create_synced_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_profile_then(true, window, cx);
+    }
+
     pub(crate) fn create_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_profile_then(false, window, cx);
+    }
+
+    fn create_profile_then(&mut self, sync: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(field) = self.picker.name.as_ref().filter(|_| !self.picker.saving) else {
             return;
         };
@@ -176,6 +186,9 @@ impl Shell {
                     Ok(active) => {
                         shell.picker.name = None;
                         shell.apply_active(active, None, window, cx);
+                        if sync {
+                            shell.enter_sync_code(window, cx);
+                        }
                     }
                     Err(e) => {
                         log::warn!("Cannot create a profile: {e:#}");
@@ -382,6 +395,17 @@ impl Shell {
                                     true => "Try again",
                                     false => "Create",
                                 }),
+                        )
+                        .child(
+                            button_style(false)
+                                .id("create-synced-profile")
+                                .role(Role::Button)
+                                .debug_selector(|| "create-synced-profile".into())
+                                .aria_label("Create profile and enter a sync code")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.create_synced_profile(window, cx)
+                                }))
+                                .child("I have a sync code"),
                         )
                         .when(!self.profiles.is_empty(), |row| {
                             row.child(

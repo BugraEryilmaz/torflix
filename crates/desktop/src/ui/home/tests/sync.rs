@@ -135,6 +135,7 @@ fn linking_reviews_the_first_merge_then_keeps_devices_in_step(cx: &mut TestAppCo
         s.show_settings_at(crate::ui::settings::Category::Sync, window, cx);
         let panel = &mut s.settings_page.sync;
         panel.server.text = server.url();
+        panel.have_code = true;
         panel.invitation.text = code;
         panel.name.text = "Laptop".into();
         s.link_sync(window, cx);
@@ -144,12 +145,13 @@ fn linking_reviews_the_first_merge_then_keeps_devices_in_step(cx: &mut TestAppCo
     let tree = a11y(cx);
     assert!(
         tree.contains(
-            "1 from this device will be shared. 0 from the space will be added here. 1 differ."
+            "1 from this device will be added to the others. 0 from the others will be added \
+             here. 1 differ."
         ),
         "{tree}"
     );
     assert!(tree.contains("This device: at 5 min"), "{tree}");
-    assert!(tree.contains("The space: at 40 min"), "{tree}");
+    assert!(tree.contains("Other devices: at 40 min"), "{tree}");
     let records = other_client.state(None).unwrap().unwrap().0.records;
     assert_eq!(records.len(), 1, "nothing is uploaded during the review");
 
@@ -240,7 +242,7 @@ fn linking_reviews_the_first_merge_then_keeps_devices_in_step(cx: &mut TestAppCo
     shell.update_in(cx, |s, window, cx| s.unlink_sync(window, cx));
     cx.run_until_parked();
     assert!(shell.read_with(cx, |s, _| s.settings_page.sync.link.is_none()));
-    assert!(a11y(cx).contains("Unlinked. Your history here is kept."));
+    assert!(a11y(cx).contains("Sync is off here. Your history is kept."));
     let names: Vec<String> = other_client
         .devices()
         .unwrap()
@@ -260,6 +262,108 @@ fn linking_reviews_the_first_merge_then_keeps_devices_in_step(cx: &mut TestAppCo
             .position_ms,
         50 * 60_000
     );
+    shell.update_in(cx, |s, _, cx| s.quit(cx));
+    cx.run_until_parked();
+    drop(server);
+}
+
+/// Sync is one press away: no code, no server to set up, nothing to review.
+/// A code from here then starts a new profile on another computer.
+#[gpui::test]
+fn one_press_turns_sync_on_and_a_code_starts_a_new_profile(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync.db");
+    let server =
+        Running::start(torflix_sync_server::open(&path).unwrap(), Limits::default()).unwrap();
+    let store = memory_store();
+    library(&store, 5, 10);
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Sync, window, cx);
+        s.settings_page.sync.server.text = server.url();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sync-server").is_none(), "folded away");
+    super::click(cx, "sync-start");
+    pass(&shell, &store, cx);
+    let tree = a11y(cx);
+    assert!(tree.contains("Last synced just now."), "{tree}");
+    let link = shell.read_with(cx, |s, _| s.settings_page.sync.link.clone().unwrap());
+    assert!(!link.reviewing && link.pending == 0, "{link:?}");
+    super::click(cx, "sync-invite");
+    let code = shell.read_with(cx, |s, _| {
+        s.settings_page.sync.invitation_value.clone().unwrap()
+    });
+
+    // The other computer has no profile yet.
+    let fresh = memory_store();
+    let start = Start::load(&fresh, None).wait().unwrap();
+    let services = services(fresh.clone(), 0);
+    let (other, cx) = cx.add_window_view(move |window, cx| Shell::new(services, start, window, cx));
+    other.update_in(cx, |s, window, cx| {
+        if s.picker.name.is_none() {
+            s.show_profiles(window, cx);
+        }
+        s.picker.name.as_mut().unwrap().text = "Ada".into();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    super::click(cx, "create-synced-profile");
+    other.update_in(cx, |s, window, cx| {
+        let panel = &mut s.settings_page.sync;
+        assert!(panel.have_code && panel.invitation.focus.is_focused(window));
+        panel.server.text = server.url();
+        panel.invitation.text = code;
+        cx.notify();
+    });
+    super::click(cx, "sync-link");
+    pass(&other, &fresh, cx);
+    let versions = other.read_with(cx, |s, _| s.settings_page.sync.link.clone().unwrap());
+    assert!(!versions.reviewing, "nothing here to look at first");
+    assert_eq!(versions.space, link.space);
+    for shell in [&shell, &other] {
+        shell.update(cx, |s, cx| s.quit(cx));
+    }
+    cx.run_until_parked();
+    drop(server);
+}
+
+/// A server with no room says what else can be done.
+#[gpui::test]
+fn a_full_server_points_to_running_ones_own(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = torflix_sync_server::open(&dir.path().join("sync.db")).unwrap();
+    let limits = Limits {
+        spaces: 0,
+        ..Limits::default()
+    };
+    let server = Running::start(conn, limits).unwrap();
+    let store = memory_store();
+    library(&store, 5, 0);
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Sync, window, cx);
+        s.settings_page.sync.server.text = server.url();
+    });
+    cx.run_until_parked();
+    super::click(cx, "sync-start");
+    cx.run_until_parked();
+    let tree = a11y(cx);
+    assert!(tree.contains("This sync server is full"), "{tree}");
+    assert!(
+        cx.debug_bounds("sync-server").is_some(),
+        "its address is asked for"
+    );
+    super::click(cx, "sync-again");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some(crate::ui::sync_settings::OWN_SERVER)
+    );
+    shell.read_with(cx, |s, _| {
+        assert!(s.settings_page.sync.link.is_none() && s.settings_page.sync.trouble.is_some())
+    });
     shell.update_in(cx, |s, _, cx| s.quit(cx));
     cx.run_until_parked();
     drop(server);

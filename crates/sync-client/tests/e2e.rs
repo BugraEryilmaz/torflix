@@ -166,6 +166,27 @@ impl Device {
         paired.device
     }
 
+    /// Turn sync on for the first device, as Settings does: one request,
+    /// and the first pass does the rest.
+    fn turn_on(&mut self, server: &Server) {
+        let paired = Client::new(&server.url(), None)
+            .unwrap()
+            .new_space("Desktop")
+            .unwrap();
+        self.join(server, paired);
+    }
+
+    /// Link to the space, leaving the first merge to the first pass.
+    fn join(&mut self, server: &Server, paired: torflix_sync_protocol::Paired) {
+        let (profile, url) = (self.profile, server.url());
+        self.store
+            .run_blocking(move |r| r.link_sync(profile, &url, &paired.space, paired.device))
+            .unwrap();
+        self.credential = paired.credential;
+        self.reconnect(server);
+        self.sync().unwrap();
+    }
+
     fn client(&self) -> &Client {
         self.client.as_ref().unwrap()
     }
@@ -315,6 +336,54 @@ fn pass_criterion() {
         let link = device.link();
         assert_eq!((link.pending, link.failures, link.last_error), (0, 0, None));
     }
+}
+
+/// Nothing is made on the server beforehand and nothing is reviewed: the
+/// first device turns sync on, and a new one joins with a code.
+#[test]
+fn one_press_turns_sync_on_and_a_code_adds_a_new_device() {
+    let server = Server::start();
+    let mut desktop = Device::new("Ada");
+    let (_, revision) = desktop.start(desktop.film);
+    desktop.checkpoint(desktop.film, revision, 20 * MINUTE, Reason::Pause);
+    desktop.turn_on(&server);
+    let link = desktop.link();
+    assert!(!link.reviewing && link.pending == 0, "{link:?}");
+
+    let join = |device: &mut Device| {
+        let code = desktop.client().invite().unwrap().code;
+        let client = Client::new(&server.url(), None).unwrap();
+        let paired = client.pair(&code, "Laptop").unwrap();
+        device.join(&server, paired);
+    };
+    let mut laptop = Device::new("Ada");
+    join(&mut laptop);
+    assert!(!laptop.link().reviewing);
+    assert_eq!(laptop.progress(laptop.film), (20 * MINUTE, false));
+
+    // One with a history of its own is looked at first, and sends nothing
+    // until then: the code could be from another viewer.
+    let mut other = Device::new("Grace");
+    other.mark(other.episode, true);
+    join(&mut other);
+    other.sync().unwrap();
+    assert!(other.link().reviewing);
+    assert_eq!(other.progress(other.film), (0, false));
+    let state = desktop.client().state(None).unwrap().unwrap().0;
+    assert_eq!(state.records.len(), 1);
+}
+
+#[test]
+fn a_server_without_room_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = torflix_sync_server::open(&dir.path().join("sync.db")).unwrap();
+    let limits = Limits {
+        spaces: 0,
+        ..Limits::default()
+    };
+    let running = Running::start(conn, limits).unwrap();
+    let client = Client::new(&running.url(), None).unwrap();
+    assert_eq!(client.new_space("Desktop"), Err(Error::Full));
 }
 
 #[test]
