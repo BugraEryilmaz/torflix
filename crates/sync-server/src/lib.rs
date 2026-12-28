@@ -385,7 +385,7 @@ fn authenticate(service: &Service, headers: &HeaderMap) -> Result<Caller, Failur
 /// as one address, by its first 64 bits.
 fn caller_address(peer: IpAddr, headers: &HeaderMap) -> String {
     let forwarded = || {
-        let named = headers
+        let mut named = headers
             .get_all("x-forwarded-for")
             .iter()
             .filter_map(|v| v.to_str().ok())
@@ -398,7 +398,7 @@ fn caller_address(peer: IpAddr, headers: &HeaderMap) -> String {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<IpAddr>().ok())
             .map(|a| a.to_canonical());
-        named.filter(|a| !a.is_loopback()).next_back().or(direct)
+        named.rfind(|a| !a.is_loopback()).or(direct)
     };
     let peer = peer.to_canonical();
     let address = match peer.is_loopback() {
