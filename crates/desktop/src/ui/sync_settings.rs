@@ -752,16 +752,17 @@ impl Shell {
             move || client.invite(),
             |shell, invitation, _, cx| match invitation {
                 Ok(invitation) => {
-                    let minutes = ((invitation.expires_ms - now_ms()) / 60_000).max(1);
+                    let left = (invitation.expires_ms - now_ms()).max(1) as u64;
+                    let minutes = left.div_ceil(60_000);
                     let panel = &mut shell.settings_page.sync;
-                    let mut said = format!(
-                        "On the other device, open Settings › Sync, choose I have a code and \
-                         enter this one within {minutes} min. It works once."
+                    let own = panel.link.as_ref().filter(|l| l.server != DEFAULT_SERVER);
+                    let server = own.map_or(String::new(), |link| {
+                        format!(" Under Advanced, enter {} as the server.", link.server)
+                    });
+                    let said = format!(
+                        "On the other device, open Settings › Sync.{server} Choose I have a code \
+                         and enter this one within {minutes} min. It works once."
                     );
-                    if let Some(link) = panel.link.as_ref().filter(|l| l.server != DEFAULT_SERVER) {
-                        said +=
-                            &format!(" First enter {} as the server under Advanced.", link.server);
-                    }
                     panel.invitation_code = Some(said.into());
                     panel.invitation_value = Some(invitation.code.clone());
                 }
@@ -1055,7 +1056,7 @@ impl Shell {
             .text_color(rgb(MUTED))
             // Sync now turns by itself: it is not said twice.
             .children(
-                (!on_button).then(|| match waits && !panel.status.is_empty() {
+                (!on_button && !panel.status.is_empty()).then(|| match waits {
                     true => crate::ui::motion::waiting("sync-ring", panel.status.clone(), 0xffffff),
                     false => div().child(panel.status.clone()),
                 }),
@@ -1117,7 +1118,7 @@ impl Shell {
                                 "sync-start",
                                 "Turn on sync",
                                 "Turn on sync for this profile",
-                                !have_code,
+                                !have_code && panel.trouble.is_none(),
                             )
                             .on_click(cx.listener(|this, _, w, cx| this.turn_sync_on(w, cx))),
                         )

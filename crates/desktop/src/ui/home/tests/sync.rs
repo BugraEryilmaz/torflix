@@ -297,7 +297,7 @@ fn one_press_turns_sync_on_and_a_code_starts_a_new_profile(cx: &mut TestAppConte
     let code = shell.read_with(cx, |s, _| {
         s.settings_page.sync.invitation_value.clone().unwrap()
     });
-    let said = format!("First enter {} as the server", server.url());
+    let said = format!("Under Advanced, enter {} as the server", server.url());
     assert!(a11y(cx).contains(&said), "another server than the usual");
 
     // The other computer has no profile yet.
