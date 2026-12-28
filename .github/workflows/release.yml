@@ -113,12 +113,12 @@ jobs:
           "MPV_DIR=$dir" >> $env:GITHUB_ENV
 
       # Shipping builds need the patched libmpv that embeds video. It is
-      # built once per runner for each version of the script and patch.
+      # built once per runner for each version of the script and patches.
       - name: macOS libmpv
         if: runner.os == 'macOS'
         run: |
           set -eu
-          key=$(cat tools/mpv-macos/build.sh tools/mpv-macos/wid-embedding.patch | shasum -a 256 | cut -c1-16)
+          key=$(cat tools/mpv-macos/* | shasum -a 256 | cut -c1-16)
           base=$(dirname "$RUNNER_TEMP")
           dir="$base/torflix-tools/libmpv-mac-$key"
           if [ ! -f "$dir/.complete" ]; then
