@@ -619,9 +619,13 @@ fn apply_one(tx: &Transaction, space: i64, change: &Change, room: &mut u64) -> R
         return Ok(serde_json::from_str(&saved)?);
     }
     let outcome = match change.invalid() {
-        Some(reason) => Outcome::Invalid {
-            reason: reason.into(),
-        },
+        // Answered the same each time without a receipt, which would keep
+        // an operation ID of any length.
+        Some(reason) => {
+            return Ok(Outcome::Invalid {
+                reason: reason.into(),
+            });
+        }
         None => {
             let current = tx
                 .query_row(
@@ -630,13 +634,10 @@ fn apply_one(tx: &Transaction, space: i64, change: &Change, room: &mut u64) -> R
                     record_from,
                 )
                 .optional()?;
-            if current.is_none() {
-                if *room == 0 {
-                    return Ok(Outcome::Invalid {
-                        reason: "the space is full".into(),
-                    });
-                }
-                *room -= 1;
+            if current.is_none() && *room == 0 {
+                return Ok(Outcome::Invalid {
+                    reason: protocol::FULL.into(),
+                });
             }
             let revision: i64 =
                 tx.query_row("SELECT revision FROM spaces WHERE id = ?1", [space], |r| {
@@ -644,6 +645,9 @@ fn apply_one(tx: &Transaction, space: i64, change: &Change, room: &mut u64) -> R
                 })?;
             match protocol::apply(current.as_ref(), change, revision as u64 + 1) {
                 Some(record) => {
+                    if current.is_none() {
+                        *room -= 1;
+                    }
                     tx.execute(
                         "UPDATE spaces SET revision = ?2 WHERE id = ?1",
                         params![space, record.revision as i64],
@@ -760,7 +764,11 @@ async fn marks(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let revision = marks_revision(&db, caller.space)?;
-    Ok(Json(Marks { marks, revision }))
+    Ok(Json(Marks {
+        marks,
+        revision,
+        full: false,
+    }))
 }
 
 async fn save_marks(
@@ -780,7 +788,22 @@ async fn save_marks(
     let mut revision = marks_revision(&tx, caller.space)?;
     // Its time is kept as sent, even from a clock that runs ahead: the
     // device goes by it too, and what is set over it takes a later one.
+    let mut room = service
+        .limits
+        .records
+        .saturating_sub(kept(&tx, caller.space)?);
+    let mut full = false;
     for mark in &sent.marks {
+        let new: bool = tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM marks WHERE space_id = ?1 AND key = ?2 AND what = ?3)",
+            params![caller.space, mark.key, mark.what],
+            |r| r.get(0),
+        )?;
+        if new && room == 0 {
+            full = true;
+            continue;
+        }
+        room -= u64::from(new);
         revision += tx.execute(
             "INSERT INTO marks (space_id, key, what, value, at_ms, changed_ms, revision)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -799,12 +822,6 @@ async fn save_marks(
             ],
         )? as u64;
     }
-    if kept(&tx, caller.space)? > service.limits.records {
-        return Err(Failure(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "the space is full",
-        ));
-    }
     tx.execute(
         "UPDATE spaces SET marks_revision = ?2 WHERE id = ?1",
         params![caller.space, revision as i64],
@@ -813,6 +830,7 @@ async fn save_marks(
     Ok(Json(Marks {
         marks: Vec::new(),
         revision,
+        full,
     }))
 }
 
@@ -864,8 +882,12 @@ async fn revoke(
         "DELETE FROM devices WHERE id = ?1 AND space_id = ?2",
         params![device as i64, caller.space],
     )?;
-    // The last device takes the space with it: nobody could read it.
-    clear_abandoned(&tx)?;
+    // The last device takes the space with it, and any code to it.
+    tx.execute(
+        "DELETE FROM spaces WHERE id = ?1
+           AND NOT EXISTS (SELECT 1 FROM devices WHERE space_id = ?1)",
+        [caller.space],
+    )?;
     tx.commit()?;
     match removed {
         0 => Err(Failure(

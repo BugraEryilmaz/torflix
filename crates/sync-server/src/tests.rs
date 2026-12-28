@@ -399,16 +399,18 @@ fn a_backup_restores_every_space() {
 fn a_device_makes_its_own_space() {
     let service = Fixture::new(Limits::default());
     let desktop: Paired = ok(service.start_from("203.0.113.7"));
+    let invite = |by: &Paired| -> Invitation {
+        ok(service
+            .request(
+                reqwest::Method::POST,
+                "/v1/invitations",
+                Some(&by.credential),
+            )
+            .send()
+            .unwrap())
+    };
     assert!(service.state(&desktop.credential).records.is_empty());
-    let invitation: Invitation = ok(service
-        .request(
-            reqwest::Method::POST,
-            "/v1/invitations",
-            Some(&desktop.credential),
-        )
-        .send()
-        .unwrap());
-    let laptop = service.paired(&invitation.code, "Laptop");
+    let laptop = service.paired(&invite(&desktop).code, "Laptop");
     assert_eq!(laptop.space, desktop.space);
     let other: Paired = ok(service.start_from("203.0.113.7"));
     assert_ne!(other.space, desktop.space);
@@ -419,11 +421,14 @@ fn a_device_makes_its_own_space() {
         .unwrap();
     assert_eq!(nameless.status(), StatusCode::BAD_REQUEST);
 
-    // The space goes with its last device, not before.
+    // The space goes with its last device, not before, and no code left
+    // over opens it again.
     service.revoke(&desktop);
     assert_eq!(service.count("spaces"), 2);
+    let left = invite(&laptop).code;
     service.revoke(&laptop);
     assert_eq!(service.count("spaces"), 1);
+    assert_eq!(service.pair(&left, "Late").status(), StatusCode::FORBIDDEN);
 }
 
 #[test]
@@ -513,17 +518,18 @@ fn a_full_space_still_updates_what_it_has() {
             at_ms: 1,
             changed_ms,
         });
-        service
+        let answer: Marks = ok(service
             .request(reqwest::Method::POST, "/v1/marks", Some(&token))
             .json(&Marks {
                 marks: marks.collect(),
                 revision: 0,
+                full: false,
             })
             .send()
-            .unwrap()
-            .status()
+            .unwrap());
+        (answer.revision, answer.full)
     };
-    assert_eq!(marks(&[1], 1), StatusCode::OK);
+    assert_eq!(marks(&[1], 1), (1, false));
     let sent = service.send(
         &token,
         (1..=3)
@@ -539,8 +545,13 @@ fn a_full_space_still_updates_what_it_has() {
     assert_eq!(applied(&sent), [true, true, false]);
     let again = service.send(&token, vec![progress("b1", &movie_key(1), 1, 0, 90_000)]);
     assert_eq!(applied(&again), [true]);
-    assert_eq!(marks(&[2], 2), StatusCode::INSUFFICIENT_STORAGE);
-    assert_eq!(marks(&[1], 2), StatusCode::OK);
+    // One that does not fit holds up none of the others.
+    assert_eq!(marks(&[2, 1], 2), (2, true));
+    // A bad change leaves nothing behind, however long its ID.
+    let receipts = service.count("receipts");
+    let long = "x".repeat(1000);
+    service.send(&token, vec![progress(&long, &movie_key(1), 0, 0, 1)]);
+    assert_eq!(service.count("receipts"), receipts);
     assert_eq!((service.count("records"), service.count("marks")), (2, 1));
 }
 

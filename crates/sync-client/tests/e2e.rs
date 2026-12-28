@@ -386,6 +386,80 @@ fn a_server_without_room_says_so() {
     assert_eq!(client.new_space("Desktop"), Err(Error::Full));
 }
 
+/// What does not fit in a full space is told, and the rest still syncs.
+#[test]
+fn a_full_space_says_so_and_syncs_the_rest() {
+    use torflix_store::{Mark, What};
+
+    let mut server = Server::start();
+    server.stop();
+    let conn = torflix_sync_server::open(&server.path).unwrap();
+    let limits = Limits {
+        records: 1,
+        ..Limits::default()
+    };
+    server.running = Some(Running::start(conn, limits).unwrap());
+    let mut desktop = Device::new("Ada");
+    desktop.turn_on(&server);
+    desktop.mark(desktop.film, true);
+    desktop.sync().unwrap();
+    desktop.mark(desktop.film, false);
+    desktop.mark(desktop.episode, true);
+    let profile = desktop.profile;
+    let rating = Mark {
+        key: (TitleKind::Movie, 11),
+        episode: None,
+        what: What::Rating,
+        value: 8,
+        at_ms: 1,
+        name: None,
+        year: None,
+    };
+    desktop
+        .store
+        .run_blocking(move |r| r.set_mark(profile, &rating))
+        .unwrap();
+    assert_eq!(desktop.sync(), Err(Error::Full));
+    let link = desktop.link();
+    assert_eq!((link.pending, link.marks), (0, 0), "nothing is stuck");
+    let records = desktop.client().state(None).unwrap().unwrap().0.records;
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].watched, "the later mark of the film");
+}
+
+/// Ratings alone are a history too: a device with its own does not join
+/// them unseen.
+#[test]
+fn a_space_with_only_ratings_is_looked_at_first() {
+    use torflix_store::{Mark, What};
+
+    let server = Server::start();
+    let mut desktop = Device::new("Ada");
+    let profile = desktop.profile;
+    let rating = Mark {
+        key: (TitleKind::Movie, 7),
+        episode: None,
+        what: What::Rating,
+        value: 8,
+        at_ms: 1,
+        name: None,
+        year: None,
+    };
+    desktop
+        .store
+        .run_blocking(move |r| r.set_mark(profile, &rating))
+        .unwrap();
+    desktop.turn_on(&server);
+    let code = desktop.client().invite().unwrap().code;
+    let client = Client::new(&server.url(), None).unwrap();
+    let mut laptop = Device::new("Grace");
+    laptop.mark(laptop.film, true);
+    laptop.join(&server, client.pair(&code, "Laptop").unwrap());
+    assert!(laptop.link().reviewing);
+    let state = desktop.client().state(None).unwrap().unwrap().0;
+    assert!(state.records.is_empty());
+}
+
 #[test]
 fn a_lost_answer_is_resent_and_applies_once() {
     let server = Server::start();

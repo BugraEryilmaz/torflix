@@ -14,10 +14,10 @@ use reqwest::blocking::{Client as Http, RequestBuilder, Response};
 use reqwest::{Method, StatusCode, Url, header, redirect};
 use serde::de::DeserializeOwned;
 use torflix_core::ProfileId;
-use torflix_store::Store;
+use torflix_store::{Store, SyncLink};
 use torflix_sync_protocol::{
-    self as protocol, Change, DeleteSpace, Device, Invitation, Mark, Marks, NewSpace, Pair, Paired,
-    Results, State,
+    self as protocol, Change, DeleteSpace, Device, Invitation, Mark, Marks, NewSpace, Outcome,
+    Pair, Paired, Results, State,
 };
 
 /// How a request to the sync service failed.
@@ -218,12 +218,14 @@ impl Client {
         }
     }
 
-    pub fn send_marks(&self, marks: &[Mark]) -> Result<(), Error> {
+    /// Send marks. Returns whether some did not fit in the space.
+    pub fn send_marks(&self, marks: &[Mark]) -> Result<bool, Error> {
         let request = self.request(Method::POST, "/v1/marks").json(&Marks {
             marks: marks.to_vec(),
             revision: 0,
+            full: false,
         });
-        Self::send(request).map(|_| ())
+        Self::json::<Marks>(Self::send(request)?).map(|answer| answer.full)
     }
 
     /// A single-use invitation for another device.
@@ -265,7 +267,7 @@ pub fn sync_once(store: &Store, profile: ProfileId, client: &Client) -> Result<b
     let Some(link) = link.filter(|l| l.enabled) else {
         return Ok(false);
     };
-    let result = pass(store, profile, client, link.etag);
+    let result = pass(store, profile, client, link);
     let error = result.as_ref().err().map(ToString::to_string);
     let revoked = result == Err(Error::Revoked);
     store
@@ -282,34 +284,39 @@ pub fn sync_once(store: &Store, profile: ProfileId, client: &Client) -> Result<b
     result
 }
 
-fn pass(
-    store: &Store,
-    profile: ProfileId,
-    client: &Client,
-    etag: Option<String>,
-) -> Result<bool, Error> {
-    let mut changed = send_changes(store, profile, client)?;
-    if let Some((state, etag)) = client.state(etag.as_deref())? {
+fn pass(store: &Store, profile: ProfileId, client: &Client, link: SyncLink) -> Result<bool, Error> {
+    let mut full = false;
+    let mut changed = send_changes(store, profile, client, &mut full)?;
+    if let Some((state, etag)) = client.state(link.etag.as_deref())? {
         changed |= store
             .run_blocking(move |r| r.sync_merge(profile, &state, etag.as_deref()))
             .map_err(local)?;
     }
     // A first merge with nothing to choose needs no review: it is done at
     // once, and what this device has goes with it.
-    if store
-        .run_blocking(move |r| r.finish_plain_review(profile))
-        .map_err(local)?
-    {
-        send_changes(store, profile, client)?;
-        changed = true;
+    if link.reviewing {
+        let marked = client.marks(0)?.is_some_and(|m| !m.marks.is_empty());
+        if store
+            .run_blocking(move |r| r.finish_plain_review(profile, marked))
+            .map_err(local)?
+        {
+            send_changes(store, profile, client, &mut full)?;
+            changed = true;
+        }
     }
-    changed |= pass_marks(store, profile, client)?;
-    Ok(changed)
+    changed |= pass_marks(store, profile, client, &mut full)?;
+    // Everything else is synced. The viewer hears that this was not.
+    if full { Err(Error::Full) } else { Ok(changed) }
 }
 
 /// Send what waits, in batches. Returns whether an answer changed local
-/// progress.
-fn send_changes(store: &Store, profile: ProfileId, client: &Client) -> Result<bool, Error> {
+/// progress, and sets `full` if something new did not fit.
+fn send_changes(
+    store: &Store,
+    profile: ProfileId,
+    client: &Client,
+    full: &mut bool,
+) -> Result<bool, Error> {
     let mut changed = false;
     for _ in 0..MAX_BATCHES {
         let changes = store
@@ -327,6 +334,7 @@ fn send_changes(store: &Store, profile: ProfileId, client: &Client) -> Result<bo
                 .find(|r| r.op == change.op)
                 .map(|r| r.outcome.clone())
                 .ok_or_else(|| Error::Offline("an incomplete answer".into()))?;
+            *full |= matches!(&outcome, Outcome::Invalid { reason } if reason == protocol::FULL);
             answers.push((change, outcome));
         }
         // Answers release the next change of each work.
@@ -339,7 +347,12 @@ fn send_changes(store: &Store, profile: ProfileId, client: &Client) -> Result<bo
 
 /// Read the space's marks, then send this device's. Until the first merge
 /// is reviewed the viewer has not agreed to either.
-fn pass_marks(store: &Store, profile: ProfileId, client: &Client) -> Result<bool, Error> {
+fn pass_marks(
+    store: &Store,
+    profile: ProfileId,
+    client: &Client,
+    full: &mut bool,
+) -> Result<bool, Error> {
     let after = store
         .run_blocking(move |r| {
             let ready = r.sync_link(profile)?.is_some_and(|l| !l.reviewing);
@@ -362,7 +375,7 @@ fn pass_marks(store: &Store, profile: ProfileId, client: &Client) -> Result<bool
         if marks.is_empty() {
             break;
         }
-        client.send_marks(&marks)?;
+        *full |= client.send_marks(&marks)?;
         store
             .run_blocking(move |r| r.marks_sent(profile, &marks))
             .map_err(local)?;

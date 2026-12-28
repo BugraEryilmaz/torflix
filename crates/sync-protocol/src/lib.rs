@@ -328,7 +328,14 @@ impl Mark {
 pub struct Marks {
     pub marks: Vec<Mark>,
     pub revision: u64,
+    /// In an answer to marks sent: some were new and did not fit in the
+    /// space. The others were kept.
+    #[serde(default)]
+    pub full: bool,
 }
+
+/// Why a change to a work new to a full space is [`Outcome::Invalid`].
+pub const FULL: &str = "the space is full";
 
 /// `POST /v1/changes`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
