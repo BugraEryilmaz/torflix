@@ -1,0 +1,10 @@
+--- a/audio/out/ao_coreaudio.c
++++ b/audio/out/ao_coreaudio.c
+@@ -367,6 +367,7 @@ coreaudio_error_audiounit:
+     AudioUnitUninitialize(p->audio_unit);
+ coreaudio_error_component:
+     AudioComponentInstanceDispose(p->audio_unit);
++    p->audio_unit = NULL;
+ coreaudio_error:
+     return false;
+ }

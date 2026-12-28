@@ -26,6 +26,8 @@ rm -rf "mpv-$version"
 tar -xzf "$archive"
 cd "mpv-$version"
 patch -p1 < "$root/tools/mpv-macos/wid-embedding.patch"
+# 0.42.0 disposes of an audio unit twice when it fails to start.
+patch -p1 < "$root/tools/mpv-macos/audio-unit.patch"
 
 meson setup build \
     --prefix="$prefix" \
