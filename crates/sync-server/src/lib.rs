@@ -1,7 +1,7 @@
 //! The optional watch-sync service: one small process with its own SQLite
-//! database. Each viewer profile has a private space. Devices join a space
-//! by redeeming a single-use invitation and then send their watch changes
-//! and read the space's records. The service never sees titles, files,
+//! database. Each viewer profile has a private space. A device makes one, and
+//! others join it by redeeming a single-use invitation. They then send their
+//! watch changes and read the space's records. The service never sees titles, files,
 //! sources or settings.
 //!
 //! Every request names the protocol version. The caller's space comes from
@@ -11,13 +11,15 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use axum::extract::{DefaultBodyLimit, MatchedPath, Path as UrlPath, Query, Request, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, MatchedPath, Path as UrlPath, Query, Request, State,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -27,13 +29,14 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use torflix_sync_protocol as protocol;
 use torflix_sync_protocol::{
-    Change, Changes, DeleteSpace, Device, Invitation, Mark, Marks, OpResult, Outcome, Pair, Paired,
-    Record, Results, State as SpaceState,
+    Change, Changes, DeleteSpace, Device, Invitation, Mark, Marks, NewSpace, OpResult, Outcome,
+    Pair, Paired, Record, Results, State as SpaceState,
 };
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_marks.sql"),
+    include_str!("../migrations/0003_open_spaces.sql"),
 ];
 
 /// How long an invitation from another device stays valid.
@@ -42,6 +45,9 @@ pub const INVITATION_MS: i64 = 60 * 60 * 1000;
 pub const OPERATOR_INVITATION_MS: i64 = 24 * 60 * 60 * 1000;
 /// How long a receipt answers a repeated operation.
 pub const RECEIPT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// The most receipts a space keeps. A device waits for the answer to one
+/// batch before it sends the next, so only the latest are ever asked for.
+pub const RECEIPTS: i64 = 5000;
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -116,6 +122,11 @@ fn normalize_code(code: &str) -> String {
 fn invite_in(tx: &Transaction, space: i64, valid_ms: i64) -> Result<Invitation> {
     let code = invitation_code();
     let expires_ms = now_ms() + valid_ms;
+    // One that is over is refused like one that never was.
+    tx.execute(
+        "DELETE FROM invitations WHERE used_ms IS NOT NULL OR expires_ms <= ?1",
+        [now_ms()],
+    )?;
     tx.execute(
         "INSERT INTO invitations (code_hash, space_id, expires_ms) VALUES (?1, ?2, ?3)",
         params![digest(&normalize_code(&code)), space, expires_ms],
@@ -150,36 +161,82 @@ pub fn invite(conn: &mut Connection, space: &str) -> Result<Invitation> {
     Ok(invitation)
 }
 
-/// Operator: each space's ID, name, device count and record count.
-pub fn spaces(conn: &Connection) -> Result<Vec<(String, String, u64, u64)>> {
+/// A space, as the operator sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceInfo {
+    pub id: String,
+    pub name: String,
+    pub devices: u64,
+    /// Records and marks.
+    pub records: u64,
+    /// When one of its devices was last heard from.
+    pub last_seen_ms: Option<i64>,
+}
+
+/// Operator: every space.
+pub fn spaces(conn: &Connection) -> Result<Vec<SpaceInfo>> {
     let mut query = conn.prepare(
         "SELECT s.public_id, s.name,
                 (SELECT count(*) FROM devices d WHERE d.space_id = s.id),
                 (SELECT count(*) FROM records r WHERE r.space_id = s.id)
+                    + (SELECT count(*) FROM marks m WHERE m.space_id = s.id),
+                (SELECT max(last_seen_ms) FROM devices d WHERE d.space_id = s.id)
          FROM spaces s ORDER BY s.id",
     )?;
-    let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let rows = query.query_map([], |r| {
+        Ok(SpaceInfo {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            devices: r.get(2)?,
+            records: r.get(3)?,
+            last_seen_ms: r.get(4)?,
+        })
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Operator: a consistent copy of the database, taken while it runs.
+/// Operator: delete a space nobody uses any more, to make room.
+pub fn remove_space(conn: &Connection, space: &str) -> Result<()> {
+    match conn.execute("DELETE FROM spaces WHERE public_id = ?1", [space])? {
+        0 => Err(anyhow!("No space {space}")),
+        _ => Ok(()),
+    }
+}
+
+/// Operator: a consistent copy of the database, taken while it runs. It
+/// leaves the receipts out: they are most of the file, and without one a
+/// repeated change is answered with the current record.
 pub fn backup(conn: &Connection, to: &Path) -> Result<()> {
     if to.exists() {
         return Err(anyhow!("{} already exists", to.display()));
     }
     let mut copy = Connection::open(to)?;
-    let backup = rusqlite::backup::Backup::new(conn, &mut copy)?;
-    backup.run_to_completion(256, Duration::from_millis(10), None)?;
+    rusqlite::backup::Backup::new(conn, &mut copy)?.run_to_completion(
+        256,
+        Duration::from_millis(10),
+        None,
+    )?;
+    // One file, with nothing beside it.
+    copy.pragma_update_and_check(None, "journal_mode", "DELETE", |_| Ok(()))?;
+    copy.execute_batch("DELETE FROM receipts; VACUUM;")?;
     Ok(())
 }
 
-/// Request limits per minute.
+/// What the service lets callers do.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Pairing attempts, across all callers.
+    /// Pairing attempts a minute, across all callers.
     pub pairs: u32,
-    /// Requests per device.
+    /// Requests a minute per device.
     pub requests: u32,
+    /// Spaces in all. Devices make no more once there are this many.
+    pub spaces: u64,
+    /// Spaces made from one network address.
+    pub spaces_per_address: u64,
+    /// Attempts an hour to make a space, from one network address.
+    pub starts: u32,
+    /// Records and marks in a space.
+    pub records: u64,
 }
 
 impl Default for Limits {
@@ -187,6 +244,10 @@ impl Default for Limits {
         Self {
             pairs: 20,
             requests: 120,
+            spaces: 50,
+            spaces_per_address: 10,
+            starts: 5,
+            records: 200_000,
         }
     }
 }
@@ -197,14 +258,18 @@ struct Window {
     count: u32,
 }
 
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
 impl Window {
-    /// Count one request. False once the minute's allowance is spent.
-    fn admit(&mut self, limit: u32) -> bool {
+    fn over(&self, period: Duration) -> bool {
+        self.started.is_none_or(|s| s.elapsed() >= period)
+    }
+
+    /// Count one request. False once the period's allowance is spent.
+    fn admit(&mut self, limit: u32, period: Duration) -> bool {
         let now = Instant::now();
-        if self
-            .started
-            .is_none_or(|s| now.duration_since(s) >= Duration::from_secs(60))
-        {
+        if self.over(period) {
             self.started = Some(now);
             self.count = 0;
         }
@@ -218,6 +283,8 @@ pub struct Service {
     limits: Limits,
     pairs: Mutex<Window>,
     requests: Mutex<HashMap<i64, Window>>,
+    /// Spaces asked for, by network address.
+    starts: Mutex<HashMap<String, Window>>,
 }
 
 impl Service {
@@ -227,6 +294,7 @@ impl Service {
             limits,
             pairs: Mutex::new(Window::default()),
             requests: Mutex::new(HashMap::new()),
+            starts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -303,11 +371,138 @@ fn authenticate(service: &Service, headers: &HeaderMap) -> Result<Caller, Failur
         .unwrap_or_else(|e| e.into_inner())
         .entry(caller.device)
         .or_default()
-        .admit(service.limits.requests);
+        .admit(service.limits.requests, MINUTE);
     if !admitted {
         return Err(Failure(StatusCode::TOO_MANY_REQUESTS, "too many requests"));
     }
     Ok(caller)
+}
+
+/// The network a caller is in. The service listens behind a proxy on this
+/// computer, which names the caller in `X-Forwarded-For`: the last address
+/// there that is not this computer's, since a caller can put others before
+/// it. A header from anywhere else is not believed. An IPv6 network counts
+/// as one address, by its first 64 bits.
+fn caller_address(peer: IpAddr, headers: &HeaderMap) -> String {
+    let forwarded = || {
+        let mut named = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .filter_map(|a| a.trim().parse::<IpAddr>().ok())
+            .map(|a| a.to_canonical());
+        // Cloudflare's own header, if the proxy put itself in the other.
+        let direct = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+            .map(|a| a.to_canonical());
+        named.rfind(|a| !a.is_loopback()).or(direct)
+    };
+    let peer = peer.to_canonical();
+    let address = match peer.is_loopback() {
+        true => forwarded().unwrap_or(peer),
+        false => peer,
+    };
+    match address {
+        IpAddr::V4(address) => address.to_string(),
+        IpAddr::V6(address) => {
+            let s = address.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
+fn device_name(name: &str) -> Result<&str, Failure> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > protocol::MAX_NAME {
+        return Err(Failure(
+            StatusCode::BAD_REQUEST,
+            "device name must be 1 to 40 characters",
+        ));
+    }
+    Ok(name)
+}
+
+/// Add a device to a space, with a new credential.
+fn add_device(tx: &Transaction, space: i64, public: String, name: &str) -> Result<Paired> {
+    let credential = hex(&random_bytes::<32>());
+    tx.execute(
+        "INSERT INTO devices (space_id, name, token_hash, paired_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![space, name, digest(&credential), now_ms()],
+    )?;
+    Ok(Paired {
+        space: public,
+        device: tx.last_insert_rowid() as u64,
+        credential,
+    })
+}
+
+/// Delete spaces that nobody can reach: no device is in them and no
+/// invitation to them can still be redeemed.
+fn clear_abandoned(tx: &Transaction) -> Result<()> {
+    tx.execute(
+        "DELETE FROM spaces WHERE id NOT IN (SELECT space_id FROM devices)
+           AND id NOT IN (SELECT space_id FROM invitations
+                          WHERE used_ms IS NULL AND expires_ms > ?1)",
+        [now_ms()],
+    )?;
+    Ok(())
+}
+
+/// A device turns sync on: a new space, with the device in it.
+async fn new_space(
+    State(service): State<Arc<Service>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(asked): Json<NewSpace>,
+) -> Result<Json<Paired>, Failure> {
+    let name = device_name(&asked.device)?;
+    let address = caller_address(peer.ip(), &headers);
+    let admitted = {
+        let mut starts = service.starts.lock().unwrap_or_else(|e| e.into_inner());
+        starts.retain(|_, window| !window.over(HOUR));
+        starts
+            .entry(address.clone())
+            .or_default()
+            .admit(service.limits.starts, HOUR)
+    };
+    let mut db = service.db();
+    let tx = db.transaction()?;
+    clear_abandoned(&tx)?;
+    let (all, from_here): (u64, u64) = tx.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE created_from = ?1) FROM spaces",
+        [&address],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    // Said first: waiting does not help against it.
+    if all >= service.limits.spaces {
+        return Err(Failure(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "no room for another space",
+        ));
+    }
+    if from_here >= service.limits.spaces_per_address {
+        return Err(Failure(
+            StatusCode::FORBIDDEN,
+            "too many spaces from this network",
+        ));
+    }
+    if !admitted {
+        return Err(Failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many new spaces from this network",
+        ));
+    }
+    let public = hex(&random_bytes::<8>());
+    tx.execute(
+        "INSERT INTO spaces (public_id, name, created_ms, created_from) VALUES (?1, ?2, ?3, ?4)",
+        params![public, name, now_ms(), address],
+    )?;
+    let paired = add_device(&tx, tx.last_insert_rowid(), public, name)?;
+    tx.commit()?;
+    Ok(Json(paired))
 }
 
 async fn pair(
@@ -318,20 +513,14 @@ async fn pair(
         .pairs
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .admit(service.limits.pairs);
+        .admit(service.limits.pairs, MINUTE);
     if !admitted {
         return Err(Failure(
             StatusCode::TOO_MANY_REQUESTS,
             "too many pairing attempts",
         ));
     }
-    let name = pair.device.trim();
-    if name.is_empty() || name.chars().count() > protocol::MAX_NAME {
-        return Err(Failure(
-            StatusCode::BAD_REQUEST,
-            "device name must be 1 to 40 characters",
-        ));
-    }
+    let name = device_name(&pair.device)?;
     let mut db = service.db();
     let tx = db.transaction()?;
     let now = now_ms();
@@ -353,18 +542,9 @@ async fn pair(
         "UPDATE invitations SET used_ms = ?2 WHERE code_hash = ?1",
         params![digest(&normalize_code(&pair.invitation)), now],
     )?;
-    let credential = hex(&random_bytes::<32>());
-    tx.execute(
-        "INSERT INTO devices (space_id, name, token_hash, paired_ms) VALUES (?1, ?2, ?3, ?4)",
-        params![space, name, digest(&credential), now],
-    )?;
-    let device = tx.last_insert_rowid() as u64;
+    let paired = add_device(&tx, space, public, name)?;
     tx.commit()?;
-    Ok(Json(Paired {
-        space: public,
-        device,
-        credential,
-    }))
+    Ok(Json(paired))
 }
 
 fn record_from(r: &rusqlite::Row) -> rusqlite::Result<Record> {
@@ -416,7 +596,18 @@ async fn state(
     Ok(([(header::ETAG, tag)], Json(state)).into_response())
 }
 
-fn apply_one(tx: &Transaction, space: i64, change: &Change) -> Result<Outcome> {
+/// How many records and marks a space has.
+fn kept(tx: &Transaction, space: i64) -> rusqlite::Result<u64> {
+    tx.query_row(
+        "SELECT (SELECT count(*) FROM records WHERE space_id = ?1)
+              + (SELECT count(*) FROM marks WHERE space_id = ?1)",
+        [space],
+        |r| r.get(0),
+    )
+}
+
+/// Apply one change. `room` is how many new records still fit.
+fn apply_one(tx: &Transaction, space: i64, change: &Change, room: &mut u64) -> Result<Outcome> {
     if let Some(saved) = tx
         .query_row(
             "SELECT result FROM receipts WHERE space_id = ?1 AND op = ?2",
@@ -428,9 +619,13 @@ fn apply_one(tx: &Transaction, space: i64, change: &Change) -> Result<Outcome> {
         return Ok(serde_json::from_str(&saved)?);
     }
     let outcome = match change.invalid() {
-        Some(reason) => Outcome::Invalid {
-            reason: reason.into(),
-        },
+        // Answered the same each time without a receipt, which would keep
+        // an operation ID of any length.
+        Some(reason) => {
+            return Ok(Outcome::Invalid {
+                reason: reason.into(),
+            });
+        }
         None => {
             let current = tx
                 .query_row(
@@ -439,12 +634,20 @@ fn apply_one(tx: &Transaction, space: i64, change: &Change) -> Result<Outcome> {
                     record_from,
                 )
                 .optional()?;
+            if current.is_none() && *room == 0 {
+                return Ok(Outcome::Invalid {
+                    reason: protocol::FULL.into(),
+                });
+            }
             let revision: i64 =
                 tx.query_row("SELECT revision FROM spaces WHERE id = ?1", [space], |r| {
                     r.get(0)
                 })?;
             match protocol::apply(current.as_ref(), change, revision as u64 + 1) {
                 Some(record) => {
+                    if current.is_none() {
+                        *room -= 1;
+                    }
                     tx.execute(
                         "UPDATE spaces SET revision = ?2 WHERE id = ?1",
                         params![space, record.revision as i64],
@@ -500,14 +703,20 @@ async fn changes(
     let mut db = service.db();
     let tx = db.transaction()?;
     tx.execute(
-        "DELETE FROM receipts WHERE at_ms < ?1",
-        [now_ms() - RECEIPT_MS],
+        "DELETE FROM receipts WHERE space_id = ?1 AND at_ms < max(?2, ifnull(
+             (SELECT at_ms FROM receipts WHERE space_id = ?1
+              ORDER BY at_ms DESC LIMIT 1 OFFSET ?3), 0))",
+        params![caller.space, now_ms() - RECEIPT_MS, RECEIPTS],
     )?;
+    let mut room = service
+        .limits
+        .records
+        .saturating_sub(kept(&tx, caller.space)?);
     let mut results = Vec::with_capacity(batch.changes.len());
     for change in &batch.changes {
         results.push(OpResult {
             op: change.op.clone(),
-            outcome: apply_one(&tx, caller.space, change)?,
+            outcome: apply_one(&tx, caller.space, change, &mut room)?,
         });
     }
     let revision: i64 = tx.query_row(
@@ -555,7 +764,11 @@ async fn marks(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let revision = marks_revision(&db, caller.space)?;
-    Ok(Json(Marks { marks, revision }))
+    Ok(Json(Marks {
+        marks,
+        revision,
+        full: false,
+    }))
 }
 
 async fn save_marks(
@@ -575,7 +788,22 @@ async fn save_marks(
     let mut revision = marks_revision(&tx, caller.space)?;
     // Its time is kept as sent, even from a clock that runs ahead: the
     // device goes by it too, and what is set over it takes a later one.
+    let mut room = service
+        .limits
+        .records
+        .saturating_sub(kept(&tx, caller.space)?);
+    let mut full = false;
     for mark in &sent.marks {
+        let new: bool = tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM marks WHERE space_id = ?1 AND key = ?2 AND what = ?3)",
+            params![caller.space, mark.key, mark.what],
+            |r| r.get(0),
+        )?;
+        if new && room == 0 {
+            full = true;
+            continue;
+        }
+        room -= u64::from(new);
         revision += tx.execute(
             "INSERT INTO marks (space_id, key, what, value, at_ms, changed_ms, revision)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -602,6 +830,7 @@ async fn save_marks(
     Ok(Json(Marks {
         marks: Vec::new(),
         revision,
+        full,
     }))
 }
 
@@ -647,10 +876,19 @@ async fn revoke(
     UrlPath(device): UrlPath<u64>,
 ) -> Result<StatusCode, Failure> {
     let caller = authenticate(&service, &headers)?;
-    let removed = service.db().execute(
+    let mut db = service.db();
+    let tx = db.transaction()?;
+    let removed = tx.execute(
         "DELETE FROM devices WHERE id = ?1 AND space_id = ?2",
         params![device as i64, caller.space],
     )?;
+    // The last device takes the space with it, and any code to it.
+    tx.execute(
+        "DELETE FROM spaces WHERE id = ?1
+           AND NOT EXISTS (SELECT 1 FROM devices WHERE space_id = ?1)",
+        [caller.space],
+    )?;
+    tx.commit()?;
     match removed {
         0 => Err(Failure(
             StatusCode::NOT_FOUND,
@@ -717,6 +955,7 @@ async fn log(request: Request, next: Next) -> Response {
 
 pub fn router(service: Arc<Service>) -> Router {
     Router::new()
+        .route("/v1/spaces", post(new_space))
         .route("/v1/pair", post(pair))
         .route("/v1/state", get(state))
         .route("/v1/changes", post(changes))
@@ -737,7 +976,8 @@ pub async fn serve(
     service: Arc<Service>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    axum::serve(listener, router(service))
+    let router = router(service).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await?;
     Ok(())

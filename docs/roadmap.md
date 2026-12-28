@@ -133,9 +133,9 @@ Plan the local data boundary in stage 1 and the stable catalog IDs in stage 3. T
 **Status:** Passes headless on Windows; not deployed. The [stage 7 guide](watch-sync.md) describes:
 
 - the version 1 protocol, with TMDB keys and per-work revisions and generations, shared by both sides;
-- the `torflix-sync` service: operator-made spaces, single-use invitations, revocable credentials stored as digests, private spaces, ETags, idempotent receipts, size and rate limits, logs without bodies or credentials, and consistent backups;
+- the `torflix-sync` service: spaces made by a device or the operator, within limits, single-use invitations, revocable credentials stored as digests, private spaces, ETags, idempotent receipts, size and rate limits, logs without bodies or credentials, and consistent backups;
 - migration 7: links, received records, a transactional outbox that collapses checkpoints, and conflicts;
-- the reviewed first merge, conflict choices, retries with backoff, pausing, invitations, device removal, unlinking and two-step space deletion in Settings › Watch sync.
+- turning sync on with one press, the reviewed merge of two histories, conflict choices, retries with backoff, pausing, codes for more devices, device removal, turning off and two-step deletion in Settings › Watch sync.
 
 A test runs the pass criterion against the real service on a loopback port. An episode paused at 37 minutes resumes there on a second device. A checkpoint from a player left open there cannot undo a mark from the first. Another viewer's device sees no record. Both devices keep playing and marking through an outage and converge after it. Tests also cover:
 

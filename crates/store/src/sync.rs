@@ -1124,6 +1124,28 @@ impl Repo<'_> {
         Ok(())
     }
 
+    /// Finish the first merge if there is nothing to choose: this device or
+    /// the space has no history yet. With history on both sides the viewer
+    /// looks first, even where nothing differs: a code from somebody else's
+    /// profile would mix the two for good. `marked` when the space has
+    /// ratings or other marks. Returns whether it was finished.
+    pub fn finish_plain_review(&self, profile: ProfileId, marked: bool) -> Result<bool> {
+        let Some(link) = self.sync_link(profile)?.filter(|l| l.reviewing) else {
+            return Ok(false);
+        };
+        let no_records: bool = self.tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sync_versions WHERE profile_id = ?1)",
+            [profile.0],
+            |r| r.get(0),
+        )?;
+        let empty_device = link.marks == 0 && self.local_changes(profile)?.is_empty();
+        if (marked || !no_records) && !empty_device {
+            return Ok(false);
+        }
+        self.finish_review(profile, &HashSet::new())?;
+        Ok(true)
+    }
+
     /// Apply records received for a work's key before the work was saved
     /// here, for every linked profile not reviewing or holding it.
     pub(crate) fn apply_synced_work(&self, work: WorkId) -> Result<()> {

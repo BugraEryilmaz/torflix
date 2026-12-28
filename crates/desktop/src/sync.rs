@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use torflix_core::ProfileId;
 use torflix_store::Store;
-use torflix_sync_client::{Client, sync_once};
+use torflix_sync_client::{Client, Error, sync_once};
 
 /// How often linked profiles sync with nothing else happening.
 const PERIOD: Duration = Duration::from_secs(60);
@@ -160,7 +160,8 @@ fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::S
                 Err(_) => link.failures + 1,
             };
             due.insert(profile, Instant::now() + backoff(failures));
-            let changed = outcome.unwrap_or(false);
+            // A full space still took in what the other devices sent.
+            let changed = outcome.unwrap_or_else(|e| e == Error::Full);
             let _ = events.try_send(Synced { profile, changed });
         }
         due.retain(|profile, _| on.contains(profile) && credentials.contains_key(profile));

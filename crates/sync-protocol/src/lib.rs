@@ -328,7 +328,14 @@ impl Mark {
 pub struct Marks {
     pub marks: Vec<Mark>,
     pub revision: u64,
+    /// In an answer to marks sent: some were new and did not fit in the
+    /// space. The others were kept.
+    #[serde(default)]
+    pub full: bool,
 }
+
+/// Why a change to a work new to a full space is [`Outcome::Invalid`].
+pub const FULL: &str = "the space is full";
 
 /// `POST /v1/changes`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +354,14 @@ pub struct OpResult {
 pub struct Results {
     pub results: Vec<OpResult>,
     pub revision: u64,
+}
+
+/// `POST /v1/spaces`: make a space with this device in it. The answer is
+/// [`Paired`], as for an invitation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewSpace {
+    /// The device's name, shown on the others' device lists.
+    pub device: String,
 }
 
 /// `POST /v1/pair`: redeem an invitation.

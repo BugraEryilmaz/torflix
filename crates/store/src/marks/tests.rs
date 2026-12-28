@@ -255,6 +255,7 @@ fn a_series_stopped_elsewhere_is_no_longer_followed_unless_watched_since() {
         let marks = protocol::Marks {
             marks: vec![stop(DARK, now + 60_000), stop(other, now - 60_000)],
             revision: 2,
+            full: false,
         };
         assert!(r.receive_marks(ada, &marks)?);
         let history = r.history(ada, now)?;
@@ -285,6 +286,7 @@ fn an_unsound_mark_is_passed_over() {
                 mark(603, 1),
             ],
             revision: 4,
+            full: false,
         };
         assert!(r.receive_marks(ada, &marks)?);
         assert_eq!(r.marks(ada)?.len(), 1);
@@ -416,6 +418,7 @@ fn all_that_was_said_can_be_saved_shared_and_forgotten() {
         let marks = protocol::Marks {
             marks: taken_back,
             revision: 9,
+            full: false,
         };
         r.receive_marks(bo, &marks)?;
         assert!(r.history(bo, now)?.is_empty());

@@ -40,7 +40,7 @@ The coordinator owns decisions. A playback session owns one logical viewing atte
 | Torrents | [librqbit](https://docs.rs/librqbit/latest/librqbit/) as the first candidate | Its [file stream](https://docs.rs/librqbit/latest/librqbit/struct.ManagedTorrent.html) and [storage interface](https://docs.rs/librqbit/latest/librqbit/storage/trait.TorrentStorage.html) are promising. Prove piece scheduling and eviction before committing to it. Use the library alone. |
 | Async work | Tokio, bounded channels, cancellation tokens, reqwest, serde | Network work has timeouts and independent cancellation. Slow providers cannot stall the player. |
 | Local state | rusqlite with bundled SQLite and versioned SQL migrations | One writer, transactional history and a durable job queue. No database service. |
-| Optional sync | Rust, Axum, Tokio and a separate SQLite database on the VPS | Small, invitation-only service. No media infrastructure or shared Thiscord database. |
+| Optional sync | Rust, Axum, Tokio and a separate SQLite database on the VPS | Small service with limited sign-up. No media infrastructure or shared Thiscord database. |
 | Desktop updates | GitHub Actions, GitHub Releases and a Rust updater | Verify a signed manifest and target-specific package before replacing the complete application. |
 | Desktop integration | [tray-icon](https://docs.rs/tray-icon/latest/tray_icon/), native notifications, platform directories and [keyring](https://docs.rs/keyring/latest/keyring/v1/) | Handle the macOS main loop and the Windows tray explicitly. Test the no-tray and locked-keyring cases. |
 
