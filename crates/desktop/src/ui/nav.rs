@@ -29,13 +29,7 @@ impl Shell {
         if page == self.page {
             return;
         }
-        if self.page == Page::Player {
-            // It is not seen leaving or letting go of a slider, and may be
-            // elsewhere on coming back.
-            self.chrome.pointer_left();
-            self.chrome.scrub = None;
-            self.chrome.volume_drag = None;
-        }
+        self.chrome.page_changed();
         if self.page == Page::Player && self.trailer_plays() {
             // It does not play on behind another page.
             self.send(torflix_player::Action::Quit);
@@ -177,6 +171,7 @@ impl Shell {
     /// Show a page left open again. What was watched since, or aired, changed
     /// how many episodes it says are left.
     pub(crate) fn return_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.page_changed();
         self.page = page;
         match page {
             Page::Activity => self.reload_activity(false, cx),

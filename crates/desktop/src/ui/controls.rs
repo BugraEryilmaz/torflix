@@ -230,6 +230,14 @@ impl Chrome {
         std::mem::take(&mut self.pointer_in_bar)
     }
 
+    /// The player's page is left or come to: the pointer is not seen leaving
+    /// the bar or letting go of a slider there, and may be elsewhere now.
+    pub(crate) fn page_changed(&mut self) {
+        self.pointer_left();
+        self.scrub = None;
+        self.volume_drag = None;
+    }
+
     /// Under a list on the opening card: its keys, and whether there is
     /// more of it than is seen.
     pub(crate) fn list_hint(&self, cx: &Context<Shell>) -> gpui::Div {
