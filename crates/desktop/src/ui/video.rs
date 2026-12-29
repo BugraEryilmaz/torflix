@@ -91,6 +91,7 @@ mod windows_host {
                 )
                 .map_err(|e| e.to_string())?
             };
+            crate::platform::cursor::watch(parent);
             Ok(Self {
                 hwnd,
                 placed: Cell::new(None),

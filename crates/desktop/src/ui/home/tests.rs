@@ -555,7 +555,7 @@ fn the_mouse_over_the_video_reaches_the_player(cx: &mut TestAppContext) {
     });
     assert!(bar(&shell, cx), "the bottom of the page shows the bar");
     // Resting over the bar in fullscreen, the pointer still hides after
-    // three quiet seconds; the bar stays while the pointer is there.
+    // three quiet seconds, and the bar with it.
     let hides = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
         shell.read_with(cx, |s, _| s.chrome.cursor_hides)
     };
@@ -563,7 +563,13 @@ fn the_mouse_over_the_video_reaches_the_player(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(4));
     cx.run_until_parked();
     assert_eq!(hides(&shell, cx), before + 1);
-    assert!(bar(&shell, cx));
+    assert!(!bar(&shell, cx));
+    cx.simulate_event(MouseMoveEvent {
+        position: point(px(241.), height - px(40.)),
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    });
+    assert!(bar(&shell, cx), "a movement brings both back");
     cx.simulate_event(MouseMoveEvent {
         position: point(px(240.), px(220.)),
         pressed_button: None,
@@ -713,7 +719,10 @@ fn the_bar_sets_the_volume_and_keeps_it(cx: &mut TestAppContext) {
     assert!(tree.contains("Turn the sound on"), "{tree}");
     // With Shift the arrows still move the subtitles.
     cx.simulate_keystrokes("shift-up");
-    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Subtitle(5)]);
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SubtitleLift(5)]
+    );
 
     // A click a quarter of the way along the track sets it, and the sound
     // is back on.

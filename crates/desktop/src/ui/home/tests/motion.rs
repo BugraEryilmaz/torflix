@@ -620,10 +620,10 @@ fn a_leaving_bar_takes_no_click(cx: &mut TestAppContext) {
     let shade = gpui::point(seek.center().x, seek.top() - gpui::px(60.));
     assert_eq!(clicked(shade, cx), [Action::Pause], "the picture");
     assert_eq!(clicked(shade, cx), [Action::Pause]);
-    // The pointer leaves it alone until it goes, then click where the slider still shows.
+    // The bar goes as the pointer leaves it; click where the slider still shows.
     let middle = cx.debug_bounds("video-input").unwrap().center();
     cx.simulate_mouse_move(middle, None, gpui::Modifiers::default());
-    cx.executor().advance_clock(Duration::from_millis(3010));
+    cx.executor().advance_clock(Duration::from_millis(10));
     cx.run_until_parked();
     assert!(!cx.update(|window, cx| shell.read(cx).bar_visible(window, cx)));
     assert!(cx.debug_bounds("seek").is_some(), "still fading");
@@ -1460,6 +1460,184 @@ fn a_player_lists_ring_is_followed_and_leaves_with_the_keys(cx: &mut TestAppCont
     }
     press(cx, "tab");
     assert!(!followed(cx).contains("\"Off\""), "the keys are elsewhere");
+}
+
+/// A control pressed with the mouse does not keep the keys: the bar goes as
+/// the pointer leaves it, and Space is Pause, not that control again.
+#[gpui::test]
+fn a_pressed_control_lets_the_bar_go(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let sent = super::fake_session(&shell, cx);
+    super::snapshot(&shell, cx, 0., 30., 1500.);
+    press(cx, "f");
+    let bar = |cx: &mut VisualTestContext| cx.update(|w, cx| shell.read(cx).bar_visible(w, cx));
+    let middle = cx.debug_bounds("video-input").unwrap().center();
+    for control in ["Seek(10)", "Pause", "mute", "bar-subtitles"] {
+        let at = cx.debug_bounds(control).expect(control).center();
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        super::click(cx, control);
+        assert!(bar(cx), "{control}");
+        if control == "bar-subtitles" {
+            super::click(cx, control);
+        }
+        cx.simulate_mouse_move(middle, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(!bar(cx), "{control}: the pointer left");
+        let _ = sent.try_iter().count();
+        press(cx, "space");
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Action::Pause]);
+    }
+}
+
+/// A bar that fades out from under a pointer at rest is gone, and a key with
+/// the pointer there shows it for its while.
+#[gpui::test]
+fn a_bar_that_faded_stays_away(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let _sent = super::fake_session(&shell, cx);
+    super::snapshot(&shell, cx, 0., 30., 1500.);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    press(cx, "f");
+    let bar = |cx: &mut VisualTestContext| cx.update(|w, cx| shell.read(cx).bar_visible(w, cx));
+    let seek = cx.debug_bounds("seek").unwrap().center();
+    cx.simulate_mouse_move(seek, None, gpui::Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(3010));
+    cx.run_until_parked();
+    assert!(!bar(cx));
+    assert!(cx.debug_bounds("bar-gone").is_some(), "still fading");
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(!bar(cx));
+    }
+    assert!(cx.debug_bounds("seek").is_none());
+    let there = seek + gpui::point(gpui::px(1.), gpui::px(0.));
+    cx.simulate_mouse_move(there, None, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(bar(cx), "a movement brings it back");
+    press(cx, "x");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(bar(cx), "a key keeps it");
+}
+
+/// A slider pressed with the mouse takes the keys from a button reached with
+/// Tab, and a press let go before the next frame holds nothing.
+#[gpui::test]
+fn a_pressed_slider_lets_the_bar_go(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let _sent = super::fake_session(&shell, cx);
+    super::snapshot(&shell, cx, 0., 30., 1500.);
+    let middle = cx.debug_bounds("video-input").unwrap().center();
+    for slider in ["seek", "volume"] {
+        press(cx, "tab");
+        press(cx, "tab");
+        shell.update_in(cx, |s, window, cx| assert!(s.control_focused(window, cx)));
+        super::click(cx, slider);
+        cx.simulate_mouse_move(middle, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        shell.update_in(cx, |s, window, cx| {
+            assert!(!s.bar_visible(window, cx), "{slider}");
+            s.show_controls(window, cx);
+        });
+        cx.run_until_parked();
+    }
+}
+
+/// Fullscreen that began by itself, or a page come back to, hides the
+/// pointer as well: no movement here is needed first.
+#[gpui::test]
+fn the_pointer_hides_however_fullscreen_began(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let _sent = super::fake_session(&shell, cx);
+    super::snapshot(&shell, cx, 0., 30., 1500.);
+    cx.update(|window, _| window.toggle_fullscreen());
+    let hides = |cx: &mut VisualTestContext| shell.read_with(cx, |s, _| s.chrome.cursor_hides);
+    let mut clock = 1.;
+    let mut quiet = |cx: &mut VisualTestContext| {
+        super::snapshot(&shell, cx, clock, 30. + clock, 1500.);
+        clock += 1.;
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(3010));
+        cx.run_until_parked();
+    };
+    let before = hides(cx);
+    quiet(cx);
+    assert_eq!(hides(cx), before + 1);
+    // Away from the bar, where the pointer is in use, and back with a key.
+    shell.update_in(cx, |s, window, cx| s.show_controls(window, cx));
+    cx.run_until_parked();
+    let seek = cx.debug_bounds("seek").expect("the bar").center();
+    cx.simulate_mouse_move(seek, None, gpui::Modifiers::default());
+    shell.update_in(cx, |s, window, cx| s.show_home(window, cx));
+    quiet(cx);
+    let before = hides(cx);
+    shell.update_in(cx, |s, window, cx| s.show_controls(window, cx));
+    quiet(cx);
+    assert_eq!(hides(cx), before + 1);
+    let bar = cx.update(|window, cx| shell.read(cx).bar_visible(window, cx));
+    assert!(
+        !bar,
+        "nor does the bar wait for a pointer that is elsewhere"
+    );
+}
+
+/// Subtitles make way for the bar and go back after it. Nothing moves with
+/// none shown.
+#[gpui::test]
+fn subtitles_stand_above_the_bar(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let sent = super::fake_session(&shell, cx);
+    let show = |cx: &mut VisualTestContext, subtitle: Option<i64>| {
+        shell.update_in(cx, |s, window, cx| {
+            s.handle(
+                super::tracks_snapshot(&super::bilingual(1, subtitle)),
+                window,
+                cx,
+            );
+            s.session.as_mut().unwrap().opened = true;
+            s.show_controls(window, cx);
+        });
+        cx.run_until_parked();
+        let shown = sent.try_iter().collect::<Vec<_>>();
+        cx.executor().advance_clock(Duration::from_secs(4));
+        cx.run_until_parked();
+        (shown, sent.try_iter().collect::<Vec<_>>())
+    };
+    assert_eq!(show(cx, None), (vec![], vec![]));
+    let (up, down) = show(cx, Some(1));
+    let height = cx.update(|window, _| f32::from(window.viewport_size().height));
+    let [Action::Covered(share)] = up[..] else {
+        panic!("{up:?}");
+    };
+    let rows = height * f32::from(share) / 100.;
+    assert!((110. ..110. + height / 100.).contains(&rows), "{rows}");
+    assert_eq!(down, [Action::Covered(0)]);
+}
+
+/// Subtitles are moved from their panel as from the keys, and the next title
+/// has them there too.
+#[gpui::test]
+fn subtitles_are_moved_from_their_panel(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let sent = super::fake_session(&shell, cx);
+    press(cx, "v");
+    let _ = sent.try_iter().count();
+    super::click(cx, "subtitles-raise");
+    super::click(cx, "subtitles-raise");
+    super::click(cx, "subtitles-lower");
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [5, 10, 5].map(Action::SubtitleLift)
+    );
+    press(cx, "shift-up");
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [Action::SubtitleLift(10)]
+    );
+    shell.read_with(cx, |s, _| assert_eq!(s.settings.subtitle_lift, 10));
 }
 
 /// Subtitles change size while they are watched, and stay so.

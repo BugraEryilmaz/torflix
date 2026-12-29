@@ -46,7 +46,7 @@ Run `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D 
 | Up, Down, M | Volume up or down in 5% steps, sound off or on |
 | Shift+Up, Shift+Down | Raise or lower embedded text subtitles in 5% steps |
 | N | The next episode of a series |
-| R | Reset the cut, Fit, zoom, pan and subtitle position |
+| R | Reset the cut, Fit, zoom and pan |
 
 The [mpv output controls](https://mpv.io/manual/master/#options-video-crop) apply crop before fit without a software video filter. Check the 3840×1608 picture on a 3440×1440 viewport. After B, and the few seconds it looks for the bars, it should occupy about 3439×1440. Check R on the full-frame 16:9 source to make sure real picture content is preserved.
 

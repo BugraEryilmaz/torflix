@@ -79,7 +79,15 @@ Titles are wrapped as sensitive where they are logged and appear as `<redacted>`
 
 The profile picker opens at launch when there is more than one profile, and asks for a name when there are none. P on Home returns to it. Arrows choose and Enter opens. Names are 1 to 40 characters and unique regardless of case. Switching profile stops playback, saves its position and then loads the other profile's Home and settings. Profiles keep histories and preferences apart. They are not access control.
 
-Each profile has its own playback settings: ordered spoken languages, languages it understands, subtitle mode and ordered subtitle languages, accessibility and online subtitle preferences ([stage 4](languages-downloads.md#language-preferences)), subtitle position, Fit or Fill and volume. The device has a media cache target, a download folder, closing to the tray, [starting with Windows](#starting-with-windows) and hardware decoding. [Stage 5](following-preparation.md#settings) adds preparation and notification choices for the profile, and pausing and limiting background work for the device. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played.
+Each profile has its own playback settings: ordered spoken languages, languages it understands, subtitle mode and ordered subtitle languages, accessibility and online subtitle preferences ([stage 4](languages-downloads.md#language-preferences)), subtitle position, Fit or Fill and volume. The device has a media cache target, a download folder, closing to the tray, [starting with Windows](#starting-with-windows) and hardware decoding. [Stage 5](following-preparation.md#settings) adds preparation and notification choices for the profile, and pausing and limiting background work for the device. Every change is validated and saved at once. An invalid value is refused with a notice. A field that is unreadable or out of range in the database falls back to its default alone, and the rest are kept. Changes apply from the next title played, except the subtitles' position and size, which what plays now follows at once.
+
+## The bar and the pointer
+
+The bar shows while the pointer is at the bottom of the page and goes as the pointer leaves, also after a press on it: a control pressed with the mouse gives the keys back to the picture, so Space pauses. One reached with Tab keeps the keys and the bar. After a key the bar shows for three seconds.
+
+In fullscreen the pointer hides after three seconds without a movement or a press, and the bar it rested on with it. Windows asks a window for its pointer whenever something changes beneath it, with the mouse at rest too, and GPUI then shows it. [`cursor.rs`](../crates/desktop/src/platform/cursor.rs) answers first until the mouse has moved.
+
+Subtitles stand above the bar while it is there. Shift+Up and Shift+Down, and Raise and Lower in the Subtitles panel, move them for good: the position is the profile's.
 
 ## The seek bar
 

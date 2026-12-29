@@ -2,7 +2,7 @@
 //! chapters say, or else IntroDB is asked once an episode from a series in
 //! the catalog plays.
 
-use gpui::{Context, FontWeight, MouseMoveEvent, Role, Window, div, prelude::*};
+use gpui::{Context, FontWeight, Role, Window, div, prelude::*};
 use torflix_core::policy::marks::{Span, intro, known_credits};
 use torflix_player::Action;
 use torflix_providers::introdb::{self, Marks};
@@ -164,10 +164,6 @@ impl Shell {
             .when(enter, |b| b.aria_keyshortcuts("Enter"))
             .font_weight(FontWeight::SEMIBOLD)
             .occlude()
-            // It stays with the bar while the pointer is on its way to it.
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, window, cx| {
-                this.pointer_moved(false, window, cx)
-            }))
             .on_click(cx.listener(|this, _, window, cx| this.skip_intro(window, cx)))
             .flex()
             .child("Skip intro")
