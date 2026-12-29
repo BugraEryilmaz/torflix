@@ -15,9 +15,13 @@ Only movies and episodes matched to TMDB are shared, by key: `tmdb:movie:<id>`, 
 
 Each record holds the key, the position and length in milliseconds, the watched state, when it last changed by the device's clock (for display only), a revision and a generation.
 
-What a viewer says of titles is shared too, by the same keys, with `tmdb:tv:<series>` for a series as a whole: their ratings, titles they saw elsewhere (with how many episodes) and titles they stopped, each with its date. That includes a history brought in from another service. It is what [recommendations](recommendations.md) are made from, so they are the same on every linked device that has the same model file.
+What a viewer says of titles is shared too, by the same keys, with `tmdb:tv:<series>` for a series as a whole: their ratings and opinions, titles they saw elsewhere (with how many episodes), titles they stopped and titles they do not want suggested, each with its date. That includes a history brought in from another service. It is what [recommendations](recommendations.md) are made from, so they are the same on every linked device that has the same model file.
 
-Files, sources, magnets, hashes, searches, follows, favorites, the watchlist, dismissed suggestions, settings, keys, model files and play events stay on the device. A test reads the service's database file after a sync and finds no file name, title or credential in it. The service's operator can still see which titles a space has watched.
+So are the lists a profile keeps: the series it follows (with whether it wants notifications of each), its watchlist and its favorites.
+
+The viewer's own settings are shared as well: languages, subtitles, region, genres, what to suggest, autoplay and skipping. What suits one device stays on it: quality, HDR, volume, framing, subtitle and text size, notifications, and what to prepare, also for a single series. The list is `SHARED` in `torflix-core`'s settings.
+
+Files, sources, magnets, hashes, searches, the device's settings, keys, model files and play events stay on the device. Keys do too: each device needs its own TMDB token and indexers, because the service's operator could read what is shared. A test reads the service's database file after a sync and finds no file name, title or credential in it. The service's operator can still see which titles a space has watched.
 
 ## Revisions, generations and conflicts
 
@@ -30,9 +34,21 @@ Progress and its queued change are written in one transaction. Unsent checkpoint
 
 ## Ratings and other marks
 
-A rating, a title seen elsewhere and a stopped title are each one value, so they need no generations and never conflict: the one set last stands, on every device. A mark taken back is kept as 0, so that the others hear of it. If two devices set the same mark, the later change wins by their clocks. A device writes over what it has seen with a later time than that, so what a viewer does last on one device counts whichever clock is ahead. A mark brought in from another service is as old as it is there, so an old rating does not replace one given in Torflix since. A series stopped on one device is no longer followed on the others, unless it was watched there later.
+A rating, a title seen elsewhere and a stopped title are each one value, so they need no generations and never conflict: the one set last stands, on every device. A mark taken back is kept as 0, so that the others hear of it. If two devices set the same mark, the later change wins by their clocks. A device writes over what it has seen with a later time than that, so what a viewer does last on one device counts whichever clock is ahead. A mark brought in from another service is as old as it is there, so an old rating does not replace one given in Torflix since. A series stopped on one device is no longer followed on the others, unless it was watched there or followed again later.
+
+Follows, the watchlist and favorites are marks like these. `follows` and `title_feedback` are what Torflix reads, and every change to them writes the mark in the same transaction. A sync brings the tables in line with the marks (`crates/store/src/elsewhere.rs`). A series that TMDB does not have is followed on its own device alone.
 
 They have their own endpoint, `/v1/marks`, and their own revision in the space. `GET /v1/marks?after=<revision>` answers what changed since the device last read, and `POST /v1/marks` takes up to 200 at a time. A service from before them answers 404: watch state syncs as it did, and the marks wait on the device until the service is updated. A device from before them never asks.
+
+## Settings
+
+`POST /v1/settings` sends the settings changed on this device and answers with all the space has, up to 64. Each stands or goes whole, and the one changed last stands. One chosen before Torflix noted when has no time and gives way to any that has; of two such, the space's stands. A value that only a newer version offers is left to the devices that know it. A service from before settings answers 404, and they wait on the device.
+
+## Titles this device has not saved
+
+Devices share numbers, not titles, so a new computer starts with a list of numbers. After a sync the sync thread looks up the ones it lacks on TMDB, one at a time, and shows them a few at a time: first what is followed, on the watchlist or a favorite, then every series watched and every film left part way, latest first. Finished films are not looked up, since Home shows nothing for them. A title that cannot be found is tried again an hour later, and after any failure the others wait a minute.
+
+Then Home there is as it is on the first computer. Continue Watching also holds what was left part way on another device and has no source here: playing it looks for one and resumes at the place. The device needs a TMDB token for this. Without one, Settings › Sync says how many titles wait for it.
 
 ## Turning sync on and the first merge
 
@@ -61,7 +77,8 @@ One thread syncs every enabled link:
 
 - at launch;
 - every minute;
-- about two seconds after a pause, stop, end, mark or series-page mark;
+- when the viewer comes back to Torflix's window, unless it synced within 15 seconds, also after failures;
+- about two seconds after a pause, stop, end, mark, follow, change to a list or change to a setting;
 - at once after linking, finishing the review, settling a conflict or pressing Sync now.
 
 After failures it waits 1, 2, 4 and up to 15 minutes. Quitting does not wait for a request in flight. Anything unanswered stays queued and is sent again at the next launch. A sync that changed the active profile's progress reloads Home. It never seeks or interrupts playback here.
@@ -84,6 +101,8 @@ torflix-sync backup --data DIR FILE         a consistent copy without receipts, 
 Adds `sync_links` (one per profile: server, space, device, enabled, reviewing, ETag, last success, last error and failures), `sync_versions` (the space's last record of each work and what was applied here), `sync_outbox` (queued changes) and `sync_conflicts`. Unlinking or deleting the profile removes them all.
 
 Migration 11 adds the marks, in `title_marks`, and to `sync_links` the space's last revision of them that was read.
+
+Migration 20 makes marks of what was followed, on the watchlist and a favorite until then, each as old as it is, and adds `shared_settings`: when each shared setting was changed and whether the space has it.
 
 ## Evidence and limits
 
@@ -114,6 +133,7 @@ Migration 11 adds the marks, in `title_marks`, and to `sync_links` the space's l
 - Further client tests cover:
   - turning sync on, a new device that joins without a review, and one with a history that waits for it;
   - a lost answer resent and applied once;
+  - a new device with nothing saved that ends up with the first one's follows, watchlist and settings, and changes going back;
   - ratings and other marks reaching every device, the last one standing whatever the clocks say, and a service that does not keep them yet;
   - disabled and unlinked profiles that make no connection at all;
   - revocation and deletion;
@@ -130,4 +150,4 @@ Still open:
 
 - the Settings section on a real display;
 - macOS beyond CI;
-- waking or reconnecting has no immediate pass of its own and waits for the next minute.
+- waking or reconnecting has no immediate pass of its own: it waits for the next minute, or for the viewer to come to the window.

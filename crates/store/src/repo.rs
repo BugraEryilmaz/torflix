@@ -225,6 +225,35 @@ impl<'a> Repo<'a> {
 
     pub fn save_profile_settings(&self, id: ProfileId, settings: &ProfileSettings) -> Result<()> {
         settings.validate().map_err(describe)?;
+        self.note_settings(id, &self.profile_settings(id)?, settings)?;
+        self.write_profile_settings(id, settings)
+    }
+
+    /// Save what the viewer changed between `before` and `after`. Another
+    /// device may have changed others since `before` was read: those stay.
+    pub fn change_profile_settings(
+        &self,
+        id: ProfileId,
+        before: &ProfileSettings,
+        after: &ProfileSettings,
+    ) -> Result<()> {
+        let mut saved = serde_json::to_value(self.profile_settings(id)?)?;
+        let before = serde_json::to_value(before)?;
+        if let serde_json::Value::Object(after) = serde_json::to_value(after)? {
+            for (name, value) in after {
+                if before[&name] != value {
+                    saved[&name] = value;
+                }
+            }
+        }
+        self.save_profile_settings(id, &serde_json::from_value(saved)?)
+    }
+
+    pub(crate) fn write_profile_settings(
+        &self,
+        id: ProfileId,
+        settings: &ProfileSettings,
+    ) -> Result<()> {
         self.tx.execute(
             "INSERT INTO profile_settings (profile_id, json) VALUES (?1, ?2)
              ON CONFLICT (profile_id) DO UPDATE SET json = excluded.json",

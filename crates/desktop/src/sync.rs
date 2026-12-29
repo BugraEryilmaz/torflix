@@ -3,17 +3,23 @@
 //! mark. Failures back off up to a quarter hour. Quitting leaves unsent
 //! changes in the database for next time.
 //!
+//! The other devices share numbers, not titles. The details of the ones this
+//! device lacks are looked up here too, one at a time between passes, so
+//! that what is followed, kept for later or half watched there shows here.
+//!
 //! Credentials stay in the OS credential store. The window hands them to
 //! this thread, which never writes them anywhere.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use torflix_core::ProfileId;
+use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind};
+use torflix_core::policy::suggest::Key;
 use torflix_store::Store;
-use torflix_sync_client::{Client, Error, sync_once};
+use torflix_sync_client::{Client, sync_once};
 
 /// How often linked profiles sync with nothing else happening.
 const PERIOD: Duration = Duration::from_secs(60);
@@ -21,6 +27,17 @@ const PERIOD: Duration = Duration::from_secs(60);
 const SETTLE: Duration = Duration::from_secs(2);
 /// The longest wait after repeated failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
+/// Coming back to Torflix syncs at once, unless it just did.
+const JUST_NOW: Duration = Duration::from_secs(15);
+/// A title that was looked up is not looked up again for this long.
+const TITLE_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// New titles are shown so many at a time.
+const TITLES: usize = 5;
+
+/// Looks a title up on TMDB by its number. `None` without a token.
+pub type LookUp = Box<dyn Fn(TitleKind, u64) -> Option<LookedUp> + Send>;
+pub type LookedUp = Result<(CatalogTitle, Vec<CatalogEpisode>), String>;
 
 /// The credential store name of a device's credential in a space. Spaces
 /// have random IDs, so profiles in other data folders never share one.
@@ -33,6 +50,9 @@ pub enum Command {
     Credential(ProfileId, Option<String>),
     /// Something changed locally: sync soon.
     Nudge,
+    /// The viewer came back to Torflix: what the other devices did since
+    /// should be here.
+    Look,
     /// Sync this profile now, ignoring any backoff.
     Now(ProfileId),
     Stop(async_channel::Sender<()>),
@@ -42,7 +62,7 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Synced {
     pub profile: ProfileId,
-    /// Local progress changed.
+    /// Something here changed: progress, a list, a setting or a title.
     pub changed: bool,
 }
 
@@ -66,12 +86,12 @@ fn next_pass(due: &HashMap<ProfileId, Instant>, now: Instant) -> Instant {
 }
 
 impl Syncer {
-    pub fn start(store: Store) -> Self {
+    pub fn start(store: Store, look_up: LookUp) -> Self {
         let (commands, receive) = mpsc::channel();
         let (send, events) = async_channel::unbounded();
         thread::Builder::new()
             .name("torflix-sync".into())
-            .spawn(move || run(store, receive, send))
+            .spawn(move || run(store, look_up, receive, send))
             .expect("start the sync thread");
         Self { commands, events }
     }
@@ -92,7 +112,90 @@ impl Syncer {
     }
 }
 
-fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::Sender<Synced>) {
+/// Looking up the titles this device lacks.
+#[derive(Default)]
+struct Titles {
+    asked: HashMap<Key, Instant>,
+    /// Not before this, after one failed.
+    after: Option<Instant>,
+    /// Saved and not told of yet, and for whom.
+    saved: usize,
+    of: HashSet<ProfileId>,
+}
+
+impl Titles {
+    /// Look up the next title one of `profiles` lacks and put to use what
+    /// waited for it. Returns whether there may be more.
+    fn next(&mut self, store: &Store, look_up: &LookUp, profiles: &[ProfileId]) -> bool {
+        let now = Instant::now();
+        if self.after.is_some_and(|at| at > now) {
+            return false;
+        }
+        self.asked
+            .retain(|_, at| now.duration_since(*at) < TITLE_AGAIN);
+        for &profile in profiles {
+            let wanted = match store.run_blocking(move |r| r.titles_wanted(profile)) {
+                Ok(wanted) => wanted,
+                Err(e) => {
+                    log::warn!("Cannot read which titles sync lacks: {e:#}");
+                    continue;
+                }
+            };
+            let Some(key) = wanted.into_iter().find(|k| !self.asked.contains_key(k)) else {
+                continue;
+            };
+            let Some(found) = look_up(key.0, key.1) else {
+                return false;
+            };
+            self.asked.insert(key, now);
+            let everyone = profiles.to_vec();
+            let saved = found.and_then(|(title, episodes)| {
+                store
+                    .run_blocking(move |r| {
+                        r.save_catalog(&title, &episodes)?;
+                        for profile in everyone {
+                            r.sync_settle(profile)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| format!("{e:#}"))
+            });
+            match saved {
+                Ok(()) => {
+                    self.saved += 1;
+                    // Each of them may have waited for it.
+                    self.of.extend(profiles);
+                    return true;
+                }
+                Err(e) => {
+                    log::info!("A title from another device was not looked up: {e}");
+                    self.after = Some(Instant::now() + PERIOD);
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whose new titles are to be shown now: a few at a time, and the last.
+    fn news(&mut self, more: bool) -> HashSet<ProfileId> {
+        if self.saved < TITLES && more {
+            return HashSet::new();
+        }
+        self.saved = 0;
+        std::mem::take(&mut self.of)
+    }
+}
+
+fn run(
+    store: Store,
+    look_up: LookUp,
+    commands: mpsc::Receiver<Command>,
+    events: async_channel::Sender<Synced>,
+) {
+    let mut titles = Titles::default();
+    // When each profile last synced.
+    let mut ran: HashMap<ProfileId, Instant> = HashMap::new();
     let mut credentials: HashMap<ProfileId, String> = HashMap::new();
     // When each profile is next due. Missing means now.
     let mut due: HashMap<ProfileId, Instant> = HashMap::new();
@@ -113,6 +216,17 @@ fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::S
             Ok(Command::Nudge) => {
                 nudged.get_or_insert_with(|| Instant::now() + SETTLE);
                 wake = wake.min(Instant::now() + SETTLE);
+                continue;
+            }
+            Ok(Command::Look) => {
+                let now = Instant::now();
+                let waiting = due.len();
+                due.retain(|profile, _| {
+                    (ran.get(profile)).is_some_and(|at| now.duration_since(*at) < JUST_NOW)
+                });
+                if due.len() < waiting {
+                    wake = now;
+                }
                 continue;
             }
             Ok(Command::Now(profile)) => now_for = Some(profile),
@@ -149,7 +263,8 @@ fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::S
             let forced = now_for == Some(profile);
             let scheduled = due.get(&profile).is_none_or(|at| *at <= now);
             // A nudge does not cut a failure backoff short.
-            let nudged = nudge && link.failures == 0 && link.pending + link.marks > 0;
+            let nudged =
+                nudge && link.failures == 0 && link.pending + link.marks + link.settings > 0;
             if !(forced || scheduled || nudged) {
                 continue;
             }
@@ -160,12 +275,25 @@ fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::S
                 Err(_) => link.failures + 1,
             };
             due.insert(profile, Instant::now() + backoff(failures));
-            // A full space still took in what the other devices sent.
-            let changed = outcome.unwrap_or_else(|e| e == Error::Full);
+            ran.insert(profile, Instant::now());
+            // What arrived before a pass failed is saved, and is not told
+            // of again.
+            let changed = outcome.unwrap_or(true);
             let _ = events.try_send(Synced { profile, changed });
         }
         due.retain(|profile, _| on.contains(profile) && credentials.contains_key(profile));
-        wake = next_pass(&due, Instant::now());
+        let synced: Vec<ProfileId> = due.keys().copied().collect();
+        let more = titles.next(&store, &look_up, &synced);
+        for profile in titles.news(more) {
+            let _ = events.try_send(Synced {
+                profile,
+                changed: true,
+            });
+        }
+        wake = match more {
+            true => Instant::now(),
+            false => next_pass(&due, Instant::now()),
+        };
         if let Some(at) = nudged {
             wake = wake.min(at);
         }
@@ -174,13 +302,33 @@ fn run(store: Store, commands: mpsc::Receiver<Command>, events: async_channel::S
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
-    use torflix_core::catalog::{CatalogTitle, ExternalId, TitleKind, ids};
+    use torflix_core::catalog::{ExternalId, ids};
     use torflix_store::{CatalogLink, Db};
     use torflix_sync_server::{Limits, Running};
 
     use super::*;
+
+    fn film(tmdb: &str) -> CatalogTitle {
+        CatalogTitle {
+            kind: TitleKind::Movie,
+            name: "Film".into(),
+            original_name: None,
+            year: None,
+            original_language: None,
+            overview: String::new(),
+            runtime: None,
+            status: String::new(),
+            genres: Vec::new(),
+            poster: None,
+            ids: vec![ExternalId::new(ids::TMDB_MOVIE, tmdb)],
+            releases: Vec::new(),
+            credits: Vec::new(),
+            seasons: Vec::new(),
+            network: None,
+            timezone: None,
+            videos: None,
+        }
+    }
 
     fn next(syncer: &Syncer) -> Synced {
         let events = syncer.events();
@@ -213,25 +361,7 @@ mod tests {
         let (profile, work) = store
             .run_blocking(move |r| {
                 let profile = r.create_profile("Ada")?.id;
-                let title = CatalogTitle {
-                    kind: TitleKind::Movie,
-                    name: "Film".into(),
-                    original_name: None,
-                    year: None,
-                    original_language: None,
-                    overview: String::new(),
-                    runtime: None,
-                    status: String::new(),
-                    genres: Vec::new(),
-                    poster: None,
-                    ids: vec![ExternalId::new(ids::TMDB_MOVIE, "11")],
-                    releases: Vec::new(),
-                    credits: Vec::new(),
-                    seasons: Vec::new(),
-                    network: None,
-                    timezone: None,
-                    videos: None,
-                };
+                let title = film("11");
                 let id = r.save_catalog(&title, &[])?;
                 let work = r.add_local_file(std::path::Path::new("/films/Film.mkv"), 10)?;
                 r.link_work(work.id, &CatalogLink { id, episode: None }, "Film")?;
@@ -240,7 +370,7 @@ mod tests {
                 Ok((profile, work.id))
             })
             .unwrap();
-        let syncer = Syncer::start(store.clone());
+        let syncer = Syncer::start(store.clone(), Box::new(|_, _| None));
         let credential = paired.credential.clone();
         syncer.send(Command::Credential(profile, Some(credential)));
         syncer.send(Command::Now(profile));
@@ -292,7 +422,7 @@ mod tests {
                 Ok(ada)
             })
             .unwrap();
-        let syncer = Syncer::start(store.clone());
+        let syncer = Syncer::start(store.clone(), Box::new(|_, _| None));
         syncer.send(Command::Credential(ada, Some("secret".into())));
         syncer.send(Command::Now(ada));
         next(&syncer);
@@ -300,6 +430,67 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
         assert!(syncer.events().try_recv().is_err(), "no more passes");
         let _ = syncer.stop().recv_blocking();
+        store.close_blocking();
+    }
+
+    /// What another device follows is followed here once the thread has
+    /// looked the series up, and one TMDB does not have holds up no other.
+    #[test]
+    fn titles_only_the_others_have_are_looked_up() {
+        use torflix_store::{Mark, What};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        let server =
+            Running::start(torflix_sync_server::open(&path).unwrap(), Limits::default()).unwrap();
+        let store = Store::spawn(Db::open_in_memory().unwrap());
+        let url = server.url();
+        let paired = Client::new(&url, None).unwrap().new_space("PC").unwrap();
+        let credential = paired.credential;
+        let ada = store
+            .run_blocking(move |r| {
+                let ada = r.create_profile("Ada")?.id;
+                r.link_sync(ada, &url, &paired.space, paired.device)?;
+                r.finish_review(ada, &HashSet::new())?;
+                for (tmdb, at_ms) in [(1, 9), (2, 8), (3, 7)] {
+                    r.set_mark(
+                        ada,
+                        &Mark {
+                            key: (TitleKind::Series, tmdb),
+                            episode: None,
+                            what: What::Follow,
+                            value: 1,
+                            at_ms,
+                            name: None,
+                            year: None,
+                        },
+                    )?;
+                }
+                Ok(ada)
+            })
+            .unwrap();
+        let (send, asked) = mpsc::channel();
+        let look_up: LookUp = Box::new(move |kind, id| {
+            send.send(id).unwrap();
+            if id == 3 {
+                return Some(Err("not found".into()));
+            }
+            let mut title = film(&id.to_string());
+            title.kind = kind;
+            title.ids = vec![ExternalId::new(ids::TMDB_TV, id.to_string())];
+            Some(Ok((title, Vec::new())))
+        });
+        let syncer = Syncer::start(store.clone(), look_up);
+        syncer.send(Command::Credential(ada, Some(credential)));
+        syncer.send(Command::Now(ada));
+        next(&syncer);
+        let told = next(&syncer);
+        assert!(told.changed && told.profile == ada, "{told:?}");
+        let follows = store.run_blocking(move |r| r.follows(ada)).unwrap();
+        assert_eq!(follows.len(), 2);
+        assert!(syncer.events().try_recv().is_err(), "told of them together");
+        let _ = syncer.stop().recv_blocking();
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [1, 2, 3]);
         store.close_blocking();
     }
 

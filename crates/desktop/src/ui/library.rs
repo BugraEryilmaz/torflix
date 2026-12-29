@@ -298,6 +298,9 @@ pub struct ShelfData {
 pub struct Saved {
     pub continuing: Vec<(torflix_core::Work, Progress)>,
     pub library: Vec<(torflix_core::Work, Progress)>,
+    /// What was begun on another device and has no source here, the one
+    /// played last first, with when that was.
+    pub elsewhere: Vec<(Option<i64>, Work)>,
     /// The catalog titles of linked works.
     pub titles: std::collections::HashMap<WorkId, (torflix_store::CatalogLink, TitleRef)>,
     /// How ready a followed series' episode is to go on, for the cards of
@@ -346,6 +349,7 @@ impl Saved {
         let Self {
             continuing,
             library,
+            elsewhere,
             titles,
             badges,
             left,
@@ -367,7 +371,8 @@ impl Saved {
             fresh,
         } = self;
         let mut all = DefaultHasher::new();
-        (continuing, library, up_next, newly, coming, recommended).hash(&mut all);
+        (continuing, library, elsewhere).hash(&mut all);
+        (up_next, newly, coming, recommended).hash(&mut all);
         (new, lesser, interests, different, watchlist, favorites).hash(&mut all);
         (unordered(titles), unordered(badges), unordered(stopped)).hash(&mut all);
         (unordered(left), follow_offers, unrated).hash(&mut all);
@@ -490,7 +495,13 @@ pub fn shelves(saved: &Saved, samples: usize) -> Vec<ShelfData> {
         card.badge = saved.badges.get(&work.id).cloned();
         card
     };
-    let mut continuing: Vec<Work> = saved.continuing.iter().map(card).collect();
+    let here = saved.continuing.iter();
+    let mut begun: Vec<(Option<i64>, Work)> = here
+        .map(|saved| (saved.1.last_played_ms, card(saved)))
+        .chain(saved.elsewhere.iter().cloned())
+        .collect();
+    begun.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let mut continuing: Vec<Work> = begun.into_iter().map(|(_, card)| card).collect();
     // One card per series: the episode watched last (the list comes most
     // recent first), as Netflix keeps one row per show.
     let mut series = std::collections::HashSet::new();

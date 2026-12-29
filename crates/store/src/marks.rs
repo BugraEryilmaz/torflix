@@ -42,6 +42,12 @@ pub enum What {
     Hidden,
     /// Not to be suggested for so many days.
     Later,
+    /// A series the profile follows. This and the next two are lists the
+    /// profile keeps, which `follows` and `title_feedback` have: here they
+    /// are for its other devices.
+    Follow,
+    Watchlist,
+    Favorite,
 }
 
 impl What {
@@ -53,6 +59,9 @@ impl What {
             Self::Opinion => protocol::OPINION,
             Self::Hidden => protocol::HIDDEN,
             Self::Later => protocol::LATER,
+            Self::Follow => protocol::FOLLOW,
+            Self::Watchlist => protocol::WATCHLIST,
+            Self::Favorite => protocol::FAVORITE,
         }
     }
 
@@ -64,6 +73,9 @@ impl What {
             Self::Opinion,
             Self::Hidden,
             Self::Later,
+            Self::Follow,
+            Self::Watchlist,
+            Self::Favorite,
         ];
         all.into_iter().find(|w| w.as_str() == text)
     }
@@ -131,7 +143,12 @@ impl Repo<'_> {
         self.write_mark(profile, mark, now_ms())
     }
 
-    fn write_mark(&self, profile: ProfileId, mark: &Mark, changed_ms: i64) -> Result<()> {
+    pub(crate) fn write_mark(
+        &self,
+        profile: ProfileId,
+        mark: &Mark,
+        changed_ms: i64,
+    ) -> Result<()> {
         let (kind, tmdb, season, episode, what) = place(mark);
         // Later than anything this device has seen of it, whatever the
         // clocks of the others say: the viewer means what they did last.
@@ -193,10 +210,11 @@ impl Repo<'_> {
         Ok(changed)
     }
 
-    /// Every mark of a profile that stands.
+    /// Every mark of a profile that stands, less its lists.
     pub fn marks(&self, profile: ProfileId) -> Result<Vec<Mark>> {
         let mut query = self.tx.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM title_marks WHERE profile_id = ?1 AND value > 0
+                 AND what NOT IN ('follow', 'watchlist', 'favorite')
              ORDER BY at_ms DESC, tmdb_id, season, episode"
         ))?;
         let rows = query.query_map([profile.0], mark)?;
@@ -359,10 +377,10 @@ impl Repo<'_> {
 
     /// Take in marks from the space: of two on the same title the newer
     /// stands. A series stopped on another device is no longer followed here
-    /// either. Returns whether anything here changed.
+    /// either, unless it was followed since. Returns whether anything here changed.
     pub fn receive_marks(&self, profile: ProfileId, marks: &protocol::Marks) -> Result<bool> {
         let mut changed = false;
-        let mut stops = HashSet::new();
+        let mut told = HashSet::new();
         for sent in &marks.marks {
             // A kind of mark this version does not know is left alone.
             let Some((mark, at)) = received(sent) else {
@@ -381,27 +399,55 @@ impl Repo<'_> {
                 ],
             )? > 0;
             changed |= new;
-            if new && mark.what == What::Stopped && mark.value > 0 {
-                stops.insert(mark.key);
+            if new && matches!(mark.what, What::Stopped | What::Follow) && mark.value > 0 {
+                told.insert(mark.key);
             }
         }
-        if !stops.is_empty() {
+        if !told.is_empty() {
             for title in self.history(profile, now_ms())? {
-                if title.stopped
-                    && title.following
-                    && stops.contains(&title.key)
-                    && let Some(id) =
-                        self.catalog_by_id(ids::tmdb(title.key.0), &title.key.1.to_string())?
-                {
-                    self.unfollow(profile, id)?;
+                if !title.stopped || !told.contains(&title.key) {
+                    continue;
+                }
+                let stop = self.mark_changed(profile, title.key, What::Stopped)?;
+                let Some((_, at)) = stop else {
+                    continue;
+                };
+                // A follow may still wait for its title, so the mark goes
+                // first, and what is followed here goes by it.
+                let follow = self.mark_changed(profile, title.key, What::Follow)?;
+                if follow.is_some_and(|(value, changed)| value > 0 && changed <= at) {
+                    let mark = Mark {
+                        key: title.key,
+                        episode: None,
+                        what: What::Follow,
+                        value: 0,
+                        at_ms: at,
+                        name: None,
+                        year: None,
+                    };
+                    self.write_mark(profile, &mark, at)?;
                 }
             }
         }
+        changed |= self.apply_lists(profile)?;
         self.tx.execute(
             "UPDATE sync_links SET marks_revision = ?2 WHERE profile_id = ?1",
             params![profile.0, marks.revision as i64],
         )?;
         Ok(changed)
+    }
+
+    /// A mark on a title as a whole, with when it was last changed.
+    fn mark_changed(&self, profile: ProfileId, key: Key, what: What) -> Result<Option<(u32, i64)>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT value, changed_ms FROM title_marks WHERE profile_id = ?1 AND kind = ?2
+                     AND tmdb_id = ?3 AND episode = -1 AND what = ?4",
+                params![profile.0, key.0.as_str(), key.1 as i64, what.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     // The whole history
@@ -614,7 +660,11 @@ impl Repo<'_> {
                 (What::Seen, _) => title.episodes = title.episodes.max(m.value),
                 // Watching it again takes the word back.
                 (What::Opinion, _) => title.opinion = Opinion::of(m.value),
-                (What::Hidden | What::Later, _) => {}
+                // The lists are read from their own tables.
+                (
+                    What::Hidden | What::Later | What::Follow | What::Watchlist | What::Favorite,
+                    _,
+                ) => {}
                 (What::Stopped, _) => title.stopped = last.is_none_or(|at| at <= m.at_ms),
             }
         }
@@ -762,7 +812,7 @@ impl Repo<'_> {
         // Taken back, not deleted, so that other devices hear of it.
         let marks = self.tx.execute(
             "UPDATE title_marks SET value = 0, sent = 0, changed_ms = max(?2, changed_ms + 1)
-             WHERE profile_id = ?1 AND value > 0",
+             WHERE profile_id = ?1 AND value > 0 AND what NOT IN ('follow', 'watchlist')",
             params![profile.0, now_ms()],
         )?;
         let liked = self.tx.execute(
@@ -783,7 +833,7 @@ impl Repo<'_> {
     }
 }
 
-fn title_kind(key: &protocol::MarkKey) -> TitleKind {
+pub(crate) fn title_kind(key: &protocol::MarkKey) -> TitleKind {
     match key.movie {
         true => TitleKind::Movie,
         false => TitleKind::Series,

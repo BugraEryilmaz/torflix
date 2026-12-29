@@ -2,7 +2,7 @@
 
 [Product plan](plan.md) · [Desktop architecture](architecture.md) · [Implementation checklist](roadmap.md)
 
-The [stage 7 guide](watch-sync.md) describes what was built from this proposal, which since lets a device make its own space instead of asking the operator for one, and the [deployment checklist](sync-deploy.md) how to run it.
+The [stage 7 guide](watch-sync.md) describes what was built from this proposal, which since lets a device make its own space instead of asking the operator for one and also shares follows, the watchlist, favorites, ratings and the viewer's own settings, and the [deployment checklist](sync-deploy.md) how to run it.
 
 **Proposal.** Run a small Rust service at `https://torflix.thiscord.com.tr` on the existing Thiscord VPS. Each viewer can pair devices with a private sync space. A fresh installation makes no requests to that host until the viewer enables sync. The desktop remains usable if the service disappears permanently.
 

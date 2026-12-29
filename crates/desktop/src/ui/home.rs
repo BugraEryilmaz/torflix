@@ -134,7 +134,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// Continue Watching holds at most this many cards.
-const CONTINUING: usize = 40;
+pub(crate) const CONTINUING: usize = 40;
 
 pub struct Shelf {
     pub(crate) title: &'static str,
@@ -1009,6 +1009,13 @@ impl Shell {
         let Some(events) = self.syncer.as_ref().map(crate::sync::Syncer::events) else {
             return;
         };
+        // Back at this computer, what was watched on another is wanted now.
+        cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() {
+                this.sync_command(crate::sync::Command::Look);
+            }
+        })
+        .detach();
         let links = self.store.run(|r| r.sync_links());
         cx.spawn_in(window, async move |this, cx| {
             match links.await {
@@ -1128,14 +1135,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if synced.changed {
-            // A series stopped on another device is no longer followed, and
-            // what was watched there need not be made ready here.
+            // What another device follows is followed here, or no longer,
+            // and what was watched there need not be made ready here.
             self.background(crate::background::Command::Reconcile);
         }
         if self.profile.as_ref().map(|p| p.id) != Some(synced.profile) {
             return;
         }
         if synced.changed {
+            self.reload_settings(cx);
             self.refresh(None, window, cx);
             self.load_marks(cx);
             self.refresh_suggestions(window, cx);

@@ -20,7 +20,7 @@ use crate::sync::{Command, credential_name};
 use crate::ui::card::MUTED;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::Shell;
-use crate::ui::settings::{choices, label, note, section, setting};
+use crate::ui::settings::{TMDB, choices, label, note, section, setting};
 use crate::ui::style::tab_button_style as button_style;
 
 /// The service Torflix's own builds offer by default.
@@ -46,6 +46,8 @@ pub struct SyncPanel {
     /// Works where the viewer keeps this device's side.
     pub keep_local: HashSet<String>,
     pub conflicts: Vec<Conflict>,
+    /// Titles the other devices speak of whose details are missing here.
+    pub missing: usize,
     /// A code for another device: what to do with it, and the code itself,
     /// which stays out of the accessibility tree; Copy code hands it over.
     pub invitation_code: Option<SharedString>,
@@ -232,6 +234,7 @@ impl SyncPanel {
             preview: None,
             keep_local: HashSet::new(),
             conflicts: Vec::new(),
+            missing: 0,
             invitation_code: None,
             invitation_value: None,
             devices: None,
@@ -318,6 +321,22 @@ fn ago(ms: i64) -> String {
     }
 }
 
+/// What is said of `count` titles whose details are missing here.
+fn missing(count: usize, token: bool) -> Option<String> {
+    let titles = match count {
+        0 => return None,
+        1 => "1 title".to_owned(),
+        n => format!("{n} titles"),
+    };
+    Some(match token {
+        true => format!("The details of {titles} from your other devices are still to come."),
+        false => format!(
+            "{titles} from your other devices will show here once you add a TMDB token under \
+             Accounts and keys."
+        ),
+    })
+}
+
 /// The link's state in one sentence.
 fn summary(link: &SyncLink) -> String {
     let mut parts = Vec::new();
@@ -328,7 +347,7 @@ fn summary(link: &SyncLink) -> String {
         Some(at) => format!("Last synced {}.", ago(at)),
         None => "Not synced yet.".into(),
     });
-    match link.pending + link.marks {
+    match link.pending + link.marks + link.settings {
         0 => {}
         1 => parts.push("1 change waiting.".into()),
         n => parts.push(format!("{n} changes waiting.")),
@@ -446,7 +465,8 @@ impl Shell {
                 }
                 _ => None,
             };
-            Ok((link, conflicts, preview))
+            let missing = r.titles_wanted(profile)?.len();
+            Ok((link, conflicts, preview, missing))
         });
         cx.spawn_in(window, async move |this, cx| {
             let loaded = reply.await;
@@ -456,7 +476,7 @@ impl Shell {
                     return;
                 }
                 match loaded {
-                    Ok((link, conflicts, preview)) => {
+                    Ok((link, conflicts, preview, missing)) => {
                         if panel.preview.is_none() {
                             // Each work starts on the space's side.
                             panel.keep_local.clear();
@@ -464,6 +484,7 @@ impl Shell {
                         panel.link = link;
                         panel.conflicts = conflicts;
                         panel.preview = preview;
+                        panel.missing = missing;
                     }
                     Err(e) => shell.report(format!("Cannot read how sync is doing: {e:#}"), cx),
                 }
@@ -1106,8 +1127,9 @@ impl Shell {
                     "sync-note",
                     "Optional. Continue on another computer where you left off. Shared for this \
                      profile: which movies and episodes with a TMDB match you watched, how far \
-                     and when, and your ratings and other marks. Files, sources, searches, \
-                     follows, settings and keys stay here. Whoever runs the sync server can see \
+                     and when, the series you follow, your watchlist, favorites, ratings and \
+                     other marks, and your languages, subtitles, genres and autoplay. Files, \
+                     sources, searches, keys and the other settings stay here. Whoever runs the sync server can see \
                      what is shared, and the network address sync was turned on from. The server's \
                      copy is deleted once sync is off on every device.",
                 ))
@@ -1228,8 +1250,8 @@ impl Shell {
                     );
                     match link.marks {
                         0 => {}
-                        1 => text += " 1 rating or other mark goes with it.",
-                        n => text += &format!(" {n} ratings and other marks go with it."),
+                        1 => text += " 1 follow, rating or other mark goes with it.",
+                        n => text += &format!(" {n} follows, ratings and other marks go with it."),
                     }
                     let text = SharedString::from(text);
                     part = part.child(
@@ -1312,6 +1334,9 @@ impl Shell {
                 .aria_label(SharedString::from(summary(link)))
                 .child(summary(link)),
         );
+        if let Some(said) = missing(panel.missing, self.credentials.has(TMDB)) {
+            part = part.child(note("sync-missing", said));
+        }
         if let Some(error) = link.last_error.clone() {
             let open = panel.error_open;
             part = part

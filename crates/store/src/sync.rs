@@ -46,8 +46,10 @@ pub struct SyncLink {
     pub failures: u32,
     /// Changes waiting to be sent.
     pub pending: u64,
-    /// Ratings and other marks waiting to be sent.
+    /// Ratings, follows and other marks waiting to be sent.
     pub marks: u64,
+    /// Settings waiting to be sent, less those from before this was kept.
+    pub settings: u64,
 }
 
 /// A work where this device and the space disagree.
@@ -125,11 +127,11 @@ impl Repo<'_> {
     pub fn unlink_sync(&self, profile: ProfileId) -> Result<()> {
         self.tx
             .execute("DELETE FROM sync_links WHERE profile_id = ?1", [profile.0])?;
-        // The next space has none of the marks yet.
-        self.tx.execute(
-            "UPDATE title_marks SET sent = 0 WHERE profile_id = ?1",
-            [profile.0],
-        )?;
+        // The next space has none of the marks and settings yet.
+        for table in ["title_marks", "shared_settings"] {
+            let unsent = format!("UPDATE {table} SET sent = 0 WHERE profile_id = ?1");
+            self.tx.execute(&unsent, [profile.0])?;
+        }
         Ok(())
     }
 
@@ -154,7 +156,9 @@ impl Repo<'_> {
                     l.linked_ms, l.last_success_ms, l.last_error, l.failures,
                     (SELECT count(*) FROM sync_outbox o WHERE o.profile_id = l.profile_id),
                     (SELECT count(*) FROM title_marks m
-                     WHERE m.profile_id = l.profile_id AND m.sent = 0)
+                     WHERE m.profile_id = l.profile_id AND m.sent = 0),
+                    (SELECT count(*) FROM shared_settings s
+                     WHERE s.profile_id = l.profile_id AND s.sent = 0)
              FROM sync_links l ORDER BY l.profile_id",
         )?;
         let rows = query.query_map([], |r| {
@@ -172,6 +176,7 @@ impl Repo<'_> {
                 failures: r.get(10)?,
                 pending: r.get::<_, i64>(11)? as u64,
                 marks: r.get::<_, i64>(12)? as u64,
+                settings: r.get::<_, i64>(13)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -230,7 +235,7 @@ impl Repo<'_> {
     }
 
     /// The catalog movie or episode a key names, if its title is saved.
-    fn key_link(&self, key: &str) -> Result<Option<CatalogLink>> {
+    pub(crate) fn key_link(&self, key: &str) -> Result<Option<CatalogLink>> {
         let (provider, id, episode) = match Key::parse(key) {
             Some(Key::Movie(id)) => ("tmdb-movie", id, None),
             Some(Key::Episode {
@@ -614,7 +619,7 @@ impl Repo<'_> {
     }
 
     /// Apply records that arrived before their title was saved here.
-    fn apply_waiting(&self, profile: ProfileId) -> Result<bool> {
+    pub(crate) fn apply_waiting(&self, profile: ProfileId) -> Result<bool> {
         if self.sync_link(profile)?.is_none_or(|l| l.reviewing) {
             return Ok(false);
         }

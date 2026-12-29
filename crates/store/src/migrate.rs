@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0017_trailers.sql"),
     include_str!("../migrations/0018_pick_rounds.sql"),
     include_str!("../migrations/0019_title_ratings.sql"),
+    include_str!("../migrations/0020_shared_lists.sql"),
 ];
 
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
@@ -363,5 +364,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(b, 0);
+    }
+
+    /// What was followed and listed before devices shared it goes out too.
+    #[test]
+    fn lists_kept_before_are_shared() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply(&mut conn, None, &MIGRATIONS[..19]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO profiles (id, name, created_ms) VALUES (1, 'Ada', 0);
+             INSERT INTO catalog_titles (id, kind, name, refreshed_ms)
+                 VALUES (7, 'series', 'Dark', 0), (8, 'series', 'Known to TVmaze alone', 0);
+             INSERT INTO catalog_ids VALUES (7, 'tmdb-tv', '70523'), (8, 'tvmaze', '5');
+             INSERT INTO follows (profile_id, catalog_id, notify, added_ms)
+                 VALUES (1, 7, 0, 40), (1, 8, 1, 41);
+             INSERT INTO title_feedback (profile_id, kind, tmdb_id, favorite, name, updated_ms,
+                                         watchlist_ms)
+                 VALUES (1, 'movie', 603, 1, 'Film', 50, 60);
+             INSERT INTO title_marks (profile_id, kind, tmdb_id, what, value, at_ms, changed_ms,
+                                      sent)
+                 VALUES (1, 'movie', 603, 'rating', 8, 1, 2, 1);",
+        )
+        .unwrap();
+        run(&mut conn, None).unwrap();
+        let marks: Vec<(i64, String, i64, i64, bool)> = conn
+            .prepare("SELECT tmdb_id, what, value, changed_ms, sent FROM title_marks ORDER BY what")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            marks,
+            [
+                (603, "favorite".into(), 1, 50, false),
+                (70523, "follow".into(), 2, 40, false),
+                (603, "rating".into(), 8, 2, true),
+                (603, "watchlist".into(), 1, 60, false),
+            ]
+        );
     }
 }

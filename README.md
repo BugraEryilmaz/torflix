@@ -4,7 +4,7 @@
 
 Created in [T3 Code](https://t3.codes).
 
-Torflix is a planned native Rust and GPUI desktop app for watching movies and series from torrents. It works independently on each device. Profiles can optionally sync watched status and resume positions through a self-hosted Rust service. Desktop updates come directly from GitHub Releases.
+Torflix is a planned native Rust and GPUI desktop app for watching movies and series from torrents. It works independently on each device. Profiles can optionally sync watched status, resume positions, follows, lists and preferences through a self-hosted Rust service. Desktop updates come directly from GitHub Releases.
 
 ## Project plan
 

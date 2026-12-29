@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use torflix_core::DeviceSettings;
-use torflix_core::catalog::{CatalogEpisode, CatalogTitle, ids};
+use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
 use torflix_providers::Http;
 use torflix_providers::search::{self, Event as SearchEvent, Request};
 use torflix_store::SavedCatalog;
@@ -49,6 +49,13 @@ impl Live {
             saved: sources::Saved::load(credentials),
             device: device.clone(),
         };
+    }
+
+    /// Look a title up by its TMDB number. `None` without a TMDB token.
+    pub fn title(&self, kind: TitleKind, id: u64) -> Option<crate::sync::LookedUp> {
+        let key = self.keys.lock().unwrap().tmdb.clone()?;
+        let found = torflix_providers::meta::lookup(&self.http, &key, kind, id);
+        Some(found.map_err(|e| e.to_string()))
     }
 }
 
