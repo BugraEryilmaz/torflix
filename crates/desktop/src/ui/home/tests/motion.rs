@@ -1489,6 +1489,63 @@ fn a_pressed_control_lets_the_bar_go(cx: &mut TestAppContext) {
     }
 }
 
+/// A bar that fades out from under a pointer at rest is gone, and a key with
+/// the pointer there shows it for its while.
+#[gpui::test]
+fn a_bar_that_faded_stays_away(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let _sent = super::fake_session(&shell, cx);
+    super::snapshot(&shell, cx, 0., 30., 1500.);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    press(cx, "f");
+    let bar = |cx: &mut VisualTestContext| cx.update(|w, cx| shell.read(cx).bar_visible(w, cx));
+    let seek = cx.debug_bounds("seek").unwrap().center();
+    cx.simulate_mouse_move(seek, None, gpui::Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(3010));
+    cx.run_until_parked();
+    assert!(!bar(cx));
+    assert!(cx.debug_bounds("bar-gone").is_some(), "still fading");
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(!bar(cx));
+    }
+    assert!(cx.debug_bounds("seek").is_none());
+    let there = seek + gpui::point(gpui::px(1.), gpui::px(0.));
+    cx.simulate_mouse_move(there, None, gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(bar(cx), "a movement brings it back");
+    press(cx, "x");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(bar(cx), "a key keeps it");
+}
+
+/// A slider pressed with the mouse takes the keys from a button reached with
+/// Tab, and a press let go before the next frame holds nothing.
+#[gpui::test]
+fn a_pressed_slider_lets_the_bar_go(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx, 8);
+    let _sent = super::fake_session(&shell, cx);
+    super::snapshot(&shell, cx, 0., 30., 1500.);
+    let middle = cx.debug_bounds("video-input").unwrap().center();
+    for slider in ["seek", "volume"] {
+        press(cx, "tab");
+        press(cx, "tab");
+        shell.update_in(cx, |s, window, cx| assert!(s.control_focused(window, cx)));
+        super::click(cx, slider);
+        cx.simulate_mouse_move(middle, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        shell.update_in(cx, |s, window, cx| {
+            assert!(!s.bar_visible(window, cx), "{slider}");
+            s.show_controls(window, cx);
+        });
+        cx.run_until_parked();
+    }
+}
+
 /// Fullscreen that began by itself, or a page come back to, hides the
 /// pointer as well: no movement here is needed first.
 #[gpui::test]
