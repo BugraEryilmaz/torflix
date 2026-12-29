@@ -216,17 +216,29 @@ impl Repo<'_> {
             Some(_) => bail!("Only a series can be followed"),
             None => bail!("That title is no longer saved"),
         }
-        self.tx.execute(
+        let now = now_ms();
+        let new = self.tx.execute(
             "INSERT INTO follows (profile_id, catalog_id, added_ms) VALUES (?1, ?2, ?3)
              ON CONFLICT DO NOTHING",
-            params![profile.0, catalog, now_ms()],
+            params![profile.0, catalog, now],
         )?;
+        if new > 0 {
+            self.share_follow(profile, catalog, Some((true, now)), now)?;
+        }
         Ok(())
     }
 
     /// Stop following, which following is not offered after. The profile's
     /// marks and history stay.
     pub fn unfollow(&self, profile: ProfileId, catalog: CatalogId) -> Result<()> {
+        if self.drop_follow(profile, catalog)? {
+            self.share_follow(profile, catalog, None, now_ms())?;
+        }
+        Ok(())
+    }
+
+    /// Stop following here alone. Returns whether it was followed.
+    pub(crate) fn drop_follow(&self, profile: ProfileId, catalog: CatalogId) -> Result<bool> {
         let followed = self.tx.execute(
             "DELETE FROM follows WHERE profile_id = ?1 AND catalog_id = ?2",
             params![profile.0, catalog],
@@ -234,7 +246,7 @@ impl Repo<'_> {
         if followed > 0 {
             self.decline_follow(profile, catalog)?;
         }
-        Ok(())
+        Ok(followed > 0)
     }
 
     /// The profile does not want to follow this series: it is not offered.
@@ -277,12 +289,17 @@ impl Repo<'_> {
         prepare: Option<bool>,
         notify: bool,
     ) -> Result<()> {
-        let changed = self.tx.execute(
+        let Some(before) = self.follow_of(profile, catalog)? else {
+            bail!("That series is not followed");
+        };
+        self.tx.execute(
             "UPDATE follows SET prepare = ?3, notify = ?4 WHERE profile_id = ?1 AND catalog_id = ?2",
             params![profile.0, catalog, prepare, notify],
         )?;
-        if changed == 0 {
-            bail!("That series is not followed");
+        // What to prepare depends on the device's disk and connection.
+        if before.notify != notify {
+            let follow = Some((notify, before.added_ms));
+            self.share_follow(profile, catalog, follow, now_ms())?;
         }
         Ok(())
     }

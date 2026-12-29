@@ -381,3 +381,86 @@ fn a_full_server_points_to_running_ones_own(cx: &mut TestAppContext) {
     cx.run_until_parked();
     drop(server);
 }
+
+/// A film left part way on the other computer stands under Continue Watching
+/// here, before this one has any source of it, and the viewer's own settings
+/// come along.
+#[gpui::test]
+fn what_was_begun_on_another_computer_is_on_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync.db");
+    let server =
+        Running::start(torflix_sync_server::open(&path).unwrap(), Limits::default()).unwrap();
+    let other = Store::inline(Db::open_in_memory().unwrap());
+    library(&other, 40, 0);
+    let first = Client::new(&server.url(), None)
+        .unwrap()
+        .new_space("Desktop")
+        .unwrap();
+    let url = server.url();
+    let ada = other
+        .run_blocking(move |r| {
+            let ada = r.profiles()?[0].id;
+            let mut settings = r.profile_settings(ada)?;
+            settings.understood = vec!["tr".into()];
+            r.save_profile_settings(ada, &settings)?;
+            r.link_sync(ada, &url, &first.space, first.device)?;
+            Ok(ada)
+        })
+        .unwrap();
+    let client = Client::new(&server.url(), Some(first.credential)).unwrap();
+    sync_once(&other, ada, &client).unwrap();
+    let code = client.invite().unwrap().code;
+
+    let store = memory_store();
+    let run = |r: &torflix_store::Repo| r.create_profile("Ada");
+    store.run_blocking(run).unwrap();
+    let (shell, cx) = open_store(cx, store.clone(), 0, Some("Ada"));
+    cx.simulate_accessibility_activation();
+    shell.update_in(cx, |s, window, cx| {
+        s.show_settings_at(crate::ui::settings::Category::Sync, window, cx);
+        let panel = &mut s.settings_page.sync;
+        panel.server.text = server.url();
+        panel.have_code = true;
+        panel.invitation.text = code;
+        s.link_sync(window, cx);
+    });
+    pass(&shell, &store, cx);
+    shell.read_with(cx, |s, _| assert_eq!(s.settings.understood, ["tr"]));
+    let tree = a11y(cx);
+    assert!(
+        tree.contains("1 title from your other devices will show here once you add a TMDB token"),
+        "{tree}"
+    );
+
+    // As the sync thread does once it has looked the film up.
+    let profile = shell.read_with(cx, |s, _| s.profile.as_ref().unwrap().id);
+    store
+        .run_blocking(move |r| {
+            r.save_catalog(&film("11", "Film"), &[])?;
+            r.sync_settle(profile)
+        })
+        .unwrap();
+    shell.update_in(cx, |s, window, cx| {
+        s.synced(
+            crate::sync::Synced {
+                profile,
+                changed: true,
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        let shelf = &s.shelves[0];
+        assert_eq!((shelf.title, shelf.works.len()), ("Continue Watching", 1));
+        let card = &shelf.works[0];
+        assert_eq!(card.lines().1, "1999 · 1 h 20 min left");
+        assert!(card.work.is_none() && card.open.as_ref().unwrap().catalog.is_some());
+    });
+    assert!(!a11y(cx).contains("from your other devices"));
+    shell.update_in(cx, |s, _, cx| s.quit(cx));
+    cx.run_until_parked();
+    drop(server);
+}

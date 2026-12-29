@@ -10,8 +10,10 @@ use torflix_core::catalog::{CatalogTitle, TitleKind, ids};
 use torflix_core::policy::follow::Number;
 use torflix_core::policy::suggest::Key;
 use torflix_core::{ProfileId, WorkId};
+use torflix_sync_protocol::MarkKey;
 
 use crate::catalog::{CatalogId, CatalogLink};
+use crate::marks::{What, title_kind};
 use crate::repo::{Repo, now_ms};
 
 /// A movie or series by its TMDB identity, with what Home shows of it.
@@ -108,6 +110,22 @@ impl Repo<'_> {
         favorite: Option<bool>,
         dismissed: Option<bool>,
     ) -> Result<()> {
+        let now = now_ms();
+        if let Some(on) = favorite {
+            self.share_listed(profile, title.key(), What::Favorite, on, now)?;
+        }
+        self.put_feedback(profile, title, favorite, dismissed, now)
+    }
+
+    /// The same, here alone.
+    pub(crate) fn put_feedback(
+        &self,
+        profile: ProfileId,
+        title: &TitleRef,
+        favorite: Option<bool>,
+        dismissed: Option<bool>,
+        at_ms: i64,
+    ) -> Result<()> {
         self.tx.execute(
             "INSERT INTO title_feedback (profile_id, kind, tmdb_id, favorite, dismissed, name,
                                          year, poster, genres, updated_ms)
@@ -126,16 +144,27 @@ impl Repo<'_> {
                 title.year,
                 title.poster,
                 serde_json::to_string(&title.genres)?,
-                now_ms(),
+                at_ms,
             ],
         )?;
-        self.forget_empty_feedback(profile, title)
+        self.forget_empty_feedback(profile, title.key())
     }
 
     /// Put a title on the watchlist, or take it off. When it was liked stays
     /// what it was.
     pub fn set_watchlist(&self, profile: ProfileId, title: &TitleRef, on: bool) -> Result<()> {
         let now = now_ms();
+        self.share_listed(profile, title.key(), What::Watchlist, on, now)?;
+        self.put_watchlist(profile, title, on.then_some(now))
+    }
+
+    /// The same, here alone, with when it was put there.
+    pub(crate) fn put_watchlist(
+        &self,
+        profile: ProfileId,
+        title: &TitleRef,
+        put_ms: Option<i64>,
+    ) -> Result<()> {
         self.tx.execute(
             "INSERT INTO title_feedback (profile_id, kind, tmdb_id, watchlist_ms, name, year,
                                          poster, genres, updated_ms)
@@ -147,23 +176,23 @@ impl Repo<'_> {
                 profile.0,
                 title.kind.as_str(),
                 title.tmdb_id as i64,
-                on.then_some(now),
+                put_ms,
                 title.name,
                 title.year,
                 title.poster,
                 serde_json::to_string(&title.genres)?,
-                now,
+                put_ms.unwrap_or_default(),
             ],
         )?;
-        self.forget_empty_feedback(profile, title)
+        self.forget_empty_feedback(profile, title.key())
     }
 
-    /// Drop what is remembered of `title` once nothing is marked on it.
-    fn forget_empty_feedback(&self, profile: ProfileId, title: &TitleRef) -> Result<()> {
+    /// Drop what is remembered of a title once nothing is marked on it.
+    pub(crate) fn forget_empty_feedback(&self, profile: ProfileId, title: Key) -> Result<()> {
         self.tx.execute(
             "DELETE FROM title_feedback WHERE profile_id = ?1 AND kind = ?2 AND tmdb_id = ?3
                  AND favorite = 0 AND dismissed = 0 AND watchlist_ms IS NULL",
-            params![profile.0, title.kind.as_str(), title.tmdb_id as i64],
+            params![profile.0, title.0.as_str(), title.1 as i64],
         )?;
         Ok(())
     }
@@ -186,6 +215,23 @@ impl Repo<'_> {
                 && let Ok(id) = id.parse()
             {
                 finished.insert((kind, id), at);
+            }
+        }
+        // Finished on another device, with nothing here that plays it.
+        let mut query = self.tx.prepare_cached(
+            "SELECT v.key, v.activity_ms FROM sync_versions v
+             JOIN sync_links l ON l.profile_id = v.profile_id
+             WHERE v.profile_id = ?1 AND l.reviewing = 0 AND v.watched = 1
+                 AND v.applied_revision IS NULL",
+        )?;
+        let rows = query.query_map([profile.0], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (key, at) = row?;
+            if let Some(key) = MarkKey::parse(&key) {
+                let last = finished.entry((title_kind(&key), key.tmdb)).or_insert(at);
+                *last = at.max(*last);
             }
         }
         Ok(finished)

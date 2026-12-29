@@ -397,6 +397,27 @@ pub struct ProfileSettings {
     pub explore: Explore,
 }
 
+/// The settings that are about the viewer, and hold on each device they sync:
+/// what they understand, like and want asked. The others suit one device: its
+/// screen, sound, disk and connection.
+pub const SHARED: &[&str] = &[
+    "audio_languages",
+    "audio_description",
+    "understood",
+    "subtitles",
+    "subtitle_languages",
+    "accessibility",
+    "online_subtitles",
+    "region",
+    "genres",
+    "started",
+    "autoplay",
+    "autoplay_seconds",
+    "online_marks",
+    "format",
+    "explore",
+];
+
 impl Default for ProfileSettings {
     fn default() -> Self {
         Self {

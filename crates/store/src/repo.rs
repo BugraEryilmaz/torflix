@@ -225,6 +225,15 @@ impl<'a> Repo<'a> {
 
     pub fn save_profile_settings(&self, id: ProfileId, settings: &ProfileSettings) -> Result<()> {
         settings.validate().map_err(describe)?;
+        self.note_settings(id, &self.profile_settings(id)?, settings)?;
+        self.write_profile_settings(id, settings)
+    }
+
+    pub(crate) fn write_profile_settings(
+        &self,
+        id: ProfileId,
+        settings: &ProfileSettings,
+    ) -> Result<()> {
         self.tx.execute(
             "INSERT INTO profile_settings (profile_id, json) VALUES (?1, ?2)
              ON CONFLICT (profile_id) DO UPDATE SET json = excluded.json",

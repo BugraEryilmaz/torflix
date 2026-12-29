@@ -3,9 +3,9 @@
 //!
 //! A pass sends the profile's queued changes, applies the answers, then
 //! reads the space's records if they changed and merges them. Nothing is
-//! sent for a profile without an enabled link. Only work keys, watch state
-//! and marks such as ratings cross the network; the credential is sent as a bearer token and
-//! never logged.
+//! sent for a profile without an enabled link. Only work keys, watch state,
+//! marks such as ratings and follows, and the viewer's own settings cross the
+//! network; the credential is sent as a bearer token and never logged.
 
 use std::fmt;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use torflix_core::ProfileId;
 use torflix_store::{Store, SyncLink};
 use torflix_sync_protocol::{
     self as protocol, Change, DeleteSpace, Device, Invitation, Mark, Marks, NewSpace, Outcome,
-    Pair, Paired, Results, State,
+    Pair, Paired, Results, Setting, Settings, State,
 };
 
 /// How a request to the sync service failed.
@@ -228,6 +228,19 @@ impl Client {
         Self::json::<Marks>(Self::send(request)?).map(|answer| answer.full)
     }
 
+    /// Send changed settings, and read all the space has. `None` from a
+    /// service that does not keep settings yet.
+    pub fn settings(&self, settings: Vec<Setting>) -> Result<Option<Settings>, Error> {
+        let request = self
+            .request(Method::POST, "/v1/settings")
+            .json(&Settings { settings });
+        match Self::send(request) {
+            Ok(response) => Self::json(response).map(Some),
+            Err(Error::Refused { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// A single-use invitation for another device.
     pub fn invite(&self) -> Result<Invitation, Error> {
         Self::json(Self::send(self.request(Method::POST, "/v1/invitations"))?)
@@ -305,6 +318,12 @@ fn pass(store: &Store, profile: ProfileId, client: &Client, link: SyncLink) -> R
         }
     }
     changed |= pass_marks(store, profile, client, &mut full)?;
+    changed |= store
+        .run_blocking(move |r| r.sync_settle(profile))
+        .map_err(local)?;
+    // Last, so that what the window holds of the settings is never behind
+    // the database without it hearing that they changed.
+    changed |= pass_settings(store, profile, client)?;
     // Everything else is synced. The viewer hears that this was not.
     if full { Err(Error::Full) } else { Ok(changed) }
 }
@@ -381,6 +400,25 @@ fn pass_marks(
             .map_err(local)?;
     }
     Ok(changed)
+}
+
+/// Exchange the viewer's settings, once the first merge is reviewed.
+fn pass_settings(store: &Store, profile: ProfileId, client: &Client) -> Result<bool, Error> {
+    let unsent = store
+        .run_blocking(move |r| {
+            let ready = r.sync_link(profile)?.is_some_and(|l| !l.reviewing);
+            Ok(ready.then_some(r.unsent_settings(profile)?))
+        })
+        .map_err(local)?;
+    let Some(unsent) = unsent else {
+        return Ok(false);
+    };
+    let Some(settings) = client.settings(unsent)? else {
+        return Ok(false);
+    };
+    store
+        .run_blocking(move |r| r.receive_settings(profile, &settings))
+        .map_err(local)
 }
 
 #[cfg(test)]

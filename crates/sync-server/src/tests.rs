@@ -590,3 +590,62 @@ fn receipts_are_bounded_and_not_backed_up() {
     };
     assert_eq!((count("receipts"), count("records")), (0, 6000));
 }
+
+/// The setting changed last stands, a space holds only so many, and nobody
+/// else reads them.
+#[test]
+fn settings_are_kept_by_when_they_changed() {
+    let fixture = Fixture::new(Limits::default());
+    let (_, code) = fixture.space("Ada");
+    let ada = fixture.paired(&code, "Desktop").credential;
+    let (_, code) = fixture.space("Bo");
+    let bo = fixture.paired(&code, "Laptop").credential;
+    let setting = |name: &str, value: &str, changed_ms| Setting {
+        name: name.into(),
+        value: value.into(),
+        changed_ms,
+    };
+    let send = |token: &str, settings: Vec<Setting>| {
+        fixture
+            .request(reqwest::Method::POST, "/v1/settings", Some(token))
+            .json(&Settings { settings })
+            .send()
+            .unwrap()
+    };
+    let first = vec![
+        setting("region", "\"TR\"", 5),
+        setting("started", "true", 0),
+    ];
+    assert_eq!(ok::<Settings>(send(&ada, first.clone())).settings, first);
+    // As old or older does not replace it, newer does.
+    let sent = vec![setting("region", "null", 5), setting("started", "false", 1)];
+    let kept = vec![first[0].clone(), sent[1].clone()];
+    assert_eq!(ok::<Settings>(send(&ada, sent)).settings, kept);
+    assert_eq!(ok::<Settings>(send(&ada, Vec::new())).settings, kept);
+    assert!(ok::<Settings>(send(&bo, Vec::new())).settings.is_empty());
+
+    for bad in [
+        setting("Region", "1", 1),
+        setting("region", &"x".repeat(1001), 1),
+        setting("region", "1", -1),
+    ] {
+        assert_eq!(send(&ada, vec![bad]).status(), StatusCode::BAD_REQUEST);
+    }
+    let many = |prefix: &str, count: usize| -> Vec<Setting> {
+        (0..count)
+            .map(|i| {
+                let name = format!("{prefix}{}{}", (b'a' + (i / 26) as u8) as char, {
+                    (b'a' + (i % 26) as u8) as char
+                });
+                setting(&name, "1", 1)
+            })
+            .collect()
+    };
+    let all: Settings = ok(send(&ada, many("m", MAX_SETTINGS)));
+    assert_eq!(all.settings.len(), MAX_SETTINGS);
+    let status = send(&ada, many("n", MAX_SETTINGS + 1)).status();
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    // What a full space has still changes.
+    let all: Settings = ok(send(&ada, vec![setting("region", "\"DE\"", 9)]));
+    assert!(all.settings.contains(&setting("region", "\"DE\"", 9)));
+}

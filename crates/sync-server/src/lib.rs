@@ -30,13 +30,14 @@ use sha2::{Digest, Sha256};
 use torflix_sync_protocol as protocol;
 use torflix_sync_protocol::{
     Change, Changes, DeleteSpace, Device, Invitation, Mark, Marks, NewSpace, OpResult, Outcome,
-    Pair, Paired, Record, Results, State as SpaceState,
+    Pair, Paired, Record, Results, Setting, Settings, State as SpaceState,
 };
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_marks.sql"),
     include_str!("../migrations/0003_open_spaces.sql"),
+    include_str!("../migrations/0004_settings.sql"),
 ];
 
 /// How long an invitation from another device stays valid.
@@ -834,6 +835,57 @@ async fn save_marks(
     }))
 }
 
+/// Keep the settings sent that are newer than the space's, and answer with
+/// all it has.
+async fn settings(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(sent): Json<Settings>,
+) -> Result<Json<Settings>, Failure> {
+    let caller = authenticate(&service, &headers)?;
+    if sent.settings.len() > protocol::MAX_SETTINGS {
+        return Err(Failure(StatusCode::PAYLOAD_TOO_LARGE, "too many settings"));
+    }
+    if let Some(why) = sent.settings.iter().find_map(Setting::invalid) {
+        return Err(Failure(StatusCode::BAD_REQUEST, why));
+    }
+    let mut db = service.db();
+    let tx = db.transaction()?;
+    for setting in &sent.settings {
+        // One more than a space keeps is passed over.
+        tx.execute(
+            "INSERT INTO settings (space_id, name, value, changed_ms)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE EXISTS (SELECT 1 FROM settings WHERE space_id = ?1 AND name = ?2)
+                 OR (SELECT count(*) FROM settings WHERE space_id = ?1) < ?5
+             ON CONFLICT (space_id, name) DO UPDATE SET value = excluded.value,
+                 changed_ms = excluded.changed_ms
+             WHERE excluded.changed_ms > changed_ms",
+            params![
+                caller.space,
+                setting.name,
+                setting.value,
+                setting.changed_ms,
+                protocol::MAX_SETTINGS as i64
+            ],
+        )?;
+    }
+    let settings = tx
+        .prepare_cached(
+            "SELECT name, value, changed_ms FROM settings WHERE space_id = ?1 ORDER BY name",
+        )?
+        .query_map([caller.space], |r| {
+            Ok(Setting {
+                name: r.get(0)?,
+                value: r.get(1)?,
+                changed_ms: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.commit()?;
+    Ok(Json(Settings { settings }))
+}
+
 async fn invitations(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
@@ -960,6 +1012,7 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/v1/state", get(state))
         .route("/v1/changes", post(changes))
         .route("/v1/marks", get(marks).post(save_marks))
+        .route("/v1/settings", post(settings))
         .route("/v1/invitations", post(invitations))
         .route("/v1/devices", get(devices))
         .route("/v1/devices/{id}", delete(revoke))

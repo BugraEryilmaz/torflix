@@ -413,7 +413,10 @@ fn main() {
         };
         // Watch sync runs only for profiles the viewer linked, and not in timed
         // probe runs.
-        let syncer = (!timed).then(|| sync::Syncer::start(store.clone()));
+        let syncer = live.clone().map(|live| {
+            let look_up = Box::new(move |kind, id| live.title(kind, id));
+            sync::Syncer::start(store.clone(), look_up)
+        });
         // Timed probe runs measure playback alone.
         let updater = if !timed {
             updates::Updater::start(&paths, device.updates, relaunch)

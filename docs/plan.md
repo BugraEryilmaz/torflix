@@ -35,7 +35,7 @@ A profile owns its follows, progress, recommendation feedback, preferred languag
 
 Pair a profile on the desktop with the corresponding profile on the MacBook. Pause an episode on one, then open the other to see the same episode in Continue Watching. Finishing it updates Up Next on both devices. Each device chooses its own playable source, language, quality and framing.
 
-The proposed [sync service](sync.md) at `https://torflix.thiscord.com.tr` exchanges watched and unwatched status plus resume positions for matched movies and episodes. Explain exactly what is shared before pairing. Keep detailed viewing events, follows, suggestions, settings, torrents and downloads local. The VPS operator can see the synced identifiers and progress.
+The proposed [sync service](sync.md) at `https://torflix.thiscord.com.tr` exchanges watched and unwatched status plus resume positions for matched movies and episodes. Explain exactly what is shared before pairing. It also shares [follows, the watchlist, favorites, ratings and the viewer's own settings](watch-sync.md#what-is-shared). Keep detailed viewing events, suggestions, the device's settings, torrents and downloads local. The VPS operator can see the synced identifiers and progress.
 
 Playback and local checkpoints continue during an outage. Show the last successful sync, pending changes, retry and unlink actions. Never jump an active player to a position received from another device.
 

@@ -17,7 +17,7 @@ use torflix_store::{CatalogLink, Repo, TitleRef};
 
 use crate::background::readiness::shows;
 use crate::recommend;
-use crate::ui::home::Shell;
+use crate::ui::home::{CONTINUING, Shell};
 use crate::ui::library::{Badge, Open, Saved, TRANSIENT, Work};
 use crate::ui::settings::TMDB;
 use crate::ui::status::{air_day, capital, day, of};
@@ -92,6 +92,32 @@ pub(crate) fn load(
         let title = titles.get(&work.id);
         title.is_none_or(|(_, title)| !stopped.contains(&title.key()))
     });
+    for (link, title, progress) in r.begun_elsewhere(profile, CONTINUING)? {
+        if stopped.contains(&title.key()) {
+            continue;
+        }
+        let detail = match link.episode {
+            Some(number) => {
+                let catalog = r.catalog(link.id)?;
+                let episode = catalog.as_ref().and_then(|c| find(&c.episodes, number));
+                episode_name(number, episode.map_or("", |e| e.name.as_str()))
+            }
+            None => title.year.map(|y| y.to_string()).unwrap_or_default(),
+        };
+        let mut card = Work::opening(
+            card_id(13, title.key(), link.episode),
+            &title.name.clone(),
+            detail,
+            Open {
+                title,
+                catalog: Some(link.id),
+                episode: link.episode,
+            },
+        );
+        card.played = progress.resume_at();
+        card.duration = progress.duration_ms.map(|d| d as f64 / 1000.);
+        saved.elsewhere.push((progress.last_played_ms, card));
+    }
     let device = r.device_settings()?;
     let allowed = device.torrents_allowed;
     let followed: HashMap<i64, crate::background::readiness::Show> =
@@ -178,6 +204,18 @@ pub(crate) fn load(
                         None if fresh => Badge::new("New · Not followed", Tone::Quiet),
                         None => Badge::new("Not followed", Tone::Quiet),
                     };
+                    // Begun on another device: Continue Watching has it.
+                    let begun = saved.elsewhere.iter_mut().find(|(_, card)| {
+                        let open = card.open.as_ref();
+                        open.is_some_and(|o| o.catalog == Some(id) && o.episode == next)
+                    });
+                    if let Some((_, card)) = begun {
+                        if let Some(show) = followed.get(&id) {
+                            let said = of(show, now);
+                            card.badge = Some(Badge::new(said.short, said.tone));
+                        }
+                        continue;
+                    }
                     let card = match work {
                         // Continue Watching already shows it, and says there
                         // how ready it is to go on.
@@ -735,6 +773,7 @@ impl Shell {
             let saved = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| match saved {
                 Ok(()) => {
+                    shell.sync_command(crate::sync::Command::Nudge);
                     shell.refresh(None, window, cx);
                     // Liking a title adds a seed: fetch its related titles.
                     shell.refresh_suggestions(window, cx);
@@ -814,7 +853,10 @@ impl Shell {
             let saved = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| {
                 match saved {
-                    Ok(()) => shell.refresh(None, window, cx),
+                    Ok(()) => {
+                        shell.sync_command(crate::sync::Command::Nudge);
+                        shell.refresh(None, window, cx);
+                    }
                     Err(e) => shell.report(format!("Not saved: {e:#}"), cx),
                 }
                 shell.load_marks(cx);

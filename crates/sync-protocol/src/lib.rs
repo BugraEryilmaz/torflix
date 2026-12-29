@@ -5,9 +5,9 @@
 //!
 //! A record is the current watch state of one movie or episode in a space.
 //! Only the work key, position, duration, watched flag, last activity time,
-//! generation and revision are shared, and for a [`Mark`] its key, kind,
-//! value and times. Titles, sources, files, searches and settings stay on
-//! the device.
+//! generation and revision are shared, for a [`Mark`] its key, kind, value
+//! and times, and the viewer's own [`Setting`]s. Titles, sources, files,
+//! searches and the device's settings stay on the device.
 
 use serde::{Deserialize, Serialize};
 
@@ -236,6 +236,12 @@ pub const OPINION: &str = "opinion";
 pub const HIDDEN: &str = "hidden";
 /// A title not to be suggested for so many days.
 pub const LATER: &str = "later";
+/// A series the viewer follows: 1, or 2 without notifications of it.
+pub const FOLLOW: &str = "follow";
+/// A title on the watchlist.
+pub const WATCHLIST: &str = "watchlist";
+/// A favorite.
+pub const FAVORITE: &str = "favorite";
 
 /// What a mark is on: a movie, a series, or one of its episodes. A series
 /// is `tmdb:tv:1399`, the others are written as work keys are.
@@ -290,8 +296,8 @@ const LATEST_MS: i64 = 253_402_300_799_999;
 pub struct Mark {
     pub key: String,
     /// [`RATING`], [`SEEN`], [`STOPPED`], [`OPINION`], [`HIDDEN`],
-    /// [`LATER`], or a kind added later, which a device that does not know
-    /// it leaves alone.
+    /// [`LATER`], [`FOLLOW`], [`WATCHLIST`], [`FAVORITE`], or a kind added
+    /// later, which a device that does not know it leaves alone.
     pub what: String,
     /// 0 takes the mark back.
     pub value: u32,
@@ -332,6 +338,44 @@ pub struct Marks {
     /// space. The others were kept.
     #[serde(default)]
     pub full: bool,
+}
+
+/// The most settings a space keeps, and one request may carry.
+pub const MAX_SETTINGS: usize = 64;
+
+/// One of the viewer's settings, such as their languages. The one changed
+/// last stands, whole. Of two changed at the same time the space's does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setting {
+    /// A device leaves alone what it does not know.
+    pub name: String,
+    /// As JSON.
+    pub value: String,
+    /// When it was changed, or 0 if that was not noted.
+    pub changed_ms: i64,
+}
+
+impl Setting {
+    /// Why the service refuses it, if it does.
+    pub fn invalid(&self) -> Option<&'static str> {
+        let word = |b: u8| b.is_ascii_lowercase() || b == b'_';
+        if self.name.is_empty() || self.name.len() > 32 || !self.name.bytes().all(word) {
+            Some("bad setting name")
+        } else if self.value.len() > 1000 {
+            Some("setting too long")
+        } else if !(0..=LATEST_MS).contains(&self.changed_ms) {
+            Some("bad setting time")
+        } else {
+            None
+        }
+    }
+}
+
+/// `POST /v1/settings`: this device's changed settings, answered with all
+/// the space has. A service from before settings answers 404.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub settings: Vec<Setting>,
 }
 
 /// Why a change to a work new to a full space is [`Outcome::Invalid`].

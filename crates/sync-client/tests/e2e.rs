@@ -737,7 +737,104 @@ fn a_fast_clock_and_a_late_import_do_not_win() {
     assert_eq!(ratings(&desktop), ratings(&laptop));
 }
 
-/// A service from before marks keeps syncing what it knows.
+/// A new computer ends up with what the first follows, keeps for later and
+/// chose, and what changes on either reaches the other.
+#[test]
+fn follows_lists_and_settings_reach_a_new_device() {
+    use torflix_core::ProfileSettings;
+    use torflix_store::TitleRef;
+
+    let server = Server::start();
+    let mut desktop = Device::new("Ada");
+    let ada = desktop.profile;
+    desktop
+        .store
+        .run_blocking(move |r| {
+            let show = r.catalog_by_id(ids::TMDB_TV, "70523")?.unwrap();
+            r.follow(ada, show)?;
+            let later = title(TitleKind::Movie, "Later", ids::TMDB_MOVIE, "12");
+            r.set_watchlist(ada, &TitleRef::of_catalog(&later).unwrap(), true)?;
+            let settings = ProfileSettings {
+                understood: vec!["en".into(), "tr".into()],
+                volume: 20,
+                ..Default::default()
+            };
+            r.save_profile_settings(ada, &settings)
+        })
+        .unwrap();
+    desktop.turn_on(&server);
+
+    // Nothing is saved on the laptop: not one title.
+    let store = Store::inline(Db::open_in_memory().unwrap());
+    let ada = store
+        .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
+        .unwrap();
+    let mut laptop = Device {
+        store,
+        profile: ada,
+        client: None,
+        credential: String::new(),
+        film: desktop.film,
+        episode: desktop.episode,
+    };
+    let code = desktop.client().invite().unwrap().code;
+    let paired = Client::new(&server.url(), None)
+        .unwrap()
+        .pair(&code, "Laptop")
+        .unwrap();
+    laptop.join(&server, paired);
+    let followed = laptop
+        .store
+        .run_blocking(move |r| {
+            assert!(!r.sync_link(ada)?.unwrap().reviewing);
+            let settings = r.profile_settings(ada)?;
+            assert_eq!(settings.understood, ["en", "tr"]);
+            assert_eq!(settings.volume, 100, "each device has its own");
+            assert_eq!(r.titles_wanted(ada)?.len(), 2);
+            r.save_catalog(
+                &title(TitleKind::Series, "Dark", ids::TMDB_TV, "70523"),
+                &[episode(1), episode(2)],
+            )?;
+            r.save_catalog(
+                &title(TitleKind::Movie, "Later", ids::TMDB_MOVIE, "12"),
+                &[],
+            )?;
+            r.sync_settle(ada)?;
+            assert!(r.feedback(ada)?[0].watchlist.is_some());
+            Ok(r.follows(ada)?[0].catalog)
+        })
+        .unwrap();
+
+    // Followed no longer, and another language, on the laptop.
+    laptop
+        .store
+        .run_blocking(move |r| {
+            r.unfollow(ada, followed)?;
+            let mut settings = r.profile_settings(ada)?;
+            settings.understood.push("de".into());
+            r.save_profile_settings(ada, &settings)
+        })
+        .unwrap();
+    laptop.sync().unwrap();
+    assert!(desktop.sync().unwrap());
+    let ada = desktop.profile;
+    desktop
+        .store
+        .run_blocking(move |r| {
+            assert!(r.follows(ada)?.is_empty());
+            let settings = r.profile_settings(ada)?;
+            assert_eq!(settings.understood, ["en", "tr", "de"]);
+            assert_eq!(settings.volume, 20);
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !laptop.sync().unwrap() && !desktop.sync().unwrap(),
+        "at rest"
+    );
+}
+
+/// A service from before marks and settings keeps syncing what it knows.
 #[test]
 fn a_service_without_marks_is_no_failure() {
     use std::io::{Read, Write};
@@ -745,15 +842,23 @@ fn a_service_without_marks_is_no_failure() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let answers = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0; 2048];
-        let read = stream.read(&mut request).unwrap();
-        stream
-            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-            .unwrap();
-        String::from_utf8_lossy(&request[..read]).into_owned()
+        let answer = || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let read = stream.read(&mut request).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .unwrap();
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        };
+        [answer(), answer()]
     });
     let client = Client::new(&url, Some("token".into())).unwrap();
     assert_eq!(client.marks(3), Ok(None));
-    assert!(answers.join().unwrap().starts_with("GET /v1/marks?after=3"));
+    assert_eq!(client.settings(Vec::new()), Ok(None));
+    let [marks, settings] = answers.join().unwrap();
+    assert!(marks.starts_with("GET /v1/marks?after=3"));
+    assert!(settings.starts_with("POST /v1/settings"));
 }

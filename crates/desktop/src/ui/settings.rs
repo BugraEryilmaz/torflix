@@ -708,7 +708,10 @@ impl Shell {
             let saved = reply.await;
             let _ = this.update(cx, |shell, cx| match saved {
                 // Preparation and quality choices change background work.
-                Ok(()) => shell.background(BackgroundCommand::Reconcile),
+                Ok(()) => {
+                    shell.background(BackgroundCommand::Reconcile);
+                    shell.sync_command(crate::sync::Command::Nudge);
+                }
                 Err(e) => {
                     if shell.profile.as_ref().map(|p| p.id) == Some(profile) {
                         shell.settings = previous;
@@ -719,6 +722,36 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Take the active profile's settings as they are saved: another device
+    /// changed them.
+    pub(crate) fn reload_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile.as_ref().map(|p| p.id) else {
+            return;
+        };
+        let before = self.settings.clone();
+        let reply = self.store.run(move |r| r.profile_settings(profile));
+        cx.spawn(async move |this, cx| {
+            let saved = reply.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.profile.as_ref().map(|p| p.id) != Some(profile) {
+                    return;
+                }
+                match saved {
+                    Ok(saved) if saved == shell.settings => {}
+                    // The viewer changed one meanwhile: read them again,
+                    // with that one saved.
+                    Ok(_) if shell.settings != before => shell.reload_settings(cx),
+                    Ok(saved) => {
+                        shell.settings = saved;
+                        cx.notify();
+                    }
+                    Err(e) => log::warn!("Cannot read settings: {e:#}"),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Give background work the current keys, sources and device settings.

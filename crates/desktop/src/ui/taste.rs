@@ -133,7 +133,7 @@ impl Marks {
                 What::Hidden => {
                     all.hidden.insert(mark.key);
                 }
-                What::Stopped | What::Later => {}
+                What::Stopped | What::Later | What::Follow | What::Watchlist | What::Favorite => {}
             }
         }
         all
@@ -436,7 +436,15 @@ impl Shell {
                 self.notice = format!("“{name}” may be suggested again").into();
             }
             // These are said elsewhere.
-            (What::Opinion | What::Hidden | What::Later, _) => {}
+            (
+                What::Opinion
+                | What::Hidden
+                | What::Later
+                | What::Follow
+                | What::Watchlist
+                | What::Favorite,
+                _,
+            ) => {}
             (What::Stopped, _) => {
                 self.marks.stopped.insert(key);
                 let leaves = match key.0 {

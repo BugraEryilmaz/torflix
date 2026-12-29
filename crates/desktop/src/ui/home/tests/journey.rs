@@ -3439,6 +3439,7 @@ fn pairing_codes_stay_out_of_the_accessibility_tree(cx: &mut TestAppContext) {
             failures: 0,
             pending: 0,
             marks: 0,
+            settings: 0,
         });
         sync.invitation_code = Some("Enter it on the other device within 9 min.".into());
         sync.invitation_value = Some("ZZ9-CODE-7781".into());
