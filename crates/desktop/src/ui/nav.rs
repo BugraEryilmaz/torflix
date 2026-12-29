@@ -30,8 +30,11 @@ impl Shell {
             return;
         }
         if self.page == Page::Player {
-            // It is not seen leaving, and may be elsewhere on coming back.
+            // It is not seen leaving or letting go of a slider, and may be
+            // elsewhere on coming back.
             self.chrome.pointer_left();
+            self.chrome.scrub = None;
+            self.chrome.volume_drag = None;
         }
         if self.page == Page::Player && self.trailer_plays() {
             // It does not play on behind another page.

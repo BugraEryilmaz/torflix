@@ -1395,6 +1395,10 @@ impl Shell {
                             {
                                 let _ = released.update(cx, |s, cx| {
                                     if s.chrome.volume_drag.take().is_some() {
+                                        // Each step showed the bar a while longer.
+                                        if !s.chrome.pointer_in_bar {
+                                            s.bar_until = None;
+                                        }
                                         s.pointer_stirred(window, cx);
                                         cx.notify();
                                     }
@@ -2573,8 +2577,11 @@ impl Shell {
         };
         // Windows tells of a pointer gone to another screen in this way only.
         let over = window.is_window_hovered();
-        if std::mem::replace(&mut self.chrome.over_window, over) && !over {
-            self.chrome.pointer_left();
+        if std::mem::replace(&mut self.chrome.over_window, over)
+            && !over
+            && self.chrome.pointer_left()
+        {
+            self.bar_until = None;
         }
         let bar = self.bar_layer(window, cx);
         self.clear_subtitles(bar.is_some(), window);
