@@ -2387,7 +2387,12 @@ impl Shell {
                 });
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     let _ = shell.update(cx, |s, cx| match phase {
-                        DispatchPhase::Capture => s.pointer_at(event.position, window, cx),
+                        DispatchPhase::Capture if s.bar_visible(window, cx) => {
+                            s.pointer_at(event.position, window, cx)
+                        }
+                        // It brings back no bar that is gone or fading: the
+                        // bar would come between the press and its click.
+                        DispatchPhase::Capture => s.pointer_stirred(window, cx),
                         DispatchPhase::Bubble => s.keys_to_picture(window, cx),
                     });
                 });
