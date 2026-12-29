@@ -159,7 +159,7 @@ impl Repo<'_> {
     /// Bring follows, watchlist and favorites here in line with the marks.
     /// What a title is needed for waits until one is saved. Returns whether
     /// anything changed.
-    fn apply_lists(&self, profile: ProfileId) -> Result<bool> {
+    pub(crate) fn apply_lists(&self, profile: ProfileId) -> Result<bool> {
         let mut changed = false;
         for listed in self.listed(profile)? {
             if self.holds(profile, &listed)? {

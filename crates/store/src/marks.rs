@@ -405,20 +405,27 @@ impl Repo<'_> {
         }
         if !stops.is_empty() {
             for title in self.history(profile, now_ms())? {
-                if title.stopped
-                    && title.following
-                    && let Some(&at) = stops.get(&title.key)
-                    && self
-                        .follow_changed(profile, title.key)?
-                        .is_none_or(|f| f <= at)
-                    && let Some(id) =
-                        self.catalog_by_id(ids::tmdb(title.key.0), &title.key.1.to_string())?
-                {
-                    self.drop_follow(profile, id)?;
-                    self.share_follow(profile, id, None, at)?;
+                let Some(&at) = stops.get(&title.key).filter(|_| title.stopped) else {
+                    continue;
+                };
+                // A follow may still wait for its title, so the mark goes
+                // first, and what is followed here goes by it.
+                let follow = self.follow_mark(profile, title.key)?;
+                if follow.is_some_and(|(value, changed)| value > 0 && changed <= at) {
+                    let mark = Mark {
+                        key: title.key,
+                        episode: None,
+                        what: What::Follow,
+                        value: 0,
+                        at_ms: at,
+                        name: None,
+                        year: None,
+                    };
+                    self.write_mark(profile, &mark, at)?;
                 }
             }
         }
+        changed |= self.apply_lists(profile)?;
         self.tx.execute(
             "UPDATE sync_links SET marks_revision = ?2 WHERE profile_id = ?1",
             params![profile.0, marks.revision as i64],
@@ -426,15 +433,16 @@ impl Repo<'_> {
         Ok(changed)
     }
 
-    /// When the profile last followed a series or stopped following it.
-    fn follow_changed(&self, profile: ProfileId, key: Key) -> Result<Option<i64>> {
+    /// The mark of whether the profile follows a series, with when it last
+    /// followed it or stopped following it.
+    fn follow_mark(&self, profile: ProfileId, key: Key) -> Result<Option<(u32, i64)>> {
         Ok(self
             .tx
             .query_row(
-                "SELECT changed_ms FROM title_marks WHERE profile_id = ?1 AND kind = ?2
+                "SELECT value, changed_ms FROM title_marks WHERE profile_id = ?1 AND kind = ?2
                      AND tmdb_id = ?3 AND episode = -1 AND what = 'follow'",
                 params![profile.0, key.0.as_str(), key.1 as i64],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }

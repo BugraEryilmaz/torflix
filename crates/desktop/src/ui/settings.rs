@@ -701,9 +701,10 @@ impl Shell {
             return;
         }
         let previous = std::mem::replace(&mut self.settings, next.clone());
+        let before = previous.clone();
         let reply = self
             .store
-            .run(move |r| r.save_profile_settings(profile, &next));
+            .run(move |r| r.change_profile_settings(profile, &before, &next));
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
             let _ = this.update(cx, |shell, cx| match saved {

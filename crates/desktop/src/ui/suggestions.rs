@@ -209,14 +209,14 @@ pub(crate) fn load(
                         let open = card.open.as_ref();
                         open.is_some_and(|o| o.catalog == Some(id) && o.episode == next)
                     });
-                    if let Some((_, card)) = begun {
+                    let begun = begun.map(|(_, card)| {
                         if let Some(show) = followed.get(&id) {
                             let said = of(show, now);
                             card.badge = Some(Badge::new(said.short, said.tone));
                         }
-                        continue;
-                    }
+                    });
                     let card = match work {
+                        _ if begun.is_some() => None,
                         // Continue Watching already shows it, and says there
                         // how ready it is to go on.
                         Some(work) if continuing.contains(&work.id) => {

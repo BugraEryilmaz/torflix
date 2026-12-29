@@ -19,7 +19,7 @@ use torflix_core::ProfileId;
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind};
 use torflix_core::policy::suggest::Key;
 use torflix_store::Store;
-use torflix_sync_client::{Client, Error, sync_once};
+use torflix_sync_client::{Client, sync_once};
 
 /// How often linked profiles sync with nothing else happening.
 const PERIOD: Duration = Duration::from_secs(60);
@@ -163,7 +163,8 @@ impl Titles {
             match saved {
                 Ok(()) => {
                     self.saved += 1;
-                    self.of.insert(profile);
+                    // Each of them may have waited for it.
+                    self.of.extend(profiles);
                     return true;
                 }
                 Err(e) => {
@@ -275,8 +276,9 @@ fn run(
             };
             due.insert(profile, Instant::now() + backoff(failures));
             ran.insert(profile, Instant::now());
-            // A full space still took in what the other devices sent.
-            let changed = outcome.unwrap_or_else(|e| e == Error::Full);
+            // What arrived before a pass failed is saved, and is not told
+            // of again.
+            let changed = outcome.unwrap_or(true);
             let _ = events.try_send(Synced { profile, changed });
         }
         due.retain(|profile, _| on.contains(profile) && credentials.contains_key(profile));

@@ -189,6 +189,62 @@ fn a_series_followed_again_after_it_was_stopped_stays_followed() {
     assert_eq!(follows.len(), 1);
 }
 
+/// A device from before follows were shared says only that a series was
+/// stopped. That holds for a follow whose title is still to be looked up.
+#[test]
+fn a_stop_reaches_a_follow_that_waits_for_its_title() {
+    let (mut db, ada) = device();
+    let mark = |what: &str, changed_ms| protocol::Mark {
+        key: format!("tmdb:tv:{}", DARK.1),
+        what: what.into(),
+        value: 1,
+        at_ms: changed_ms,
+        changed_ms,
+    };
+    db.transaction(|r| {
+        for mark in [mark(protocol::FOLLOW, 5), mark(protocol::STOPPED, 6)] {
+            let marks = protocol::Marks {
+                marks: vec![mark],
+                revision: 1,
+                full: false,
+            };
+            r.receive_marks(ada, &marks)?;
+        }
+        save(r, DARK, "Dark")?;
+        r.sync_settle(ada)?;
+        assert!(r.follows(ada)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The window may not have heard yet what another device changed.
+#[test]
+fn a_changed_setting_leaves_the_others_as_they_came() {
+    let (mut db, ada) = device();
+    db.transaction(|r| {
+        let before = r.profile_settings(ada)?;
+        let arrived = protocol::Settings {
+            settings: vec![protocol::Setting {
+                name: "understood".into(),
+                value: r#"["tr"]"#.into(),
+                changed_ms: 5,
+            }],
+        };
+        r.receive_settings(ada, &arrived)?;
+        let after = ProfileSettings {
+            volume: 40,
+            ..before.clone()
+        };
+        r.change_profile_settings(ada, &before, &after)?;
+        let saved = r.profile_settings(ada)?;
+        assert_eq!((saved.understood[0].as_str(), saved.volume), ("tr", 40));
+        assert!(r.unsent_settings(ada)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn what_was_begun_elsewhere_is_known_once_its_title_is_saved() {
     let (mut db, ada) = device();

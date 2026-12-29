@@ -347,7 +347,7 @@ fn summary(link: &SyncLink) -> String {
         Some(at) => format!("Last synced {}.", ago(at)),
         None => "Not synced yet.".into(),
     });
-    match link.pending + link.marks {
+    match link.pending + link.marks + link.settings {
         0 => {}
         1 => parts.push("1 change waiting.".into()),
         n => parts.push(format!("{n} changes waiting.")),

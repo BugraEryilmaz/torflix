@@ -319,6 +319,60 @@ fn home_lists_next_new_and_coming_episodes_offline(cx: &mut TestAppContext) {
     });
 }
 
+/// An episode begun on another device is under Continue Watching alone, and
+/// a later one of its series is still news.
+#[gpui::test]
+fn an_episode_begun_elsewhere_leaves_newer_ones_on_home(cx: &mut TestAppContext) {
+    let now = torflix_store::now_ms();
+    let (store, ada) = ada_store(false);
+    store
+        .run_blocking(move |r| {
+            let coastline = r.save_catalog(
+                &series("Coastline", "100"),
+                &[
+                    episode(1, "Pilot", Some("2020-01-01"), None),
+                    episode(2, "The Pier", None, Some(now - 2 * DAY)),
+                ],
+            )?;
+            r.follow(ada, coastline)?;
+            let find = Find {
+                release: "Coastline.S01E02.1080p.WEB".into(),
+                quality: "1080p".into(),
+                providers: vec!["torznab".into()],
+                info_hash: None,
+                found_ms: now,
+            };
+            r.save_find(coastline, (1, 2), &find)?;
+            r.link_sync(ada, "https://sync.example", "Home", 1)?;
+            r.finish_review(ada, &Default::default())?;
+            let begun = torflix_sync_protocol::Record {
+                key: torflix_sync_protocol::episode_key(100, 1, 1),
+                revision: 1,
+                generation: 0,
+                position_ms: 600_000,
+                duration_ms: Some(2_400_000),
+                watched: false,
+                activity_ms: now,
+            };
+            let state = torflix_sync_protocol::State {
+                revision: 1,
+                records: vec![begun],
+            };
+            r.sync_merge(ada, &state, None)
+        })
+        .unwrap();
+    let (shell, cx) = open_store(cx, store, 0, Some("Ada"));
+    assert_eq!(
+        shelf_titles(&shell, cx),
+        ["Continue Watching", "Newly Available", "Library"]
+    );
+    let begun = label(&shell, cx, "Continue Watching", "Coastline");
+    assert!(
+        begun.contains("S1 E1 · Pilot") && begun.contains("25% watched"),
+        "{begun}"
+    );
+}
+
 /// Up Next leads with what can be watched now. An episode nothing was found
 /// for waits behind one with a source, however recently its series was
 /// watched.
