@@ -29,6 +29,10 @@ impl Shell {
         if page == self.page {
             return;
         }
+        if self.page == Page::Player {
+            // It is not seen leaving, and may be elsewhere on coming back.
+            self.chrome.pointer_left();
+        }
         if self.page == Page::Player && self.trailer_plays() {
             // It does not play on behind another page.
             self.send(torflix_player::Action::Quit);

@@ -2,7 +2,8 @@
 //! controls: the bar and the side panels float over it. The bar shows while
 //! the pointer is in the bottom of the page, for a few seconds after a key,
 //! and while a panel is open. In fullscreen the pointer hides after a few
-//! seconds without moving.
+//! seconds without moving, and the bar with it. Subtitles stand above the
+//! bar while it is there.
 //!
 //! On Windows GPUI draws above the window's child windows (see
 //! `vendor/gpui_renderer_d3d11`), and the window is transparent where the
@@ -21,6 +22,7 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size,
 };
 use torflix_core::policy::tracks::SubtitleControl;
+use torflix_core::settings::SUBTITLE_LIFT_MAX;
 use torflix_player::{Action, Edge, TrackKind, clock, shortcut};
 
 use crate::ui::card::{ACCENT, MUTED};
@@ -37,6 +39,9 @@ const CURSOR_TIMEOUT: Duration = Duration::from_secs(3);
 /// The bottom of the page that shows the bar when the pointer is in it, at
 /// 100% text. It grows with the text size, as the bar does.
 pub const BAR_ZONE: f32 = 150.;
+/// What the bar's title, slider and buttons take of that: above them is only
+/// its shade.
+const BAR_ROWS: f32 = 110.;
 
 /// The time over the seek bar is this wide.
 const TIP: Pixels = px(56.);
@@ -52,6 +57,13 @@ fn framed(picture: Arc<RenderImage>) -> (Size<Pixels>, Arc<RenderImage>) {
 
 fn bar_zone(window: &Window) -> Pixels {
     window.rem_size() * (BAR_ZONE / 16.)
+}
+
+/// How much of the window the bar's rows cover, in percent.
+fn bar_covers(window: &Window) -> u8 {
+    let rows = window.rem_size() * (BAR_ROWS / 16.);
+    let share = rows / window.viewport_size().height.max(px(1.));
+    (share * 100.).ceil().clamp(0., 90.) as u8
 }
 
 /// The side panel over the video.
@@ -209,6 +221,13 @@ fn drawn_as(
 }
 
 impl Chrome {
+    /// The pointer is over no part of the bar any more, though nothing moved
+    /// it off. Whether it was.
+    pub(crate) fn pointer_left(&mut self) -> bool {
+        self.hover = None;
+        std::mem::take(&mut self.pointer_in_bar)
+    }
+
     /// Under a list on the opening card: its keys, and whether there is
     /// more of it than is seen.
     pub(crate) fn list_hint(&self, cx: &Context<Shell>) -> gpui::Div {
@@ -431,6 +450,13 @@ impl Shell {
             Action::Windowed if window.is_fullscreen() => window.toggle_fullscreen(),
             Action::Windowed => {}
             Action::Bars => self.look_for_bars(cx),
+            // Where they stand is the profile's, so the next title has it too.
+            Action::Subtitle(by) => {
+                let lift = i32::from(self.settings.subtitle_lift) + by;
+                let lift = lift.clamp(0, SUBTITLE_LIFT_MAX.into()) as u8;
+                self.change_profile(move |s| s.subtitle_lift = lift, window, cx);
+                self.send(Action::SubtitleLift(lift));
+            }
             action => {
                 let starting = self.settings.volume;
                 if let Some(session) = self.session.as_mut() {
@@ -540,6 +566,7 @@ impl Shell {
             || self.control_focused(window, cx)
             || self.chrome.pointer_in_bar
             || self.chrome.scrub.is_some()
+            || self.chrome.volume_drag.is_some()
             // Before the picture there is nothing to seek or pause: the
             // opening card has the screen until the pointer or Tab asks.
             || (!self.opening() && self.bar_until.is_some_and(|until| now < until))
@@ -588,8 +615,18 @@ impl Shell {
     ) {
         if self.chrome.pointer_in_bar != in_bar {
             self.chrome.pointer_in_bar = in_bar;
+            // Moved off the bar it goes at once, also after a press on it.
+            if !in_bar {
+                self.bar_until = None;
+            }
             cx.notify();
         }
+        self.pointer_stirred(window, cx);
+    }
+
+    /// The mouse was moved or pressed anywhere on the player page, whatever
+    /// lies there: the quiet spell starts again.
+    fn pointer_stirred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_fullscreen() {
             self.chrome.cursor_task = None;
             return;
@@ -602,16 +639,21 @@ impl Shell {
     fn arm_cursor_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chrome.cursor_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CURSOR_TIMEOUT).await;
-            let _ = this.update_in(cx, |shell, window, _| {
+            let _ = this.update_in(cx, |shell, window, cx| {
                 // Over the bar and panels too: three quiet seconds hide it
                 // anywhere, and the next movement brings it back. Not while
-                // a button is held on the seek bar.
+                // a button is held on the seek bar or the volume.
                 let idle = window.is_fullscreen()
                     && shell.chrome.scrub.is_none()
+                    && shell.chrome.volume_drag.is_none()
                     && shell.page == crate::ui::home::Page::Player;
                 if idle {
                     shell.chrome.cursor_hides += 1;
                     crate::platform::cursor::hide_until_moved();
+                    // A bar it rested on goes with it.
+                    if shell.chrome.pointer_left() {
+                        cx.notify();
+                    }
                 }
                 shell.chrome.cursor_task = None;
             });
@@ -2278,6 +2320,54 @@ impl Shell {
         }
     }
 
+    /// Subtitles stand above the bar while it is drawn, and where they were
+    /// once it is gone.
+    fn clear_subtitles(&mut self, bar: bool, window: &Window) {
+        let opening = self.opening();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let mut tracks = session.state.tracks.iter();
+        let shown = tracks.any(|t| t.kind == TrackKind::Subtitle && t.selected);
+        let covered = match bar && shown && !opening {
+            true => bar_covers(window),
+            false => 0,
+        };
+        if std::mem::replace(&mut session.covered, covered) != covered {
+            self.send(Action::Covered(covered));
+        }
+    }
+
+    /// Hears the mouse wherever it is on the page, before what lies there
+    /// does, and after it gives the keys back to the picture: a control
+    /// pressed with the mouse would keep the bar up, and take the next Space.
+    /// Goes before everything else on the page.
+    fn mouse_watch(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let shell = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let moved = shell.clone();
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = moved.update(cx, |s, cx| s.pointer_stirred(window, cx));
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                    let _ = shell.update(cx, |s, cx| match phase {
+                        DispatchPhase::Capture => s.pointer_stirred(window, cx),
+                        DispatchPhase::Bubble if s.control_focused(window, cx) => {
+                            s.player_focus.focus(window, cx);
+                            cx.notify();
+                        }
+                        DispatchPhase::Bubble => {}
+                    });
+                });
+            },
+        )
+        .size_0()
+    }
+
     /// The panel just closed, while it fades. With reduced motion it is gone
     /// at once.
     fn leaving_panel(&mut self, cx: &mut Context<Self>) -> Option<Panel> {
@@ -2466,6 +2556,12 @@ impl Shell {
                 .into_any_element(),
         };
         let bar = self.bar_layer(window, cx);
+        self.clear_subtitles(bar.is_some(), window);
+        // However it became fullscreen or came back to this page, and again
+        // after each spell: the pointer never stays because one was missed.
+        if window.is_fullscreen() && self.chrome.cursor_task.is_none() {
+            self.arm_cursor_timer(window, cx);
+        }
         let zone = bar_zone(window);
         // While it opens, a panel that would reach the card in the middle
         // stands under the card's Stop instead.
@@ -2531,6 +2627,7 @@ impl Shell {
             .on_key_down(
                 cx.listener(|this, event: &KeyDownEvent, window, cx| this.key(event, window, cx)),
             )
+            .child(self.mouse_watch(cx))
             // The video fills the page whatever floats over it.
             .child(
                 div()

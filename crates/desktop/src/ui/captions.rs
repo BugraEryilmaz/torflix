@@ -11,7 +11,7 @@ use gpui::{
 use torflix_core::policy::tracks::{
     SubtitleControl, Track, TrackKind, choose_subtitle, follow_audio, missing,
 };
-use torflix_core::settings::{SubtitleMode, language_name};
+use torflix_core::settings::{SUBTITLE_LIFT_MAX, SUBTITLE_LIFT_STEP, SubtitleMode, language_name};
 use torflix_core::{ProfileSettings, TrackRule, WorkId};
 use torflix_player::{Action, AddSubtitle, Snapshot, SwitchStatus};
 use torflix_providers::subtitles::{
@@ -23,6 +23,9 @@ use crate::subtitles::{self, Auto};
 use crate::ui::card::MUTED;
 use crate::ui::home::{Shell, button_style};
 use crate::ui::motion;
+
+/// How far one press moves the subtitles, in percent of the picture.
+const STEP: i32 = SUBTITLE_LIFT_STEP as i32;
 
 /// Subtitle files larger than this are not subtitles.
 const MAX_LOCAL: u64 = 4 << 20;
@@ -809,13 +812,14 @@ impl Shell {
         )
     }
 
-    /// Delay, local files and online results, below the subtitle tracks.
     /// Draw subtitles at `size` percent, now and from here on.
-    fn size_subtitles(&mut self, size: u8, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn size_subtitles(&mut self, size: u8, window: &mut Window, cx: &mut Context<Self>) {
         self.change_profile(move |s| s.subtitle_size = size, window, cx);
         self.perform(Action::SubtitleSize(size), window, cx);
     }
 
+    /// Delay, position, size, local files and online results, below the
+    /// subtitle tracks.
     pub(crate) fn captions_section(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let Some(session) = &self.session else {
             return div();
@@ -862,7 +866,62 @@ impl Shell {
                     cx.listener(|this, _, w, cx| this.perform(Action::SubtitleDelayTo(0), w, cx)),
                 ),
             );
-        // Its size is the profile's, so the next title has it too.
+        // Where they stand and their size are the profile's, so the next title has it too.
+        let lift = self.settings.subtitle_lift;
+        let raised = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("subtitle-position")
+                    .debug_selector(|| "subtitle-position".into())
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(format!("Subtitles raised {lift}%")))
+                    .text_color(rgb(MUTED))
+                    .child(format!("Raised  {lift}%")),
+            )
+            .child(
+                pair().children(
+                    [
+                        (
+                            "subtitles-lower",
+                            "Lower",
+                            "Lower subtitles (Shift+↓)",
+                            -STEP,
+                        ),
+                        (
+                            "subtitles-raise",
+                            "Raise",
+                            "Raise subtitles (Shift+↑)",
+                            STEP,
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(id, text, said, by)| {
+                        let end = if by < 0 { 0 } else { SUBTITLE_LIFT_MAX };
+                        match lift == end {
+                            false => small(id, text, said)
+                                .debug_selector(move || id.into())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.perform(Action::Subtitle(by), w, cx)
+                                }))
+                                .into_any_element(),
+                            true => crate::ui::style::unavailable(
+                                id,
+                                text,
+                                if by < 0 {
+                                    "Already at the bottom"
+                                } else {
+                                    "Already at the top"
+                                },
+                            )
+                            .into_any_element(),
+                        }
+                    }),
+                ),
+            );
         let size = self.settings.subtitle_size;
         let sized =
             div()
@@ -1083,6 +1142,7 @@ impl Shell {
             .gap_3()
             .child(div().h_px().bg(rgb(0x333142)))
             .children(trouble)
+            .child(raised)
             .child(sized)
             .child(delay)
             .child(

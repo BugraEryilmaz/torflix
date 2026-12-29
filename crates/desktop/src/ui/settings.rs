@@ -7,10 +7,10 @@ use gpui::{
     SharedString, Toggled, Window, div, prelude::*, px, rgb,
 };
 use torflix_core::settings::{
-    GENRES, LANGUAGES, ORIGINAL, SUBTITLE_LIFT_MAX, SUBTITLE_LIFT_STEP, SUBTITLE_SIZES, TEXT_SIZES,
-    language_name,
+    GENRES, LANGUAGES, ORIGINAL, SUBTITLE_LIFT_STEP, SUBTITLE_SIZES, TEXT_SIZES, language_name,
 };
 use torflix_core::{DeviceSettings, Framing, ProfileSettings, SubtitleMode};
+use torflix_player::Action;
 
 use crate::background::Command as BackgroundCommand;
 use crate::platform::credentials::{Credentials, Storage};
@@ -794,7 +794,7 @@ impl Shell {
             && self.config.peers.is_empty()
             && torrent_playing
         {
-            self.send(torflix_player::Action::Quit);
+            self.send(Action::Quit);
             self.notice = "Stopped playback: torrent transfers are no longer allowed".into();
         }
         if previous.torrents_allowed && !next.torrents_allowed && self.config.peers.is_empty() {
@@ -1432,21 +1432,13 @@ impl Shell {
                 .aria_label(description)
                 .child(text)
         };
+        // These two reach what plays now as well.
+        let lift = i32::from(SUBTITLE_LIFT_STEP);
         let lift = choices()
             .items_center()
-            .child(
-                step("lift-down", "−", "Lower subtitles").on_click(cx.listener(
-                    |this, _, w, cx| {
-                        this.change_profile(
-                            |s| {
-                                s.subtitle_lift = s.subtitle_lift.saturating_sub(SUBTITLE_LIFT_STEP)
-                            },
-                            w,
-                            cx,
-                        )
-                    },
-                )),
-            )
+            .child(step("lift-down", "−", "Lower subtitles").on_click(
+                cx.listener(move |this, _, w, cx| this.perform(Action::Subtitle(-lift), w, cx)),
+            ))
             .child(
                 div()
                     .id("lift-value")
@@ -1459,18 +1451,9 @@ impl Shell {
                     .text_center()
                     .child(format!("Raised {}%", s.subtitle_lift)),
             )
-            .child(
-                step("lift-up", "+", "Raise subtitles").on_click(cx.listener(|this, _, w, cx| {
-                    this.change_profile(
-                        |s| {
-                            s.subtitle_lift =
-                                (s.subtitle_lift + SUBTITLE_LIFT_STEP).min(SUBTITLE_LIFT_MAX)
-                        },
-                        w,
-                        cx,
-                    )
-                })),
-            );
+            .child(step("lift-up", "+", "Raise subtitles").on_click(
+                cx.listener(move |this, _, w, cx| this.perform(Action::Subtitle(lift), w, cx)),
+            ));
         let volume = choices()
             .items_center()
             .child(
@@ -1498,9 +1481,7 @@ impl Shell {
                     format!("{size}%"),
                     s.subtitle_size == *size,
                 )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.change_profile(|s| s.subtitle_size = *size, w, cx)
-                })),
+                .on_click(cx.listener(move |this, _, w, cx| this.size_subtitles(*size, w, cx))),
             );
         }
         let name = self

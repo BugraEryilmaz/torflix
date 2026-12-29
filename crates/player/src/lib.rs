@@ -526,10 +526,26 @@ fn apply_framing(mpv: &Mpv, framing: &Framing, width: u32, height: u32) -> Resul
         ("video-zoom", (framing.zoom as f32 / 10.).to_string()),
         ("video-pan-x", (x as f32 / 20.).to_string()),
         ("video-pan-y", (y as f32 / 20.).to_string()),
-        ("sub-pos", (100 - framing.subtitle_lift).to_string()),
+        ("sub-pos", framing.subtitle_position().to_string()),
     ] {
         mpv.command(&["set", name, &value])
             .map_err(|e| format!("{name} {e}"))?;
+    }
+    Ok(())
+}
+
+/// Raise the subtitles as asked, or clear of the host's controls. Neither
+/// needs a picture.
+fn place_subtitles(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), String> {
+    match action {
+        Action::SubtitleLift(percent) => framing.subtitle_lift = percent.min(90).into(),
+        Action::Covered(percent) => framing.covered = percent.min(90).into(),
+        _ => {}
+    }
+    mpv.command(&["set", "sub-pos", &framing.subtitle_position().to_string()])?;
+    if let Action::SubtitleLift(percent) = action {
+        let said = format!("Subtitles raised {percent}%");
+        mpv.command(&["show-text", &said, "800"])?;
     }
     Ok(())
 }
@@ -567,9 +583,10 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
         Action::VolumeTo(percent) => set_volume(mpv, f64::from(percent)),
         Action::Mute => mpv.command(&["cycle", "mute"]),
         // The host window owns fullscreen. The video follows its element.
-        // It looks for black bars too, and answers with a cut.
-        Action::Fullscreen | Action::Windowed | Action::Bars => Ok(()),
-        Action::Quit => unreachable!(),
+        // It looks for black bars too, and answers with a cut, and it
+        // knows where the subtitles stood before.
+        Action::Fullscreen | Action::Windowed | Action::Bars | Action::Subtitle(_) => Ok(()),
+        Action::SubtitleLift(_) | Action::Covered(_) | Action::Quit => unreachable!(),
         _ => {
             let dimension = |key| mpv.get(key).parse::<u32>().map_err(|_| "Waiting for video");
             let (width, height) = (dimension("width")?, dimension("height")?);
@@ -586,14 +603,13 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
             apply_framing(mpv, &next, width, height)?;
             *framing = next;
             let status = format!(
-                "{}   {:.2}×   •   {}   •   Subtitle lift {}%",
+                "{}   {:.2}×   •   {}",
                 if next.fill { "Fill" } else { "Fit" },
                 next.scale(),
                 match next.shape((width, height), pixel(mpv)) {
                     Some(shape) if next.edges != [0; 4] => format!("Cut to {}", shape_name(shape)),
                     _ => "Not cut".into(),
                 },
-                next.subtitle_lift,
             );
             mpv.command(&["show-text", &status, "800"])
         }
@@ -1034,6 +1050,14 @@ pub unsafe fn play(
 
         match actions.try_recv() {
             Ok(Action::Quit) | Err(TryRecvError::Disconnected) => return Ok(End::Stopped),
+            // The controls come and go during a switch as well, and that is
+            // no answer to what was said last.
+            Ok(action @ (Action::Covered(_) | Action::SubtitleLift(_))) => {
+                if let Err(e) = place_subtitles(&mpv, &mut framing, action) {
+                    notice = e;
+                }
+                deadline = Instant::now();
+            }
             // Other controls wait until the switch is over.
             Ok(_) if pending.is_some() => {}
             Ok(action) => {

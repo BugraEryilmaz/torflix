@@ -31,7 +31,15 @@ pub enum Action {
     Crop(Edge, i32),
     Zoom(i32),
     Pan(i32, i32),
+    /// Raise or lower the subtitles by this many percent of the picture's
+    /// height. The host keeps where they stand, and answers with a
+    /// [`Action::SubtitleLift`].
     Subtitle(i32),
+    /// Raise the subtitles this many percent of the picture's height.
+    SubtitleLift(u8),
+    /// The host's controls cover this many percent of the window's height,
+    /// from the bottom: the subtitles stand above them meanwhile.
+    Covered(u8),
     /// Select an audio track by player ID.
     Audio(i32),
     /// Select a subtitle track by player ID, or 0 for none.
@@ -105,11 +113,18 @@ pub struct Framing {
     pub zoom: i32,
     pub pan: [i32; 2],
     pub subtitle_lift: i32,
+    /// What the host's controls cover at the bottom, in percent.
+    pub covered: i32,
 }
 
 impl Framing {
     pub fn scale(&self) -> f32 {
         2f32.powf(self.zoom as f32 / 10.)
+    }
+
+    /// Where the subtitles stand, as mpv's `sub-pos`: 100 is the bottom.
+    pub(crate) fn subtitle_position(&self) -> i32 {
+        100 - (self.subtitle_lift + self.covered).clamp(0, 90)
     }
 
     pub(crate) fn adjust(&mut self, action: Action, width: u32, height: u32) -> Result<(), String> {
@@ -135,10 +150,14 @@ impl Framing {
                 next.pan[0] = (next.pan[0] + x).clamp(-10, 10);
                 next.pan[1] = (next.pan[1] + y).clamp(-10, 10);
             }
-            Action::Subtitle(delta) => {
-                next.subtitle_lift = (next.subtitle_lift + delta).clamp(0, 90);
+            // The picture's framing: the subtitles stay where they are.
+            Action::Reset => {
+                next = Self {
+                    subtitle_lift: self.subtitle_lift,
+                    covered: self.covered,
+                    ..Self::default()
+                }
             }
-            Action::Reset => next = Self::default(),
             _ => return Ok(()),
         }
         let [left, top, right, bottom] = next.edges;
@@ -247,13 +266,34 @@ mod tests {
         f.adjust(Action::Fill, 3840, 2160).unwrap();
         f.adjust(Action::Zoom(2), 3840, 2160).unwrap();
         f.adjust(Action::Pan(1, -1), 3840, 2160).unwrap();
-        f.adjust(Action::Subtitle(5), 3840, 2160).unwrap();
+        f.subtitle_lift = 5;
         f.adjust(Action::Fit, 3840, 2160).unwrap();
         assert_eq!((f.fill, f.zoom, f.pan), (false, 0, [0, 0]));
         assert_eq!(f.edges, [0, 276, 0, 276]);
-        assert_eq!(f.subtitle_lift, 5);
         f.adjust(Action::Reset, 3840, 2160).unwrap();
-        assert_eq!(f, Framing::default());
+        let kept = Framing {
+            subtitle_lift: 5,
+            ..Framing::default()
+        };
+        assert_eq!(f, kept, "the subtitles stay where they are");
+    }
+
+    #[test]
+    fn subtitles_stand_above_the_controls_and_as_high_as_asked() {
+        let at = |subtitle_lift, covered| {
+            Framing {
+                subtitle_lift,
+                covered,
+                ..Framing::default()
+            }
+            .subtitle_position()
+        };
+        assert_eq!(at(0, 0), 100);
+        assert_eq!(at(5, 0), 95);
+        assert_eq!(at(0, 11), 89);
+        // Raising them shows while the controls are up too.
+        assert_eq!(at(5, 11), 84);
+        assert_eq!(at(90, 11), 10, "never off the top");
     }
 
     #[test]

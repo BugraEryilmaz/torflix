@@ -116,6 +116,8 @@ pub struct Session {
     pub held: Arc<AtomicBool>,
     /// The search for black bars in the picture.
     pub bars: crate::ui::bars::Search,
+    /// How much of the window the player was last told the bar covers.
+    pub covered: u8,
     /// It is a trailer: YouTube's ID of it. A trailer is not viewing. With
     /// nothing in `saving` it leaves no progress or mark, counts towards no
     /// question or offer and has no next episode, and it stops where a film
@@ -174,6 +176,7 @@ impl Session {
             opened: false,
             held: Arc::default(),
             bars: Default::default(),
+            covered: 0,
             trailer: None,
         }
     }
@@ -677,6 +680,7 @@ impl Shell {
             opened: false,
             held,
             bars: Default::default(),
+            covered: 0,
             trailer,
         });
         self.begun(window, cx);
