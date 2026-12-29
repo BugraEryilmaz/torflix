@@ -380,7 +380,7 @@ impl Repo<'_> {
     /// either, unless it was followed since. Returns whether anything here changed.
     pub fn receive_marks(&self, profile: ProfileId, marks: &protocol::Marks) -> Result<bool> {
         let mut changed = false;
-        let mut stops = HashMap::new();
+        let mut told = HashSet::new();
         for sent in &marks.marks {
             // A kind of mark this version does not know is left alone.
             let Some((mark, at)) = received(sent) else {
@@ -399,18 +399,22 @@ impl Repo<'_> {
                 ],
             )? > 0;
             changed |= new;
-            if new && mark.what == What::Stopped && mark.value > 0 {
-                stops.insert(mark.key, at);
+            if new && matches!(mark.what, What::Stopped | What::Follow) && mark.value > 0 {
+                told.insert(mark.key);
             }
         }
-        if !stops.is_empty() {
+        if !told.is_empty() {
             for title in self.history(profile, now_ms())? {
-                let Some(&at) = stops.get(&title.key).filter(|_| title.stopped) else {
+                if !title.stopped || !told.contains(&title.key) {
+                    continue;
+                }
+                let stop = self.mark_changed(profile, title.key, What::Stopped)?;
+                let Some((_, at)) = stop else {
                     continue;
                 };
                 // A follow may still wait for its title, so the mark goes
                 // first, and what is followed here goes by it.
-                let follow = self.follow_mark(profile, title.key)?;
+                let follow = self.mark_changed(profile, title.key, What::Follow)?;
                 if follow.is_some_and(|(value, changed)| value > 0 && changed <= at) {
                     let mark = Mark {
                         key: title.key,
@@ -433,15 +437,14 @@ impl Repo<'_> {
         Ok(changed)
     }
 
-    /// The mark of whether the profile follows a series, with when it last
-    /// followed it or stopped following it.
-    fn follow_mark(&self, profile: ProfileId, key: Key) -> Result<Option<(u32, i64)>> {
+    /// A mark on a title as a whole, with when it was last changed.
+    fn mark_changed(&self, profile: ProfileId, key: Key, what: What) -> Result<Option<(u32, i64)>> {
         Ok(self
             .tx
             .query_row(
                 "SELECT value, changed_ms FROM title_marks WHERE profile_id = ?1 AND kind = ?2
-                     AND tmdb_id = ?3 AND episode = -1 AND what = 'follow'",
-                params![profile.0, key.0.as_str(), key.1 as i64],
+                     AND tmdb_id = ?3 AND episode = -1 AND what = ?4",
+                params![profile.0, key.0.as_str(), key.1 as i64, what.as_str()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)

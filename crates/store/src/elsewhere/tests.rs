@@ -193,6 +193,13 @@ fn a_series_followed_again_after_it_was_stopped_stays_followed() {
 /// stopped. That holds for a follow whose title is still to be looked up.
 #[test]
 fn a_stop_reaches_a_follow_that_waits_for_its_title() {
+    // Whichever of the two arrives first.
+    for order in [[0, 1], [1, 0]] {
+        stopped_after_followed(order);
+    }
+}
+
+fn stopped_after_followed(order: [usize; 2]) {
     let (mut db, ada) = device();
     let mark = |what: &str, changed_ms| protocol::Mark {
         key: format!("tmdb:tv:{}", DARK.1),
@@ -202,9 +209,10 @@ fn a_stop_reaches_a_follow_that_waits_for_its_title() {
         changed_ms,
     };
     db.transaction(|r| {
-        for mark in [mark(protocol::FOLLOW, 5), mark(protocol::STOPPED, 6)] {
+        let sent = [mark(protocol::FOLLOW, 5), mark(protocol::STOPPED, 6)];
+        for which in order {
             let marks = protocol::Marks {
-                marks: vec![mark],
+                marks: vec![sent[which].clone()],
                 revision: 1,
                 full: false,
             };
