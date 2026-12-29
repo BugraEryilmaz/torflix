@@ -620,10 +620,10 @@ fn a_leaving_bar_takes_no_click(cx: &mut TestAppContext) {
     let shade = gpui::point(seek.center().x, seek.top() - gpui::px(60.));
     assert_eq!(clicked(shade, cx), [Action::Pause], "the picture");
     assert_eq!(clicked(shade, cx), [Action::Pause]);
-    // The pointer leaves it alone until it goes, then click where the slider still shows.
+    // The bar goes as the pointer leaves it; click where the slider still shows.
     let middle = cx.debug_bounds("video-input").unwrap().center();
     cx.simulate_mouse_move(middle, None, gpui::Modifiers::default());
-    cx.executor().advance_clock(Duration::from_millis(3010));
+    cx.executor().advance_clock(Duration::from_millis(10));
     cx.run_until_parked();
     assert!(!cx.update(|window, cx| shell.read(cx).bar_visible(window, cx)));
     assert!(cx.debug_bounds("seek").is_some(), "still fading");

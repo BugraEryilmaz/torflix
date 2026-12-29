@@ -95,6 +95,8 @@ pub struct Chrome {
     pub technical: bool,
     /// The pointer is in the bottom zone.
     pub pointer_in_bar: bool,
+    /// The pointer was over the window in the last frame.
+    pub over_window: bool,
     /// The last click on the picture closed a panel rather than pausing.
     pub click_closed_panel: bool,
     /// Where the seek bar was laid out.
@@ -615,6 +617,13 @@ impl Shell {
             }
             cx.notify();
         }
+    }
+
+    /// The mouse was moved to or pressed at `position` on the player page.
+    fn pointer_at(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let zone = window.viewport_size().height - bar_zone(window);
+        self.pointer_moved(position.y >= zone, cx);
+        self.pointer_stirred(window, cx);
     }
 
     /// The mouse was moved, pressed or let go on the player page: in
@@ -1270,7 +1279,6 @@ impl Shell {
         let level = self.chrome.volume_drag.unwrap_or(level);
         let shown = if muted { 0. } else { f32::from(level) / 100. };
         let bounds = self.chrome.volume_bounds.clone();
-        let dragging = self.chrome.volume_drag.is_some();
         let shell = cx.entity().downgrade();
         let step = |by: i32| {
             let shell = shell.clone();
@@ -1373,9 +1381,12 @@ impl Shell {
                     move |_, _, window, _| {
                         let moved = shell.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                            if dragging && phase == DispatchPhase::Capture {
-                                let _ = moved
-                                    .update(cx, |s, cx| s.volume_at(event.position, window, cx));
+                            if phase == DispatchPhase::Capture {
+                                let _ = moved.update(cx, |s, cx| {
+                                    if s.chrome.volume_drag.is_some() {
+                                        s.volume_at(event.position, window, cx)
+                                    }
+                                });
                             }
                         });
                         let released = shell.clone();
@@ -2353,11 +2364,7 @@ impl Shell {
                 let moved = shell.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        let zone = window.viewport_size().height - bar_zone(window);
-                        let _ = moved.update(cx, |s, cx| {
-                            s.pointer_moved(event.position.y >= zone, cx);
-                            s.pointer_stirred(window, cx);
-                        });
+                        let _ = moved.update(cx, |s, cx| s.pointer_at(event.position, window, cx));
                     }
                 });
                 let left = shell.clone();
@@ -2366,9 +2373,9 @@ impl Shell {
                         let _ = left.update(cx, |s, cx| s.pointer_moved(false, cx));
                     }
                 });
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     let _ = shell.update(cx, |s, cx| match phase {
-                        DispatchPhase::Capture => s.pointer_stirred(window, cx),
+                        DispatchPhase::Capture => s.pointer_at(event.position, window, cx),
                         DispatchPhase::Bubble => s.keys_to_picture(window, cx),
                     });
                 });
@@ -2564,6 +2571,11 @@ impl Shell {
                 .child(error.clone())
                 .into_any_element(),
         };
+        // Windows tells of a pointer gone to another screen in this way only.
+        let over = window.is_window_hovered();
+        if std::mem::replace(&mut self.chrome.over_window, over) && !over {
+            self.chrome.pointer_left();
+        }
         let bar = self.bar_layer(window, cx);
         self.clear_subtitles(bar.is_some(), window);
         // However it became fullscreen or came back to this page, and again
