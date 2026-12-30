@@ -2,16 +2,15 @@
 //! episode is prepared and announced, its readiness, and correcting which
 //! episodes were watched.
 
-use std::collections::{HashMap, HashSet};
-
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, rgb};
 use torflix_core::ProfileId;
-use torflix_core::catalog::{CatalogEpisode, TitleKind};
-use torflix_core::policy::follow::{Left, Number, left, next_airing, next_episode, regular};
-use torflix_store::{CatalogId, Follow, Repo};
+use torflix_core::catalog::TitleKind;
+use torflix_core::policy::follow::{Number, regular};
+use torflix_store::{CatalogId, Repo};
 
 use crate::background::Command as BackgroundCommand;
-use crate::background::readiness::{Show, shows};
+pub use crate::series::Following;
+use crate::series::numbered_otherwise;
 use crate::ui::card::MUTED;
 use crate::ui::home::Shell;
 use crate::ui::icons::{Icon, icon};
@@ -19,96 +18,6 @@ use crate::ui::questions;
 use crate::ui::settings::{choices, note, plain_chip as chip, setting};
 use crate::ui::status::{now_ms, of};
 use crate::ui::style;
-
-/// The active profile's follow of the open series.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Following {
-    pub follow: Option<Follow>,
-    pub watched: HashSet<Number>,
-    /// Its next episode and readiness, when followed.
-    pub show: Option<Show>,
-    /// The episode to watch next, followed or not.
-    pub next: Option<Number>,
-    /// How many aired episodes there are from it on, followed or not.
-    pub left: Option<Left>,
-    /// When its next episode airs, and there is one more.
-    pub airs: Option<i64>,
-    /// Episodes in the library: saved position and duration, milliseconds.
-    pub progress: HashMap<Number, (u64, Option<u64>)>,
-    /// Episodes with a confident source found by background searches.
-    pub found: HashSet<Number>,
-    /// Episodes that are files here, or among the profile's downloads or
-    /// what it waits to download.
-    pub offline: HashSet<Number>,
-}
-
-impl Following {
-    /// What the active profile's episode list says of one episode.
-    pub fn status(&self, number: Number) -> Option<String> {
-        if self.watched.contains(&number) {
-            return Some("Watched".into());
-        }
-        let mut parts = Vec::new();
-        if self.next == Some(number) {
-            parts.push("Next".to_owned());
-        }
-        match self.progress.get(&number) {
-            Some((position, Some(duration))) if *position > 0 && *duration > 0 => {
-                let percent = (*position as f64 / *duration as f64 * 100.).clamp(1., 99.);
-                parts.push(format!("{percent:.0}% watched"));
-            }
-            // The followed next episode says what the page says of it above.
-            _ if self.readiness(number).is_some() => {
-                parts.extend(self.readiness(number));
-            }
-            Some(_) => parts.push("In the library".into()),
-            None if self.found.contains(&number) => parts.push("Available".into()),
-            None => {}
-        }
-        (!parts.is_empty()).then(|| parts.join(" · "))
-    }
-
-    /// The followed next episode's readiness in a few words, when it has
-    /// aired: its date is on its row already.
-    fn readiness(&self, number: Number) -> Option<String> {
-        self.said(number).map(|said| said.short)
-    }
-
-    /// The colour of that state, the same wherever the episode is shown.
-    pub fn tone(&self, number: Number) -> Option<style::Tone> {
-        let watching = matches!(
-            self.progress.get(&number),
-            Some((position, Some(duration))) if *position > 0 && *duration > 0
-        );
-        self.said(number)
-            .filter(|_| !watching)
-            .map(|said| said.tone)
-    }
-
-    fn said(&self, number: Number) -> Option<crate::ui::status::Said> {
-        use torflix_core::policy::follow::Readiness;
-        let show = self.show.as_ref().filter(|s| s.next == Some(number))?;
-        match show.readiness {
-            Readiness::CaughtUp | Readiness::Unannounced | Readiness::Scheduled { .. } => None,
-            _ => Some(of(show, now_ms())),
-        }
-    }
-}
-
-/// Whether a refresh gave the `shown` episodes other numbers. One that only
-/// added episodes or changed what is said of them did not.
-fn numbered_otherwise(shown: &[CatalogEpisode], saved: &[CatalogEpisode]) -> bool {
-    let numbers = |episodes: &[CatalogEpisode]| -> HashMap<Number, Option<Number>> {
-        regular(episodes)
-            .into_iter()
-            .filter_map(|e| Some(((e.season, e.number?), e.released)))
-            .collect()
-    };
-    let saved = numbers(saved);
-    numbers(shown)
-        .iter()
-        .any(|(number, released)| saved.get(number) != Some(released))
-}
 
 impl Shell {
     /// The open title's page was opened. A followed series is not left alone
@@ -149,36 +58,9 @@ impl Shell {
         let device = self.device.clone();
         let allowed = device.torrents_allowed || !self.config.peers.is_empty();
         let fullscreen = self.held_by_fullscreen();
-        let reply = self.store.run(move |r| {
-            let follow = r.follow_of(profile, catalog)?;
-            let show = match &follow {
-                Some(_) => shows(r, profile, &device, allowed, fullscreen, now_ms())?
-                    .into_iter()
-                    .find(|s| s.follow.catalog == catalog),
-                None => None,
-            };
-            let watched = r.watched_episodes(profile, catalog)?;
-            let saved = r.catalog(catalog)?;
-            let episodes = saved.as_ref().map_or(&[][..], |saved| &saved.episodes);
-            let next = next_episode(episodes, &watched);
-            let left = left(episodes, &watched, now_ms());
-            let following = Following {
-                follow,
-                watched,
-                show,
-                next,
-                left,
-                airs: next_airing(episodes, now_ms()),
-                progress: r
-                    .episode_progress(profile, catalog)?
-                    .into_iter()
-                    .map(|(n, (_, position, duration))| (n, (position, duration)))
-                    .collect(),
-                found: r.finds(catalog)?.into_keys().collect(),
-                offline: crate::seasons::held(r, profile, catalog)?,
-            };
-            Ok((following, saved))
-        });
+        let reply = self
+            .store
+            .run(move |r| Following::read(r, profile, catalog, &device, allowed, fullscreen));
         cx.spawn(async move |this, cx| {
             let read = reply.await;
             let _ = this.update(cx, |shell, cx| match read {

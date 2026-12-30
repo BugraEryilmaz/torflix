@@ -7,6 +7,7 @@
 //! Endpoint and feed URLs can carry keys, so they never appear in events,
 //! errors or logs. Providers are named by their label instead.
 
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -50,7 +51,7 @@ pub struct Sources {
 }
 
 /// The movie or episode to find releases of.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub kind: Option<TitleKind>,
     /// The film's or the show's title.
@@ -67,7 +68,7 @@ pub struct Request {
 }
 
 /// What one provider reported.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Event {
     Results {
         provider: String,

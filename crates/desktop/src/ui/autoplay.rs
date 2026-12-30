@@ -11,15 +11,14 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnimationExt, Context, FontWeight, Role, SharedString, Task, Window, div, prelude::*, rgb,
 };
-use torflix_core::policy::follow::{available_from, episode_after, find, next_episode};
 use torflix_core::policy::marks;
 use torflix_core::{ProfileId, WorkId};
 use torflix_player::Action;
-use torflix_store::{CatalogLink, Repo, TitleRef};
 
+use crate::series::{After, next_card};
 use crate::ui::card::{ACCENT, MUTED};
 use crate::ui::home::{AfterStop, Page, Shell, button_style};
-use crate::ui::library::{Open, Work};
+use crate::ui::library::Work;
 
 /// The next episode's card over the end credits, in a playing session.
 #[derive(Default)]
@@ -53,89 +52,6 @@ pub struct Countdown {
     /// The page it is offered on.
     page: Page,
     _ticks: Option<Task<()>>,
-}
-
-/// Which episode comes after one.
-#[derive(Clone, Copy)]
-enum After {
-    /// The next one not watched yet: what an episode that ended offers.
-    Unwatched,
-    /// The one right after it, watched or not: the player's Next button.
-    Following,
-}
-
-/// The regular episode `after` the one `finished` is, for `profile`, if it
-/// has aired.
-fn next_card(
-    r: &Repo,
-    profile: ProfileId,
-    finished: WorkId,
-    now: i64,
-    after: After,
-) -> anyhow::Result<Option<(Work, String)>> {
-    let Some(link) = r.work_link(finished)? else {
-        return Ok(None);
-    };
-    let Some(ended) = link.episode else {
-        return Ok(None);
-    };
-    let Some(catalog) = r.catalog(link.id)? else {
-        return Ok(None);
-    };
-    let number = match after {
-        After::Unwatched => {
-            let watched = r.watched_episodes(profile, catalog.id)?;
-            // Only an episode after the one that ended: one whose ending
-            // did not count as watched is not offered again.
-            next_episode(&catalog.episodes, &watched).filter(|n| *n > ended)
-        }
-        After::Following => episode_after(&catalog.episodes, ended),
-    };
-    let Some(number) = number else {
-        return Ok(None);
-    };
-    let Some(episode) = find(&catalog.episodes, number) else {
-        return Ok(None);
-    };
-    let link = CatalogLink {
-        id: catalog.id,
-        episode: Some(number),
-    };
-    let saved = match r.work_for(&link)? {
-        Some(work) => {
-            let progress = r.progress(profile, work.id)?;
-            Some(Work::saved(&work, &progress))
-        }
-        None => None,
-    };
-    // One that is here plays, whatever is known of when it aired.
-    let here = saved.as_ref().is_some_and(|card| card.source.is_some());
-    if !here && available_from(episode).is_none_or(|at| at > now) {
-        return Ok(None);
-    }
-    let Some(title) = TitleRef::of_catalog(&catalog.title) else {
-        return Ok(None);
-    };
-    let name = if episode.name.is_empty() {
-        format!("S{} E{}", number.0, number.1)
-    } else {
-        format!("S{} E{} · {}", number.0, number.1, episode.name)
-    };
-    let line = format!("{} · {name}", title.name);
-    let open = Open {
-        title: title.clone(),
-        catalog: Some(catalog.id),
-        episode: Some(number),
-    };
-    let card = match saved {
-        Some(mut card) => {
-            card.open = Some(open);
-            card.artwork = title.poster.clone();
-            card
-        }
-        None => Work::opening(crate::ui::library::TRANSIENT - 1, &title.name, name, open),
-    };
-    Ok(Some((card, line)))
 }
 
 impl Shell {
@@ -576,7 +492,7 @@ impl Shell {
         let fullscreen = self.held_by_fullscreen();
         let reply = self
             .store
-            .run(move |r| crate::ui::home::load_saved(r, profile, fullscreen));
+            .run(move |r| crate::ui::library::load_saved(r, profile, fullscreen));
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| {

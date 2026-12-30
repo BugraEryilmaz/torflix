@@ -236,7 +236,13 @@ mod tests {
         let first = acquire(dir.path()).unwrap();
         assert!(matches!(acquire(dir.path()), Err(Error::AlreadyRunning)));
         drop(first);
-        assert!(acquire(dir.path()).is_ok());
+        // The program another test starts just then holds a copy of the lock
+        // until it runs.
+        let until = Instant::now() + Duration::from_secs(5);
+        while acquire(dir.path()).is_err() {
+            assert!(Instant::now() < until, "the lock is still held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

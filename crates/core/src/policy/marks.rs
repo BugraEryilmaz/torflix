@@ -37,6 +37,62 @@ pub fn known_credits(chapter: Option<f64>, found: Option<f64>, duration: f64) ->
         .find(|left| *left > 5. && *left < duration / 2.)
 }
 
+/// Where the end credits start, if a chapter is named for them. Opening
+/// credits come first, so only a chapter with others before it counts, and
+/// the last such one.
+pub fn credits_chapter(chapters: &[(f64, String)]) -> Option<f64> {
+    chapters
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, (_, title))| {
+            let title = title.to_lowercase();
+            // "the" goes too, so "After the credits" reads like "After credits".
+            let words: Vec<&str> = title
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty() && *w != "the")
+                .collect();
+            let named = words.iter().enumerate().any(|(i, w)| {
+                // Ending2: one of an anime's endings.
+                let w = w.trim_matches(|c: char| c.is_ascii_digit());
+                let before = i.checked_sub(1).map_or("", |i| words[i]);
+                let after = words.get(i + 1).copied().unwrap_or_default();
+                matches!(w, "credits" | "endcredits" | "ending" | "outro")
+                    // A never-ending story, or a scene around the credits.
+                    && !matches!(before, "never" | "pre" | "before" | "mid" | "post" | "after")
+                    && !matches!(after, "scene" | "scenes")
+            });
+            named && !title.contains("opening")
+        })
+        .map(|(_, (at, _))| *at)
+        .next_back()
+}
+
+/// The chapter named for the intro, up to where the next one starts. "Intro"
+/// may also be the whole first act, or what comes before the titles: whether
+/// one is of an intro's length is for the caller to judge, so the last of
+/// several is not looked for.
+pub fn intro_chapter(chapters: &[(f64, String)]) -> Option<(f64, f64)> {
+    chapters.windows(2).find_map(|pair| {
+        let title = pair[0].1.to_lowercase();
+        let words: Vec<&str> = title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        // An opening scene is the story.
+        let story = ["scene", "act", "part"].iter().any(|w| words.contains(w));
+        let named = words.iter().any(|w| {
+            matches!(*w, "intro" | "opening" | "op")
+                // OP1, OP2: an anime's openings.
+                || w.strip_prefix("op")
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        }) || ["title sequence", "main title", "theme song"]
+            .iter()
+            .any(|name| title.contains(name));
+        (named && !story).then_some((pair[0].0, pair[1].0))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

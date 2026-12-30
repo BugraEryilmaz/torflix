@@ -1,7 +1,6 @@
 // Release builds open no console window on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,23 +12,18 @@ use torflix_torrent::Cancel;
 #[cfg(not(any(windows, target_os = "macos")))]
 compile_error!("Torflix supports Windows and macOS only.");
 
-mod background;
-mod downloads;
-mod history;
-mod matching;
 mod platform;
-mod recommend;
-mod seasons;
-mod sources;
-mod subtitles;
-mod sync;
 #[cfg(all(test, windows))]
 #[path = "../../torrent/src/test_start.rs"]
 mod test_start;
-mod torrents;
-mod trailers;
 mod ui;
 mod updates;
+
+// What Torflix does without a window. The pages find it where they do.
+use torflix_app::{
+    Config, background, downloads, history, is_torrent, matching, recommend, seasons, series,
+    sources, subtitles, sync, taste, torrents, trailers, words,
+};
 
 use platform::credentials::Credentials;
 use platform::paths::Paths;
@@ -44,27 +38,6 @@ const USAGE: &str = "Usage: torflix-desktop [<video file|file.torrent|magnet:...
                      [--background] [--hidden] [--bench-scroll SECONDS \
                      [--bench-of shelf|home|activity|activity-tab|pages|idle]] [--version] \
                      [--trailer-program]";
-
-/// Where torrents are cached and which peers they use.
-#[derive(Clone)]
-pub struct Config {
-    /// Peers named on the command line. When given, torrents talk only to
-    /// them, without trackers, the DHT or web seeds.
-    peers: Vec<SocketAddr>,
-    /// Defaults to the media folder in the platform cache directory.
-    cache: Option<PathBuf>,
-    /// MiB. Overrides the device setting for this run.
-    limit: Option<u64>,
-}
-
-impl Config {
-    /// The torrent piece cache.
-    pub fn folder(&self) -> PathBuf {
-        self.cache
-            .clone()
-            .unwrap_or_else(torflix_torrent::default_folder)
-    }
-}
 
 struct Args {
     inputs: Vec<String>,
@@ -167,10 +140,6 @@ fn args() -> Result<Args, String> {
         return Err("--play needs a file, torrent or magnet link".into());
     }
     Ok(parsed)
-}
-
-pub fn is_torrent(input: &str) -> bool {
-    input.starts_with("magnet:") || input.to_ascii_lowercase().ends_with(".torrent")
 }
 
 /// An existing video file the player opens, as an absolute path, and its

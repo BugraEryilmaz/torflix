@@ -293,11 +293,11 @@ pub fn artwork_image(
     width: u32,
     height: u32,
 ) -> Option<RenderImage> {
-    let name = crate::ui::discover::artwork_name(path)?;
+    let name = crate::ui::library::artwork_name(path)?;
     let file = folder.join(format!("w342-{name}"));
     for _ in 0..2 {
         if !file.is_file() {
-            crate::ui::discover::poster(fetch?, folder, path)?;
+            crate::ui::library::poster(fetch?, folder, path)?;
         }
         match std::fs::read(&file)
             .map_err(|e| e.to_string())

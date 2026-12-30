@@ -23,6 +23,7 @@ pub use held::Held;
 pub use space::free_space;
 pub use torflix_core::policy::torrent::TorrentFile;
 
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
@@ -41,6 +42,7 @@ use librqbit::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::runtime::{Handle, Runtime};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use torflix_core::policy::torrent::{SIDECAR_MAX_BYTES, default_video};
 
@@ -121,7 +123,7 @@ enum Discovery {
 }
 
 /// A torrent's metadata, resolved from a magnet link or read from a file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metainfo {
     /// Lowercase hex SHA-1 of the info dictionary.
     pub info_hash: String,
@@ -811,6 +813,7 @@ impl Engine {
                 },
                 reader: Reader {
                     cancel: seed.stop(),
+                    nudge: Arc::default(),
                     stream: Box::new(webseed::WebSeedFile::new(seed)),
                     runtime: self.runtime().handle().clone(),
                     state: state.clone(),
@@ -874,6 +877,7 @@ impl Engine {
                 stream: Box::new(stream),
                 runtime: self.runtime().handle().clone(),
                 cancel: CancellationToken::new(),
+                nudge: Arc::default(),
                 state: state.clone(),
             },
             state,
@@ -1422,7 +1426,19 @@ pub struct Reader {
     stream: Box<dyn File>,
     runtime: Handle,
     cancel: CancellationToken,
+    nudge: Arc<Notify>,
     state: Arc<ReadState>,
+}
+
+impl Reader {
+    /// Ends the read that waits for data now, if there is one, with an
+    /// error. Unlike [`Stream::interrupt`] the reader stays good: the next
+    /// read starts where this one did. It never blocks and may run on any
+    /// thread.
+    pub fn nudge(&self) -> impl Fn() + Send + Sync + 'static {
+        let nudge = self.nudge.clone();
+        move || nudge.notify_waiters()
+    }
 }
 
 // librqbit does not export its stream type.
@@ -1440,6 +1456,7 @@ impl Read for Reader {
             stream,
             runtime,
             cancel,
+            nudge,
             state,
         } = self;
         *state.waiting.lock().unwrap() = Some(Instant::now());
@@ -1447,6 +1464,7 @@ impl Read for Reader {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(interrupted()),
+                _ = nudge.notified() => Err(interrupted()),
                 read = stream.read(buf) => read,
             }
         });
@@ -2805,6 +2823,46 @@ mod tests {
         reader.seek(SeekFrom::End(-16)).unwrap();
         reader.read_exact(&mut tail).unwrap();
         assert_eq!(tail, video[video.len() - 16..]);
+    }
+
+    /// A nudge ends the read that waits and nothing else: the reader goes on
+    /// from where it was once the piece is there.
+    #[test]
+    fn a_nudge_ends_one_read_and_the_reader_goes_on() {
+        let source = tempfile::tempdir().unwrap();
+        let (path, video) = fixture(source.path(), 1 << 20);
+        let seeder =
+            Engine::new(source.path(), Some((Ipv4Addr::LOCALHOST, 0).into()), None).unwrap();
+        let torrent = seeder.seed(&path).unwrap();
+        let peer = seeder.listen_addr().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), u64::MAX).unwrap();
+        let leecher = Engine::new(dir.path(), None, None).unwrap();
+        let open = |peers| {
+            leecher
+                .open_file(&torrent, 0, peers, &cache, &Cancel::new())
+                .unwrap()
+        };
+        let mut reader = open(vec![]).into_reader();
+        let nudge = reader.nudge();
+        // Nothing waits: the next read is not affected.
+        nudge();
+        let blocked = std::thread::spawn(move || {
+            let result = reader.read(&mut [0; 16]);
+            (result.map_err(|e| e.to_string()), reader)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!blocked.is_finished(), "read returned without data");
+        nudge();
+        let (result, mut reader) = blocked.join().unwrap();
+        assert_eq!(result, Err("torrent read cancelled".into()));
+
+        let handle = leecher.find(&saved(&torrent).unwrap().info_hash).unwrap();
+        assert!(handle.add_peer(peer));
+        let mut head = [0; 16];
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(head, video[..16]);
     }
 
     #[test]

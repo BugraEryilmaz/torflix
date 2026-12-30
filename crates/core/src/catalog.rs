@@ -14,7 +14,7 @@ use crate::policy::follow::Number;
 use crate::policy::numbering::{Listed, renumbered};
 use crate::settings::normalize_language;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TitleKind {
     Movie,
     Series,
@@ -59,7 +59,7 @@ pub mod ids {
 }
 
 /// One way a provider identifies a title.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ExternalId {
     pub provider: String,
     pub value: String,
@@ -75,7 +75,7 @@ impl ExternalId {
 }
 
 /// TMDB's release types, in its numbering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ReleaseKind {
     Premiere = 1,
     Limited = 2,
@@ -112,7 +112,7 @@ impl ReleaseKind {
 }
 
 /// A dated release in one country.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionalRelease {
     /// ISO 3166-1 alpha-2.
     pub country: String,
@@ -122,7 +122,7 @@ pub struct RegionalRelease {
     pub note: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credit {
     pub name: String,
     /// The character for cast, the job for crew.
@@ -131,7 +131,7 @@ pub struct Credit {
 }
 
 /// A movie or series, normalized from its providers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogTitle {
     pub kind: TitleKind,
     pub name: String,
@@ -285,7 +285,7 @@ pub struct ProviderEpisode {
 }
 
 /// An episode merged across providers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogEpisode {
     pub season: u32,
     pub number: Option<u32>,

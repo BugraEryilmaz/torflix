@@ -1,12 +1,11 @@
 //! Seekable input via libmpv's stream_cb.h. Each load opens the input that
 //! is pending at the time; a quality switch places the next one first.
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+
+use torflix_media::ReadSeek;
 
 #[repr(C)]
 struct Stream {
@@ -47,91 +46,6 @@ fn ours(uri: &[u8]) -> bool {
         || rest
             .strip_prefix(b"/")
             .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
-}
-
-pub trait ReadSeek: Read + Seek + Send {}
-impl<T: Read + Seek + Send> ReadSeek for T {}
-
-/// One seekable media file. Reads may block until their bytes are verified.
-pub struct Source {
-    /// File name, which selects the demuxer.
-    pub name: String,
-    pub size: u64,
-    pub reader: Box<dyn ReadSeek>,
-    /// Wakes a blocked read. It must not block, may run on any thread and must
-    /// stay in effect, so a read that starts afterwards fails too.
-    pub interrupt: Box<dyn Fn() + Send + Sync>,
-    /// The transfer, sampled with each snapshot. The argument says whether
-    /// the player is short of data: it has not started, or it paused to
-    /// buffer.
-    pub status: Box<dyn Fn(bool) -> Progress + Send>,
-}
-
-/// A video on the web, which libmpv reads by itself: the addresses of two
-/// HLS playlists, one of the picture and one of the sound.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Web {
-    pub video: String,
-    pub audio: String,
-    /// The browser it is asked for as.
-    pub agent: String,
-    /// It is given up on once nothing has come for this long.
-    pub patience: Duration,
-}
-
-/// What a session plays first.
-pub enum Media {
-    Source(Source),
-    Web(Web),
-}
-
-impl From<Source> for Media {
-    fn from(source: Source) -> Self {
-        Self::Source(source)
-    }
-}
-
-impl From<Web> for Media {
-    fn from(web: Web) -> Self {
-        Self::Web(web)
-    }
-}
-
-/// How a stream's transfer goes, sampled with each snapshot.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Progress {
-    /// Every figure, for the Details panel.
-    pub detail: String,
-    /// A few plain words for the viewer while it waits, such as
-    /// "12 peers · 4.2 Mbit/s". Empty when there is nothing to wait for.
-    pub summary: String,
-}
-
-impl From<&str> for Progress {
-    fn from(detail: &str) -> Self {
-        Self {
-            detail: detail.into(),
-            summary: String::new(),
-        }
-    }
-}
-
-impl Source {
-    pub fn file(path: &Path) -> std::io::Result<Self> {
-        let file = File::open(path)?;
-        Ok(Self {
-            name: path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into(),
-            size: file.metadata()?.len(),
-            reader: Box::new(file),
-            // Local reads finish without waiting on peers.
-            interrupt: Box::new(|| {}),
-            status: Box::new(|_| "Local file".into()),
-        })
-    }
 }
 
 /// Why the last read or seek of an input failed, until it reads again.
@@ -280,8 +194,10 @@ unsafe extern "C" fn close(cookie: *mut c_void) {
 mod tests {
     use super::*;
     use std::mem::MaybeUninit;
+    use std::path::Path;
     use std::sync::{Arc, Condvar};
     use std::time::{Duration, Instant};
+    use torflix_media::{Progress, Source};
 
     fn input(source: Source) -> Mutex<Option<Input>> {
         input_failing(source, ReadFailure::default())

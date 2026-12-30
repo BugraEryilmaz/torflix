@@ -1,0 +1,9 @@
+// Who signs the app stays out of this public repository. To build for an
+// iPhone, put these in ios/Signing.local.xcconfig, which git ignores:
+//
+//   DEVELOPMENT_TEAM = <the ten characters of your team>
+//   PRODUCT_BUNDLE_IDENTIFIER = <an identifier nobody else uses>
+//
+// The Simulator needs neither.
+PRODUCT_BUNDLE_IDENTIFIER = io.github.bugraeryilmaz.torflix.phone
+#include? "Signing.local.xcconfig"

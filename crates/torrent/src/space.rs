@@ -22,7 +22,7 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
 }
 
 /// Bytes available to this user on the volume holding `path`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn free_space(path: &Path) -> io::Result<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -72,7 +72,7 @@ pub(crate) fn punch(file: &File, start: u64, end: u64) -> io::Result<()> {
 /// Free the disk space of `start..end` of `file`, which reads as zeros from
 /// then on. The file must be open for writing. What does not fill a block of
 /// the file system stays.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn punch(file: &File, start: u64, end: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;

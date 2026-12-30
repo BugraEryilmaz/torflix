@@ -15,6 +15,7 @@ use gpui::{
 
 use crate::ui::field::Field;
 use crate::ui::home::Shell;
+use crate::ui::phone_settings::PhoneField;
 use crate::ui::settings::KeyField;
 use crate::ui::source_settings::Input;
 use crate::ui::sync_settings::SyncField;
@@ -36,10 +37,11 @@ pub(crate) enum Site {
     Key(KeyField),
     Source(Input),
     Sync(SyncField),
+    Phone(PhoneField),
     Custom,
 }
 
-const SITES: [Site; 24] = [
+const SITES: [Site; 26] = [
     Site::Query,
     Site::Manual,
     Site::Link,
@@ -63,6 +65,8 @@ const SITES: [Site; 24] = [
     Site::Sync(SyncField::Server),
     Site::Sync(SyncField::Invitation),
     Site::Sync(SyncField::Name),
+    Site::Phone(PhoneField::Relay),
+    Site::Phone(PhoneField::Token),
     Site::Custom,
 ];
 
@@ -80,6 +84,7 @@ impl Shell {
             Site::Key(which) => self.settings_page.field(which),
             Site::Source(input) => self.settings_page.sources.field(input),
             Site::Sync(which) => self.settings_page.sync.field(which),
+            Site::Phone(which) => self.settings_page.phones.field(which),
             Site::Custom => &mut self.settings_page.custom_field,
         })
     }
@@ -119,6 +124,7 @@ impl Shell {
             Site::Key(which) => self.typed(which, event, window, cx),
             Site::Source(input) => self.source_input_key(input, event, window, cx),
             Site::Sync(which) => self.sync_typed(which, event, window, cx),
+            Site::Phone(which) => self.phone_typed(which, event, window, cx),
             Site::Custom => self.custom_typed(event, window, cx),
         }
     }

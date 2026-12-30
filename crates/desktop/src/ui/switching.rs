@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, Context, FontWeight, Role, SharedString, Toggled, Window, div, prelude::*, rgb,
 };
 use torflix_core::WorkId;
-use torflix_core::policy::switch::{Compat, Cut, compatibility};
+use torflix_core::policy::switch::{Compat, compatibility};
 use torflix_player::{Request, Switch, SwitchStatus};
 use torflix_store::SavedSource;
 use torflix_torrent::Cancel;
@@ -25,6 +25,7 @@ use crate::subtitles;
 use crate::ui::card::MUTED;
 use crate::ui::home::{Shell, button_style};
 use crate::ui::style;
+pub(crate) use crate::words::cut;
 
 /// The target is warmed for at most this long before the switch starts.
 const WARM_BUDGET: Duration = Duration::from_secs(12);
@@ -164,15 +165,6 @@ fn plan(compat: &Compat, deferrable: bool, different_cut: bool) -> Plan {
 /// Whether a rollback reason is the player's runtime check.
 fn is_runtime_gap(reason: &str) -> bool {
     reason.starts_with("The runtimes differ")
-}
-
-/// The source and runtime a saved source describes.
-pub(crate) fn cut(source: &SavedSource, measured: Option<f64>) -> Cut {
-    Cut {
-        edition: source.edition.clone(),
-        duration: measured.or(source.duration_ms.map(|ms| ms as f64 / 1000.)),
-        episode: None,
-    }
 }
 
 /// How a source row describes itself.

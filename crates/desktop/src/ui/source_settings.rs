@@ -15,6 +15,7 @@ use gpui::{
 };
 use torflix_core::settings::{PEERTUBE_HOSTS_MAX, valid_host};
 use torflix_core::{HdrChoice, Quality};
+#[cfg(test)]
 use torflix_providers::Failure;
 use torflix_providers::indexers::{self, Listing, Program};
 
@@ -26,6 +27,7 @@ use crate::ui::home::Shell;
 use crate::ui::settings::{chip, choices, folding_setting, note, section, short_setting};
 use crate::ui::style;
 use crate::ui::style::tab_button_style as button_style;
+use crate::words::{indexer_said, program_said};
 
 /// Regions offered for release dates. Others can be added later.
 const REGIONS: &[(&str, &str)] = &[
@@ -157,29 +159,6 @@ pub fn check_indexer(
     _: Option<String>,
 ) -> torflix_providers::Result<()> {
     Ok(())
-}
-
-/// Why an indexer did not answer, and what to look at.
-fn indexer_said(failure: &Failure) -> &'static str {
-    match failure {
-        Failure::Unauthorized => "it refused the API key.",
-        Failure::RateLimited(_) => "it has had too many requests for now.",
-        Failure::NotFound => "there is no indexer at that address.",
-        Failure::Network(_) => "nothing answers at that address. Is Prowlarr or Jackett running?",
-        Failure::Timeout(_) => "it took too long to answer.",
-        Failure::Status(_) => "it answered with an error.",
-        Failure::Parse(_) => "what answers at that address is not an indexer.",
-    }
-}
-
-/// Why a program's indexers could not be read.
-fn program_said(failure: &Failure) -> &'static str {
-    match failure {
-        Failure::NotFound | Failure::Parse(_) => {
-            "what answers at that address is neither Jackett nor Prowlarr."
-        }
-        other => indexer_said(other),
-    }
 }
 
 /// Up to three of `labels`, and how many more there are.

@@ -12,7 +12,7 @@ use torflix_store::{CatalogId, Store};
 use super::journey::{ada_store, end, episode, fake_player, play_work, series, two_episodes};
 use super::{a11y, open_store, play_through};
 use crate::ui::home::Shell;
-use crate::ui::status::{now_ms, tests::Clock};
+use crate::ui::status::{clock::Clock, now_ms};
 
 const AIRED: Option<&str> = Some("2020-01-01");
 

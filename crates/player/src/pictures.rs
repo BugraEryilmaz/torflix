@@ -3,8 +3,9 @@
 //! the one picture it is asked for, so the one that plays is not disturbed.
 use std::time::{Duration, Instant};
 
+use crate::Source;
 use crate::ffi::{Mpv, Update};
-use crate::stream::{self, Input, ReadFailure, Source};
+use crate::stream::{self, Input, ReadFailure};
 
 /// Pictures are at most this wide, in pixels.
 const WIDTH: u32 = 400;

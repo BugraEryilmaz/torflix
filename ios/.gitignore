@@ -1,0 +1,7 @@
+/build/
+/Signing.local.xcconfig
+*.mobileprovision
+*.p12
+*.cer
+*.ipa
+xcuserdata/

@@ -9,7 +9,8 @@ use torflix_core::model::PROFILE_NAME_MAX;
 
 use crate::ui::card::{MUTED, SURFACE};
 use crate::ui::field::{Field, Outcome};
-use crate::ui::home::{Page, Shell, button_style, load_active};
+use crate::ui::home::{Page, Shell, button_style};
+use crate::ui::library::load_active;
 
 pub struct Picker {
     pub focus: FocusHandle,

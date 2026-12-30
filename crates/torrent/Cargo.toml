@@ -13,6 +13,7 @@ librqbit = { version = "=9.1.0", default-features = false, features = ["default-
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
 tokio-util = "0.7"
 anyhow = "1"
+serde = { version = "1", features = ["derive"] }
 futures = "0.3"
 percent-encoding = "2"
 # Web seeds. The same TLS backend librqbit already uses.
@@ -22,7 +23,7 @@ sha1_smol = "1"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]

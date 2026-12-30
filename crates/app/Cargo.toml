@@ -1,0 +1,65 @@
+[package]
+name = "torflix-app"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+# What Torflix does, without a window or a player: finding and checking
+# sources, torrents, downloads, following and preparing, suggestions and
+# sync. The desktop app and the iPhone app are two faces of it.
+
+[features]
+# Short waits, a clock that can be moved and notifications that are only
+# recorded, for the tests of the crates that build on this one.
+testing = []
+
+[dependencies]
+torflix-catalog = { path = "../catalog" }
+torflix-companion = { path = "../companion" }
+torflix-core = { path = "../core" }
+torflix-media = { path = "../media" }
+torflix-providers = { path = "../providers" }
+torflix-recommend = { path = "../recommend" }
+torflix-store = { path = "../store" }
+torflix-sync-client = { path = "../sync-client" }
+torflix-sync-protocol = { path = "../sync-protocol" }
+torflix-torrent = { path = "../torrent" }
+anyhow = "1"
+async-channel = "2"
+directories = "6"
+# GPUI's cheaply cloned text, which stands alone.
+gpui_shared_string = "=0.3.0"
+jiff = "0.2"
+log = "0.4"
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
+    "Win32_System_Power", "Win32_System_SystemServices", "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+
+# The phone shows its own notifications, from Swift.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Toasts on Windows, the notification center on macOS.
+notify-rust = "4.19"
+
+[dev-dependencies]
+torflix-player = { path = "../player" }
+torflix-sync-server = { path = "../sync-server" }
+futures-lite = "2"
+# Lets months pass in the background tests.
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+# For ../torrent/src/test_start.rs.
+windows = { version = "0.61", features = ["Win32_System_Console"] }

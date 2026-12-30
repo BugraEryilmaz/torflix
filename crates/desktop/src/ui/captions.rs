@@ -17,7 +17,9 @@ use torflix_player::{Action, AddSubtitle, Snapshot, SwitchStatus};
 use torflix_providers::subtitles::{
     Candidate, OPENSUBTITLES_CREDIT, display_name, fetch_first, search, validate,
 };
-use torflix_store::{SubtitleMatch, WorkContext};
+use torflix_store::SubtitleMatch;
+
+pub use torflix_app::playing::Prepared;
 
 use crate::subtitles::{self, Auto};
 use crate::ui::card::MUTED;
@@ -29,33 +31,6 @@ const STEP: i32 = SUBTITLE_LIFT_STEP as i32;
 
 /// Subtitle files larger than this are not subtitles.
 const MAX_LOCAL: u64 = 4 << 20;
-
-/// What the session learned before opening, from the library.
-#[derive(Default)]
-pub struct Prepared {
-    pub context: WorkContext,
-    pub rule: Option<TrackRule>,
-    /// Remembered delays for this file, by subtitle.
-    pub delays: Vec<(String, i64)>,
-    /// What delays are remembered under.
-    pub media: String,
-    /// The file or release name, to match subtitles against.
-    pub release: Option<String>,
-    /// Subtitle files handed to the player at start.
-    pub externals: usize,
-    /// Subtitle files of the release that are still being read while it
-    /// plays: true until each has been handed to the player or given up.
-    pub late: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// Playing a completed download, without the network.
-    pub offline: bool,
-    /// Something the viewer should know before it plays.
-    pub notice: Option<String>,
-    /// Seconds the title runs, known or usual, to tell a source too slow
-    /// to play it. None for a title outside the catalog.
-    pub runtime: Option<u64>,
-    /// Its source was measured moments ago, and chosen knowing its rate.
-    pub measured: bool,
-}
 
 /// Looking for subtitles online.
 #[derive(Default)]

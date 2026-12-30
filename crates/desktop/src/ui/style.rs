@@ -5,6 +5,8 @@ use gpui::{
     AnyElement, App, Bounds, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
     LayoutId, Pixels, Role, SharedString, Stateful, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
+pub use torflix_app::status::Tone;
+pub use torflix_app::words::{left, rate, size};
 
 use crate::ui::home::button_style;
 use crate::ui::icons::{Icon, icon};
@@ -297,33 +299,19 @@ pub fn busy(id: &'static str, text: &str, why: &'static str) -> Stateful<gpui::D
 /// Text on a control that cannot act right now.
 pub const DISABLED_TEXT: u32 = 0x6d6b85;
 
-/// What a status says at a glance, before its words are read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Tone {
-    /// It plays now.
-    Good,
-    /// New, or under way.
-    Accent,
-    /// It needs the viewer, or it is not working.
-    Caution,
-    /// A plain fact: a date, a count.
-    Quiet,
-}
-
-impl Tone {
-    pub fn color(self) -> u32 {
-        match self {
-            Self::Good => GOOD,
-            Self::Accent => crate::ui::card::ACCENT,
-            Self::Caution => CAUTION,
-            Self::Quiet => 0xd2d1e4,
-        }
+/// What a [`Tone`] looks like.
+fn tone_color(tone: Tone) -> u32 {
+    match tone {
+        Tone::Good => GOOD,
+        Tone::Accent => crate::ui::card::ACCENT,
+        Tone::Caution => CAUTION,
+        Tone::Quiet => 0xd2d1e4,
     }
 }
 
 /// A filled status pill on a page surface: Ready to play, Airs Friday.
 pub fn pill(text: impl Into<SharedString>, tone: Tone) -> gpui::Div {
-    let color = tone.color();
+    let color = tone_color(tone);
     div()
         .flex_none()
         .px(px(10.))
@@ -343,7 +331,7 @@ pub fn pill_busy(id: impl Into<ElementId>, text: impl Into<SharedString>, tone: 
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(crate::ui::motion::spinner(id, 11., tone.color()))
+            .child(crate::ui::motion::spinner(id, 11., tone_color(tone)))
             .child(text.into()),
     )
 }
@@ -358,7 +346,7 @@ pub fn pill_over(text: impl Into<SharedString>, tone: Tone) -> gpui::Div {
         .bg(rgba(0x100f1ce0))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(tone.color()))
+        .text_color(rgb(tone_color(tone)))
         .child(text.into())
 }
 
@@ -395,59 +383,6 @@ pub fn progress_said(
         .aria_numeric_value(f64::from(percent))
         .aria_min_numeric_value(0.)
         .aria_max_numeric_value(100.)
-}
-
-/// A size: "1.4 GB", "350 MB". Every size and rate the app shows is
-/// decimal, a GB being a thousand MB, as drives and release pages count
-/// them, so the same amount reads the same wherever it is shown.
-pub fn size(bytes: u64) -> String {
-    let b = bytes as f64;
-    // What would round to "1000 MB" is a GB.
-    if b >= 999.5e6 {
-        format!("{:.1} GB", b / 1e9)
-    } else {
-        format!("{:.0} MB", b / 1e6)
-    }
-}
-
-/// A transfer rate, from bits per second: "2.4 MB/s", "350 kB/s".
-pub fn rate(bits_per_second: u64) -> String {
-    let bytes = bits_per_second as f64 / 8.;
-    if bytes >= 999_500. {
-        format!("{:.1} MB/s", bytes / 1e6)
-    } else {
-        format!("{:.0} kB/s", bytes / 1e3)
-    }
-}
-
-/// How long what is left takes at this rate, in bits a second, when that
-/// is worth saying: "about 8 min left", "under a minute left". Nothing for
-/// a trickle, or for an estimate of a day or more.
-pub fn left(bytes: u64, bits_per_second: u64) -> Option<String> {
-    if bits_per_second < 8_000 {
-        return None;
-    }
-    let seconds = bytes as f64 * 8. / bits_per_second as f64;
-    if seconds >= 86_400. {
-        return None;
-    }
-    let time = duration(seconds);
-    Some(if time.starts_with("under") {
-        format!("{time} left")
-    } else {
-        format!("about {time} left")
-    })
-}
-
-/// A playing time: "1 h 12 min", "8 min", "under a minute".
-pub fn duration(seconds: f64) -> String {
-    let minutes = (seconds / 60.).round() as u64;
-    match (minutes / 60, minutes % 60) {
-        (0, 0) => "under a minute".into(),
-        (0, m) => format!("{m} min"),
-        (h, 0) => format!("{h} h"),
-        (h, m) => format!("{h} h {m} min"),
-    }
 }
 
 /// Where keyed elements were last laid out.
@@ -499,6 +434,7 @@ pub fn tip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::status::duration;
 
     #[test]
     fn a_picture_is_hidden_from_readers() {

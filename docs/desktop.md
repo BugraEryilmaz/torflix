@@ -9,7 +9,9 @@ This is stage 1 of the [roadmap](roadmap.md). The desktop app now keeps history 
 | `torflix-core` | Profiles, works, progress, validated settings, the checkpoint and completion policy and track selection. No UI, database or native dependencies. |
 | `torflix-store` | Versioned SQLite migrations and typed repositories, served by one worker thread. SQLite is bundled. |
 | `torflix-player` | The libmpv adapter. It now takes the profile's volume, framing, subtitle position, audio languages and hardware decoding, reports tracks and says whether a session ended naturally or was stopped. |
-| `torflix-desktop` | The binary. `platform/` holds directories, the single-instance lock, logging, credentials and the tray. `ui/` holds the GPUI views. |
+| `torflix-media` | A video as something to read, with the formats Torflix plays. What the player and the logic below share without linking libmpv. |
+| `torflix-app` | What Torflix does without a window: finding, choosing and checking sources, torrents, downloads, following and preparation, what Home shows, suggestions, credentials and sync. The [iPhone app](iphone.md) uses it too. |
+| `torflix-desktop` | The binary. `platform/` holds the single-instance lock, logging, starting with Windows and the tray. `ui/` holds the GPUI views. |
 | `torflix-torrent`, `torflix-providers` | Unchanged from phases 0B and 0C. |
 
 ## Build, run and test

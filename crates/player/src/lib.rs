@@ -19,18 +19,19 @@ pub use framing::{Action, Edge, Framing, SHAPES, shape_name};
 pub use pictures::{NoPicture, Picture, Pictures};
 use shaders::Shaders;
 use stream::{Input, ReadFailure};
-pub use stream::{Media, Progress, ReadSeek, Source, Web};
+use torflix_core::policy::marks::{credits_chapter, intro_chapter};
 use torflix_core::policy::switch::{self, Compat, Handoff};
 pub use torflix_core::policy::tracks::{Track, TrackKind};
 pub use torflix_core::policy::watch::End;
+use torflix_media::format_of;
+pub use torflix_media::{
+    Media, NOT_VIDEO, Place, Progress, ReadSeek, Source, VIDEO_FORMATS, WEB_SILENT, Web, plays,
+};
 
 /// Why a file in Dolby Vision only is not shown: its frames came without the
 /// metadata that its colours need, or with metadata that cannot be read.
 pub const COLOURS_LOST: &str = "The release is in Dolby Vision only, and the data that its \
                                 colours need is missing or damaged";
-
-/// What is said when addresses stop bringing anything.
-pub const WEB_SILENT: &str = "nothing more arrived";
 
 /// How a session starts, from the profile's and device's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -266,6 +267,19 @@ pub struct Snapshot {
     pub intro: Option<(f64, f64)>,
 }
 
+impl Snapshot {
+    pub fn place(&self) -> Place {
+        Place {
+            time: self.time,
+            duration: self.duration,
+            buffered: self.buffered,
+            buffer_full: self.buffer_full,
+            starving: self.starving,
+            presented: self.presented,
+        }
+    }
+}
+
 fn mapping(source: &str, target: &str) -> &'static str {
     let hdr = |trc: &str| matches!(trc, "pq" | "hlg");
     let sdr = |trc: &str| matches!(trc, "srgb" | "bt.1886" | "gamma2.2" | "gamma2.4");
@@ -446,62 +460,6 @@ fn chapters(mpv: &Mpv) -> Vec<(f64, String)> {
         .collect()
 }
 
-/// Where the end credits start, if a chapter is named for them. Opening
-/// credits come first, so only a chapter with others before it counts, and
-/// the last such one.
-fn credits_chapter(chapters: &[(f64, String)]) -> Option<f64> {
-    chapters
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(_, (_, title))| {
-            let title = title.to_lowercase();
-            // "the" goes too, so "After the credits" reads like "After credits".
-            let words: Vec<&str> = title
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| !w.is_empty() && *w != "the")
-                .collect();
-            let named = words.iter().enumerate().any(|(i, w)| {
-                // Ending2: one of an anime's endings.
-                let w = w.trim_matches(|c: char| c.is_ascii_digit());
-                let before = i.checked_sub(1).map_or("", |i| words[i]);
-                let after = words.get(i + 1).copied().unwrap_or_default();
-                matches!(w, "credits" | "endcredits" | "ending" | "outro")
-                    // A never-ending story, or a scene around the credits.
-                    && !matches!(before, "never" | "pre" | "before" | "mid" | "post" | "after")
-                    && !matches!(after, "scene" | "scenes")
-            });
-            named && !title.contains("opening")
-        })
-        .map(|(_, (at, _))| *at)
-        .next_back()
-}
-
-/// The chapter named for the intro, up to where the next one starts. "Intro"
-/// may also be the whole first act, or what comes before the titles: whether
-/// one is of an intro's length is for the caller to judge, so the last of
-/// several is not looked for.
-fn intro_chapter(chapters: &[(f64, String)]) -> Option<(f64, f64)> {
-    chapters.windows(2).find_map(|pair| {
-        let title = pair[0].1.to_lowercase();
-        let words: Vec<&str> = title
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect();
-        // An opening scene is the story.
-        let story = ["scene", "act", "part"].iter().any(|w| words.contains(w));
-        let named = words.iter().any(|w| {
-            matches!(*w, "intro" | "opening" | "op")
-                // OP1, OP2: an anime's openings.
-                || w.strip_prefix("op")
-                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-        }) || ["title sequence", "main title", "theme song"]
-            .iter()
-            .any(|name| title.contains(name));
-        (named && !story).then_some((pair[0].0, pair[1].0))
-    })
-}
-
 /// Set how loud it plays, from 0 to 100 percent. Changing it turns the
 /// sound back on.
 fn set_volume(mpv: &Mpv, percent: f64) -> Result<(), String> {
@@ -614,46 +572,6 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
             mpv.command(&["show-text", &status, "800"])
         }
     }
-}
-
-/// Video files Torflix plays, by extension, and the demuxer each opens
-/// with: the format is named rather than probed, since a stream that is
-/// still arriving cannot be probed reliably.
-pub const VIDEO_FORMATS: &[(&str, &str)] = &[
-    ("mkv", "matroska"),
-    ("webm", "matroska"),
-    ("mp4", "mov"),
-    ("m4v", "mov"),
-    ("mov", "mov"),
-    ("avi", "avi"),
-    ("mpg", "mpeg"),
-    ("mpeg", "mpeg"),
-    ("ts", "mpegts"),
-    ("m2ts", "mpegts"),
-    ("ogv", "ogg"),
-    ("wmv", "asf"),
-];
-
-/// What is said when a file is not one of [`VIDEO_FORMATS`].
-pub const NOT_VIDEO: &str =
-    "Choose a video file: .mkv, .mp4, .webm, .mov, .avi, .m4v, .mpg, .ts, .ogv or .wmv";
-
-/// The demuxer for a file name.
-fn format_of(name: &str) -> Result<&'static str, String> {
-    let extension = Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    VIDEO_FORMATS
-        .iter()
-        .find(|(e, _)| Some(*e) == extension.as_deref())
-        .map(|(_, format)| *format)
-        .ok_or_else(|| NOT_VIDEO.into())
-}
-
-/// A file name Torflix can play, by its extension.
-pub fn plays(name: &str) -> bool {
-    format_of(name).is_ok()
 }
 
 /// Add a subtitle file. The video's forced demuxer format would apply to

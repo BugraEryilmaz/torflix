@@ -9,8 +9,9 @@
 
 use crate::policy::names::{hdr_in, height_in, words_beyond};
 use crate::settings::{HdrChoice, Quality, normalize_language};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Hdr {
     Hdr10,
     Hdr10Plus,
@@ -29,7 +30,7 @@ impl Hdr {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Codec {
     H264,
     Hevc,
@@ -49,7 +50,7 @@ impl Codec {
 }
 
 /// Where the release says its picture came from, worst first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Origin {
     /// Recorded in a cinema or a pre-release screener. Never offered.
     Camera,
@@ -282,7 +283,7 @@ fn traits_of(name: &str, title: &str) -> Traits {
 
 /// How likely a search result is the wanted movie or episode, from the
 /// matching heuristics in the providers crate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Confidence {
     /// Probably another title. Shown, never chosen automatically.
     Low,
@@ -296,7 +297,7 @@ pub enum Confidence {
 pub const AUTO_CONFIDENCE: Confidence = Confidence::High;
 
 /// Where a torrent can be fetched from.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Locator {
     Magnet(String),
     /// An HTTP(S) URL of a `.torrent` file. It may carry a key in its query,
@@ -336,7 +337,7 @@ impl Locator {
 }
 
 /// One provider's listing of a release.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     /// "archive", "peertube", "torznab", "feed" or "manual".
     pub provider: String,
@@ -371,7 +372,7 @@ impl Provenance {
 }
 
 /// What reading the release's bytes showed. Set after verification.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verified {
     /// Bytes arrived and the container was recognized.
     Readable {
@@ -392,7 +393,7 @@ pub enum Verified {
 }
 
 /// A release of the wanted title, merged across providers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     /// The work the search was for. Its words in the names below say
     /// nothing of the release.
@@ -678,7 +679,7 @@ pub struct Want {
     pub edition: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tier {
     /// Confident and suitable: may be played without asking.
     Recommended,
@@ -689,7 +690,7 @@ pub enum Tier {
 }
 
 /// A candidate's place in the ranking and why.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ranked {
     /// Index into the candidates that were ranked.
     pub index: usize,

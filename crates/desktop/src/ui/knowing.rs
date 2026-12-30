@@ -637,9 +637,9 @@ impl Shell {
         // Which side is which is a coin's toss.
         let swap = std::hash::RandomState::new().hash_one(turn) & 1 == 1;
         let (store, data) = (self.store.clone(), self.paths.data.clone());
-        let executor = cx.background_executor().clone();
+        let host = crate::ui::suggestions::Host(cx.background_executor().clone());
         cx.spawn_in(window, async move |this, cx| {
-            let made = recommend::pair(&store, &executor, data, profile, turn, swap).await;
+            let made = recommend::pair(&store, &host, data, profile, turn, swap).await;
             let _ = this.update(cx, |shell, cx| {
                 shell.knowing.looking = false;
                 match made {

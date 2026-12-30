@@ -7,8 +7,8 @@
 //! black to the edge too. So what any picture shows is kept, and an edge is
 //! only cut where enough of the pictures end at the same line.
 
+use crate::Source;
 use crate::pictures::{NoPicture, Picture, Pictures};
-use crate::stream::Source;
 
 /// Pictures looked at from all over the film. Of a film of two hours that
 /// is one every four minutes, enough to meet the sequences some films show

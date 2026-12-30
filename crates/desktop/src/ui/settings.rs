@@ -21,8 +21,7 @@ use crate::ui::home::{Page, Shell};
 use crate::ui::source_settings::SourceFields;
 use crate::ui::style::tab_button_style as button_style;
 
-/// The credential name of the TMDB API read access token.
-pub const TMDB: &str = "tmdb";
+pub use torflix_app::TMDB;
 
 /// Whether TMDB accepts a token. Tests answer without the network.
 pub type CheckToken = fn(&torflix_providers::Http, &str) -> torflix_providers::Result<()>;
@@ -69,11 +68,12 @@ pub enum Category {
     Accounts,
     Following,
     Sync,
+    Phones,
     Device,
 }
 
 impl Category {
-    pub const ALL: [Category; 8] = [
+    pub const ALL: [Category; 9] = [
         Category::Playback,
         Category::Home,
         Category::Recommendations,
@@ -81,6 +81,7 @@ impl Category {
         Category::Accounts,
         Category::Following,
         Category::Sync,
+        Category::Phones,
         Category::Device,
     ];
 
@@ -93,6 +94,7 @@ impl Category {
             Category::Accounts => "Accounts and keys",
             Category::Following => "Following",
             Category::Sync => "Sync",
+            Category::Phones => "Phones",
             Category::Device => "This device",
         }
     }
@@ -107,6 +109,7 @@ impl Category {
             Category::Accounts => "TMDB, subtitle sites",
             Category::Following => "New episodes, saving ahead",
             Category::Sync => "Watch progress across devices",
+            Category::Phones => "Films on your iPhone",
             Category::Device => "Cache, downloads, updates",
         }
     }
@@ -120,6 +123,7 @@ impl Category {
             Category::Accounts => "settings-tab-accounts",
             Category::Following => "settings-tab-following",
             Category::Sync => "settings-tab-sync",
+            Category::Phones => "settings-tab-phones",
             Category::Device => "settings-tab-device",
         }
     }
@@ -164,6 +168,7 @@ pub struct SettingsPage {
     pub subtitle_status: SharedString,
     pub sources: SourceFields,
     pub sync: crate::ui::sync_settings::SyncPanel,
+    pub phones: crate::ui::phone_settings::PhonePanel,
     pub(crate) taste: crate::ui::taste::TastePanel,
     /// The limit being typed in, beside its presets.
     pub(crate) custom: Option<Custom>,
@@ -290,6 +295,7 @@ impl SettingsPage {
             subtitle_status: SharedString::default(),
             sources: SourceFields::new(cx),
             sync: crate::ui::sync_settings::SyncPanel::new(cx),
+            phones: crate::ui::phone_settings::PhonePanel::new(cx),
             taste: Default::default(),
             custom: None,
             custom_field: Field::new(cx.focus_handle(), 8, false),
@@ -802,6 +808,10 @@ impl Shell {
             self.discover.cancel_adding();
             // Queued again, to continue once transfers are allowed.
             self.downloads.stop_for_quit();
+            // What phones have open ends with their server, which starts anew
+            // for the films that are here.
+            self.serve_phones(window, cx);
+            std::thread::spawn(crate::sources::stop_handover);
         }
         if !previous.torrents_allowed && next.torrents_allowed {
             self.reload_downloads(cx);
@@ -1155,6 +1165,7 @@ impl Shell {
             self.settings_page.subtitle_status = self.stored("SubDL key", storage);
             self.settings_page.subdl.text.clear();
             self.settings_page.subdl_saved = true;
+            self.providers_changed();
         }
         cx.notify();
     }
@@ -1173,6 +1184,7 @@ impl Shell {
             self.settings_page.os_user.text.clear();
             self.settings_page.os_password.text.clear();
             self.settings_page.os_saved = true;
+            self.providers_changed();
         }
         cx.notify();
     }
@@ -1188,6 +1200,7 @@ impl Shell {
         };
         self.settings_page.subdl_saved = self.credentials.has(SUBDL);
         self.settings_page.os_saved = self.credentials.has(OPENSUBTITLES_LOGIN);
+        self.providers_changed();
         cx.notify();
     }
 
@@ -2387,6 +2400,7 @@ impl Shell {
             Category::Accounts => vec![self.keys_section(window, cx).into_any_element()],
             Category::Following => vec![self.following_section(cx).into_any_element()],
             Category::Sync => vec![self.sync_section(window, cx).into_any_element()],
+            Category::Phones => vec![self.phones_section(window, cx).into_any_element()],
             Category::Device => vec![
                 self.device_section(window, cx).into_any_element(),
                 self.updates_section(cx).into_any_element(),
