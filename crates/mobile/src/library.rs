@@ -45,6 +45,8 @@ pub struct Someone {
     pub id: i64,
     pub name: String,
     pub current: bool,
+    /// It shares its history through watch sync.
+    pub synced: bool,
 }
 
 /// A page of a search.
@@ -101,11 +103,13 @@ fn listed(found: meta::Found) -> Found {
 impl Torflix {
     pub fn profiles(&self) -> Result<Vec<Someone>> {
         let current = self.0.profile();
-        let profiles = self.0.read(|r| r.profiles())?.into_iter();
+        let (profiles, links) = self.0.read(|r| Ok((r.profiles()?, r.sync_links()?)))?;
         Ok(profiles
+            .into_iter()
             .map(|p| Someone {
                 id: p.id.0,
                 current: Some(p.id) == current,
+                synced: links.iter().any(|link| link.profile == p.id),
                 name: p.name,
             })
             .collect())

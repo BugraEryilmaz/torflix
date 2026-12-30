@@ -183,8 +183,16 @@ impl Torflix {
         Ok(profiles(setup))
     }
 
-    /// The profiles of the paired computer.
+    /// The profiles of the paired computer. Changes nothing here.
     pub fn computer_profiles(&self) -> Result<Vec<ComputerProfile>> {
+        let cancel = Cancel::new();
+        let setup = self.0.way.reach(&cancel)?.setup(&cancel).map_err(said)?;
+        Ok(profiles(setup))
+    }
+
+    /// Take over what the paired computer is set up with by now, as pairing
+    /// did. Answers with its profiles.
+    pub fn take_over(&self) -> Result<Vec<ComputerProfile>> {
         let cancel = Cancel::new();
         let setup = self.0.way.reach(&cancel)?.setup(&cancel).map_err(said)?;
         self.0.take_setup(&setup)?;

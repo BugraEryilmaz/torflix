@@ -176,8 +176,11 @@ impl<'a> Repo<'a> {
         if taken {
             bail!("A profile named {name} already exists");
         }
+        // By the time and not the next free number: what is still on its way
+        // for a deleted profile must not reach the one made after it.
         self.tx.execute(
-            "INSERT INTO profiles (name, created_ms) VALUES (?1, ?2)",
+            "INSERT INTO profiles (id, name, created_ms)
+             SELECT max(?2, coalesce(max(id), 0) + 1), ?1, ?2 FROM profiles",
             params![name, now_ms()],
         )?;
         let id = ProfileId(self.tx.last_insert_rowid());

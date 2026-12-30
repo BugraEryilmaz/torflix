@@ -5258,7 +5258,7 @@ fn a_series_keeps_its_own_track_choice(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let rule = store
-        .run_blocking(move |r| r.track_rule(ProfileId(1), series))
+        .run_blocking(move |r| r.track_rule(r.profiles()?[0].id, series))
         .unwrap()
         .expect("saved");
     assert_eq!(rule.audio_languages, Some(vec!["en".to_owned()]));

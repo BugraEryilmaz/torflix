@@ -311,12 +311,13 @@ impl Shell {
             let client = client.ok().flatten();
             let left = executor.spawn(async move {
                 let mut left = Vec::new();
-                for download in &gone {
-                    if let Err(e) = downloads::delete_files(download) {
-                        log::warn!("Files of a deleted profile stay: {e}");
-                        left.push("Some of its downloaded files could not be deleted.");
-                        break;
-                    }
+                let stay = gone.iter().filter(|download| {
+                    let deleted = downloads::delete_files(download);
+                    let deleted = deleted.inspect_err(|e| log::warn!("{e}"));
+                    deleted.is_err()
+                });
+                if stay.count() > 0 {
+                    left.push("Some of its downloaded files could not be deleted.");
                 }
                 if let Some((client, device)) = client
                     && let Err(e) = client.and_then(|client| client.revoke(device))

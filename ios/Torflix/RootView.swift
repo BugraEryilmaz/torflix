@@ -90,8 +90,10 @@ struct ProfilesView: View {
     @State private var name = ""
     /// The one to delete, once that is confirmed.
     @State private var leaving: Someone?
-    /// The paired computer's that the phone has not.
+    /// The paired computer's that no profile here shares its history with.
     @State private var theirs: [ComputerProfile] = []
+    /// A profile is being deleted or joined, which may ask the sync server.
+    @State private var busy = false
 
     var body: some View {
         ScrollView {
@@ -125,7 +127,7 @@ struct ProfilesView: View {
                             Initial(name: profile.name)
                             VStack(alignment: .leading) {
                                 Text(profile.name).font(.title3)
-                                Text("On \(app.computer?.name ?? "your computer")")
+                                Text(whose(profile))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -135,7 +137,7 @@ struct ProfilesView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if app.profiles.isEmpty && app.computer == nil {
+                if app.profiles.isEmpty && theirs.isEmpty {
                     Text(
                         "Pair with Torflix on your computer to take over your profile, your "
                             + "sources and your keys. The computer then finds and torrents the films."
@@ -154,10 +156,12 @@ struct ProfilesView: View {
                         .accessibilityIdentifier("profile-name")
                     Button("Add", action: create).disabled(name.isEmpty)
                 }
+                if busy { ProgressView() }
             }
             .padding()
+            .disabled(busy)
         }
-        .task(id: [app.profiles.count, app.computerChanges]) { await readTheirs() }
+        .task(id: "\(app.profiles.map(\.id)) \(app.computerChanges)") { await readTheirs() }
         .alert(
             "Delete \(leaving?.name ?? "")?",
             isPresented: Binding(get: { leaving != nil }, set: { if !$0 { leaving = nil } }),
@@ -175,12 +179,32 @@ struct ProfilesView: View {
     private func readTheirs() async {
         guard let core = app.core, app.computer != nil else { return theirs = [] }
         let all = (try? await offMain { try core.computerProfiles() }) ?? []
-        let mine = Set(app.profiles.map { $0.name.lowercased() })
-        theirs = all.filter { !mine.contains($0.name.lowercased()) }
+        theirs = all.filter { profile in same(as: profile)?.synced != true }
+    }
+
+    /// The profile here that this one goes on as.
+    private func same(as profile: ComputerProfile) -> Someone? {
+        app.profiles.first { $0.name.lowercased() == profile.name.lowercased() }
+    }
+
+    private func whose(_ profile: ComputerProfile) -> String {
+        let computer = "On \(app.computer?.name ?? "your computer")"
+        return same(as: profile).map { "\(computer) · joins \($0.name) here" } ?? computer
+    }
+
+    private func attempt<T: Sendable>(
+        _ call: @escaping @Sendable (Torflix) throws -> T, then: @escaping (T) async -> Void
+    ) {
+        guard let core = app.core, !busy else { return }
+        busy = true
+        Task {
+            do { await then(try await offMain { try call(core) }) } catch { app.report(error) }
+            busy = false
+        }
     }
 
     private func watch(as profile: ComputerProfile) {
-        app.attempt { try $0.watchAs(profile: profile) } then: { trouble in
+        attempt { try $0.watchAs(profile: profile) } then: { trouble in
             await app.readProfiles()
             app.choosesProfile = false
             app.say(trouble ?? "Watching as \(profile.name)")
@@ -188,8 +212,9 @@ struct ProfilesView: View {
     }
 
     private func delete(_ profile: Someone) {
-        app.attempt { try $0.deleteProfile(id: profile.id) } then: { _ in
+        attempt { try $0.deleteProfile(id: profile.id) } then: { _ in
             await app.readProfiles()
+            if app.someone == nil { app.choosesProfile = true }
         }
     }
 

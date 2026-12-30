@@ -667,4 +667,7 @@ fn a_profile_is_deleted() {
     assert!(app.0.profile().is_none() && !video.exists());
     app.create_profile("ada".into()).unwrap();
     assert!(app.downloads().unwrap().rows.is_empty());
+    // What comes late for one that is gone finds nobody.
+    let new = app.0.someone().unwrap();
+    assert!(new != ada && new != grace);
 }
