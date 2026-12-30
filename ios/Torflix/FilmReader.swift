@@ -61,13 +61,3 @@ private final class Failure: @unchecked Sendable {
         set { lock.withLock { value = newValue } }
     }
 }
-
-extension Error {
-    /// The Rust side's own words, or the system's.
-    var words: String {
-        switch self as? PhoneError {
-        case .Failed(let message), .Cancelled(let message): message
-        case nil: localizedDescription
-        }
-    }
-}

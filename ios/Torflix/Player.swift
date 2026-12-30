@@ -173,9 +173,7 @@ final class Player: ObservableObject {
                     if case .ChooseFile = error as? PhoneError {
                         app?.say("Choose the file under Sources on its page")
                     } else {
-                        app?.report(error) { [weak self] in
-                            self?.start(title, detail, poster, open)
-                        }
+                        app?.report(error) { self.start(title, detail, poster, open) }
                     }
                 default: phase = .failed(error.words)
                 }

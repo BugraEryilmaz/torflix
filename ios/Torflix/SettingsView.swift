@@ -491,7 +491,9 @@ private struct SyncView: View {
 private struct SitesView: View {
     @EnvironmentObject private var app: AppModel
     @State private var sites: [Site] = []
-    @State private var (label, address, key) = ("", "", "")
+    @State private var label = ""
+    @State private var address = ""
+    @State private var key = ""
     @State private var kind = "program"
 
     var body: some View {
@@ -642,7 +644,10 @@ private struct TransferSettings: View {
 private struct KeysView: View {
     @EnvironmentObject private var app: AppModel
     @State private var keys: Keys?
-    @State private var (tmdb, subdl, user, password) = ("", "", "", "")
+    @State private var tmdb = ""
+    @State private var subdl = ""
+    @State private var user = ""
+    @State private var password = ""
 
     var body: some View {
         Form {
