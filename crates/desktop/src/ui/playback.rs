@@ -611,7 +611,7 @@ impl Shell {
                         switch_requests,
                         |state| {
                             if let Some(ahead) = &mut ahead {
-                                ahead.observe(&state);
+                                ahead.observe(&state.place());
                             }
                             let _ = send.try_send(Event::Snapshot(Box::new(state)));
                         },

@@ -58,3 +58,9 @@ pub fn on_battery() -> Option<bool> {
         }
     }
 }
+
+/// The phone's own app asks the system and pauses the work itself.
+#[cfg(target_os = "ios")]
+pub fn on_battery() -> Option<bool> {
+    None
+}

@@ -19,18 +19,18 @@ pub use framing::{Action, Edge, Framing, SHAPES, shape_name};
 pub use pictures::{NoPicture, Picture, Pictures};
 use shaders::Shaders;
 use stream::{Input, ReadFailure};
-pub use stream::{Media, Progress, ReadSeek, Source, Web};
 use torflix_core::policy::switch::{self, Compat, Handoff};
 pub use torflix_core::policy::tracks::{Track, TrackKind};
 pub use torflix_core::policy::watch::End;
+use torflix_media::format_of;
+pub use torflix_media::{
+    Media, NOT_VIDEO, Place, Progress, ReadSeek, Source, VIDEO_FORMATS, WEB_SILENT, Web, plays,
+};
 
 /// Why a file in Dolby Vision only is not shown: its frames came without the
 /// metadata that its colours need, or with metadata that cannot be read.
 pub const COLOURS_LOST: &str = "The release is in Dolby Vision only, and the data that its \
                                 colours need is missing or damaged";
-
-/// What is said when addresses stop bringing anything.
-pub const WEB_SILENT: &str = "nothing more arrived";
 
 /// How a session starts, from the profile's and device's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -264,6 +264,19 @@ pub struct Snapshot {
     pub credits: Option<f64>,
     /// Where they say the intro starts and ends.
     pub intro: Option<(f64, f64)>,
+}
+
+impl Snapshot {
+    pub fn place(&self) -> Place {
+        Place {
+            time: self.time,
+            duration: self.duration,
+            buffered: self.buffered,
+            buffer_full: self.buffer_full,
+            starving: self.starving,
+            presented: self.presented,
+        }
+    }
 }
 
 fn mapping(source: &str, target: &str) -> &'static str {
@@ -614,46 +627,6 @@ fn control(mpv: &Mpv, framing: &mut Framing, action: Action) -> Result<(), Strin
             mpv.command(&["show-text", &status, "800"])
         }
     }
-}
-
-/// Video files Torflix plays, by extension, and the demuxer each opens
-/// with: the format is named rather than probed, since a stream that is
-/// still arriving cannot be probed reliably.
-pub const VIDEO_FORMATS: &[(&str, &str)] = &[
-    ("mkv", "matroska"),
-    ("webm", "matroska"),
-    ("mp4", "mov"),
-    ("m4v", "mov"),
-    ("mov", "mov"),
-    ("avi", "avi"),
-    ("mpg", "mpeg"),
-    ("mpeg", "mpeg"),
-    ("ts", "mpegts"),
-    ("m2ts", "mpegts"),
-    ("ogv", "ogg"),
-    ("wmv", "asf"),
-];
-
-/// What is said when a file is not one of [`VIDEO_FORMATS`].
-pub const NOT_VIDEO: &str =
-    "Choose a video file: .mkv, .mp4, .webm, .mov, .avi, .m4v, .mpg, .ts, .ogv or .wmv";
-
-/// The demuxer for a file name.
-fn format_of(name: &str) -> Result<&'static str, String> {
-    let extension = Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    VIDEO_FORMATS
-        .iter()
-        .find(|(e, _)| Some(*e) == extension.as_deref())
-        .map(|(_, format)| *format)
-        .ok_or_else(|| NOT_VIDEO.into())
-}
-
-/// A file name Torflix can play, by its extension.
-pub fn plays(name: &str) -> bool {
-    format_of(name).is_ok()
 }
 
 /// Add a subtitle file. The video's forced demuxer format would apply to

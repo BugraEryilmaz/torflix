@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use torflix_core::catalog::Video;
-use torflix_player::Web;
+use torflix_media::Web;
 use torflix_torrent::Cancel;
 
 /// Finding a trailer usually takes two to three seconds.
@@ -191,7 +191,7 @@ pub fn why(error: &str) -> &'static str {
     let any = |words: &[&str]| words.iter().any(|word| said.contains(word));
     if error == MISSING {
         "the part of Torflix that reads YouTube is missing. Installing Torflix again brings it back"
-    } else if error == LATE || error == torflix_player::WEB_SILENT || any(&["timed out"]) {
+    } else if error == LATE || error == torflix_media::WEB_SILENT || any(&["timed out"]) {
         "YouTube took too long to send it"
     } else if any(&[
         "getaddrinfo",

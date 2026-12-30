@@ -1936,7 +1936,7 @@ fn live_following_report() {
                 // say it, never as the engine worded it.
                 let label = match &show.readiness {
                     Readiness::Waiting(why) | Readiness::Unavailable(why) if why != "queued" => {
-                        let said = crate::ui::status::of(show, now_ms());
+                        let said = crate::status::of(show, now_ms());
                         format!("{} · {}", said.short, said.detail)
                     }
                     // While a start waits its turn or is being saved, the
@@ -1944,7 +1944,7 @@ fn live_following_report() {
                     // place says so and shows no smaller number than the
                     // one before it.
                     Readiness::Preparing { .. } | Readiness::Waiting(_) => {
-                        crate::ui::status::of(show, now_ms()).short
+                        crate::status::of(show, now_ms()).short
                     }
                     other => other.label(),
                 };

@@ -29,13 +29,13 @@ use crate::{sources, torrents};
 
 /// Tests use short waits. The one that runs against real swarms sets this
 /// to wait as the app does.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub static REAL_WAITS: AtomicBool = AtomicBool::new(false);
 
 fn real_waits() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     return REAL_WAITS.load(Ordering::Relaxed);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "testing")))]
     true
 }
 

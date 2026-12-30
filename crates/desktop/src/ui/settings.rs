@@ -21,8 +21,7 @@ use crate::ui::home::{Page, Shell};
 use crate::ui::source_settings::SourceFields;
 use crate::ui::style::tab_button_style as button_style;
 
-/// The credential name of the TMDB API read access token.
-pub const TMDB: &str = "tmdb";
+pub use torflix_app::TMDB;
 
 /// Whether TMDB accepts a token. Tests answer without the network.
 pub type CheckToken = fn(&torflix_providers::Http, &str) -> torflix_providers::Result<()>;

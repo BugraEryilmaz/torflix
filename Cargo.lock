@@ -9037,6 +9037,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
+name = "torflix-app"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "directories",
+ "futures-lite",
+ "gpui_shared_string",
+ "jiff 0.2.46",
+ "keyring",
+ "log",
+ "notify-rust",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "torflix-catalog",
+ "torflix-core",
+ "torflix-media",
+ "torflix-player",
+ "torflix-providers",
+ "torflix-recommend",
+ "torflix-store",
+ "torflix-sync-client",
+ "torflix-sync-protocol",
+ "torflix-sync-server",
+ "torflix-torrent",
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "torflix-catalog"
 version = "0.0.0"
 dependencies = [
@@ -9090,15 +9121,12 @@ dependencies = [
  "anyhow",
  "async-channel",
  "block2 0.6.2",
- "directories",
  "embed-resource",
  "gpui",
  "gpui_platform",
  "image",
  "jiff 0.2.46",
- "keyring",
  "log",
- "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -9112,6 +9140,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "torflix-app",
  "torflix-catalog",
  "torflix-core",
  "torflix-player",
@@ -9130,6 +9159,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "torflix-media"
+version = "0.0.0"
+
+[[package]]
 name = "torflix-mobile"
 version = "0.0.0"
 dependencies = [
@@ -9146,6 +9179,7 @@ version = "0.0.0"
 dependencies = [
  "tempfile",
  "torflix-core",
+ "torflix-media",
  "windows 0.61.3",
 ]
 

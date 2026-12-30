@@ -73,9 +73,6 @@ fn folded(ranked: &[Ranked]) -> usize {
         .min(SHOWN)
 }
 
-/// Artwork larger than this is not cached.
-const ARTWORK_MAX: usize = 5 << 20;
-
 /// One provider's part in a source search.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProviderState {
@@ -655,42 +652,6 @@ impl DiscoverPage {
             cancel.cancel();
         }
     }
-}
-
-/// A TMDB image path as a safe file name, if it has one.
-pub fn artwork_name(path: &str) -> Option<String> {
-    let name: String = path
-        .trim_start_matches('/')
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        .collect();
-    (!name.is_empty() && !name.starts_with('.')).then_some(name)
-}
-
-/// The cached copy of a TMDB poster, fetched if missing.
-pub fn poster(
-    http: &torflix_providers::Http,
-    folder: &std::path::Path,
-    path: &str,
-) -> Option<PathBuf> {
-    let name = artwork_name(path)?;
-    let file = folder.join(format!("w342-{name}"));
-    if file.is_file() {
-        return Some(file);
-    }
-    let url = format!("https://image.tmdb.org/t/p/w342/{name}");
-    let bytes = http
-        .send("tmdb-image", http.client().get(url))
-        .inspect_err(|e| log::warn!("Cannot fetch artwork: {e}"))
-        .ok()?;
-    if bytes.len() > ARTWORK_MAX {
-        return None;
-    }
-    std::fs::create_dir_all(folder).ok()?;
-    let partial = folder.join(format!(".{name}.partial"));
-    std::fs::write(&partial, &bytes).ok()?;
-    std::fs::rename(&partial, &file).ok()?;
-    Some(file)
 }
 
 /// A source named for the viewer: what it is and where it is listed, not
@@ -1438,10 +1399,12 @@ impl Shell {
             let path = saved.as_ref().ok().and_then(|s| s.title.poster.clone());
             let cached = path
                 .as_ref()
-                .and_then(|path| crate::ui::suggestions::cached_artwork(&artwork, path));
+                .and_then(|path| crate::ui::library::cached_artwork(&artwork, path));
             let missing = path.filter(|_| cached.is_none());
             let _ = send.send_blocking((saved, warning, cached));
-            if let Some(found) = missing.and_then(|path| poster(&http, &artwork, &path)) {
+            if let Some(found) =
+                missing.and_then(|path| crate::ui::library::poster(&http, &artwork, &path))
+            {
                 let _ = send_art.send_blocking(found);
             }
         });
@@ -1623,7 +1586,7 @@ impl Shell {
     /// related to it, or else what Discover suggests of its genres.
     fn load_related(&mut self, cx: &mut Context<Self>) {
         use crate::ui::library::{Open, Work};
-        use crate::ui::suggestions::{card_id, kind_name};
+        use crate::ui::library::{card_id, kind_name};
         let Some(view) = &self.discover.title else {
             return;
         };
@@ -3259,7 +3222,7 @@ impl Shell {
         let fullscreen = self.held_by_fullscreen();
         let reply = self
             .store
-            .run(move |r| crate::ui::home::load_saved(r, profile, fullscreen));
+            .run(move |r| crate::ui::library::load_saved(r, profile, fullscreen));
         cx.spawn_in(window, async move |this, cx| {
             let saved = reply.await;
             let _ = this.update_in(cx, |shell, window, cx| {

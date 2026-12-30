@@ -19,7 +19,7 @@ use torflix_core::policy::follow::{Number, available_from, episode_after, find};
 use torflix_core::policy::jobs::Job;
 use torflix_core::policy::watch::COMPLETE_AT;
 use torflix_core::{ProfileId, WorkId, WorkKind};
-use torflix_player::Snapshot;
+use torflix_media::Place;
 use torflix_store::{CatalogLink, Repo, now_ms};
 use torflix_torrent::{Cache, Engine, Entry};
 
@@ -150,7 +150,7 @@ impl Ahead {
     }
 
     /// The player reported where it is, about twice a second.
-    pub fn observe(&mut self, state: &Snapshot) {
+    pub fn observe(&mut self, state: &Place) {
         // Before its first picture it may still be on its way to where the
         // viewer left it.
         let place = state.time.zip(state.duration).filter(|_| state.presented);

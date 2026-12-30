@@ -59,7 +59,11 @@ const YIELD_WAIT: Duration = Duration::from_secs(10);
 /// for a film. What a transfer had written by then is checked again when it
 /// is used next, as after a crash.
 pub fn quit_wait() -> Duration {
-    Duration::from_secs(if cfg!(test) { 4 } else { 10 })
+    Duration::from_secs(if cfg!(any(test, feature = "testing")) {
+        4
+    } else {
+        10
+    })
 }
 /// How long a search waits for the preparation it stopped to leave the
 /// transfers before it reads the starts of sources. Longer than playback
@@ -173,7 +177,7 @@ impl Env {
     /// sources it finds, the way playback takes them: a running
     /// preparation stops first and none starts meanwhile. Nothing when
     /// transfers may not run, or playback or a download has them.
-    pub(crate) fn measure(&self, cancel: &Cancel) -> Option<Measuring> {
+    pub fn measure(&self, cancel: &Cancel) -> Option<Measuring> {
         if !self.transfers_wanted() {
             return None;
         }
@@ -199,7 +203,7 @@ impl Env {
 }
 
 /// How a job ended.
-pub(crate) enum Outcome {
+pub enum Outcome {
     /// Run again at this time, or never.
     Done(Option<i64>),
     /// Failed. Run again after `delay(attempts)`.
@@ -315,7 +319,7 @@ impl Shared {
     }
 
     /// How long the swarm of the start `key` has stayed silent so far.
-    pub(crate) fn silent_for(&self, key: &str) -> Duration {
+    pub fn silent_for(&self, key: &str) -> Duration {
         self.silence
             .lock()
             .unwrap()
@@ -326,7 +330,7 @@ impl Shared {
 
     /// The start `key` has had no answer for `silent` in all, or `None`: it
     /// answered, or was given up.
-    pub(crate) fn set_silent(&self, key: &str, silent: Option<Duration>) {
+    pub fn set_silent(&self, key: &str, silent: Option<Duration>) {
         let mut silence = self.silence.lock().unwrap();
         match silent {
             Some(silent) => silence.insert(key.to_owned(), silent),
@@ -391,7 +395,7 @@ impl Shared {
 
 /// Held by a search while it reads the starts of sources. No preparation
 /// runs meanwhile, and playback ends it through `cancel` before it starts.
-pub(crate) struct Measuring {
+pub struct Measuring {
     shared: Arc<Shared>,
     pub cancel: Cancel,
 }

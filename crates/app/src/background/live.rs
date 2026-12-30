@@ -14,8 +14,7 @@ use torflix_store::SavedCatalog;
 
 use super::Providers;
 use crate::platform::credentials::Credentials;
-use crate::sources;
-use crate::ui::settings::TMDB;
+use crate::{TMDB, sources};
 
 /// As long as the source search on a title page waits.
 const SEARCH_DEADLINE: Duration = Duration::from_secs(75);

@@ -161,7 +161,7 @@ pub(super) fn fake_player(
 /// with nothing else happening meanwhile.
 #[gpui::test]
 fn the_days_to_an_episode_count_down_at_midnight(cx: &mut TestAppContext) {
-    use crate::ui::status::{now_ms, tests::Clock, today};
+    use crate::ui::status::{clock::Clock, now_ms, today};
     let clock = Clock::noon();
     let days = |n: i64| today(now_ms()).saturating_add(jiff::Span::new().days(n));
     let evening = |n: i64| {

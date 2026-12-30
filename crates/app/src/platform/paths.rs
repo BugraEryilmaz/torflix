@@ -25,7 +25,7 @@ impl Paths {
         let cache = dirs.cache_dir().to_path_buf();
         #[cfg(windows)]
         let logs = cache.with_file_name("logs");
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         let logs = directories::BaseDirs::new()
             .ok_or("Cannot find the home directory")?
             .home_dir()

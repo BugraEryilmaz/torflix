@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use torflix_core::DeviceSettings;
 use torflix_core::policy::torrent::{default_video, provisional_title, sidecars, videos};
-use torflix_player::Source;
+use torflix_media::Source;
 use torflix_store::NewTorrent;
 use torflix_torrent::{Cache, Cancel, Cancelled, Engine, Limits, Metainfo, free_space};
 
@@ -136,7 +136,7 @@ pub fn check_space(folder: &Path, floor: u64) -> Result<(), String> {
 }
 
 /// Parse `.torrent` bytes fetched from a provider.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub fn read(bytes: &[u8], config: &Config, device: &DeviceSettings) -> Result<Metainfo, String> {
     read_on(&engine(config, device)?, bytes)
 }
@@ -249,7 +249,7 @@ fn told_source(stream: torflix_torrent::Stream, short: Arc<AtomicBool>) -> Sourc
             Box::new(move |starving| {
                 short.store(starving, Ordering::Release);
                 let now = transfer(starving);
-                torflix_player::Progress {
+                torflix_media::Progress {
                     detail: now.describe(),
                     summary: now.summary(),
                 }
@@ -278,7 +278,7 @@ pub struct Opened {
 
 /// Open file `file` of the saved `metainfo` and fetch its subtitle sidecars,
 /// on a session of its own. `limit` is the cache target in MiB.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub fn open(
     metainfo: &[u8],
     file: usize,

@@ -29,7 +29,7 @@ use torflix_core::policy::release::{
 };
 use torflix_core::policy::torrent::{TorrentFile, choose_video, named_video, sidecars};
 use torflix_core::{DeviceSettings, ProfileSettings};
-use torflix_player::Source;
+use torflix_media::Source;
 use torflix_providers::Http;
 use torflix_providers::indexers::{self, Indexer, Place, Program};
 use torflix_providers::matching::{EpisodeWant, episode_mismatch};

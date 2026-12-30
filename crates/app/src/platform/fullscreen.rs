@@ -36,8 +36,8 @@ pub fn running() -> bool {
     look.screens.fullscreen
 }
 
-/// Not told apart on macOS, where the setting is not offered.
-#[cfg(target_os = "macos")]
+/// Not told apart elsewhere, where the setting is not offered.
+#[cfg(not(windows))]
 pub fn running() -> bool {
     false
 }

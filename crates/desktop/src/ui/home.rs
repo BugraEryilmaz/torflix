@@ -29,7 +29,7 @@ use crate::ui::discover::DiscoverPage;
 use crate::ui::downloads::DownloadsPage;
 use crate::ui::icons::Icon;
 use crate::ui::import::ImportPage;
-use crate::ui::library::{self, Saved, ShelfData, Work};
+use crate::ui::library::{self, Active, Saved, ShelfData, Work, load_active, load_saved};
 use crate::ui::playback::Session;
 use crate::ui::poster::Posters;
 use crate::ui::profiles::Picker;
@@ -132,9 +132,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-/", ShowShortcuts, home),
     ]);
 }
-
-/// Continue Watching holds at most this many cards.
-pub(crate) const CONTINUING: usize = 40;
 
 pub struct Shelf {
     pub(crate) title: &'static str,
@@ -354,15 +351,6 @@ pub struct Services {
     pub startup: Option<crate::platform::startup::Startup>,
 }
 
-/// The active profile and what Home shows for it.
-pub struct Active {
-    pub profile: Profile,
-    pub settings: ProfileSettings,
-    pub saved: Saved,
-    /// What `saved` shows, to tell the next reading from it.
-    pub digest: u64,
-}
-
 /// What the window opens with, read before it appears.
 pub struct Start {
     pub profiles: Vec<Profile>,
@@ -409,45 +397,6 @@ impl Start {
             })
         })
     }
-}
-
-/// With whether a `fullscreen` app holds background transfers now.
-pub(crate) fn load_active(
-    r: &torflix_store::Repo,
-    profile: Profile,
-    fullscreen: bool,
-) -> anyhow::Result<Active> {
-    r.use_profile(profile.id)?;
-    let saved = load_saved(r, profile.id, fullscreen)?;
-    Ok(Active {
-        settings: r.profile_settings(profile.id)?,
-        digest: saved.digest(),
-        saved,
-        profile,
-    })
-}
-
-pub(crate) fn load_saved(
-    r: &torflix_store::Repo,
-    profile: ProfileId,
-    fullscreen: bool,
-) -> anyhow::Result<Saved> {
-    let mut saved = Saved {
-        continuing: r.continue_watching(profile, CONTINUING)?,
-        library: r.library(profile)?,
-        titles: r.work_titles()?,
-        ..Default::default()
-    };
-    let settings = r.profile_settings(profile)?;
-    crate::ui::suggestions::load(
-        r,
-        profile,
-        &settings,
-        &mut saved,
-        fullscreen,
-        crate::ui::status::now_ms(),
-    )?;
-    Ok(saved)
 }
 
 impl Page {

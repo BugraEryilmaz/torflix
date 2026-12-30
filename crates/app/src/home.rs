@@ -5,12 +5,18 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 
-use gpui::SharedString;
+pub use gpui_shared_string::SharedString;
 use torflix_core::policy::follow::Number;
 
-use crate::ui::style::Tone;
+use crate::status::Tone;
 use torflix_core::{Progress, WorkId, WorkKind};
 use torflix_store::{CatalogId, TitleRef};
+
+mod load;
+pub use load::{
+    Active, CONTINUING, artwork_name, cached_artwork, card_id, kind_name, load_active, load_saved,
+    poster,
+};
 
 /// What a card plays.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -26,7 +32,7 @@ pub enum Source {
 }
 
 /// Card IDs at or above this are not database works.
-pub(crate) const TRANSIENT: u64 = 1 << 40;
+pub const TRANSIENT: u64 = 1 << 40;
 
 /// A catalog movie or episode a card opens on its title page.
 #[derive(Clone, Debug, PartialEq, Hash)]
@@ -90,7 +96,7 @@ pub struct Work {
 
 /// What a card stands for on its shelf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Subject {
+pub enum Subject {
     Episode(CatalogId, Number),
     Card(u64),
 }
@@ -125,7 +131,7 @@ impl Hash for Work {
 impl Work {
     /// An episode is the same one once it is saved, when its card gets the
     /// ID of its work.
-    pub(crate) fn subject(&self) -> Subject {
+    pub fn subject(&self) -> Subject {
         let episode = self
             .open
             .as_ref()
@@ -154,7 +160,7 @@ impl Work {
         }
         Some(format!(
             "{} left",
-            crate::ui::style::duration(total - self.played)
+            crate::status::duration(total - self.played)
         ))
     }
 
@@ -251,7 +257,7 @@ impl Work {
         }
     }
 
-    pub(crate) fn saved(work: &torflix_core::Work, progress: &Progress) -> Self {
+    pub fn saved(work: &torflix_core::Work, progress: &Progress) -> Self {
         let source = match &work.kind {
             WorkKind::LocalFile { path, .. } => Source::File(path.clone()),
             WorkKind::Torrent {
@@ -397,7 +403,7 @@ const TITLES: &[&str] = &[
 
 /// The trailer of the title called `name`, YouTube's video `key`. No shelf
 /// has this card, and it stands for no saved work.
-pub(crate) fn trailer(name: &str, key: String) -> Work {
+pub fn trailer(name: &str, key: String) -> Work {
     Work {
         source: Some(Source::Trailer(key)),
         ..sample(TRANSIENT - 2, &format!("{name} · Trailer"), String::new())

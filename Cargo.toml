@@ -1,9 +1,11 @@
 [workspace]
 members = [
+    "crates/app",
     "crates/catalog",
     "crates/companion",
     "crates/core",
     "crates/desktop",
+    "crates/media",
     "crates/mobile",
     "crates/player",
     "crates/providers",

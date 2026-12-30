@@ -9,7 +9,19 @@ use torflix_core::policy::follow::{Readiness, date_ms};
 use torflix_core::policy::prefetch::{NO_DATA, TOO_SLOW};
 
 use crate::background::readiness::Show;
-use crate::ui::style::Tone;
+
+/// What a status says at a glance, before its words are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tone {
+    /// It plays now.
+    Good,
+    /// New, or under way.
+    Accent,
+    /// It needs the viewer, or it is not working.
+    Caution,
+    /// A plain fact: a date, a count.
+    Quiet,
+}
 
 /// A readiness in the viewer's words.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,7 +238,7 @@ pub fn plain(why: &str) -> String {
 }
 
 /// `text` as it starts a line of its own: "Tomorrow".
-pub(crate) fn capital(text: &str) -> String {
+pub fn capital(text: &str) -> String {
     let mut letters = text.chars();
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
@@ -248,22 +260,22 @@ fn local(ms: i64) -> Option<jiff::Zoned> {
     Some(at.to_zoned(TimeZone::system()))
 }
 
-/// The time now. A test moves it on with [`tests::Clock`].
-pub(crate) fn now_ms() -> i64 {
-    #[cfg(test)]
-    let moved = tests::MOVED_MS.get();
-    #[cfg(not(test))]
+/// The time now. A test moves it on with `clock::Clock`.
+pub fn now_ms() -> i64 {
+    #[cfg(any(test, feature = "testing"))]
+    let moved = clock::MOVED_MS.get();
+    #[cfg(not(any(test, feature = "testing")))]
     let moved = 0;
     torflix_store::now_ms() + moved
 }
 
 /// The viewer's day at `now`.
-pub(crate) fn today(now: i64) -> Date {
+pub fn today(now: i64) -> Date {
     local(now).map(|z| z.date()).unwrap_or_default()
 }
 
 /// How long after `now` the viewer's next day begins.
-pub(crate) fn to_midnight(now: i64) -> Option<std::time::Duration> {
+pub fn to_midnight(now: i64) -> Option<std::time::Duration> {
     let next = today(now).tomorrow().ok()?;
     let begins = next.to_zoned(TimeZone::system()).ok()?.timestamp();
     let left = begins.as_millisecond() - now;
@@ -273,7 +285,7 @@ pub(crate) fn to_midnight(now: i64) -> Option<std::time::Duration> {
 /// A day the viewer counts to rather than looks up, up to 30 days ahead:
 /// "today", "tomorrow", "in 4 days". Nothing for any other day, which is
 /// said by its date.
-pub(crate) fn ahead(day: Date, today: Date) -> Option<String> {
+pub fn ahead(day: Date, today: Date) -> Option<String> {
     match (day - today).get_days() {
         0 => Some("today".into()),
         1 => Some("tomorrow".into()),
@@ -284,7 +296,7 @@ pub(crate) fn ahead(day: Date, today: Date) -> Option<String> {
 
 /// The viewer's day of an air time. One known only by its date is kept as
 /// that date's midnight UTC, and is that date wherever the viewer is.
-pub(crate) fn air_day(at_ms: i64, date_only: bool) -> Date {
+pub fn air_day(at_ms: i64, date_only: bool) -> Date {
     air_day_in(at_ms, date_only, TimeZone::system())
 }
 
@@ -305,7 +317,7 @@ pub fn day(at_ms: i64, date_only: bool, now: i64) -> String {
 /// When an episode airs or aired, for its row: "Airs tomorrow at 21:00",
 /// "Aired 8 Jan 2020". One with only a date has aired once Torflix looks
 /// for it, from that date's midnight UTC, and never before the viewer's day.
-pub(crate) fn episode_day(date: Option<&str>, stamp_ms: Option<i64>, now: i64) -> String {
+pub fn episode_day(date: Option<&str>, stamp_ms: Option<i64>, now: i64) -> String {
     episode_day_in(date, stamp_ms, now, TimeZone::system())
 }
 
@@ -330,7 +342,7 @@ fn episode_day_in(date: Option<&str>, stamp_ms: Option<i64>, now: i64, zone: Tim
 }
 
 /// A time of day in local time: "21:00".
-pub(crate) fn clock(ms: i64) -> String {
+pub fn clock(ms: i64) -> String {
     local(ms)
         .map(|z| z.strftime("%H:%M").to_string())
         .unwrap_or_default()
@@ -349,9 +361,21 @@ pub fn ago(ms: i64, now: i64) -> String {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+/// A playing time: "1 h 12 min", "8 min", "under a minute".
+pub fn duration(seconds: f64) -> String {
+    let minutes = (seconds / 60.).round() as u64;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "under a minute".into(),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// The time a test says it is.
+#[cfg(any(test, feature = "testing"))]
+pub mod clock {
+    use jiff::tz::TimeZone;
 
     thread_local! {
         /// How far this test's time is ahead of the computer's.
@@ -359,18 +383,18 @@ pub(crate) mod tests {
     }
 
     /// Time that a test sets and moves on, until it is dropped.
-    pub(crate) struct Clock;
+    pub struct Clock(());
 
     impl Clock {
         /// It is noon today.
-        pub(crate) fn noon() -> Self {
-            let noon = today(torflix_store::now_ms()).at(12, 0, 0, 0);
+        pub fn noon() -> Self {
+            let noon = super::today(torflix_store::now_ms()).at(12, 0, 0, 0);
             let noon = noon.to_zoned(TimeZone::system()).unwrap().timestamp();
             MOVED_MS.set(noon.as_millisecond() - torflix_store::now_ms());
-            Self
+            Self(())
         }
 
-        pub(crate) fn pass(&self, time: std::time::Duration) {
+        pub fn pass(&self, time: std::time::Duration) {
             MOVED_MS.set(MOVED_MS.get() + time.as_millis() as i64);
         }
     }
@@ -380,6 +404,12 @@ pub(crate) mod tests {
             MOVED_MS.set(0);
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clock::Clock;
+    use super::*;
 
     fn at(time: &str) -> i64 {
         time.parse::<jiff::Timestamp>().unwrap().as_millisecond()

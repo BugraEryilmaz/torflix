@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use gpui::BackgroundExecutor;
 use serde::{Deserialize, Serialize};
 use torflix_core::ProfileId;
 use torflix_core::catalog::{TitleKind, ids};
@@ -26,11 +25,21 @@ use torflix_store::{
     seed_name,
 };
 
-use crate::updates::VERSION;
-
 pub use torflix_recommend::shelves::{
     DIFFERENT, FOR_YOU, INTERESTS, LESSER_KNOWN, NEW, SHOWN, SHOWN_NEW,
 };
+
+/// The app that asks for suggestions.
+pub trait Host: Sync {
+    /// Its version. Another one makes its own shelves.
+    fn version(&self) -> &str;
+
+    /// Do work that takes a while away from the thread that asks.
+    fn work<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> impl Future<Output = T> + Send;
+}
 
 const DAY_MS: i64 = 86_400_000;
 /// Lists of what is popular and what came out are fetched again after this
@@ -377,10 +386,10 @@ struct Round {
 impl Round {
     /// The one the shelves of `profile` are from. One that cannot be read
     /// is no round.
-    fn saved(r: &Repo, profile: ProfileId) -> Result<Option<Self>> {
+    fn saved(r: &Repo, profile: ProfileId, version: &str) -> Result<Option<Self>> {
         let round = r.round(profile)?;
         let round = round.and_then(|text| serde_json::from_str::<Self>(&text).ok());
-        Ok(round.filter(|round| round.app == VERSION))
+        Ok(round.filter(|round| round.app == version))
     }
 
     fn made(self) -> Made {
@@ -530,7 +539,7 @@ enum Found {
 /// TMDB's lists even where a model does without them.
 async fn gather(
     store: &Store,
-    executor: &BackgroundExecutor,
+    host: &impl Host,
     data: PathBuf,
     profile: ProfileId,
     last: Option<u64>,
@@ -541,12 +550,13 @@ async fn gather(
     let (file, index) = (model_file(&data), catalog_folder(&data).in_use());
     let marks = [mark(&file), index.as_deref().and_then(mark)];
     let fresh = last.is_none() && !wants_lists;
+    let version = host.version().to_owned();
     let (input, lists, left) = store
         .run(move |r| {
             r.forget_cards(now - CARDS_KEPT_MS)?;
             r.forget_imdb_links(now - CARDS_KEPT_MS)?;
             let left = match fresh {
-                true => Round::saved(r, profile)?,
+                true => Round::saved(r, profile, &version)?,
                 false => None,
             };
             let input = Input::read(r, profile, now)?;
@@ -562,8 +572,8 @@ async fn gather(
         return Ok(Found::Same(Some(left)));
     }
     let had = marks[0].is_some();
-    let (model, index) = executor
-        .spawn(async move {
+    let (model, index) = host
+        .work(move || {
             let model = had.then(|| Model::open(&file)).transpose();
             (model, index.map(|path| Index::open(&path)).transpose())
         })
@@ -637,7 +647,7 @@ async fn gather(
 /// database stay if they were.
 pub async fn make(
     store: &Store,
-    executor: &BackgroundExecutor,
+    host: &impl Host,
     data: PathBuf,
     profile: ProfileId,
     last: Option<u64>,
@@ -647,20 +657,20 @@ pub async fn make(
         stamp,
         unknown,
         failed,
-    } = match gather(store, executor, data, profile, last, false).await? {
+    } = match gather(store, host, data, profile, last, false).await? {
         Found::New(gathered) => *gathered,
         Found::Same(left) => return Ok(left.map(Round::made)),
     };
     let about = tools.index.as_ref().map(|i| i.about().clone());
     let alone = tools.model.is_none();
-    let (shelves, numberless) = executor
-        .spawn(async move {
+    let (shelves, numberless) = host
+        .work(move || {
             let (made, numberless) = tools.shelves();
             (saved(made), numberless)
         })
         .await;
     let round = Round {
-        app: VERSION.into(),
+        app: host.version().into(),
         stamp,
         unknown: unknown.into_iter().map(seed_name).collect(),
         numberless,
@@ -743,17 +753,17 @@ pub const COMPARED: usize = 6;
 /// part of the lists is shown, `swap` the side each stands on.
 pub async fn pair(
     store: &Store,
-    executor: &BackgroundExecutor,
+    host: &impl Host,
     data: PathBuf,
     profile: ProfileId,
     turn: usize,
     swap: bool,
 ) -> Result<Option<(Side, Side)>> {
-    let Found::New(gathered) = gather(store, executor, data, profile, None, true).await? else {
+    let Found::New(gathered) = gather(store, host, data, profile, None, true).await? else {
         anyhow::bail!("Nothing to compare");
     };
     let tools = gathered.tools;
-    let made = executor.spawn(async move {
+    let made = host.work(move || {
         let mut tools = tools;
         // One way knows series far better than films: only like is set
         // against like.
@@ -1215,10 +1225,21 @@ pub fn reason(because: &Because, most: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use gpui::TestAppContext;
     use torflix_store::Db;
 
     use super::*;
+
+    struct Here;
+
+    impl Host for Here {
+        fn version(&self) -> &str {
+            "1.0.0"
+        }
+
+        async fn work<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> T {
+            work()
+        }
+    }
 
     fn listed(nth: u64) -> TitleRef {
         // With a number alone they would be parts of one story.
@@ -1239,9 +1260,12 @@ mod tests {
 
     /// A start finds the shelves as they were left, and makes them anew only
     /// when something they are made from changed.
-    #[gpui::test]
-    async fn a_start_leaves_the_shelves_as_they_are(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
+    #[test]
+    fn a_start_leaves_the_shelves_as_they_are() {
+        futures_lite::future::block_on(shelves_stay());
+    }
+
+    async fn shelves_stay() {
         let data = tempfile::tempdir().unwrap();
         let folder = data.path().to_path_buf();
         let store = Store::spawn(Db::open_in_memory().unwrap());
@@ -1255,7 +1279,6 @@ mod tests {
         let ada = store
             .run_blocking(|r| Ok(r.create_profile("Ada")?.id))
             .unwrap();
-        let executor = cx.background_executor.clone();
         let picks = || {
             store
                 .run_blocking(move |r| r.picks(ada, FOR_YOU))
@@ -1263,7 +1286,7 @@ mod tests {
                 .len()
         };
         let start = async || {
-            make(&store, &executor, folder.clone(), ada, None)
+            make(&store, &Here, folder.clone(), ada, None)
                 .await
                 .unwrap()
                 .expect("what the shelves were made with")
@@ -1301,7 +1324,7 @@ mod tests {
             .run_blocking(move |r| {
                 let round = r.round(ada)?.unwrap();
                 r.save_picks(ada, FOR_YOU, &[])?;
-                r.save_round(ada, Some(&round.replace(VERSION, "0.0.1")))
+                r.save_round(ada, Some(&round.replace("1.0.0", "0.0.1")))
             })
             .unwrap();
         assert!(start().await.changed);

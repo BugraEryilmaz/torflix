@@ -5,7 +5,7 @@
 use std::sync::atomic::AtomicBool;
 
 use torflix_core::{WorkId, WorkKind};
-use torflix_player::Snapshot;
+use torflix_media::Place;
 use torflix_store::{CatalogLink, NewSource, NewTorrent};
 
 use super::super::Ahead;
@@ -304,7 +304,7 @@ impl Setting {
 
 impl Player {
     fn says(&mut self, ahead: f64, starving: bool) {
-        self.ahead.observe(&Snapshot {
+        self.ahead.observe(&Place {
             time: Some(self.at),
             duration: Some(SECONDS),
             buffered: Some(self.at + ahead),
