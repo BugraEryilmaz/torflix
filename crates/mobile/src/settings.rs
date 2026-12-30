@@ -287,13 +287,17 @@ impl Inner {
         change: impl FnOnce(&mut DeviceSettings) + Send + 'static,
     ) -> Result<()> {
         let mut device = self.device();
-        let folder = device.download_folder.clone();
+        let (folder, allowed) = (device.download_folder.clone(), device.torrents_allowed);
         change(&mut device);
         device.download_folder = folder;
         let saved = device.clone();
         self.read(move |r| r.save_device_settings(&saved))?;
         lock(&self.state).device = device.clone();
         self.live.update(&lock(&self.credentials), &device);
+        if allowed && !device.torrents_allowed && self.config.peers.is_empty() {
+            self.stop_own_download();
+            std::thread::spawn(torflix_app::sources::stop_handover);
+        }
         self.background
             .send(torflix_app::background::Command::Device(device));
         self.changed(Change::Settings);

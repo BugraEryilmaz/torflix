@@ -178,6 +178,8 @@ impl Torflix {
         inner.changed(Change::Computer);
         let setup = There(link).setup(&cancel).map_err(said)?;
         inner.take_setup(&setup)?;
+        inner.pump();
+        inner.seek_wanted();
         Ok(profiles(setup))
     }
 
@@ -206,8 +208,6 @@ impl Torflix {
             .join(profile.id, &cancel)
             .map_err(said)
             .and_then(|join| {
-                // One that synced with something else does not any more.
-                inner.leave_sync(mine.id)?;
                 let code = JoinWith::Code(join.code);
                 inner.join_sync(mine.id, &join.server, code, Some(&inner.phone_name))
             });

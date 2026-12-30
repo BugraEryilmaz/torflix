@@ -56,9 +56,7 @@ impl Torflix {
     }
 
     pub fn set_seen(&self, target: Target, on: bool) -> Result<()> {
-        let seen = if target.series { SERIES_TRIED } else { 1 };
-        self.0
-            .say(&target, None, What::Seen, if on { seen } else { 0 })
+        self.0.set_seen(&target, on)
     }
 
     pub fn set_stopped(&self, target: Target, on: bool) -> Result<()> {
@@ -153,6 +151,11 @@ impl Inner {
             0 => Err(said("Only titles of the TMDB catalog can be kept or rated")),
             _ => Ok(()),
         }
+    }
+
+    pub fn set_seen(self: &Arc<Self>, target: &Target, on: bool) -> Result<()> {
+        let seen = if target.series { SERIES_TRIED } else { 1 };
+        self.say(target, None, What::Seen, if on { seen } else { 0 })
     }
 
     fn say(

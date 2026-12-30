@@ -8,14 +8,18 @@
 //! phone's battery.
 
 use std::any::Any;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use torflix_companion::{Cursor, Figures, FileFilm, Film, Link, Reply, Subtitle, TorrentFilm};
+use torflix_companion::{
+    Cursor, Figures, FileFilm, Film, Halt, Link, Reply, Subtitle, TorrentFilm,
+};
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind};
 use torflix_core::policy::download::State;
-use torflix_core::policy::release::{Candidate, Ranked, Verified};
+use torflix_core::policy::release::{Candidate, Locator, Ranked, Verified};
 use torflix_core::{WorkId, WorkKind};
 use torflix_providers::search::{Event as Found, Request};
 use torflix_store::Store;
@@ -209,6 +213,11 @@ impl Here {
 
     /// The engine that has this torrent, or a new one.
     fn engine(&self, info_hash: &str) -> Result<(Arc<Engine>, Cache, Option<Hold>), String> {
+        let device = self.live.device();
+        // An engine that runs may be from before they were turned off.
+        if !device.torrents_allowed && self.config.peers.is_empty() {
+            return Err(torrents::NOT_ALLOWED.into());
+        }
         let mut engines = self.engines.lock().unwrap();
         engines.retain(|(_, engine, _)| engine.strong_count() > 0);
         let open = engines.iter().find_map(|(hash, engine, cache)| {
@@ -223,7 +232,6 @@ impl Here {
         let (engine, cache, keep) = match running {
             Some(running) => (running.engine, running.cache, running.keep),
             None => {
-                let device = self.live.device();
                 let (engine, cache) = torrents::session(&self.config, &device, self.limit())?;
                 (engine, cache, None)
             }
@@ -328,21 +336,61 @@ impl Finder for Here {
         let film = TorrentFilm::open(engine, cache, metainfo, file, peers, cancel)
             .map_err(torrents::describe)?;
         drop(keep);
-        Ok(match hold {
-            Some(hold) => holding(Arc::new(film), hold),
-            None => Arc::new(film),
-        })
+        let floor = self.live.device().free_space_floor_mib;
+        Ok(Arc::new(Holding {
+            film: Arc::new(film),
+            space: Some((self.config.folder(), floor.saturating_mul(1 << 20))),
+            _hold: hold,
+        }))
     }
 }
 
 /// `film`, which keeps `hold` for as long as it is open.
 pub fn holding(film: Arc<dyn Film>, hold: Hold) -> Arc<dyn Film> {
-    Arc::new(Holding { film, _hold: hold })
+    Arc::new(Holding {
+        film,
+        space: None,
+        _hold: Some(hold),
+    })
 }
 
 struct Holding {
     film: Arc<dyn Film>,
-    _hold: Hold,
+    /// Where it is torrented to, and how many bytes stay free there.
+    space: Option<(PathBuf, u64)>,
+    _hold: Option<Hold>,
+}
+
+/// Free space is looked at this often while a torrent is read.
+const SPACE_CHECK: Duration = Duration::from_secs(5);
+
+/// Stops reading, and with it the transfer, before the disk is full.
+struct Sparing {
+    cursor: Box<dyn Cursor>,
+    space: (PathBuf, u64),
+    checked: Instant,
+}
+
+impl Read for Sparing {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.checked.elapsed() >= SPACE_CHECK {
+            torrents::check_space(&self.space.0, self.space.1).map_err(std::io::Error::other)?;
+            self.checked = Instant::now();
+        }
+        self.cursor.read(buf)
+    }
+}
+
+impl Seek for Sparing {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.cursor.seek(to)
+    }
+}
+
+impl Cursor for Sparing {
+    fn halt(&self) -> Halt {
+        self.cursor.halt()
+    }
 }
 
 impl Film for Holding {
@@ -355,7 +403,15 @@ impl Film for Holding {
     }
 
     fn open(&self, main: bool) -> anyhow::Result<Box<dyn Cursor>> {
-        self.film.open(main)
+        let cursor = self.film.open(main)?;
+        Ok(match &self.space {
+            Some(space) => Box::new(Sparing {
+                cursor,
+                space: space.clone(),
+                checked: Instant::now(),
+            }),
+            None => cursor,
+        })
     }
 
     fn figures(&self, starving: bool) -> Figures {
@@ -443,6 +499,20 @@ pub trait Household: Send + Sync {
     fn join(&self, profile: i64) -> Result<Join, String>;
 }
 
+/// A phone names a torrent by a link: anything else would be read as a file
+/// of this computer.
+fn by_link(candidate: &Candidate) -> Result<(), String> {
+    let linked = candidate.locators.iter().all(|locator| match locator {
+        Locator::Magnet(link) => link.starts_with("magnet:"),
+        Locator::Torrent(_) => true,
+        Locator::File(_) => false,
+    });
+    match linked {
+        true => Ok(()),
+        false => Err("The computer takes only links from a phone".into()),
+    }
+}
+
 /// Answer a phone's question. See [`torflix_companion::Host::talk`].
 pub fn answer(
     here: &Here,
@@ -470,10 +540,14 @@ pub fn answer(
             if ranked.max_by_key(|r| r.index).map_or(0, |r| r.index + 1) > among.candidates.len() {
                 return Err("The question makes no sense".into());
             }
+            among.candidates.iter().try_for_each(by_link)?;
             let chosen = here.choose(*among, cancel, &mut |step| say(Answer::Step(step)));
             say(Answer::Chosen(Box::new(chosen)));
         }
-        Ask::Resolve(candidate) => say(Answer::Torrent(here.resolve(&candidate, cancel)?)),
+        Ask::Resolve(candidate) => {
+            by_link(&candidate)?;
+            say(Answer::Torrent(here.resolve(&candidate, cancel)?));
+        }
         Ask::Verify {
             metainfo,
             file,

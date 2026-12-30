@@ -33,6 +33,8 @@ const INVITED: Duration = Duration::from_secs(15 * 60);
 /// or changes networks finds it as it was before that.
 const IDLE: Duration = Duration::from_secs(5 * 60);
 const SWEEP: Duration = Duration::from_secs(10);
+/// So many films are open at once, for all phones. Each has an engine.
+const FILMS: usize = 16;
 /// A phone's name is cut here.
 const NAME: usize = 60;
 
@@ -281,11 +283,15 @@ struct Opened {
 }
 
 impl Films {
-    /// The entry for `what`, its film opened or not yet.
-    fn entry(&self, what: Vec<u8>) -> (u64, Arc<Opened>) {
+    /// The entry for `what`, its film opened or not yet. None when too many
+    /// are.
+    fn entry(&self, what: Vec<u8>) -> Option<(u64, Arc<Opened>)> {
         let mut films = lock(&self.0);
         if let Some((id, entry)) = films.iter().find(|(_, entry)| entry.what == what) {
-            return (*id, entry.clone());
+            return Some((*id, entry.clone()));
+        }
+        if films.len() >= FILMS {
+            return None;
         }
         let entry = Arc::new(Opened {
             what,
@@ -295,7 +301,7 @@ impl Films {
         });
         let id = rand::random();
         films.insert(id, entry.clone());
-        (id, entry)
+        Some((id, entry))
     }
 
     fn get(&self, id: u64) -> Option<Arc<Opened>> {
@@ -483,7 +489,10 @@ impl Shared {
     }
 
     fn open(&self, what: Vec<u8>, cancel: &Cancel) -> Answer {
-        let (id, entry) = self.films.entry(what);
+        let Some((id, entry)) = self.films.entry(what) else {
+            let why = "Too many films are open. Try again in a few minutes.";
+            return Answer::Failed(why.into());
+        };
         // Another phone, or this one before it lost the connection, may be
         // opening it now.
         let mut film = lock(&entry.film);

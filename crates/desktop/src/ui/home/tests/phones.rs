@@ -115,4 +115,14 @@ fn a_relay_of_ones_own_is_asked_for(cx: &mut TestAppContext) {
         assert!(s.settings_page.phones.token.text.is_empty());
         assert!(s.settings_page.phones.problem.is_none());
     });
+
+    // Another relay does not get the token of this one.
+    shell.update(cx, |s, _| {
+        s.settings_page.phones.relay.text = "https://other.example.org".into();
+    });
+    click(cx, "phones-save");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.device.phones.relay, "https://other.example.org");
+        assert_eq!(s.credentials.get(torflix_app::phones::RELAY), None);
+    });
 }

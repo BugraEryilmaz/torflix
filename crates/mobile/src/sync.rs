@@ -1,8 +1,11 @@
 //! Watch sync: the profile's history, lists and settings on all of its
 //! devices.
 
+use std::collections::HashSet;
+
 use torflix_app::sync::{Command, DEFAULT_SERVER, credential_name, summary};
 use torflix_core::ProfileId;
+use torflix_store::{Conflict, SyncLink};
 use torflix_sync_client::Client;
 
 use crate::core::{Change, Inner, Torflix, lock};
@@ -26,7 +29,8 @@ pub struct SyncState {
 pub struct Review {
     pub only_here: u64,
     pub only_there: u64,
-    pub differ: u64,
+    /// Known differently here and there: the viewer says which stays.
+    pub differ: Vec<Difference>,
 }
 
 /// A title this phone and the other devices know differently.
@@ -51,6 +55,15 @@ pub(crate) enum JoinWith {
     Code(String),
     /// As its first device.
     New,
+}
+
+fn difference(c: Conflict) -> Difference {
+    Difference {
+        title: c.title.unwrap_or_else(|| "A title".into()),
+        here: place(c.local.0, c.local.1),
+        there: place(c.remote.position_ms, c.remote.watched),
+        key: c.key,
+    }
 }
 
 fn place(position_ms: u64, watched: bool) -> String {
@@ -88,16 +101,9 @@ impl Torflix {
                 reviewing: preview.map(|p| Review {
                     only_here: p.upload,
                     only_there: p.download,
-                    differ: p.conflicts.len() as u64,
+                    differ: p.conflicts.into_iter().map(difference).collect(),
                 }),
-                conflicts: conflicts
-                    .map(|c| Difference {
-                        title: c.title.unwrap_or_else(|| "A title".into()),
-                        here: place(c.local.0, c.local.1),
-                        there: place(c.remote.position_ms, c.remote.watched),
-                        key: c.key,
-                    })
-                    .collect(),
+                conflicts: conflicts.map(difference).collect(),
                 server: link.server,
             })
         })
@@ -158,10 +164,12 @@ impl Torflix {
         Ok(())
     }
 
-    /// The two histories belong together: join them.
-    pub fn finish_sync_review(&self) -> Result<()> {
+    /// The two histories belong together: join them. Of the titles that
+    /// differ, those in `keep_here` stay as this phone has them.
+    pub fn finish_sync_review(&self, keep_here: Vec<String>) -> Result<()> {
+        let keep: HashSet<String> = keep_here.into_iter().collect();
         self.0
-            .write(|r, profile| r.finish_review(profile, &Default::default()))?;
+            .write(move |r, profile| r.finish_review(profile, &keep))?;
         self.sync_now()
     }
 
@@ -187,7 +195,10 @@ impl Inner {
     fn sync_client(&self) -> Result<Client> {
         let profile = self.someone()?;
         let link = self.read(move |r| r.sync_link(profile))?;
-        let link = link.ok_or_else(|| said("Sync is off for this profile"))?;
+        self.client_of(&link.ok_or_else(|| said("Sync is off for this profile"))?)
+    }
+
+    fn client_of(&self, link: &SyncLink) -> Result<Client> {
         let name = credential_name(&link.space, link.device);
         let key = lock(&self.credentials).get(&name);
         let key =
@@ -195,7 +206,8 @@ impl Inner {
         Client::new(&link.server, Some(key)).map_err(sync_said)
     }
 
-    /// Get this phone a key of its own, and link `profile` with it.
+    /// Get this phone a key of its own, and link `profile` with it. What it
+    /// synced with before is left only once the new key is there.
     pub fn join_sync(
         &self,
         profile: ProfileId,
@@ -210,6 +222,19 @@ impl Inner {
             JoinWith::New => client.new_space(name),
         }
         .map_err(sync_said)?;
+        if let Some(link) = self.read(move |r| r.sync_link(profile))?
+            && (link.server.as_str(), &link.space) == (server, &paired.space)
+            && self.client_of(&link).is_ok_and(|c| c.devices().is_ok())
+        {
+            // It is in there already, with nothing to go over again.
+            let new = Client::new(server, Some(paired.credential));
+            if let Err(e) = new.and_then(|new| new.revoke(paired.device)) {
+                log::warn!("The sync service lists this phone twice: {e}");
+            }
+            self.syncer.send(Command::Now(profile));
+            return Ok(());
+        }
+        self.leave_sync(profile)?;
         let (server, space, device) = (server.to_owned(), paired.space.clone(), paired.device);
         self.read(move |r| r.link_sync(profile, &server, &space, device))?;
         lock(&self.credentials).set(

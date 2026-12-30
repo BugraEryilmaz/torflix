@@ -30,6 +30,8 @@ pub(crate) struct Queue {
 struct Job {
     id: i64,
     cancel: Cancel,
+    /// This phone torrents it.
+    own: bool,
     /// Let go of it for this profile once it stopped.
     remove: Option<ProfileId>,
 }
@@ -278,6 +280,13 @@ impl Inner {
         }
     }
 
+    /// This phone may not torrent any more.
+    pub fn stop_own_download(&self) {
+        if let Some(job) = lock(&self.queue).job.as_ref().filter(|job| job.own) {
+            job.cancel.cancel();
+        }
+    }
+
     /// Start the oldest queued download if none runs. Does not block.
     pub fn pump(self: &Arc<Self>) {
         // Nothing may bring it yet.
@@ -293,6 +302,7 @@ impl Inner {
             queue.job = Some(Job {
                 id: 0,
                 cancel: Cancel::new(),
+                own: false,
                 remove: None,
             });
         }
@@ -305,6 +315,7 @@ impl Inner {
                     queue.job = Some(Job {
                         id: next.id,
                         cancel: cancel.clone(),
+                        own: false,
                         remove: None,
                     });
                     queue.live = None;
@@ -326,7 +337,6 @@ impl Inner {
     }
 
     fn fetch(&self, next: &Download, cancel: &Cancel) -> Result<(), Stopped> {
-        let _awake = self.background.hold();
         let mut holding = (Holding::new(Instant::now()), Some(self.background.hold()));
         let (mut told, mut saved) = (Instant::now() - REPORT, Instant::now());
         let id = next.id;
@@ -353,6 +363,9 @@ impl Inner {
         })?;
         let device = self.device();
         if !by_computer {
+            if let Some(job) = &mut lock(&self.queue).job {
+                job.own = true;
+            }
             // What the computer sent of it is no part of a torrent.
             let _ = std::fs::remove_file(next.partial().join("copy"));
             let own = downloads::run(

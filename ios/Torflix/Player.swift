@@ -171,13 +171,14 @@ final class Player: ObservableObject {
                 self.page = relay.page ?? self.page
                 switch error as? PhoneError {
                 case .Cancelled: close()
-                case .TransfersOff, .ChooseFile:
+                case .ChooseFile:
+                    // The page keeps the files there are to choose from.
+                    self.page = nil
                     close()
-                    if case .ChooseFile = error as? PhoneError {
-                        app?.say("Choose the file under Sources on its page")
-                    } else {
-                        app?.report(error) { self.start(title, detail, poster, open) }
-                    }
+                    app?.say("Choose the file under Sources on its page")
+                case .TransfersOff:
+                    close()
+                    app?.report(error) { self.start(title, detail, poster, open) }
                 default: phase = .failed(error.words)
                 }
             }

@@ -267,6 +267,9 @@ fn opinions_are_kept() {
     app.set_favorite(target.clone(), true).unwrap();
     app.set_watchlist(target.clone(), true).unwrap();
     page.mark_film(true).unwrap();
+    // Which ends nothing that goes on for the app.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!app.0.syncer.events().is_closed());
     let view = page.view().unwrap();
     assert_eq!((view.rating, view.favorite), (Some(9), true));
     assert!(view.watchlist && view.seen);
@@ -345,14 +348,42 @@ fn a_series_goes_on() {
     assert_eq!(watched, [true, true, false]);
 }
 
-/// The same film through a computer the phone is paired with, which has
-/// the only connection to whoever shares it.
-#[test]
-fn a_phone_with_a_computer() {
-    let folder = tempfile::tempdir().unwrap();
-    let sharing = sharing();
+/// A site that lists nothing but the shared film.
+fn site(magnet: &str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/feed", listener.local_addr().unwrap());
+    let link = magnet.replace('&', "&amp;");
+    let body = format!(
+        "<rss version=\"2.0\"><channel><title>Site</title><item>\
+         <title>Film 2020 720p WEB</title><link>{link}</link></item></channel></rss>"
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// Torflix on a computer, whose owner has the film as a file and knows the
+/// site that lists it.
+fn computer(
+    folder: &Path,
+    sharing: &Sharing,
+) -> (
+    torflix_companion::Server,
+    async_channel::Receiver<phones::News>,
+) {
     let store = Store::spawn(Db::open_in_memory().unwrap());
-    let own = folder.path().join("holiday.mkv");
+    let own = folder.join("holiday.mkv");
     std::fs::write(&own, &sharing.video).unwrap();
     let size = sharing.video.len() as u64;
     let made = store.run_blocking(move |r| {
@@ -367,9 +398,17 @@ fn a_phone_with_a_computer() {
         peertube_hosts: Vec::new(),
         ..Default::default()
     };
-    let credentials = Credentials::session_only("a test".into());
+    let mut credentials = Credentials::session_only("a test".into());
+    let saved = torflix_app::sources::Saved {
+        feeds: vec![torflix_app::sources::SavedFeed {
+            label: "Site".into(),
+            url: site(&sharing.magnet),
+        }],
+        ..Default::default()
+    };
+    saved.save(&mut credentials);
     let http = Arc::new(Http::new(None).unwrap());
-    let (server, news) = phones::start(phones::Start {
+    phones::start(phones::Start {
         key: new_key(),
         reach: Reach::Nearby,
         phones: Phones::default(),
@@ -377,13 +416,21 @@ fn a_phone_with_a_computer() {
         live: Arc::new(Live::new(http, &credentials, &device)),
         config: Config {
             peers: vec![sharing.peer.parse().unwrap()],
-            cache: Some(folder.path().join("media")),
+            cache: Some(folder.join("media")),
             limit: None,
         },
         background: None,
     })
-    .unwrap();
+    .unwrap()
+}
 
+/// The same film through a computer the phone is paired with, which has
+/// the only connection to whoever shares it.
+#[test]
+fn a_phone_with_a_computer() {
+    let folder = tempfile::tempdir().unwrap();
+    let sharing = sharing();
+    let (server, news) = computer(folder.path(), &sharing);
     let app = phone(folder.path(), Vec::new());
     let page = page(&app, &sharing);
     let key = page.view().unwrap().sources.unwrap().rows[0].key.clone();
@@ -439,6 +486,134 @@ fn a_phone_with_a_computer() {
     app.woke();
     let gone = app.play_work(saved.work.unwrap(), false, &opening);
     assert!(matches!(gone, Err(PhoneError::Failed(_))));
+
+    // Another computer has another file under the same number.
+    let other = tempfile::tempdir().unwrap();
+    let (server, _news) = computer(other.path(), &sharing);
+    app.pair(server.invite().to_string()).unwrap();
+    let error = app.play_work(saved.work.unwrap(), false, &opening);
+    let error = error.err().unwrap().to_string();
+    assert!(error.contains("another computer"), "{error}");
     app.unpair().unwrap();
     assert!(app.computer().is_none());
+}
+
+/// A film nobody played yet: the computer finds it, and the phone, which
+/// may not torrent, downloads it from there.
+#[test]
+fn a_computer_finds_what_is_to_be_downloaded() {
+    let folder = tempfile::tempdir().unwrap();
+    let sharing = sharing();
+    let (server, _news) = computer(folder.path(), &sharing);
+    let app = phone(folder.path(), Vec::new());
+    app.pair(server.invite().to_string()).unwrap();
+    let title = CatalogTitle {
+        status: "Released".into(),
+        ..film()
+    };
+    let target = Target::of(&torflix_app::home::Open {
+        title: TitleRef::of_catalog(&title).unwrap(),
+        catalog: Some(app.0.read(move |r| r.save_catalog(&title, &[])).unwrap()),
+        episode: None,
+    });
+    let page = app.open_title(target, Arc::new(Quiet)).unwrap();
+    let said = page.download().unwrap();
+    assert!(said.starts_with("Looking for a source"), "{said}");
+    let until = Instant::now() + Duration::from_secs(30);
+    while app.downloads().unwrap().rows.is_empty() {
+        assert!(Instant::now() < until, "nothing was found");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    downloaded(&app);
+    assert!(app.downloads().unwrap().waiting.is_empty());
+}
+
+/// Two histories become one as the viewer says, and what a profile synced
+/// with is kept until it has another.
+#[test]
+fn a_history_is_joined_as_its_viewer_says() {
+    use torflix_core::policy::watch::{Checkpoint, Reason};
+    use torflix_store::CatalogLink;
+    use torflix_sync_client::{Client, sync_once};
+    use torflix_sync_server::{Limits, Running};
+
+    let at = |minute: u64| Checkpoint {
+        position_ms: minute * 60_000,
+        duration_ms: Some(7_200_000),
+        completed: false,
+        reason: Reason::Pause,
+    };
+    let watched = move |r: &torflix_store::Repo, profile, minute| {
+        let id = r.save_catalog(&film(), &[])?;
+        let work = r.add_local_file(Path::new("/films/Film.mkv"), 10)?;
+        r.link_work(work.id, &CatalogLink { id, episode: None }, "Film")?;
+        r.checkpoint(profile, work.id, 0, &at(minute)).map(drop)
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("sync.db");
+    let server =
+        Running::start(torflix_sync_server::open(&path).unwrap(), Limits::default()).unwrap();
+    let url = server.url();
+
+    // Another device has the film at 40 minutes.
+    let store = Store::spawn(Db::open_in_memory().unwrap());
+    let paired = Client::new(&url, None)
+        .unwrap()
+        .new_space("Desktop")
+        .unwrap();
+    let (at_url, space, device) = (url.clone(), paired.space.clone(), paired.device);
+    let theirs = store.run_blocking(move |r| {
+        let profile = r.create_profile("Ada")?.id;
+        watched(r, profile, 40)?;
+        r.link_sync(profile, &at_url, &space, device)?;
+        r.finish_review(profile, &Default::default())?;
+        Ok(profile)
+    });
+    let theirs = theirs.unwrap();
+    let client = Client::new(&url, Some(paired.credential)).unwrap();
+    sync_once(&store, theirs, &client).unwrap();
+
+    let app = phone(folder.path(), Vec::new());
+    let mine = app.0.someone().unwrap();
+    app.0
+        .write(move |r, profile| watched(r, profile, 5))
+        .unwrap();
+    let code = client.invite().unwrap().code;
+    app.enter_sync_code(code, Some(url.clone())).unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let review = loop {
+        if let Some(review) = app.sync_state().unwrap().reviewing {
+            break review;
+        }
+        assert!(Instant::now() < until, "nothing to go over");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(review.differ.len(), 1);
+    let film = &review.differ[0];
+    assert_eq!(film.title, "Film");
+    assert_ne!(film.here, film.there);
+    app.finish_sync_review(vec![film.key.clone()]).unwrap();
+    let position = |app: &Torflix| {
+        let work = app.0.read(|r| Ok(r.works()?[0].id)).unwrap();
+        app.0
+            .read(move |r| r.progress(mine, work))
+            .unwrap()
+            .position_ms
+    };
+    assert_eq!(position(&app), 300_000);
+
+    let link = || app.0.read(move |r| r.sync_link(mine)).unwrap().unwrap();
+    let before = link();
+    // A code nobody gave out changes nothing,
+    assert!(
+        app.enter_sync_code("nonsense".into(), Some(url.clone()))
+            .is_err()
+    );
+    assert_eq!(link().device, before.device);
+    // nor does joining what it is in already.
+    let code = client.invite().unwrap().code;
+    app.enter_sync_code(code, Some(url)).unwrap();
+    assert_eq!((link().device, link().reviewing), (before.device, false));
+    assert_eq!(client.devices().unwrap().len(), 2);
+    assert_eq!(position(&app), 300_000);
 }

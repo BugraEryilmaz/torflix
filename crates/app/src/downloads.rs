@@ -208,6 +208,7 @@ pub fn copy(
             if rate == 0. || since.elapsed() >= RATE_OVER {
                 rate = (done - then) as f64 / since.elapsed().as_secs_f64().max(0.001);
                 (since, then) = (Instant::now(), done);
+                torrents::check_space(&download.root, floor).map_err(std::io::Error::other)?;
             }
             progress(&Downloaded {
                 verified: done,

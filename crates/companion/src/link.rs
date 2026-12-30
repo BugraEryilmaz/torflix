@@ -408,9 +408,11 @@ impl Inner {
 /// paired with it.
 fn refused(reason: &ConnectionError) -> Result<(), Trouble> {
     match reason {
-        ConnectionError::ApplicationClosed(close) if close.error_code == NOT_ALLOWED.into() => Err(
-            Trouble::Refused(anyhow!("the computer does not know this phone: pair again")),
-        ),
+        ConnectionError::ApplicationClosed(close) if close.error_code == NOT_ALLOWED.into() => {
+            Err(Trouble::Refused(anyhow!(
+                "the computer does not know this phone: pair again, with a new code"
+            )))
+        }
         _ => Ok(()),
     }
 }

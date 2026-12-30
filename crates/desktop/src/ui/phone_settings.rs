@@ -367,6 +367,14 @@ impl Shell {
         }
         if !token.trim().is_empty() {
             self.credentials.set(RELAY, token.trim());
+        } else if relay != self.device.phones.relay
+            && let Err(e) = self.credentials.delete(RELAY)
+        {
+            // The token of one relay is nobody else's business.
+            self.settings_page.phones.problem =
+                Some(format!("The old relay's token could not be removed: {e}").into());
+            cx.notify();
+            return;
         }
         self.change_device(|d| d.phones.relay = relay, window, cx);
         self.reach_phones(PhoneReach::OwnRelay, window, cx);
@@ -387,6 +395,10 @@ impl Shell {
         }
         self.settings_page.phones.status = "Removed. That phone gets nothing from here.".into();
         self.change_device(|d| d.phones.paired.retain(|p| p.id != id), window, cx);
+        if self.settings_page.phones.starting {
+            // That one still knows the phone.
+            self.serve_phones(window, cx);
+        }
     }
 
     pub(crate) fn phone_typed(
@@ -464,10 +476,17 @@ impl Shell {
             .child(note(
                 "phones-note",
                 "Watch on your iPhone through this computer. It searches your sources, downloads \
-                 the film and sends it to the phone, which only plays it. A paired phone also gets \
-                 this computer's sources and keys, so that it can do the same by itself when the \
-                 computer is off. Torflix has to be running here, in the tray or with a window, and \
-                 the computer awake: it stays awake while a phone plays.",
+                 the film and sends it to the phone, which only plays it. Torflix has to be running \
+                 here, in the tray or with a window, and the computer awake: it stays awake while a \
+                 phone plays.",
+            ))
+            .child(note(
+                "phones-gets-note",
+                "A paired phone gets this computer's films, sources and keys, with your \
+                 OpenSubtitles login, so that it can go on when the computer is off. It can watch \
+                 as any profile here, which turns on watch sync for that profile. Removing the \
+                 phone here ends what it gets from this computer. Remove it under Sync as well to \
+                 end the shared history.",
             ))
             .child(
                 choices().child(
@@ -512,8 +531,7 @@ impl Shell {
                     "phones-code-note",
                     "In Torflix on the phone, choose Pair with a computer and point the camera at \
                      this picture, or copy the code to the phone and paste it. It works once, \
-                     within 15 minutes. Do not show it to others: whoever uses it first gets the \
-                     films, sources and keys of this computer.",
+                     within 15 minutes. Do not show it to others: whoever uses it first is paired.",
                 ))
                 .children(picture.map(|picture| {
                     div()
@@ -630,7 +648,10 @@ impl Shell {
                  relay where they cannot. Nobody else is involved. The phone gets the relay's \
                  address and token when it pairs."
             }
-            PhoneReach::Nearby => "Nobody but the two devices is involved.",
+            PhoneReach::Nearby => {
+                "No relay is involved. The phone finds this computer only where it can connect to \
+                 it directly, which most routers allow on the same network alone."
+            }
         };
         part = part
             .child(setting("From where", reaches))

@@ -7,7 +7,7 @@ It finds and opens films in one of two ways, and the screens show no difference:
 - **Through your computer.** A phone that is paired with Torflix on a computer has the computer ask the indexers, torrent and send the original file, never converted. That spares the phone's battery and address, and the computer's finished downloads play too.
 - **By itself.** The phone asks the indexers and torrents with the desktop's engine (`crates/torrent`), once its viewer allowed that.
 
-A paired computer is used while it answers. When it does not, the phone goes on by itself, or asks whether it may. Settings › Computer › Use this phone only leaves the computer out.
+A paired computer is used while it answers. When it does not, the phone goes on by itself, or asks whether it may. Settings › Computer › Use this phone only leaves the computer out. A phone that may not torrent also has the computer look for what waits in Downloads for a source.
 
 ```
 SwiftUI app (ios/Torflix)

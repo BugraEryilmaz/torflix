@@ -17,6 +17,7 @@ mod suggest;
 mod sync;
 mod taste;
 mod title;
+mod wanted;
 
 use std::io::SeekFrom;
 use std::sync::{Arc, Mutex, PoisonError};

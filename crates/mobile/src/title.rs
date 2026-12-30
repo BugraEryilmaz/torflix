@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use torflix_app::films::{Among, Finder};
+use torflix_app::films::{Among, Finder, What};
 use torflix_app::home::{self, card_id, kind_name};
 use torflix_app::series::{FilmOffer, Following, Offer, offer, unreleased};
 use torflix_app::sources::{self, Chosen, Step};
@@ -234,20 +234,7 @@ impl Torflix {
         let core = self.0.clone();
         let (catalog, fresh) = core.saved_title(&target)?;
         let episode = target.number().and_then(|n| place_of(&catalog, n));
-        let page = Arc::new(TitlePage {
-            listener,
-            state: Mutex::new(State {
-                episode,
-                search: None,
-                files: None,
-                status: String::new(),
-                trouble: None,
-                avoid: Vec::new(),
-                cancel: Cancel::new(),
-                catalog,
-            }),
-            core,
-        });
+        let page = TitlePage::new(core, catalog, episode, listener);
         page.touch();
         if !fresh {
             page.refresh();
@@ -571,7 +558,7 @@ impl TitlePage {
                 self.change(move |r, profile| r.mark(profile, work.id, watched).map(drop))
             }
             // It has no place in the library: the profile says it was seen.
-            None => Torflix(self.core.clone()).set_seen(target, watched),
+            None => self.core.set_seen(&target, watched),
         }
     }
 
@@ -950,7 +937,56 @@ impl Search {
     }
 }
 
+struct Nobody;
+
+impl PageListener for Nobody {
+    fn changed(&self) {}
+}
+
 impl TitlePage {
+    fn new(
+        core: Arc<Inner>,
+        catalog: Arc<SavedCatalog>,
+        episode: Option<usize>,
+        listener: Arc<dyn PageListener>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            listener,
+            state: Mutex::new(State {
+                episode,
+                search: None,
+                files: None,
+                status: String::new(),
+                trouble: None,
+                avoid: Vec::new(),
+                cancel: Cancel::new(),
+                catalog,
+            }),
+            core,
+        })
+    }
+
+    /// A title no screen shows, to find a source of this episode, or of
+    /// the film.
+    pub(crate) fn unseen(
+        core: Arc<Inner>,
+        catalog: Arc<SavedCatalog>,
+        number: Number,
+    ) -> Arc<Self> {
+        let episode = place_of(&catalog, number);
+        Self::new(core, catalog, episode, Arc::new(Nobody))
+    }
+
+    /// Find a source and keep it as the title's: the computer's own
+    /// download, or the best one there is.
+    pub(crate) fn find_to_download(self: &Arc<Self>, cancel: &Cancel) -> Result<()> {
+        let (catalog, episode) = self.playing_now()?;
+        if self.keep_kept(&catalog, episode, false, cancel)?.is_none() {
+            self.find(cancel)?;
+        }
+        Ok(())
+    }
+
     fn target_of(&self, catalog: &SavedCatalog) -> Target {
         let t = &catalog.title;
         let title = TitleRef::of_catalog(t).unwrap_or_else(|| TitleRef {
@@ -1041,6 +1077,9 @@ impl TitlePage {
             .core
             .write(move |r, profile| seasons::ask(r, profile, catalog, &numbers, &root))?;
         self.core.pump();
+        if asked.searching > 0 {
+            self.core.seek_wanted();
+        }
         self.core.changed(crate::Change::Downloads);
         self.listener.changed();
         Ok(match (asked.started, asked.searching) {
@@ -1148,20 +1187,21 @@ impl TitlePage {
                 }
             }
         }
-        if let Some(playback) = self.play_kept(&catalog, episode, from_start, cancel)? {
-            return Ok(playback);
+        if let Some(work) = self.keep_kept(&catalog, episode, true, cancel)? {
+            return self.open(work, from_start, None, cancel);
         }
         self.find_and_play(cancel)
     }
 
-    /// Play the copy the computer has, if it has one.
-    fn play_kept(
+    /// Keep the copy the computer has as the title's source, if it has one:
+    /// a download, or one of the `files` of its owner's.
+    fn keep_kept(
         &self,
         catalog: &SavedCatalog,
         episode: Option<usize>,
-        from_start: bool,
+        files: bool,
         cancel: &Cancel,
-    ) -> Result<Option<Arc<Playback>>> {
+    ) -> Result<Option<WorkId>> {
         let alone = lock(&self.core.state).phone.alone;
         if alone || !self.core.way.is_paired() || !lock(&self.state).avoid.is_empty() {
             return Ok(None);
@@ -1181,26 +1221,30 @@ impl TitlePage {
             .and_then(|id| id.parse().ok());
         let link = link_of(catalog, episode);
         let copy = kept.into_iter().find(|kept| {
-            kept.kind == Some(title.kind) && kept.tmdb_id == id && kept.episode == link.episode
+            kept.kind == Some(title.kind)
+                && kept.tmdb_id == id
+                && kept.episode == link.episode
+                && (files || matches!(kept.what, What::Download(_)))
         });
         let Some(copy) = copy.filter(|_| id.is_some()) else {
             return Ok(None);
         };
         self.says("Opening your computer's copy");
-        let work = self.core.keep_copy(
-            &there,
-            &copy,
-            Some((
-                link,
-                sources::work_title(title, episode.map(|at| &catalog.episodes[at])),
-            )),
-            cancel,
-        )?;
-        self.open(work, from_start, None, cancel).map(Some)
+        let name = sources::work_title(title, episode.map(|at| &catalog.episodes[at]));
+        let kept = self
+            .core
+            .keep_copy(&there, &copy, Some((link, name)), cancel);
+        kept.map(Some)
     }
 
-    /// Look for sources, choose the best one that works, and play it.
     fn find_and_play(self: &Arc<Self>, cancel: &Cancel) -> Result<Arc<Playback>> {
+        let (work, slow) = self.find(cancel)?;
+        self.open(work, false, slow, cancel)
+    }
+
+    /// Look for sources, and keep the best one that works as the title's.
+    /// The second says that it is slow.
+    fn find(self: &Arc<Self>, cancel: &Cancel) -> Result<(WorkId, Option<String>)> {
         let searched = {
             let mut state = lock(&self.state);
             let found = state.search.as_ref();
@@ -1295,7 +1339,7 @@ impl TitlePage {
                 candidate.verified = Some(picked.verified);
                 let work = self.keep(&candidate, &picked.metainfo, picked.file)?;
                 self.says(format!("Starting {}", words::source_label(&candidate)));
-                self.open(work, false, slow, cancel)
+                Ok((work, slow))
             }
             Chosen::Nothing(why) | Chosen::TooSlow(why) => Err(PhoneError::Failed(why)),
             Chosen::Cancelled => Err(PhoneError::Cancelled),

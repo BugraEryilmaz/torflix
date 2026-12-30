@@ -405,6 +405,8 @@ private struct SyncView: View {
     @State private var code = ""
     @State private var server = ""
     @State private var ours: String?
+    /// Of the titles that differ, those that stay as they are here.
+    @State private var keepHere: Set<String> = []
     @State private var devices: [SyncDevice] = []
 
     var body: some View {
@@ -441,13 +443,31 @@ private struct SyncView: View {
         }
     }
 
+    private func keeps(_ key: String) -> Binding<Bool> {
+        Binding(
+            get: { keepHere.contains(key) },
+            set: { here in
+                if here { keepHere.insert(key) } else { keepHere.remove(key) }
+            })
+    }
+
     @ViewBuilder private func on(_ state: SyncState) -> some View {
         if let review = state.reviewing {
             Section("Both have a history") {
                 Text(
                     "\(review.onlyHere) titles only here, \(review.onlyThere) only there, "
-                        + "\(review.differ) that differ. Join them if both are yours.")
-                Button("Join them") { app.attempt { try $0.finishSyncReview() } }
+                        + "\(review.differ.count) that differ. Join them if both are yours: it "
+                        + "cannot be undone.")
+                ForEach(review.differ, id: \.key) { title in
+                    Picker(title.title, selection: keeps(title.key)) {
+                        Text("The others: \(title.there)").tag(false)
+                        Text("This phone: \(title.here)").tag(true)
+                    }
+                }
+                Button("Join them") {
+                    let here = Array(keepHere)
+                    app.attempt { try $0.finishSyncReview(keepHere: here) }
+                }
             }
         }
         ForEach(state.conflicts, id: \.key) { conflict in

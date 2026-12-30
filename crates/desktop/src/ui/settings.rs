@@ -808,6 +808,10 @@ impl Shell {
             self.discover.cancel_adding();
             // Queued again, to continue once transfers are allowed.
             self.downloads.stop_for_quit();
+            // What phones have open ends with their server, which starts anew
+            // for the films that are here.
+            self.serve_phones(window, cx);
+            std::thread::spawn(crate::sources::stop_handover);
         }
         if !previous.torrents_allowed && next.torrents_allowed {
             self.reload_downloads(cx);
@@ -1161,6 +1165,7 @@ impl Shell {
             self.settings_page.subtitle_status = self.stored("SubDL key", storage);
             self.settings_page.subdl.text.clear();
             self.settings_page.subdl_saved = true;
+            self.providers_changed();
         }
         cx.notify();
     }
@@ -1179,6 +1184,7 @@ impl Shell {
             self.settings_page.os_user.text.clear();
             self.settings_page.os_password.text.clear();
             self.settings_page.os_saved = true;
+            self.providers_changed();
         }
         cx.notify();
     }
@@ -1194,6 +1200,7 @@ impl Shell {
         };
         self.settings_page.subdl_saved = self.credentials.has(SUBDL);
         self.settings_page.os_saved = self.credentials.has(OPENSUBTITLES_LOGIN);
+        self.providers_changed();
         cx.notify();
     }
 

@@ -306,7 +306,9 @@ impl Inner {
         let work = match copy {
             Copy::File { id, size } => {
                 let name = title.replace('/', "-");
-                let path = Path::new(THERE).join(id.to_string()).join(name + ".mkv");
+                // The number means nothing to another computer.
+                let path = Path::new(THERE).join(there.0.computer().id());
+                let path = path.join(id.to_string()).join(name + ".mkv");
                 self.read(move |r| {
                     let work = r.add_local_file(&path, size)?.id;
                     if let Some((link, title)) = link
@@ -373,10 +375,14 @@ impl Inner {
         let (film, from_computer) = match source {
             Source::File(path) => match path.strip_prefix(THERE) {
                 Ok(inside) => {
-                    let id = inside.components().next();
-                    let id = id.and_then(|id| id.as_os_str().to_str()?.parse().ok());
-                    let id = id.ok_or_else(|| said("The computer does not have it any more"))?;
+                    let mut parts = inside.iter().filter_map(|part| part.to_str());
+                    let (whose, id) = (parts.next(), parts.next());
                     let there = self.way.reach(cancel)?;
+                    if whose != Some(there.0.computer().id().as_str()) {
+                        return Err(said("It is on another computer than the paired one"));
+                    }
+                    let id = id.and_then(|id| id.parse().ok());
+                    let id = id.ok_or_else(|| said("The computer does not have it any more"))?;
                     let film = torflix_app::films::Finder::open(&there, What::File(id), cancel);
                     (film.map_err(said)?, true)
                 }

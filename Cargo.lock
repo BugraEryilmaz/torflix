@@ -9189,6 +9189,7 @@ dependencies = [
  "torflix-providers",
  "torflix-store",
  "torflix-sync-client",
+ "torflix-sync-server",
  "torflix-torrent",
  "uniffi",
 ]

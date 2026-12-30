@@ -106,6 +106,8 @@ pub(crate) struct Inner {
     pub state: Mutex<State>,
     pub health: Mutex<HashMap<String, Health>>,
     pub queue: Mutex<Queue>,
+    /// Whether the computer is looking for what waits for a source.
+    pub seeking: Mutex<crate::wanted::Seeking>,
     pub suggesting: Mutex<Suggesting>,
     pub watcher: Arc<dyn Watcher>,
 }
@@ -243,7 +245,8 @@ impl Torflix {
         }
         let holder = background.clone();
         let here = Here::new(live.clone(), store.clone(), config.clone(), move || {
-            Some(Box::new(holder.hold()) as Hold)
+            // Waits for a preparation that may still write to the cache.
+            Some(Box::new(holder.foreground()) as Hold)
         });
         let phone = std::fs::read(paths.data.join("phone.json")).ok();
         let phone = phone.and_then(|text| serde_json::from_slice(&text).ok());
@@ -274,6 +277,7 @@ impl Torflix {
                     .collect(),
             ),
             queue: Mutex::default(),
+            seeking: Mutex::default(),
             suggesting: Mutex::default(),
             watcher,
             paths,
@@ -285,6 +289,7 @@ impl Torflix {
         }
         inner.listen();
         inner.pump();
+        inner.seek_wanted();
         inner.suggest();
         Ok(Self(inner))
     }
@@ -298,6 +303,7 @@ impl Torflix {
         inner.background.send(Command::Wake);
         inner.background.send(Command::Reconcile);
         inner.pump();
+        inner.seek_wanted();
     }
 
     /// The app may be ended any time from here on. Blocks for a moment.

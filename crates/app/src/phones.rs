@@ -286,7 +286,11 @@ mod tests {
         let listen = "127.0.0.1:0".parse().unwrap();
         let seeder = Engine::new(data.path(), Some(listen), None).unwrap();
         let torrent = data.path().join("film.torrent");
-        std::fs::write(&torrent, seeder.seed(&folder).unwrap()).unwrap();
+        let metainfo = seeder.seed(&folder).unwrap();
+        std::fs::write(&torrent, &metainfo).unwrap();
+        let hash = torflix_torrent::saved(&metainfo).unwrap().info_hash;
+        let peer = seeder.listen_addr().unwrap();
+        let magnet = format!("magnet:?xt=urn:btih:{hash}&x.pe={peer}");
 
         let store = Store::spawn(Db::open_in_memory().unwrap());
         let own = data.path().join("holiday.mkv");
@@ -364,11 +368,14 @@ mod tests {
             .unwrap();
         assert_eq!(events, 1);
 
-        let candidate = Candidate::new(
-            "Film 2020 720p WEB",
-            Locator::File(torrent.to_str().unwrap().to_owned()),
-            Provenance::default(),
-        );
+        let listed = |locator| Candidate::new("Film 2020 720p WEB", locator, Provenance::default());
+        // A phone names no files of the computer, whatever it calls them.
+        let path = torrent.to_str().unwrap().to_owned();
+        for locator in [Locator::File(path.clone()), Locator::Magnet(path)] {
+            let error = there.resolve(&listed(locator), &cancel).unwrap_err();
+            assert!(error.contains("only links"), "{error}");
+        }
+        let candidate = listed(Locator::Magnet(magnet));
         let resolved = there.resolve(&candidate, &cancel).unwrap();
         let file = default_video(&resolved.files).unwrap();
         let among = Among {
