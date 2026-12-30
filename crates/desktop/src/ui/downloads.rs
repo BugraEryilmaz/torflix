@@ -45,7 +45,7 @@ const SAVE: Duration = Duration::from_secs(5);
 
 /// What happens to the running download once it stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum After {
+pub(crate) enum After {
     Pause,
     /// Quitting: it continues at the next start.
     Queue,
@@ -128,6 +128,13 @@ impl DownloadsPage {
             shown: None,
             row_focus: cx.focus_handle(),
         }
+    }
+
+    /// The running download, when this profile alone keeps it.
+    pub(crate) fn running_for(&self, profile: torflix_core::ProfileId) -> Option<i64> {
+        let id = self.job.as_ref()?.id;
+        let running = self.list.iter().find(|d| d.id == id)?;
+        (running.owners == [profile]).then_some(id)
     }
 
     /// Stop the running download so it continues at the next start, or
@@ -517,7 +524,7 @@ impl Shell {
 
     /// Stop the running download for a pause or removal. It is saved as
     /// paused at once, so quitting before it stops cannot restart it.
-    fn stop_job(&mut self, after: After, cx: &mut Context<Self>) {
+    pub(crate) fn stop_job(&mut self, after: After, cx: &mut Context<Self>) {
         let Some(job) = &mut self.downloads.job else {
             return;
         };

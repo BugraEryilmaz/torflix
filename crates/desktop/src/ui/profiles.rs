@@ -1,16 +1,33 @@
-//! “Who's watching?”: choose, switch or add a profile. Arrows move between
-//! profiles, Enter chooses, and Escape returns to Home.
+//! “Who's watching?”: choose, switch, add or delete a profile. Arrows move
+//! between profiles, Enter chooses, and Escape returns to Home.
 
 use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Window,
     div, prelude::*, px, rgb,
 };
+use torflix_core::ProfileId;
 use torflix_core::model::PROFILE_NAME_MAX;
+use torflix_sync_client::{Client, Error};
 
+use crate::downloads;
+use crate::sync::{Command, credential_name};
 use crate::ui::card::{MUTED, SURFACE};
+use crate::ui::downloads::After;
 use crate::ui::field::{Field, Outcome};
 use crate::ui::home::{Page, Shell, button_style};
 use crate::ui::library::load_active;
+use crate::ui::style::{CAUTION, quiet};
+
+/// Deleting a profile, step by step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Deleting {
+    #[default]
+    No,
+    /// The next profile chosen is the one.
+    Choosing,
+    /// Once this is confirmed.
+    Asked(ProfileId),
+}
 
 pub struct Picker {
     pub focus: FocusHandle,
@@ -24,6 +41,9 @@ pub struct Picker {
     pub detail_open: bool,
     /// The new profile is being saved.
     pub saving: bool,
+    pub(crate) deleting: Deleting,
+    /// The question's safe answer, which takes the keys when it is asked.
+    keep_focus: FocusHandle,
     /// Many profiles, or large text: the page scrolls to the chosen one.
     scroll: gpui::ScrollHandle,
     tiles: crate::ui::discover::Rows,
@@ -74,6 +94,8 @@ impl Picker {
             detail: None,
             detail_open: false,
             saving: false,
+            deleting: Deleting::No,
+            keep_focus: cx.focus_handle(),
             scroll: gpui::ScrollHandle::new(),
             tiles: Default::default(),
         }
@@ -97,6 +119,7 @@ impl Shell {
     pub fn show_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate(Page::Profiles);
         self.picker.say("", None);
+        self.picker.deleting = Deleting::No;
         self.picker.selected = self
             .profile
             .as_ref()
@@ -132,7 +155,10 @@ impl Shell {
         match self.profiles.get(index) {
             Some(profile) => {
                 let id = profile.id;
-                self.switch_profile(id, window, cx)
+                match self.picker.deleting {
+                    Deleting::No => self.switch_profile(id, window, cx),
+                    _ => self.ask_to_delete(id, window, cx),
+                }
             }
             None => self.start_adding(window, cx),
         }
@@ -166,7 +192,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.profiles.iter().any(|p| p.name == name) {
+        if (self.profiles.iter()).any(|p| p.name.eq_ignore_ascii_case(&name)) {
             self.picker
                 .say(format!("There is a profile named {name} already"), None);
             cx.notify();
@@ -203,11 +229,140 @@ impl Shell {
         .detach();
     }
 
+    /// The profiles, and Add profile unless one is to be deleted.
+    fn tiles(&self) -> usize {
+        self.profiles.len() + usize::from(self.picker.deleting == Deleting::No)
+    }
+
+    /// Ask which profile to delete, if there is a choice.
+    fn start_deleting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.say("", None);
+        if let [only] = self.profiles.as_slice() {
+            return self.ask_to_delete(only.id, window, cx);
+        }
+        self.picker.deleting = Deleting::Choosing;
+        self.picker.selected = self.picker.selected.min(self.profiles.len() - 1);
+        self.picker.focus(window, cx);
+        cx.notify();
+    }
+
+    fn ask_to_delete(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.say("", None);
+        self.picker.deleting = Deleting::Asked(id);
+        self.picker.keep_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn stop_deleting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.say("", None);
+        self.picker.deleting = Deleting::No;
+        self.picker.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Delete a profile with its history, lists, settings and the downloads
+    /// nobody else keeps. The devices it syncs with keep theirs.
+    pub(crate) fn delete_profile(
+        &mut self,
+        id: ProfileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_some() {
+            self.picker
+                .say("Stop playback before deleting a profile", None);
+            cx.notify();
+            return;
+        }
+        self.stop_deleting(window, cx);
+        // Whoever stops the running one lets go of it.
+        let stopping = self.downloads.running_for(id);
+        if stopping.is_some() {
+            let (delete, profile) = (true, id);
+            self.stop_job(After::Remove { delete, profile }, cx);
+        }
+        let reply = self.store.run(move |r| {
+            let link = r.sync_link(id)?;
+            Ok((link, downloads::delete_profile(r, id, stopping)?))
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (link, gone) = match reply.await {
+                Ok(deleted) => deleted,
+                Err(e) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        log::warn!("Cannot delete a profile: {e:#}");
+                        let said = "The profile could not be deleted.";
+                        shell.picker.say(said, Some(format!("{e:#}")));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let client = this.update_in(cx, |shell, window, cx| {
+                shell.profile_gone(id, window, cx);
+                let link = link?;
+                let name = credential_name(&link.space, link.device);
+                let key = shell.credentials.get(&name);
+                let _ = shell.credentials.delete(&name);
+                shell.sync_command(Command::Credential(id, None));
+                Some((Client::new(&link.server, Some(key?)), link.device))
+            });
+            let client = client.ok().flatten();
+            let left = executor.spawn(async move {
+                let mut left = Vec::new();
+                for download in &gone {
+                    if let Err(e) = downloads::delete_files(download) {
+                        log::warn!("Files of a deleted profile stay: {e}");
+                        left.push("Some of its downloaded files could not be deleted.");
+                        break;
+                    }
+                }
+                if let Some((client, device)) = client
+                    && let Err(e) = client.and_then(|client| client.revoke(device))
+                    && !matches!(e, Error::Revoked)
+                {
+                    log::warn!("The sync server still lists this computer: {e}");
+                    left.push(
+                        "The sync server could not be told: remove this computer under Devices \
+                         on another of your devices.",
+                    );
+                }
+                left
+            });
+            let left = left.await;
+            let _ = this.update(cx, |shell, cx| {
+                if !left.is_empty() {
+                    shell.report(format!("The profile is deleted. {}", left.join(" ")), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The store has this profile no more.
+    fn profile_gone(&mut self, id: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
+        self.profiles.retain(|p| p.id != id);
+        if self.active_profile() == Some(id) {
+            self.profile = None;
+            self.settings = Default::default();
+            if let Some(background) = &self.background {
+                background.set_profile(None);
+            }
+            // No page of its is left to go back to.
+            self.show_profiles(window, cx);
+        }
+        self.picker.selected = self.picker.selected.min(self.profiles.len());
+        self.background(crate::background::Command::Reconcile);
+        self.reload_downloads(cx);
+        cx.notify();
+    }
+
     fn picker_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.deferred {
             return;
         }
-        let count = self.profiles.len() + 1;
+        let count = self.tiles();
         match event.keystroke.key.as_str() {
             "left" => self.picker.selected = self.picker.selected.saturating_sub(1),
             "right" => self.picker.selected = (self.picker.selected + 1).min(count - 1),
@@ -220,6 +375,13 @@ impl Shell {
             // A focused button presses itself.
             "enter" | "space" if !self.picker.focus.is_focused(window) => return,
             "enter" | "space" => self.choose(self.picker.selected, window, cx),
+            "escape" if self.picker.deleting != Deleting::No => self.stop_deleting(window, cx),
+            "delete" | "backspace" if self.picker.name.is_none() && !self.profiles.is_empty() => {
+                match self.profiles.get(self.picker.selected) {
+                    Some(profile) => self.ask_to_delete(profile.id, window, cx),
+                    None => return,
+                }
+            }
             "escape" if self.profile.is_some() => self.go_back(window, cx),
             _ => return,
         }
@@ -254,13 +416,99 @@ impl Shell {
         }
     }
 
+    /// The way to delete a profile, under the profiles, and what it asks.
+    fn delete_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.profiles.is_empty() || self.picker.name.is_some() {
+            return None;
+        }
+        let keep = button_style(false)
+            .id("profile-keep")
+            .debug_selector(|| "profile-keep".into())
+            .role(Role::Button)
+            .aria_label("Keep every profile")
+            .on_click(cx.listener(|this, _, window, cx| this.stop_deleting(window, cx)));
+        let asked = match self.picker.deleting {
+            Deleting::No => {
+                let start = quiet("profile-delete", "Delete a profile")
+                    .debug_selector(|| "profile-delete".into())
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, window, cx| this.start_deleting(window, cx)));
+                return Some(self.with_error(start.into_any_element()));
+            }
+            Deleting::Choosing => return Some(keep.child("Cancel").into_any_element()),
+            Deleting::Asked(id) => self.profiles.iter().find(|p| p.id == id)?,
+        };
+        let (id, name) = (asked.id, asked.name.clone());
+        let question = format!(
+            "Delete {name}? Its history, lists, ratings and settings go, and the downloads no \
+             other profile keeps. This cannot be undone. Other devices it syncs with keep theirs."
+        );
+        let yes = format!("Delete {name}");
+        let answers = div()
+            .flex()
+            .gap_2()
+            .child(
+                button_style(false)
+                    .id("profile-delete-yes")
+                    .debug_selector(|| "profile-delete-yes".into())
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(yes.clone()))
+                    .text_color(rgb(CAUTION))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.delete_profile(id, window, cx)),
+                    )
+                    .child(yes),
+            )
+            .child(keep.track_focus(&self.picker.keep_focus).child("Keep it"));
+        let asked = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .id("profile-delete-question")
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(question.clone()))
+                    .max_w(px(520.))
+                    .text_sm()
+                    .text_center()
+                    .child(question),
+            )
+            .child(answers);
+        Some(self.with_error(asked.into_any_element()))
+    }
+
+    /// `part` with what went wrong under it.
+    fn with_error(&self, part: AnyElement) -> AnyElement {
+        let error = self.picker.error.clone();
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(part)
+            .when(!error.is_empty(), |column| {
+                column.child(
+                    div()
+                        .id("profile-delete-error")
+                        .role(Role::Alert)
+                        .aria_label(error.clone())
+                        .text_sm()
+                        .text_color(rgb(CAUTION))
+                        .child(error),
+                )
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn profiles_page(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let focused = self.picker.focus.is_focused(window);
-        let count = self.profiles.len() + 1;
+        let count = self.tiles();
         let active = self.profile.as_ref().map(|p| p.id);
         let tile = |id: usize, selected: bool| {
             div()
@@ -356,13 +604,18 @@ impl Shell {
             );
         }
         let adding = self.profiles.len();
-        tiles.push(
-            tile(adding, self.picker.selected == adding)
-                .aria_label("Add profile")
-                .on_click(cx.listener(move |this, _, window, cx| this.choose(adding, window, cx)))
-                .child(div().text_3xl().text_color(rgb(MUTED)).child("+"))
-                .child("Add profile"),
-        );
+        if count > adding {
+            tiles.push(
+                tile(adding, self.picker.selected == adding)
+                    .aria_label("Add profile")
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.choose(adding, window, cx)),
+                    )
+                    .child(div().text_3xl().text_color(rgb(MUTED)).child("+"))
+                    .child("Add profile"),
+            );
+        }
+        let delete = self.delete_section(cx);
         let form = self.picker.name.as_ref().map(|field| {
             div()
                 .flex()
@@ -482,7 +735,13 @@ impl Shell {
                 })
         });
         let in_rows = rows(count, window) > 1;
-        let hint = if self.profiles.is_empty() {
+        let heading = match self.picker.deleting {
+            Deleting::Choosing => "Which profile do you want to delete?",
+            _ => "Who's watching?",
+        };
+        let hint = if self.picker.deleting != Deleting::No {
+            "Esc keeps every profile"
+        } else if self.profiles.is_empty() {
             "Profiles keep separate history and playback settings. Name the first one."
         } else if self.profile.is_some() {
             match in_rows {
@@ -529,10 +788,10 @@ impl Shell {
                             .id("profiles-heading")
                             .role(Role::Heading)
                             .aria_level(1)
-                            .aria_label("Who's watching?")
+                            .aria_label(heading)
                             .text_3xl()
                             .font_weight(FontWeight::BOLD)
-                            .child("Who's watching?"),
+                            .child(heading),
                     )
                     .child(
                         div()
@@ -547,6 +806,7 @@ impl Shell {
                             .children(tiles),
                     )
                     .children(form)
+                    .children(delete)
                     .child(div().text_sm().text_color(rgb(MUTED)).child(hint)),
             )
             .into_any_element()

@@ -184,8 +184,8 @@ impl<'a> Repo<'a> {
         Ok(Profile { id, name })
     }
 
-    /// Everything that is this profile's alone goes with it. What it keeps
-    /// downloaded is let go of first, by [`Repo::release_download`].
+    /// Everything that is this profile's own goes with it. Release what it
+    /// keeps downloaded first: the files would stay.
     pub fn delete_profile(&self, id: ProfileId) -> Result<()> {
         self.tx
             .execute("DELETE FROM profiles WHERE id = ?1", [id.0])?;

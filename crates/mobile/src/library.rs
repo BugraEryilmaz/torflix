@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use torflix_app::background::Command;
 use torflix_app::home::{self, Source};
-use torflix_app::{matching, torrents};
+use torflix_app::{downloads, matching, torrents};
 use torflix_core::policy::torrent::videos;
 use torflix_core::settings::GENRES;
 use torflix_core::{ProfileId, model};
@@ -128,12 +128,15 @@ impl Torflix {
     pub fn delete_profile(&self, id: i64) -> Result<()> {
         let (inner, id) = (&self.0, ProfileId(id));
         inner.leave_sync(id)?;
-        for download in inner.read(|r| r.downloads())? {
-            if download.kept_by(id) && !inner.stop_job(download.id, Some(id)) {
-                inner.release(download.id, id)?;
+        // One that another profile keeps as well goes on.
+        let own = inner.read(|r| r.downloads())?.into_iter();
+        let mut own = own.filter(|d| d.owners == [id]);
+        let stopping = own.find(|d| inner.stop_job(d.id, Some(id))).map(|d| d.id);
+        for gone in inner.read(move |r| downloads::delete_profile(r, id, stopping))? {
+            if let Err(e) = downloads::delete_files(&gone) {
+                log::warn!("Files of a deleted profile stay: {e}");
             }
         }
-        inner.read(move |r| r.delete_profile(id))?;
         if inner.profile() == Some(id) {
             let mut state = lock(&inner.state);
             (state.profile, state.settings) = Default::default();
@@ -141,6 +144,7 @@ impl Torflix {
             inner.background.set_profile(None);
         }
         inner.background.send(Command::Reconcile);
+        inner.changed(Change::Downloads);
         inner.changed(Change::Library);
         inner.changed(Change::Settings);
         Ok(())

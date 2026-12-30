@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use torflix_companion::Film;
-use torflix_core::DeviceSettings;
-use torflix_core::policy::download::{State, check_space};
-use torflix_store::{Download, DownloadFile, Store, SubtitleMatch, WorkContext};
+use torflix_core::policy::download::{Removal, State, check_space};
+use torflix_core::{DeviceSettings, ProfileId};
+use torflix_store::{Download, DownloadFile, Repo, Store, SubtitleMatch, WorkContext};
 use torflix_torrent::{Cancel, Downloaded, promote, verify_file};
 
 use crate::Config;
@@ -309,6 +309,27 @@ fn remove_if_empty(dir: &Path) {
     if std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none()) {
         let _ = std::fs::remove_dir(dir);
     }
+}
+
+/// Delete a profile with everything that is its own. Answers with the
+/// downloads nobody keeps any more, for [`delete_files`]. `stopping` is one
+/// that runs, and is let go of by whoever stops it.
+pub fn delete_profile(
+    r: &Repo,
+    id: ProfileId,
+    stopping: Option<i64>,
+) -> anyhow::Result<Vec<Download>> {
+    let mut gone = Vec::new();
+    for download in r.downloads()? {
+        if download.kept_by(id) && Some(download.id) != stopping {
+            let released = r.release_download(download.id, id, true)?;
+            if released.removal == Removal::DeleteFiles {
+                gone.push(released.download);
+            }
+        }
+    }
+    r.delete_profile(id)?;
+    Ok(gone)
 }
 
 /// Delete a download's files: the video, what was saved beside it and any

@@ -5865,6 +5865,7 @@ mod offline;
 mod perf;
 mod phones;
 mod pictures;
+mod profiles;
 mod programs;
 mod rate;
 mod reading;

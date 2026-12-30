@@ -262,7 +262,7 @@ impl Inner {
         Ok(())
     }
 
-    pub fn release(&self, id: i64, profile: ProfileId) -> Result<()> {
+    fn release(&self, id: i64, profile: ProfileId) -> Result<()> {
         let released = self.read(move |r| r.release_download(id, profile, true))?;
         let deleted = match released.removal {
             Removal::DeleteFiles => downloads::delete_files(&released.download).map_err(said),
