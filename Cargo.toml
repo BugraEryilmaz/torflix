@@ -4,6 +4,7 @@ members = [
     "crates/companion",
     "crates/core",
     "crates/desktop",
+    "crates/mobile",
     "crates/player",
     "crates/providers",
     "crates/recommend",

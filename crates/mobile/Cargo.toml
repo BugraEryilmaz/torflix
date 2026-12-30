@@ -1,0 +1,25 @@
+[package]
+name = "torflix-mobile"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+# A plain library for checks and tests on the desktops. ios/build-rust.sh
+# asks for the static library the iPhone app links.
+[features]
+# The program that writes the Swift side. See ios/build-rust.sh.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["bindgen"]
+
+[dependencies]
+torflix-companion = { path = "../companion" }
+torflix-torrent = { path = "../torrent" }
+anyhow = "1"
+uniffi = "=0.33.0"
+
+[dev-dependencies]
+tempfile = "3"
