@@ -28,3 +28,5 @@ gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 # over from a peer that is slow with it within a second or two, and a stream
 # that is opened or seeks is noticed at once. See vendor/README.md.
 librqbit = { path = "vendor/librqbit" }
+# Compiles for iOS. See vendor/README.md.
+librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }
