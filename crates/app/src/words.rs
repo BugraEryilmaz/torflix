@@ -3,6 +3,7 @@
 
 use torflix_core::policy::release::{Candidate, Ranked, Verified};
 use torflix_core::policy::switch::{Compat, Cut, compatibility};
+use torflix_providers::Failure;
 use torflix_store::SavedSource;
 
 use crate::status::{ahead, duration};
@@ -436,5 +437,28 @@ pub fn capitalized(text: &str) -> String {
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
         None => String::new(),
+    }
+}
+
+/// Why an indexer did not answer, and what to look at.
+pub fn indexer_said(failure: &Failure) -> &'static str {
+    match failure {
+        Failure::Unauthorized => "it refused the API key.",
+        Failure::RateLimited(_) => "it has had too many requests for now.",
+        Failure::NotFound => "there is no indexer at that address.",
+        Failure::Network(_) => "nothing answers at that address. Is Prowlarr or Jackett running?",
+        Failure::Timeout(_) => "it took too long to answer.",
+        Failure::Status(_) => "it answered with an error.",
+        Failure::Parse(_) => "what answers at that address is not an indexer.",
+    }
+}
+
+/// Why a program's indexers could not be read.
+pub fn program_said(failure: &Failure) -> &'static str {
+    match failure {
+        Failure::NotFound | Failure::Parse(_) => {
+            "what answers at that address is neither Jackett nor Prowlarr."
+        }
+        other => indexer_said(other),
     }
 }

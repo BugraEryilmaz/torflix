@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 use torflix_core::ProfileId;
 use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind};
 use torflix_core::policy::suggest::Key;
-use torflix_store::Store;
+use torflix_store::{Store, SyncLink};
 use torflix_sync_client::{Client, sync_once};
+
+use crate::status::now_ms;
 
 /// How often linked profiles sync with nothing else happening.
 const PERIOD: Duration = Duration::from_secs(60);
@@ -298,6 +300,59 @@ fn run(
             wake = wake.min(at);
         }
     }
+}
+
+pub const FULL: &str = "The sync server keeps no more history for this profile.";
+
+/// How the last sync failed, in plain words, from what was saved of it.
+pub fn plain_failure(error: &str) -> &'static str {
+    if error.starts_with("The sync service is unreachable") {
+        "The sync service cannot be reached."
+    } else if error.starts_with("This device is no longer") {
+        "This device was removed from sync, or sync was deleted for every device: turn it off here."
+    } else if error.starts_with("The sync service is full") {
+        FULL
+    } else if error.starts_with("The sync service refused") {
+        "The sync service did not accept the last changes."
+    } else {
+        "The last sync did not work."
+    }
+}
+
+pub fn ago(ms: i64) -> String {
+    let minutes = (now_ms() - ms).max(0) / 60_000;
+    match minutes {
+        0 => "just now".into(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=2879 => format!("{} h ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
+/// The link's state in one sentence.
+pub fn summary(link: &SyncLink) -> String {
+    let mut parts = Vec::new();
+    if !link.enabled {
+        parts.push("Paused.".to_string());
+    }
+    parts.push(match link.last_success_ms {
+        Some(at) => format!("Last synced {}.", ago(at)),
+        None => "Not synced yet.".into(),
+    });
+    match link.pending + link.marks + link.settings {
+        0 => {}
+        1 => parts.push("1 change waiting.".into()),
+        n => parts.push(format!("{n} changes waiting.")),
+    }
+    if let Some(error) = &link.last_error {
+        let retry = if link.enabled && link.failures > 0 {
+            " Trying again automatically."
+        } else {
+            ""
+        };
+        parts.push(format!("{}{retry}", plain_failure(error)));
+    }
+    parts.join(" ")
 }
 
 #[cfg(test)]

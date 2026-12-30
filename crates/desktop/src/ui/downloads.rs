@@ -14,7 +14,9 @@ use torflix_core::policy::download::{Removal, State};
 use torflix_store::{Download, Released};
 use torflix_torrent::{Cancel, Downloaded};
 
+pub(crate) use crate::downloads::plain_error;
 use crate::downloads::{self, Stopped};
+use crate::downloads::{Holding, TRICKLE, copy_said, doing};
 use crate::ui::activity::take;
 use crate::ui::card::{ACCENT, MUTED, SURFACE};
 use crate::ui::home::{Page, Shell};
@@ -40,91 +42,6 @@ const THUMB_HEIGHT: f32 = 69.;
 const REPORT: Duration = Duration::from_millis(500);
 /// And the database this often, so a restart resumes near where it was.
 const SAVE: Duration = Duration::from_secs(5);
-
-/// A download that has brought nothing for this long gives the transfers
-/// back to the background, and takes them again when data comes: one that
-/// waits for hours on a swarm nobody shares does not hold new episodes up.
-const QUIET: Duration = Duration::from_secs(30);
-/// Slower than this, in bytes a second, it is bringing nothing.
-const TRICKLE: f64 = 1024.;
-
-/// Whether the running download holds the background's transfers: while it
-/// brings data, and for [`QUIET`] after it last did.
-struct Holding {
-    flowed: Instant,
-    held: bool,
-}
-
-impl Holding {
-    fn new(now: Instant) -> Self {
-        Self {
-            flowed: now,
-            held: true,
-        }
-    }
-
-    /// The download runs at `rate` bytes a second at `now`. `Some(true)`:
-    /// take the transfers. `Some(false)`: give them back.
-    fn step(&mut self, rate: f64, now: Instant) -> Option<bool> {
-        if rate >= TRICKLE {
-            self.flowed = now;
-        }
-        let hold = now.duration_since(self.flowed) < QUIET;
-        (hold != self.held).then(|| {
-            self.held = hold;
-            hold
-        })
-    }
-}
-
-/// Which copy of a title a download is, by what a viewer tells them apart by.
-fn copy_said(d: &Download) -> String {
-    let traits = torflix_core::policy::release::traits(&d.file_name);
-    let (head, made) = crate::ui::discover::plain_traits(&traits);
-    match (traits.height, made.is_empty()) {
-        (None, _) => d.file_name.clone(),
-        (_, true) => head,
-        (_, false) => format!("{head} · {made}"),
-    }
-}
-
-/// What a running download is doing, in a few plain words, and whether it
-/// is trouble. `rate` is in bytes a second, `left` the bytes still to come,
-/// `peers` the connected peers (a web seed has none) and `status` the
-/// transfer's own line.
-fn doing(rate: f64, left: u64, peers: Option<usize>, status: &str) -> (String, bool) {
-    let from = match peers {
-        Some(1) => "from 1 peer".to_owned(),
-        Some(n) => format!("from {n} peers"),
-        None => "from a web seed".to_owned(),
-    };
-    if rate >= TRICKLE {
-        let mut parts = vec![style::rate((rate * 8.) as u64)];
-        parts.extend(style::left(left, (rate * 8.) as u64));
-        parts.push(from);
-        return (parts.join(" · "), false);
-    }
-    if status.contains("Stalled") {
-        return (
-            "Nobody is sending it right now. It carries on by itself when someone does.".into(),
-            true,
-        );
-    }
-    // Nothing here is the viewer's to fix, so each says that it goes on
-    // by itself, before a silence is long enough to be called trouble.
-    let words = match peers {
-        Some(0) => "Looking for someone who has it. It starts by itself when one is found.",
-        Some(1) => "1 computer has it and has not sent any yet. It starts by itself.",
-        Some(n) => {
-            return (
-                format!("{n} computers have it and have not sent any yet. It starts by itself."),
-                false,
-            );
-        }
-        None => "Waiting for the server that has it. It starts by itself.",
-    };
-    (words.to_owned(), false)
-}
 
 /// What happens to the running download once it stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1538,36 +1455,6 @@ impl Shell {
                 ),
             )
             .into_any_element()
-    }
-}
-
-/// What a download error means for the viewer, in plain words, when it is
-/// one they can fix: a full disk, or a folder Torflix may not write to.
-pub(crate) fn plain_error(error: &str) -> Option<String> {
-    let lower = error.to_lowercase();
-    let full = [
-        "not enough space",
-        "no space left",
-        "disk full",
-        "os error 112",
-        "os error 28",
-    ];
-    let denied = [
-        "permission denied",
-        "access is denied",
-        "os error 5)",
-        "os error 13)",
-    ];
-    if full.iter().any(|w| lower.contains(w)) {
-        Some("The disk is full: free up space, then press Resume in Downloads.".into())
-    } else if denied.iter().any(|w| lower.contains(w)) {
-        Some(
-            "Torflix may not write to the download folder: choose another in Settings, then \
-             press Resume in Downloads."
-                .into(),
-        )
-    } else {
-        None
     }
 }
 

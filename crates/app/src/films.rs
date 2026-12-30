@@ -166,6 +166,13 @@ impl Here {
         kept.map_err(|e| format!("{e:#}"))
     }
 
+    /// A torrent of the library, by its hash.
+    pub fn saved(&self, info_hash: String) -> Result<Metainfo, String> {
+        let bytes = self.store.run_blocking(move |r| r.metainfo(&info_hash));
+        let bytes = bytes.map_err(|e| format!("{e:#}"))?;
+        torflix_torrent::saved(&bytes).map_err(torrents::describe)
+    }
+
     /// The finished download of file `file` of a torrent, or the one with
     /// this number.
     fn download(&self, which: Result<i64, (String, usize)>) -> Result<Option<FileFilm>, String> {
@@ -377,6 +384,9 @@ pub enum Ask {
     },
     /// Answered by [`Answer::Kept`].
     Kept,
+    /// The torrent a finished download came from, for the phone to keep it
+    /// as the title's source. Answered by [`Answer::Torrent`].
+    Saved { info_hash: String },
     /// Answered by [`Answer::Setup`].
     Setup,
     /// Let the phone watch as this profile, by its number there. Answered
@@ -472,6 +482,7 @@ pub fn answer(
             here.verify(&metainfo, file, needed_bps, cancel),
         )),
         Ask::Kept => say(Answer::Kept(here.kept()?)),
+        Ask::Saved { info_hash } => say(Answer::Torrent(here.saved(info_hash)?)),
         Ask::Setup => say(Answer::Setup(Box::new(household.setup()?))),
         Ask::Join { profile } => say(Answer::Join(household.join(profile)?)),
     }
@@ -523,6 +534,14 @@ impl There {
     pub fn kept(&self, cancel: &Cancel) -> Result<Vec<Kept>, String> {
         self.one(&Ask::Kept, cancel, |answer| match answer {
             Answer::Kept(kept) => Some(kept),
+            _ => None,
+        })
+    }
+
+    /// The torrent a download of the computer came from.
+    pub fn saved(&self, info_hash: String, cancel: &Cancel) -> Result<Metainfo, String> {
+        self.one(&Ask::Saved { info_hash }, cancel, |answer| match answer {
+            Answer::Torrent(metainfo) => Some(metainfo),
             _ => None,
         })
     }

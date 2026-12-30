@@ -3,9 +3,14 @@
 //! folder with the subtitles kept for it and a details file. Downloads live
 //! outside the media cache and are never trimmed.
 
+use std::fs::OpenOptions;
+use std::io::{SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use torflix_companion::Film;
 use torflix_core::DeviceSettings;
 use torflix_core::policy::download::{State, check_space};
 use torflix_store::{Download, DownloadFile, Store, SubtitleMatch, WorkContext};
@@ -14,6 +19,7 @@ use torflix_torrent::{Cancel, Downloaded, promote, verify_file};
 use crate::Config;
 use crate::subtitles::tagged_name;
 use crate::torrents;
+use crate::words;
 
 /// The details file saved beside each download's video.
 pub const DETAILS: &str = "torflix.json";
@@ -134,6 +140,95 @@ pub fn run(
     };
     drop(engine);
     commit(store, download, &video).map_err(failed)
+}
+
+/// Bytes a second are counted over this long.
+const RATE_OVER: Duration = Duration::from_secs(3);
+
+/// Fetch one download by reading `film`, which a computer sends, and commit
+/// it. What was read before is kept, and the reading goes on after it. The
+/// computer checks what it torrents, and the connection what it carries.
+pub fn copy(
+    store: &Store,
+    film: &dyn Film,
+    device: &DeviceSettings,
+    download: &Download,
+    cancel: &Cancel,
+    mut progress: impl FnMut(&Downloaded),
+) -> Result<Download, Stopped> {
+    let failed = |e: String| Stopped::Failed(e);
+    if film.size() != download.size {
+        return Err(failed("The computer has another file of it".into()));
+    }
+    let partial = download.partial();
+    let write = |e: std::io::Error| failed(format!("Cannot write to the download folder: {e}"));
+    std::fs::create_dir_all(&partial).map_err(write)?;
+    let path = partial.join("copy");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(write)?;
+    let mut done = file.metadata().map_err(write)?.len();
+    if done > download.size {
+        file.set_len(0).map_err(write)?;
+        done = 0;
+    }
+    let free = torflix_torrent::free_space(&download.root)
+        .map_err(|e| failed(format!("Cannot read the free space: {e}")))?;
+    let floor = device.free_space_floor_mib.saturating_mul(1 << 20);
+    check_space(download.size, done, free, floor).map_err(failed)?;
+
+    let mut cursor = film.open(true).map_err(|e| failed(torrents::describe(e)))?;
+    let halt = cursor.halt();
+    // The read below may wait for the computer when the viewer gives up.
+    let (over, ended) = mpsc::channel::<()>();
+    let waiting = cancel.clone();
+    let guard = std::thread::spawn(move || {
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            ended.recv_timeout(Duration::from_millis(100))
+        {
+            if waiting.is_cancelled() {
+                halt.stop();
+                break;
+            }
+        }
+    });
+    let mut fetched = || -> std::io::Result<()> {
+        cursor.seek(SeekFrom::Start(done))?;
+        let mut buffer = vec![0; 1 << 20];
+        let (mut since, mut then, mut rate) = (Instant::now(), done, 0.);
+        while done < download.size {
+            let read = cursor.read(&mut buffer)?;
+            if read == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            file.write_all(&buffer[..read])?;
+            done += read as u64;
+            if rate == 0. || since.elapsed() >= RATE_OVER {
+                rate = (done - then) as f64 / since.elapsed().as_secs_f64().max(0.001);
+                (since, then) = (Instant::now(), done);
+            }
+            progress(&Downloaded {
+                verified: done,
+                size: download.size,
+                rate,
+                peers: None,
+                status: "From the computer".into(),
+            });
+        }
+        file.sync_all()
+    };
+    let fetched = fetched();
+    drop(over);
+    let _ = guard.join();
+    match fetched {
+        _ if cancel.is_cancelled() => return Err(Stopped::Cancelled),
+        Err(e) => return Err(failed(format!("The computer stopped sending it: {e}"))),
+        Ok(()) => {}
+    }
+    drop((cursor, file));
+    commit(store, download, &path).map_err(failed)
 }
 
 /// Move the verified video into the download's folder and save the
@@ -281,6 +376,122 @@ pub fn recover(store: &Store, requeue: bool) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A download that has brought nothing for this long gives the transfers
+/// back to the background, and takes them again when data comes: one that
+/// waits for hours on a swarm nobody shares does not hold new episodes up.
+pub const QUIET: Duration = Duration::from_secs(30);
+
+/// Slower than this, in bytes a second, it is bringing nothing.
+pub const TRICKLE: f64 = 1024.;
+
+/// Whether the running download holds the background's transfers: while it
+/// brings data, and for [`QUIET`] after it last did.
+pub struct Holding {
+    flowed: Instant,
+    held: bool,
+}
+
+impl Holding {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            flowed: now,
+            held: true,
+        }
+    }
+
+    /// The download runs at `rate` bytes a second at `now`. `Some(true)`:
+    /// take the transfers. `Some(false)`: give them back.
+    pub fn step(&mut self, rate: f64, now: Instant) -> Option<bool> {
+        if rate >= TRICKLE {
+            self.flowed = now;
+        }
+        let hold = now.duration_since(self.flowed) < QUIET;
+        (hold != self.held).then(|| {
+            self.held = hold;
+            hold
+        })
+    }
+}
+
+/// Which copy of a title a download is, by what a viewer tells them apart by.
+pub fn copy_said(d: &Download) -> String {
+    let traits = torflix_core::policy::release::traits(&d.file_name);
+    let (head, made) = crate::words::plain_traits(&traits);
+    match (traits.height, made.is_empty()) {
+        (None, _) => d.file_name.clone(),
+        (_, true) => head,
+        (_, false) => format!("{head} · {made}"),
+    }
+}
+
+/// What a running download is doing, in a few plain words, and whether it
+/// is trouble. `rate` is in bytes a second, `left` the bytes still to come,
+/// `peers` the connected peers (a web seed has none) and `status` the
+/// transfer's own line.
+pub fn doing(rate: f64, left: u64, peers: Option<usize>, status: &str) -> (String, bool) {
+    let from = match peers {
+        Some(1) => "from 1 peer".to_owned(),
+        Some(n) => format!("from {n} peers"),
+        None => "from a web seed".to_owned(),
+    };
+    if rate >= TRICKLE {
+        let mut parts = vec![words::rate((rate * 8.) as u64)];
+        parts.extend(words::left(left, (rate * 8.) as u64));
+        parts.push(from);
+        return (parts.join(" · "), false);
+    }
+    if status.contains("Stalled") {
+        return (
+            "Nobody is sending it right now. It carries on by itself when someone does.".into(),
+            true,
+        );
+    }
+    // Nothing here is the viewer's to fix, so each says that it goes on
+    // by itself, before a silence is long enough to be called trouble.
+    let words = match peers {
+        Some(0) => "Looking for someone who has it. It starts by itself when one is found.",
+        Some(1) => "1 computer has it and has not sent any yet. It starts by itself.",
+        Some(n) => {
+            return (
+                format!("{n} computers have it and have not sent any yet. It starts by itself."),
+                false,
+            );
+        }
+        None => "Waiting for the server that has it. It starts by itself.",
+    };
+    (words.to_owned(), false)
+}
+
+/// What a download error means for the viewer, in plain words, when it is
+/// one they can fix: a full disk, or a folder Torflix may not write to.
+pub fn plain_error(error: &str) -> Option<String> {
+    let lower = error.to_lowercase();
+    let full = [
+        "not enough space",
+        "no space left",
+        "disk full",
+        "os error 112",
+        "os error 28",
+    ];
+    let denied = [
+        "permission denied",
+        "access is denied",
+        "os error 5)",
+        "os error 13)",
+    ];
+    if full.iter().any(|w| lower.contains(w)) {
+        Some("The disk is full: free up space, then press Resume in Downloads.".into())
+    } else if denied.iter().any(|w| lower.contains(w)) {
+        Some(
+            "Torflix may not write to the download folder: choose another in Settings, then \
+             press Resume in Downloads."
+                .into(),
+        )
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

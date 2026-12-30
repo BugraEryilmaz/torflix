@@ -42,8 +42,8 @@ use crate::ui::status::{episode_day, now_ms, today};
 use crate::ui::style;
 pub(crate) use crate::words::{
     beyond_mark, brief_notes, capitalized, dates_far_apart, failed_mark, health_word, keep_current,
-    other_dates, passed_over, plain_quality, plain_traits, provider_name, rejected_mark,
-    release_said, repeats_mark, seeders, source_facts, source_label, unusable, weight,
+    other_dates, passed_over, plain_quality, provider_name, rejected_mark, release_said,
+    repeats_mark, seeders, source_facts, source_label, unusable, weight,
 };
 
 /// The source search gives up waiting for providers after this long.

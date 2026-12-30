@@ -13,6 +13,7 @@ pub mod home;
 pub mod matching;
 pub mod phones;
 pub mod platform;
+pub mod playing;
 pub mod recommend;
 pub mod seasons;
 pub mod series;

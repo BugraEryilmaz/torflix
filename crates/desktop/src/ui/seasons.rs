@@ -2,45 +2,24 @@
 //! its own, and what the Downloads page says of the ones no source is known of
 //! yet. See `crate::seasons` for what asking for them does.
 
-use std::collections::BTreeMap;
-
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, px, rgb};
-use torflix_core::catalog::{CatalogTitle, TitleKind, ids};
+use torflix_core::WorkKind;
+use torflix_core::catalog::{CatalogTitle, TitleKind};
 use torflix_core::policy::download::State;
-use torflix_core::policy::follow::{FILM, Number, film_from};
-use torflix_core::policy::jobs::Job;
-use torflix_core::{ProfileId, WorkKind};
-use torflix_store::{Repo, TitleRef, now_ms};
+use torflix_core::policy::follow::{FILM, Number};
+use torflix_store::now_ms;
 
 use crate::background::Command as BackgroundCommand;
 use crate::downloads;
 use crate::seasons::{self, Asked};
-pub(crate) use crate::series::{FilmOffer, Offer, can_download, offer};
+pub(crate) use crate::series::{
+    FilmOffer, Offer, WantedSeason, can_download, offer, unreleased, wanted,
+};
 use crate::ui::card::MUTED;
 use crate::ui::home::{Page, Retry, Shell};
 use crate::ui::library::Open;
 use crate::ui::menu::{Command, MenuItem};
-use crate::ui::status::{ahead, air_day, clock, today};
 use crate::ui::style;
-
-/// What a film that is not out yet waits for, or nothing for one that is
-/// looked for.
-fn unreleased(film: &CatalogTitle, now: i64) -> Option<String> {
-    match film_from(film) {
-        Some(at) if at <= now => None,
-        Some(at) => {
-            let day = air_day(at, true);
-            let when =
-                ahead(day, today(now)).unwrap_or_else(|| day.strftime("on %-d %b %Y").to_string());
-            Some(format!(
-                "It is not out at home yet. The search for a source starts {when}."
-            ))
-        }
-        None => Some(
-            "It is not out yet and has no release date. Torflix asks for one every day.".into(),
-        ),
-    }
-}
 
 /// What asking for the film `name` did.
 fn film_said(name: &str, film: &CatalogTitle, asked: Asked, paused: bool) -> String {
@@ -95,175 +74,6 @@ fn said(what: &str, asked: Asked, paused: bool) -> String {
             style::size(asked.size)
         ),
     }
-}
-
-/// Episodes of one season, or a film, that wait for a source.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct WantedSeason {
-    /// Who asked for them.
-    pub profile: ProfileId,
-    pub title: TitleRef,
-    pub catalog: i64,
-    /// A film's season and episode are those of [`FILM`].
-    pub season: u32,
-    pub episodes: Vec<u32>,
-    /// What a film that is not out yet waits for.
-    pub unreleased: Option<String>,
-    /// One of them is being looked for now.
-    pub looking: bool,
-    /// How the last search went, and when the next one is.
-    pub error: Option<String>,
-    pub again_ms: Option<i64>,
-}
-
-impl WantedSeason {
-    fn name(&self) -> String {
-        match self.episodes.as_slice() {
-            _ if self.title.kind == TitleKind::Movie => self.title.name.clone(),
-            [one] => format!("{} · S{} E{one}", self.title.name, self.season),
-            _ => format!("{} · Season {}", self.title.name, self.season),
-        }
-    }
-
-    /// "Episodes 1–3, 5 and 7", when there are several.
-    fn which(&self) -> Option<String> {
-        if self.episodes.len() < 2 {
-            return None;
-        }
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for &n in &self.episodes {
-            match runs.last_mut() {
-                Some((_, end)) if *end + 1 == n => *end = n,
-                _ => runs.push((n, n)),
-            }
-        }
-        let mut said: Vec<String> = runs
-            .into_iter()
-            .map(|(start, end)| match end - start {
-                0 => start.to_string(),
-                1 => format!("{start}, {end}"),
-                _ => format!("{start}–{end}"),
-            })
-            .collect();
-        let last = said.pop()?;
-        Some(match said.is_empty() {
-            true => format!("Episodes {last}"),
-            false => format!("Episodes {} and {last}", said.join(", ")),
-        })
-    }
-
-    /// What is happening about them, and whether it waits on the viewer.
-    fn state(&self, allowed: bool, paused: bool) -> (String, bool) {
-        if !allowed {
-            return (
-                "Torrent transfers are off. Settings turns them on.".into(),
-                true,
-            );
-        }
-        if paused {
-            let them = match self.title.kind {
-                TitleKind::Movie => "a source",
-                TitleKind::Series => "them",
-            };
-            return (
-                format!(
-                    "Background work is paused. It looks for {them} once you resume it, in \
-                     Activity."
-                ),
-                true,
-            );
-        }
-        if let Some(waits) = &self.unreleased {
-            return (waits.clone(), false);
-        }
-        if self.looking {
-            return ("Asking the indexers now.".into(), false);
-        }
-        match (&self.error, self.again_ms) {
-            (Some(error), Some(again)) => (
-                format!(
-                    "{}. It looks again at {}.",
-                    error.trim_end_matches('.'),
-                    clock(again)
-                ),
-                false,
-            ),
-            _ => ("The search starts by itself.".into(), false),
-        }
-    }
-}
-
-/// The seasons and films `profile` waits for a source of, asked for first
-/// first.
-pub(crate) fn wanted(r: &Repo, profile: ProfileId) -> anyhow::Result<Vec<WantedSeason>> {
-    let mut jobs = BTreeMap::new();
-    let mut seasons: Vec<WantedSeason> = Vec::new();
-    for want in r.wanted_downloads()? {
-        if want.profile != profile {
-            continue;
-        }
-        if jobs.is_empty() {
-            jobs = r
-                .jobs()?
-                .into_iter()
-                .filter(|q| matches!(q.job, Job::Lookup { .. }))
-                .map(|q| (q.job.key(), q))
-                .collect();
-        }
-        let (season, episode) = want.episode;
-        let at = match seasons
-            .iter()
-            .position(|s| s.catalog == want.catalog && s.season == season)
-        {
-            Some(at) => at,
-            None => {
-                let Some(saved) = r.catalog(want.catalog)? else {
-                    continue;
-                };
-                let film = saved.title.kind == TitleKind::Movie;
-                seasons.push(WantedSeason {
-                    profile,
-                    unreleased: film.then(|| unreleased(&saved.title, now_ms())).flatten(),
-                    title: TitleRef {
-                        kind: saved.title.kind,
-                        tmdb_id: saved
-                            .title
-                            .id(ids::tmdb(saved.title.kind))
-                            .and_then(|id| id.parse().ok())
-                            .unwrap_or(0),
-                        name: saved.title.name.clone(),
-                        year: saved.title.year,
-                        overview: saved.title.overview.clone(),
-                        poster: saved.title.poster.clone(),
-                        genres: saved.title.genres.clone(),
-                    },
-                    catalog: want.catalog,
-                    season,
-                    episodes: Vec::new(),
-                    looking: false,
-                    error: None,
-                    again_ms: None,
-                });
-                seasons.len() - 1
-            }
-        };
-        let row = &mut seasons[at];
-        row.episodes.push(episode);
-        if let Some(queued) = jobs.get(&seasons::lookup(want.catalog, want.episode).key()) {
-            row.looking |= queued.running;
-            row.again_ms = Some(
-                row.again_ms
-                    .map_or(queued.next_ms, |at| at.min(queued.next_ms)),
-            );
-            if row.error.is_none() {
-                row.error = queued.last_error.clone();
-            }
-        }
-    }
-    for row in &mut seasons {
-        row.episodes.sort();
-    }
-    Ok(seasons)
 }
 
 impl Shell {
@@ -651,7 +461,9 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
+    use torflix_core::ProfileId;
     use torflix_core::catalog::CatalogEpisode;
+    use torflix_store::TitleRef;
 
     use super::*;
     use crate::series::Following;
