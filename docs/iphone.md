@@ -30,6 +30,22 @@ The app is for sideloading with a free Apple account. That allows no paid entitl
 
 AetherEngine is under the LGPL 3 with an App Store exception and brings FFmpeg (LGPL 2.1) as frameworks. They stay separate frameworks inside the app and are not linked into it.
 
+## On the iPhone
+
+Sign in to a free Apple account in Xcode › Settings › Accounts, connect the iPhone by cable and turn on its Developer Mode. Write `ios/Signing.local.xcconfig`; the team's ten characters appear as `DEVELOPMENT_TEAM` in the project when you choose the team in Xcode, and must not be committed there.
+
+```sh
+ios/build-rust.sh device
+ios/phone.sh install        # build, sign and install this checkout
+ios/phone.sh schedule       # and let the Mac keep it signed
+ios/phone.sh status         # hours left
+ios/phone.sh unschedule
+```
+
+A free account signs for seven days. The scheduled job (launchd) looks once an hour while the Mac is awake and signs again when less than three days are left. It does so with Apple's own tools, `xcodebuild` with the account Xcode is signed in to, and `devicectl` to install. It signs the app that `install` built last and never builds anything, so work in this checkout does not reach the phone by itself. When the phone is not in reach it tries again the next hour, and with less than a day left the Mac shows a notification. All it keeps, with its log, is in `~/Library/Application Support/torflix-phone`.
+
+An export that has to fetch a new profile fails with a free account, on a certificate type Apple's server does not take, but the profile has come by then. The script exports a second time, which works.
+
 ## The computer's side
 
 `torflix-serve` stands in for the desktop app, which does not serve films yet.
