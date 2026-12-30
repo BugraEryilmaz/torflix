@@ -432,6 +432,8 @@ fn a_phone_with_a_computer() {
     let sharing = sharing();
     let (server, news) = computer(folder.path(), &sharing);
     let app = phone(folder.path(), Vec::new());
+    // Made before it was paired, by somebody who does not care for capitals.
+    app.create_profile("grace".into()).unwrap();
     let page = page(&app, &sharing);
     let key = page.view().unwrap().sources.unwrap().rows[0].key.clone();
     // Alone it may not torrent before it is allowed to.
@@ -454,7 +456,8 @@ fn a_phone_with_a_computer() {
     let trouble = app.watch_as(profiles[0].clone()).unwrap();
     assert!(trouble.unwrap().ends_with("Not today"));
     let current = app.profiles().unwrap().into_iter().find(|p| p.current);
-    assert_eq!(current.unwrap().name, "Grace");
+    assert_eq!(current.unwrap().name, "grace");
+    assert_eq!(app.profiles().unwrap().len(), 2);
 
     let playback = page.clone().play_source(key).unwrap();
     assert!(playback.info().from_computer);
@@ -632,4 +635,36 @@ fn a_history_is_joined_as_its_viewer_says() {
     assert_eq!((link().device, link().reviewing), (before.device, false));
     assert_eq!(client.devices().unwrap().len(), 2);
     assert_eq!(position(&app), 300_000);
+}
+
+/// A deleted profile takes what is its own along, and its name is free.
+#[test]
+fn a_profile_is_deleted() {
+    let folder = tempfile::tempdir().unwrap();
+    let sharing = sharing();
+    let app = phone(folder.path(), vec![sharing.peer.clone()]);
+    let ada = app.0.someone().unwrap();
+    let page = page(&app, &sharing);
+    let key = page.view().unwrap().sources.unwrap().rows[0].key.clone();
+    page.clone().play_source(key).unwrap().close();
+    page.download().unwrap();
+    downloaded(&app);
+    let video = app.0.read(|r| Ok(r.downloads()?[0].video())).unwrap();
+    assert!(video.is_file());
+
+    // Another profile keeps the same download.
+    app.create_profile("Grace".into()).unwrap();
+    let grace = app.0.someone().unwrap();
+    let work = app.0.read(|r| Ok(r.works()?[0].id)).unwrap();
+    app.download_work(work.0).unwrap();
+    app.delete_profile(ada.0).unwrap();
+    assert_eq!(app.0.profile(), Some(grace));
+    assert_eq!(app.downloads().unwrap().rows.len(), 1);
+    assert!(video.is_file());
+
+    app.delete_profile(grace.0).unwrap();
+    assert!(app.profiles().unwrap().is_empty());
+    assert!(app.0.profile().is_none() && !video.exists());
+    app.create_profile("ada".into()).unwrap();
+    assert!(app.downloads().unwrap().rows.is_empty());
 }

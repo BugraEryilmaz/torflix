@@ -22,7 +22,7 @@ SwiftUI app (ios/Torflix)
 
 ## Pairing
 
-On the computer open Settings › Phones, turn it on and press Add a phone. The phone scans the picture there, or takes the code as text. A code works once and for a quarter of an hour. The phone then takes over the TMDB token, the sources and the subtitle keys of the computer, and offers its profiles. Watching as one of them joins its [watch sync](watch-sync.md), which the computer turns on if it was off, so history, lists and ratings are the same on both.
+On the computer open Settings › Phones, turn it on and press Add a phone. The phone scans the picture there, or takes the code as text. A code works once and for a quarter of an hour. The phone then takes over the TMDB token, the sources and the subtitle keys of the computer, and offers its profiles. A profile of the same name on the phone becomes that one, and its history joins the shared one. Watching as one of them joins its [watch sync](watch-sync.md), which the computer turns on if it was off, so history, lists and ratings are the same on both.
 
 Each device has a key of its own, kept in the system's credential store, and the computer answers only the phones it is paired with. Settings › Phones lists them and forgets them. Torflix has to run on the computer, in the tray or menu bar at least, and the computer has to be awake: it stays so while a phone plays.
 

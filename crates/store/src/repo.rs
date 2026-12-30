@@ -184,6 +184,14 @@ impl<'a> Repo<'a> {
         Ok(Profile { id, name })
     }
 
+    /// Everything that is this profile's alone goes with it. What it keeps
+    /// downloaded is let go of first, by [`Repo::release_download`].
+    pub fn delete_profile(&self, id: ProfileId) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM profiles WHERE id = ?1", [id.0])?;
+        Ok(())
+    }
+
     /// Record that this profile is active, for the next launch.
     pub fn use_profile(&self, id: ProfileId) -> Result<()> {
         let changed = self.tx.execute(

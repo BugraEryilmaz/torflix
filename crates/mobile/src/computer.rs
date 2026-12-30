@@ -200,7 +200,9 @@ impl Torflix {
         let there = inner.way.reach(&cancel)?;
         let name = profile.name.clone();
         let mine = inner.read(move |r| {
-            let same = r.profiles()?.into_iter().find(|p| p.name == name);
+            // As the library tells names apart: Ada is ada.
+            let mut all = r.profiles()?.into_iter();
+            let same = all.find(|p| p.name.eq_ignore_ascii_case(&name));
             same.map_or_else(|| r.create_profile(&name), Ok)
         })?;
         inner.use_profile(mine.id)?;

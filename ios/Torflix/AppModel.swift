@@ -44,6 +44,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var phase = Phase.starting
     @Published private(set) var profiles: [Someone] = []
     @Published var choosesProfile = false
+    private var toldOfReview = false
     @Published var pairs = false
     @Published var tab = Tab.home
     /// Counted up when what a screen shows of it may be another.
@@ -139,12 +140,29 @@ final class AppModel: ObservableObject {
             if all.contains(.library) { library += 1 }
             if all.contains(.downloads) { downloads += 1 }
             if all.contains(.activity) { activity += 1 }
-            if all.contains(.settings) { settings += 1 }
+            if all.contains(.settings) {
+                settings += 1
+                await tellOfReview()
+            }
             if all.contains(.computer) {
                 computer = core?.computer()
                 computerChanges += 1
             }
         }
+    }
+
+    /// Nothing is shared before the viewer said how two histories go
+    /// together, and only a page of the settings asks for that.
+    private func tellOfReview() async {
+        guard let core, let someone else { return }
+        let state = try? await offMain { try core.syncState() }
+        let waits = state?.reviewing != nil
+        if waits && !toldOfReview {
+            say(
+                "\(someone.name) has a history here and on your other devices. Settings, Watch "
+                    + "sync asks how to join them.")
+        }
+        toldOfReview = waits
     }
 
     func readProfiles() async {

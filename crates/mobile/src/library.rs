@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use torflix_app::background::Command;
 use torflix_app::home::{self, Source};
 use torflix_app::{matching, torrents};
 use torflix_core::policy::torrent::videos;
@@ -119,6 +120,30 @@ impl Torflix {
 
     pub fn use_profile(&self, id: i64) -> Result<()> {
         self.0.use_profile(ProfileId(id))
+    }
+
+    /// Delete a profile with its history, lists and downloads on this phone.
+    /// Other devices keep what they share with it. When it was the one in
+    /// use, nobody is watching until another is chosen.
+    pub fn delete_profile(&self, id: i64) -> Result<()> {
+        let (inner, id) = (&self.0, ProfileId(id));
+        inner.leave_sync(id)?;
+        for download in inner.read(|r| r.downloads())? {
+            if download.kept_by(id) && !inner.stop_job(download.id, Some(id)) {
+                inner.release(download.id, id)?;
+            }
+        }
+        inner.read(move |r| r.delete_profile(id))?;
+        if inner.profile() == Some(id) {
+            let mut state = lock(&inner.state);
+            (state.profile, state.settings) = Default::default();
+            drop(state);
+            inner.background.set_profile(None);
+        }
+        inner.background.send(Command::Reconcile);
+        inner.changed(Change::Library);
+        inner.changed(Change::Settings);
+        Ok(())
     }
 
     /// Home's shelves, as they are saved.
