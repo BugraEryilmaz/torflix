@@ -183,8 +183,16 @@ impl Torflix {
         Ok(profiles(setup))
     }
 
-    /// The profiles of the paired computer.
+    /// The profiles of the paired computer. Changes nothing here.
     pub fn computer_profiles(&self) -> Result<Vec<ComputerProfile>> {
+        let cancel = Cancel::new();
+        let setup = self.0.way.reach(&cancel)?.setup(&cancel).map_err(said)?;
+        Ok(profiles(setup))
+    }
+
+    /// Take over what the paired computer is set up with by now, as pairing
+    /// did. Answers with its profiles.
+    pub fn take_over(&self) -> Result<Vec<ComputerProfile>> {
         let cancel = Cancel::new();
         let setup = self.0.way.reach(&cancel)?.setup(&cancel).map_err(said)?;
         self.0.take_setup(&setup)?;
@@ -200,7 +208,9 @@ impl Torflix {
         let there = inner.way.reach(&cancel)?;
         let name = profile.name.clone();
         let mine = inner.read(move |r| {
-            let same = r.profiles()?.into_iter().find(|p| p.name == name);
+            // As the library tells names apart: Ada is ada.
+            let mut all = r.profiles()?.into_iter();
+            let same = all.find(|p| p.name.eq_ignore_ascii_case(&name));
             same.map_or_else(|| r.create_profile(&name), Ok)
         })?;
         inner.use_profile(mine.id)?;

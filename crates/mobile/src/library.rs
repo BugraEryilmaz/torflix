@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 
+use torflix_app::background::Command;
 use torflix_app::home::{self, Source};
-use torflix_app::{matching, torrents};
+use torflix_app::{downloads, matching, torrents};
 use torflix_core::policy::torrent::videos;
 use torflix_core::settings::GENRES;
 use torflix_core::{ProfileId, model};
@@ -44,6 +45,8 @@ pub struct Someone {
     pub id: i64,
     pub name: String,
     pub current: bool,
+    /// It shares its history through watch sync.
+    pub synced: bool,
 }
 
 /// A page of a search.
@@ -100,11 +103,13 @@ fn listed(found: meta::Found) -> Found {
 impl Torflix {
     pub fn profiles(&self) -> Result<Vec<Someone>> {
         let current = self.0.profile();
-        let profiles = self.0.read(|r| r.profiles())?.into_iter();
+        let (profiles, links) = self.0.read(|r| Ok((r.profiles()?, r.sync_links()?)))?;
         Ok(profiles
+            .into_iter()
             .map(|p| Someone {
                 id: p.id.0,
                 current: Some(p.id) == current,
+                synced: links.iter().any(|link| link.profile == p.id),
                 name: p.name,
             })
             .collect())
@@ -119,6 +124,34 @@ impl Torflix {
 
     pub fn use_profile(&self, id: i64) -> Result<()> {
         self.0.use_profile(ProfileId(id))
+    }
+
+    /// Delete a profile with its history, lists and downloads on this phone.
+    /// Other devices keep what they share with it. When it was the one in
+    /// use, nobody is watching until another is chosen.
+    pub fn delete_profile(&self, id: i64) -> Result<()> {
+        let (inner, id) = (&self.0, ProfileId(id));
+        inner.leave_sync(id)?;
+        // One that another profile keeps as well goes on.
+        let own = inner.read(|r| r.downloads())?.into_iter();
+        let mut own = own.filter(|d| d.owners == [id]);
+        let stopping = own.find(|d| inner.stop_job(d.id, Some(id))).map(|d| d.id);
+        for gone in inner.read(move |r| downloads::delete_profile(r, id, stopping))? {
+            if let Err(e) = downloads::delete_files(&gone) {
+                log::warn!("Files of a deleted profile stay: {e}");
+            }
+        }
+        if inner.profile() == Some(id) {
+            let mut state = lock(&inner.state);
+            (state.profile, state.settings) = Default::default();
+            drop(state);
+            inner.background.set_profile(None);
+        }
+        inner.background.send(Command::Reconcile);
+        inner.changed(Change::Downloads);
+        inner.changed(Change::Library);
+        inner.changed(Change::Settings);
+        Ok(())
     }
 
     /// Home's shelves, as they are saved.

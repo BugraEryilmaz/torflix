@@ -53,7 +53,12 @@ fn device() -> (Db, ProfileId) {
     let mut db = Db::open_in_memory().unwrap();
     let ada = db
         .transaction(|r| {
-            let ada = r.create_profile("Ada")?.id;
+            let ada = {
+                r.create_profile("Ada")?;
+                // The same number on both devices, for the tests' ease.
+                r.tx.execute("UPDATE profiles SET id = 1", [])?;
+                ProfileId(1)
+            };
             r.link_sync(ada, "https://sync.example", "Home", 1)?;
             r.finish_review(ada, &HashSet::new())?;
             Ok(ada)

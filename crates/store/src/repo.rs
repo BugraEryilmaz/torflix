@@ -176,12 +176,23 @@ impl<'a> Repo<'a> {
         if taken {
             bail!("A profile named {name} already exists");
         }
+        // By the time and not the next free number: what is still on its way
+        // for a deleted profile must not reach the one made after it.
         self.tx.execute(
-            "INSERT INTO profiles (name, created_ms) VALUES (?1, ?2)",
+            "INSERT INTO profiles (id, name, created_ms)
+             SELECT max(?2, coalesce(max(id), 0) + 1), ?1, ?2 FROM profiles",
             params![name, now_ms()],
         )?;
         let id = ProfileId(self.tx.last_insert_rowid());
         Ok(Profile { id, name })
+    }
+
+    /// Everything that is this profile's own goes with it. Release what it
+    /// keeps downloaded first: the files would stay.
+    pub fn delete_profile(&self, id: ProfileId) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM profiles WHERE id = ?1", [id.0])?;
+        Ok(())
     }
 
     /// Record that this profile is active, for the next launch.

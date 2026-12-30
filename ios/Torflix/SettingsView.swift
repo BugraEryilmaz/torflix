@@ -372,14 +372,14 @@ private struct ComputerView: View {
                             + "sends them here. With this on the phone does it by itself.")
                 }
                 Section("Watch as") {
-                    Button("Read its profiles") {
-                        app.attempt { try $0.computerProfiles() } then: { profiles = $0 }
+                    Button("Read its profiles, sources and keys") {
+                        app.attempt { try $0.takeOver() } then: { profiles = $0 }
                     }
                     ForEach(profiles, id: \.id) { profile in
                         Button(profile.name) {
                             app.attempt { try $0.watchAs(profile: profile) } then: { trouble in
-                                await app.readProfiles()
                                 app.say(trouble ?? "Watching as \(profile.name)")
+                                await app.readProfiles()
                             }
                         }
                     }

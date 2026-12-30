@@ -274,7 +274,7 @@ impl Inner {
     }
 
     /// Stop the running download if it is this one.
-    fn stop_job(&self, id: i64, remove: Option<ProfileId>) -> bool {
+    pub fn stop_job(&self, id: i64, remove: Option<ProfileId>) -> bool {
         let mut queue = lock(&self.queue);
         let Some(job) = queue.job.as_mut().filter(|job| job.id == id) else {
             return false;

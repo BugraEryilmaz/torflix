@@ -88,6 +88,12 @@ struct RootView: View {
 struct ProfilesView: View {
     @EnvironmentObject private var app: AppModel
     @State private var name = ""
+    /// The one to delete, once that is confirmed.
+    @State private var leaving: Someone?
+    /// The paired computer's that no profile here shares its history with.
+    @State private var theirs: [ComputerProfile] = []
+    /// A profile is being deleted or joined, which may ask the sync server.
+    @State private var busy = false
 
     var body: some View {
         ScrollView {
@@ -96,10 +102,34 @@ struct ProfilesView: View {
                     .font(.largeTitle.bold())
                     .padding(.top, 60)
                 ForEach(app.profiles, id: \.id) { profile in
-                    Button { app.use(profile) } label: {
+                    HStack {
+                        Button { app.use(profile) } label: {
+                            HStack {
+                                Initial(name: profile.name)
+                                Text(profile.name).font(.title3)
+                                Spacer()
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        Button { leaving = profile } label: {
+                            Image(systemName: "trash").padding(8)
+                        }
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Delete \(profile.name)")
+                    }
+                    .padding()
+                    .background(.panel, in: .rect(cornerRadius: 16))
+                }
+                ForEach(theirs, id: \.id) { profile in
+                    Button { watch(as: profile) } label: {
                         HStack {
                             Initial(name: profile.name)
-                            Text(profile.name).font(.title3)
+                            VStack(alignment: .leading) {
+                                Text(profile.name).font(.title3)
+                                Text(whose(profile))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                             Spacer()
                         }
                         .padding()
@@ -107,7 +137,7 @@ struct ProfilesView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if app.profiles.isEmpty {
+                if app.profiles.isEmpty && theirs.isEmpty {
                     Text(
                         "Pair with Torflix on your computer to take over your profile, your "
                             + "sources and your keys. The computer then finds and torrents the films."
@@ -126,8 +156,72 @@ struct ProfilesView: View {
                         .accessibilityIdentifier("profile-name")
                     Button("Add", action: create).disabled(name.isEmpty)
                 }
+                if busy { ProgressView() }
             }
             .padding()
+            .disabled(busy)
+        }
+        .task(id: "\(app.profiles.map(\.id)) \(app.computerChanges)") { await readTheirs() }
+        .alert(
+            "Delete \(leaving?.name ?? "")?",
+            isPresented: Binding(get: { leaving != nil }, set: { if !$0 { leaving = nil } }),
+            presenting: leaving
+        ) { profile in
+            Button("Delete", role: .destructive) { delete(profile) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text(
+                "Its history, lists, ratings and downloads on this phone are deleted. Your other "
+                    + "devices keep theirs.")
+        }
+    }
+
+    private func readTheirs() async {
+        guard let core = app.core, app.computer != nil else { return theirs = [] }
+        // Sync may have been turned off since they were read.
+        await app.readProfiles()
+        let all = (try? await offMain { try core.computerProfiles() }) ?? []
+        theirs = all.filter { profile in same(as: profile)?.synced != true }
+    }
+
+    /// The profile here that this one goes on as. Only A to Z have no case,
+    /// as in the library.
+    private func same(as profile: ComputerProfile) -> Someone? {
+        func plain(_ name: String) -> [UInt8] {
+            name.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }
+        }
+        return app.profiles.first { plain($0.name) == plain(profile.name) }
+    }
+
+    private func whose(_ profile: ComputerProfile) -> String {
+        let computer = "On \(app.computer?.name ?? "your computer")"
+        return same(as: profile).map { "\(computer) · joins \($0.name) here" } ?? computer
+    }
+
+    private func attempt<T: Sendable>(
+        _ call: @escaping @Sendable (Torflix) throws -> T, then: @escaping (T) async -> Void
+    ) {
+        guard let core = app.core, !busy else { return }
+        busy = true
+        Task {
+            do { await then(try await offMain { try call(core) }) } catch { app.report(error) }
+            busy = false
+        }
+    }
+
+    private func watch(as profile: ComputerProfile) {
+        attempt { try $0.watchAs(profile: profile) } then: { trouble in
+            // Reading them may have more to say.
+            app.say(trouble ?? "Watching as \(profile.name)")
+            await app.readProfiles()
+            app.choosesProfile = false
+        }
+    }
+
+    private func delete(_ profile: Someone) {
+        attempt { try $0.deleteProfile(id: profile.id) } then: { _ in
+            await app.readProfiles()
+            if app.someone == nil { app.choosesProfile = true }
         }
     }
 
