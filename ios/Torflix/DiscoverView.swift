@@ -12,6 +12,7 @@ struct DiscoverView: View {
     @State private var waiting: Asked?
     @State private var error: String?
     @State private var suggested: [Shelf] = []
+    @State private var hasToken = true
 
     /// What is asked for: another one starts over.
     private struct Asked: Equatable {
@@ -40,6 +41,14 @@ struct DiscoverView: View {
                 }
                 if asked.text.isEmpty && genre == nil {
                     ForEach(suggested, id: \.title) { ShelfRow(shelf: $0) }
+                    if suggested.isEmpty {
+                        Text(
+                            hasToken
+                                ? "Search for a title, or choose a genre."
+                                : "Searching needs a TMDB token: add one in Settings, Accounts and "
+                                    + "keys, or pair with your computer.")
+                            .foregroundStyle(.secondary).padding(.horizontal)
+                    }
                 } else {
                     CardGrid(cards: cards)
                     if waiting != nil {
@@ -70,6 +79,9 @@ struct DiscoverView: View {
             if !asked.text.isEmpty || genre != nil { await search(1) }
         }
         .task(id: app.library) { await suggest() }
+        .task(id: app.settings) {
+            if let core = app.core { hasToken = (try? await offMain { core.keys().tmdb }) ?? true }
+        }
     }
 
     private var genres: some View {

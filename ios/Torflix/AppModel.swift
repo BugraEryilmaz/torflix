@@ -56,11 +56,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var unread: UInt32 = 0
     /// One sentence over the screen, for a moment.
     @Published var notice: String?
+    /// The library title whose movie or episode is being looked for.
+    @Published var matches: Card?
     /// The phone would torrent by itself: whether it may is asked once.
     @Published var asksToTransfer: String?
     private var afterAllowed: (() -> Void)?
     private var noticeEnds: Task<Void, Never>?
     private var pending: Set<Change> = []
+    private var shown: [Target] = []
 
     let player = Player()
     private(set) var core: Torflix!
@@ -161,6 +164,20 @@ final class AppModel: ObservableObject {
     func lookForComputer() {
         guard let core, computer != nil else { return }
         Task { computer = try? await offMain { core.lookForComputer() } }
+    }
+
+    /// A suggestion was in sight.
+    func saw(_ target: Target) {
+        guard let core else { return }
+        let first = shown.isEmpty
+        shown.append(target)
+        guard first else { return }
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            let all = shown
+            shown = []
+            try? await offMain { try core.saw(targets: all) }
+        }
     }
 
     func seen(unread: UInt32) { self.unread = unread }

@@ -410,12 +410,19 @@ impl Inner {
             })
         });
         let (title, detail) = match &known {
-            Some((_, title)) => {
+            Some((link, title)) => {
                 let rest = work.title.strip_prefix(&title.name).unwrap_or_default();
                 let rest = rest.trim_start_matches([' ', '·', '-', '–']);
                 // A film's name ends with its year in brackets.
                 let rest = rest.trim_start_matches('(').trim_end_matches(')');
-                (title.name.clone(), rest.to_owned())
+                let rest = match link.episode {
+                    Some((season, number)) => {
+                        let code = format!("S{season:02}E{number:02}");
+                        rest.replacen(&code, &format!("S{season} E{number}"), 1)
+                    }
+                    None => rest.to_owned(),
+                };
+                (title.name.clone(), rest)
             }
             None => (work.title.clone(), String::new()),
         };

@@ -7,7 +7,7 @@ use torflix_app::phones;
 use torflix_app::platform::credentials::Credentials;
 use torflix_companion::{Reach, new_key};
 use torflix_core::DeviceSettings;
-use torflix_core::catalog::{CatalogTitle, ExternalId, TitleKind, ids};
+use torflix_core::catalog::{CatalogEpisode, CatalogTitle, ExternalId, TitleKind, ids};
 use torflix_core::settings::Phones;
 use torflix_providers::Http;
 use torflix_store::{Db, Store, TitleRef};
@@ -275,6 +275,74 @@ fn opinions_are_kept() {
     assert!(names.contains(&"Favorites"), "{names:?}");
     app.rate(target, 0).unwrap();
     assert_eq!(page.view().unwrap().rating, None);
+}
+
+/// An episode leads to the one after it, and marks and follows show on the
+/// series' page.
+#[test]
+fn a_series_goes_on() {
+    let folder = tempfile::tempdir().unwrap();
+    let sharing = sharing();
+    let app = phone(folder.path(), vec![sharing.peer.clone()]);
+    let show = CatalogTitle {
+        kind: TitleKind::Series,
+        name: "Show".into(),
+        ids: vec![ExternalId::new(ids::TMDB_TV, "8")],
+        seasons: vec![1],
+        ..film()
+    };
+    let episode = |number, name: &str, date: &str| CatalogEpisode {
+        season: 1,
+        number: Some(number),
+        name: name.into(),
+        date: Some(date.into()),
+        stamp_ms: None,
+        special: false,
+        providers: Vec::new(),
+        conflict: None,
+        released: None,
+    };
+    let episodes = vec![
+        episode(1, "The Pier", "2020-01-01"),
+        episode(2, "The Storm", "2020-01-08"),
+        episode(3, "The Calm", "2999-01-01"),
+    ];
+    let title = TitleRef::of_catalog(&show).unwrap();
+    let saved = app.0.read(move |r| r.save_catalog(&show, &episodes));
+    let target = Target::of(&torflix_app::home::Open {
+        title,
+        catalog: Some(saved.unwrap()),
+        episode: None,
+    });
+    let page = app.open_title(target, Arc::new(Quiet)).unwrap();
+    assert_eq!(page.view().unwrap().play, "Play S1 E1");
+    page.follow(true).unwrap();
+    assert!(page.view().unwrap().followed);
+
+    let key = page.add_link(sharing.magnet.clone()).unwrap();
+    // Its file is not named like an episode: the viewer says which it is.
+    let unclear = page.clone().play_source(key);
+    assert!(matches!(unclear, Err(PhoneError::ChooseFile)));
+    let files = page.view().unwrap().files;
+    assert_eq!(files.len(), 1);
+    let playback = page.clone().play_file(files[0].file).unwrap();
+    let info = playback.info();
+    assert_eq!(info.detail, "S1 E1 · The Pier");
+    assert!(playback.is_series() && !playback.has_rule());
+    playback.keep_subtitles(None).unwrap();
+    assert!(playback.has_rule());
+    let next = playback.next().unwrap().unwrap();
+    assert_eq!(next.line, "Show · S1 E2 · The Storm");
+    assert_eq!(next.card.target.unwrap().episode, Some(2));
+    playback.observe(0., Some(20.), false);
+    playback.finish(true);
+    let view = page.view().unwrap();
+    assert!(view.seasons[0].episodes[0].watched);
+    page.mark_up_to(1, 2).unwrap();
+    // The third has not aired.
+    let watched = page.view().unwrap().seasons[0].episodes.clone();
+    let watched: Vec<_> = watched.iter().map(|e| e.watched).collect();
+    assert_eq!(watched, [true, true, false]);
 }
 
 /// The same film through a computer the phone is paired with, which has

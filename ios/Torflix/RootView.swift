@@ -23,6 +23,9 @@ struct RootView: View {
                 .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $app.pairs) { PairView() }
+        .sheet(
+            isPresented: Binding(get: { app.matches != nil }, set: { if !$0 { app.matches = nil } })
+        ) { if let card = app.matches { MatchView(card: card) } }
         .alert(
             "Torrent from this phone?",
             isPresented: Binding(

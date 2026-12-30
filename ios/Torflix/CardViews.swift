@@ -59,6 +59,7 @@ struct CardView: View {
         }
         .buttonStyle(.plain)
         .contextMenu { CardMenu(card: card) }
+        .onAppear { if card.suggested, let target = card.target { app.saw(target) } }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)
         .accessibilityAddTraits(.isButton)
@@ -125,6 +126,10 @@ struct CardMenu: View {
                     app.attempt { try $0.clearPosition(work: work) }
                 }
             }
+            Button(
+                card.target == nil ? "Say which title it is…" : "Correct its title…",
+                systemImage: "pencil"
+            ) { app.matches = card }
             Button("Download", systemImage: "arrow.down.circle") {
                 app.attempt { try $0.downloadWork(work: work) } then: { app.say($0) }
             }
