@@ -4846,10 +4846,9 @@ fn the_focused_indexer_stays_in_view_and_menus_give_its_keys_back(cx: &mut TestA
 #[gpui::test]
 fn sources_out_of_reach_in_a_locked_store_are_not_replaced(cx: &mut TestAppContext) {
     use crate::platform::credentials::Backend;
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
     /// A store that opened, then locked.
-    struct Locked(Rc<RefCell<Vec<String>>>);
+    struct Locked(Arc<Mutex<Vec<String>>>);
     impl Backend for Locked {
         fn get(&self, name: &str) -> Result<Option<String>, String> {
             match name {
@@ -4858,15 +4857,15 @@ fn sources_out_of_reach_in_a_locked_store_are_not_replaced(cx: &mut TestAppConte
             }
         }
         fn set(&self, name: &str, _: &str) -> Result<(), String> {
-            self.0.borrow_mut().push(name.into());
+            self.0.lock().unwrap().push(name.into());
             Ok(())
         }
         fn delete(&self, name: &str) -> Result<(), String> {
-            self.0.borrow_mut().push(name.into());
+            self.0.lock().unwrap().push(name.into());
             Ok(())
         }
     }
-    let written = Rc::new(RefCell::new(Vec::new()));
+    let written = Arc::new(Mutex::new(Vec::new()));
     let (shell, cx) = open(cx, 0);
     let backend = Locked(written.clone());
     shell.update(cx, |s, _| {
@@ -4892,7 +4891,7 @@ fn sources_out_of_reach_in_a_locked_store_are_not_replaced(cx: &mut TestAppConte
         assert_eq!(url, "https://feeds.example/rss");
     });
     assert!(
-        written.borrow().is_empty(),
+        written.lock().unwrap().is_empty(),
         "the saved sources were replaced"
     );
 }

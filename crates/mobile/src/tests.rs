@@ -1,0 +1,363 @@
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use torflix_app::Config;
+use torflix_app::background::Live;
+use torflix_app::phones;
+use torflix_app::platform::credentials::Credentials;
+use torflix_companion::{Reach, new_key};
+use torflix_core::DeviceSettings;
+use torflix_core::catalog::{CatalogTitle, ExternalId, TitleKind, ids};
+use torflix_core::settings::Phones;
+use torflix_providers::Http;
+use torflix_store::{Db, Store, TitleRef};
+use torflix_torrent::Engine;
+
+use super::*;
+use crate::cards::Target;
+use crate::downloads::DownloadState;
+use crate::library::Opening;
+use crate::playback::{Playback, SubtitleFile, SubtitleListener, Track};
+use crate::title::PageListener;
+
+struct Quiet;
+
+impl Watcher for Quiet {
+    fn changed(&self, _: Change) {}
+    fn notify(&self, _: String, _: String) {}
+}
+
+impl PageListener for Quiet {
+    fn changed(&self) {}
+}
+
+#[derive(Default)]
+struct Subtitles(Mutex<Vec<SubtitleFile>>);
+
+impl SubtitleListener for Subtitles {
+    fn found(&self, file: SubtitleFile) {
+        self.0.lock().unwrap().push(file);
+    }
+}
+
+/// A phone's app in a folder of its own, with somebody watching.
+fn phone(folder: &Path, peers: Vec<String>) -> Torflix {
+    let place = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+    let start = Start {
+        data: place("data"),
+        cache: place("cache"),
+        downloads: place("downloads"),
+        documents: place("Documents"),
+        phone_name: "My phone".into(),
+        screen_height: Some(1179),
+        peers,
+        keychain: false,
+    };
+    let app = Torflix::new(start, Arc::new(Quiet)).unwrap();
+    app.create_profile("Ada".into()).unwrap();
+    let calm = r#"{"free_space_floor_mib": 0, "archive_search": false, "peertube_hosts": []}"#;
+    app.change_device_settings(calm.into()).unwrap();
+    app
+}
+
+/// Somebody who shares a small film with English subtitles.
+struct Sharing {
+    _data: tempfile::TempDir,
+    _seeder: Engine,
+    peer: String,
+    magnet: String,
+    video: Vec<u8>,
+}
+
+fn sharing() -> Sharing {
+    let data = tempfile::tempdir().unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../player/tests/fixtures/pattern-a.mkv");
+    let video = std::fs::read(fixture).unwrap();
+    let folder = data.path().join("Film.2020.720p.WEB");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("Film.2020.720p.WEB.mkv"), &video).unwrap();
+    let subtitle = b"1\n00:00:00,000 --> 00:00:01,000\nHello\n";
+    std::fs::write(folder.join("Film.2020.720p.WEB.en.srt"), subtitle).unwrap();
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let seeder = Engine::new(data.path(), Some(listen), None).unwrap();
+    let torrent = torflix_torrent::saved(&seeder.seed(&folder).unwrap()).unwrap();
+    let peer = seeder.listen_addr().unwrap().to_string();
+    Sharing {
+        magnet: format!("magnet:?xt=urn:btih:{}&x.pe={peer}", torrent.info_hash),
+        _data: data,
+        _seeder: seeder,
+        peer,
+        video,
+    }
+}
+
+fn film() -> CatalogTitle {
+    CatalogTitle {
+        kind: TitleKind::Movie,
+        name: "Film".into(),
+        original_name: None,
+        year: Some(2020),
+        original_language: None,
+        overview: "A pattern moves.".into(),
+        runtime: Some(1),
+        status: String::new(),
+        genres: vec!["Drama".into()],
+        poster: None,
+        ids: vec![ExternalId::new(ids::TMDB_MOVIE, "7")],
+        releases: Vec::new(),
+        credits: Vec::new(),
+        seasons: Vec::new(),
+        network: None,
+        timezone: None,
+        videos: None,
+    }
+}
+
+/// The film's page, with the shared torrent among its sources.
+fn page(app: &Torflix, sharing: &Sharing) -> Arc<title::TitlePage> {
+    let title = film();
+    let target = Target::of(&torflix_app::home::Open {
+        title: TitleRef::of_catalog(&title).unwrap(),
+        catalog: Some(app.0.read(move |r| r.save_catalog(&title, &[])).unwrap()),
+        episode: None,
+    });
+    let page = app.open_title(target, Arc::new(Quiet)).unwrap();
+    page.add_link(sharing.magnet.clone()).unwrap();
+    page
+}
+
+fn bytes(playback: &Playback) -> Vec<u8> {
+    let reader = playback.film().unwrap().reader(true).unwrap();
+    let mut all = Vec::new();
+    loop {
+        let read = reader.read(1 << 20).unwrap();
+        if read.is_empty() {
+            return all;
+        }
+        all.extend(read);
+    }
+}
+
+fn downloaded(app: &Torflix) {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let row = app.downloads().unwrap().rows.pop().unwrap();
+        assert_ne!(row.state, DownloadState::Failed, "{}", row.status);
+        if row.state == DownloadState::Complete {
+            return;
+        }
+        assert!(Instant::now() < until, "{}", row.status);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_player_reads_and_seeks_as_ffmpeg_asks() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = phone(folder.path(), Vec::new());
+    let video: Vec<u8> = (0..300_000u32).flat_map(u32::to_le_bytes).collect();
+    let path = folder.path().join("film.mkv");
+    std::fs::write(&path, &video).unwrap();
+    let work = app.add_file(path.to_str().unwrap().into()).unwrap();
+    let playback = app.play_work(work, false, &Opening::new()).unwrap();
+    let film = playback.film().unwrap();
+    assert_eq!((film.name(), film.size()), ("film.mkv".into(), 1_200_000));
+    let reader = film.reader(true).unwrap();
+    assert_eq!(reader.seek(0, SIZE).unwrap(), 1_200_000);
+    assert_eq!(reader.seek(-8, END | FORCE).unwrap(), 1_199_992);
+    assert_eq!(reader.read(100).unwrap(), video[video.len() - 8..]);
+    assert!(reader.read(100).unwrap().is_empty());
+    assert_eq!(reader.seek(16, SET).unwrap(), 16);
+    assert_eq!(reader.seek(4, CUR).unwrap(), 20);
+    assert_eq!(reader.read(4).unwrap(), video[20..24]);
+    assert!(reader.seek(-1, SET).is_err());
+    reader.nudge();
+    assert_eq!(reader.read(4).unwrap(), video[24..28]);
+    reader.close();
+    assert!(matches!(reader.read(4), Err(PhoneError::Cancelled)));
+    assert!(app.guess(work).is_ok());
+}
+
+/// A film from its page to the end, with no computer: found, played in
+/// part, resumed, downloaded and played without anybody.
+#[test]
+fn a_phone_by_itself() {
+    let folder = tempfile::tempdir().unwrap();
+    let sharing = sharing();
+    let app = phone(folder.path(), vec![sharing.peer.clone()]);
+    let page = page(&app, &sharing);
+    let view = page.view().unwrap();
+    assert_eq!((view.play.as_str(), view.resumes), ("Play", false));
+    assert_eq!(view.facts, "Movie · 1 min · Drama");
+    let sources = view.sources.unwrap();
+    assert_eq!(sources.rows.len(), 1);
+
+    let key = sources.rows[0].key.clone();
+    let playback = page.clone().play_source(key).unwrap();
+    let info = playback.info();
+    assert!(!info.from_computer && !info.offline);
+    assert_eq!((info.title.as_str(), info.start), ("Film", 0.));
+    assert!(bytes(&playback) == sharing.video);
+    let subtitles = Arc::new(Subtitles::default());
+    playback.wait_for_subtitles(subtitles.clone());
+    let subtitles = subtitles.0.lock().unwrap();
+    assert_eq!(subtitles.len(), 1);
+    assert_eq!(subtitles[0].language.as_deref(), Some("en"));
+    assert!(Path::new(&subtitles[0].path).is_file());
+
+    let track = |id, audio, language: &str| Track {
+        id,
+        audio,
+        language: Some(language.into()),
+        title: None,
+        forced: false,
+        default: false,
+        selected: false,
+        hearing_impaired: false,
+        visual_impaired: false,
+        external: false,
+    };
+    app.change_profile_settings(r#"{"audio_languages": ["fr"]}"#.into())
+        .unwrap();
+    let again = page.clone().play(false).unwrap();
+    let choice = again.choose_tracks(vec![
+        track(1, true, "en"),
+        track(2, true, "fr"),
+        track(3, false, "en"),
+    ]);
+    // French is not understood, so English subtitles go with it.
+    assert_eq!((choice.audio, choice.subtitle), (Some(2), Some(3)));
+    again.close();
+
+    playback.observe(0., Some(100.), false);
+    playback.observe(1.2, Some(100.), false);
+    playback.observe(1.2, Some(100.), true);
+    playback.finish(false);
+    let home = app.home().unwrap();
+    assert_eq!(home.shelves[0].title, "Continue Watching");
+    let card = &home.shelves[0].cards[0];
+    assert_eq!((card.title.as_str(), card.watched), ("Film (2020)", false));
+    assert!(card.progress.unwrap() > 0.);
+    let view = page.view().unwrap();
+    assert_eq!((view.play.as_str(), view.resumes), ("Resume", true));
+
+    page.download().unwrap();
+    downloaded(&app);
+    drop(sharing._seeder);
+    let playback = page.clone().play(false).unwrap();
+    assert!(playback.info().offline);
+    assert_eq!(playback.info().start, 1.2);
+    assert!(bytes(&playback) == sharing.video);
+    playback.close();
+    let id = app.downloads().unwrap().rows[0].id;
+    app.remove_download(id).unwrap();
+    assert!(app.downloads().unwrap().rows.is_empty());
+}
+
+/// What the viewer says of a title shows on its page and on Home.
+#[test]
+fn opinions_are_kept() {
+    let folder = tempfile::tempdir().unwrap();
+    let sharing = sharing();
+    let app = phone(folder.path(), vec![sharing.peer.clone()]);
+    let page = page(&app, &sharing);
+    let target = page.view().unwrap().target;
+    app.rate(target.clone(), 9).unwrap();
+    app.set_favorite(target.clone(), true).unwrap();
+    app.set_watchlist(target.clone(), true).unwrap();
+    page.mark_film(true).unwrap();
+    let view = page.view().unwrap();
+    assert_eq!((view.rating, view.favorite), (Some(9), true));
+    assert!(view.watchlist && view.seen);
+    let shelves = app.home().unwrap().shelves;
+    let names: Vec<_> = shelves.iter().map(|s| s.title.as_str()).collect();
+    assert!(names.contains(&"Favorites"), "{names:?}");
+    app.rate(target, 0).unwrap();
+    assert_eq!(page.view().unwrap().rating, None);
+}
+
+/// The same film through a computer the phone is paired with, which has
+/// the only connection to whoever shares it.
+#[test]
+fn a_phone_with_a_computer() {
+    let folder = tempfile::tempdir().unwrap();
+    let sharing = sharing();
+    let store = Store::spawn(Db::open_in_memory().unwrap());
+    let own = folder.path().join("holiday.mkv");
+    std::fs::write(&own, &sharing.video).unwrap();
+    let size = sharing.video.len() as u64;
+    let made = store.run_blocking(move |r| {
+        let used = r.create_profile("Grace")?;
+        r.use_profile(used.id)?;
+        r.add_local_file(&own, size)
+    });
+    made.unwrap();
+    let device = DeviceSettings {
+        free_space_floor_mib: 0,
+        archive_search: false,
+        peertube_hosts: Vec::new(),
+        ..Default::default()
+    };
+    let credentials = Credentials::session_only("a test".into());
+    let http = Arc::new(Http::new(None).unwrap());
+    let (server, _news) = phones::start(phones::Start {
+        key: new_key(),
+        reach: Reach::Nearby,
+        phones: Phones::default(),
+        store,
+        live: Arc::new(Live::new(http, &credentials, &device)),
+        config: Config {
+            peers: vec![sharing.peer.parse().unwrap()],
+            cache: Some(folder.path().join("media")),
+            limit: None,
+        },
+        background: None,
+    })
+    .unwrap();
+
+    let app = phone(folder.path(), Vec::new());
+    let page = page(&app, &sharing);
+    let key = page.view().unwrap().sources.unwrap().rows[0].key.clone();
+    // Alone it may not torrent before it is allowed to.
+    let refused = page.clone().play_source(key.clone());
+    assert!(matches!(refused, Err(PhoneError::TransfersOff(_))));
+
+    let code = server.invite().to_string();
+    assert!(app.is_invitation(code.clone()));
+    let profiles = app.pair(code).unwrap();
+    assert_eq!(profiles[0].name, "Grace");
+    assert!(app.computer().unwrap().answers);
+
+    let playback = page.clone().play_source(key).unwrap();
+    assert!(playback.info().from_computer);
+    assert!(bytes(&playback) == sharing.video);
+    playback.close();
+    page.download().unwrap();
+    downloaded(&app);
+    let playback = page.clone().play(false).unwrap();
+    assert!(playback.info().offline);
+    assert!(bytes(&playback) == sharing.video);
+    playback.close();
+
+    // The computer's own file, which the phone then knows by its name.
+    let films = app.computer_films().unwrap();
+    assert_eq!(films.len(), 1);
+    let opening = Opening::new();
+    let playback = app.play_kept(films[0].clone(), &opening).unwrap();
+    assert_eq!(playback.info().title, "holiday");
+    assert!(bytes(&playback) == sharing.video);
+    playback.close();
+    let library = app.library().unwrap();
+    let saved = library.iter().find(|card| card.title == "holiday").unwrap();
+    let playback = app.play_work(saved.work.unwrap(), false, &opening).unwrap();
+    assert!(playback.info().from_computer);
+    playback.close();
+
+    drop(server);
+    app.woke();
+    let gone = app.play_work(saved.work.unwrap(), false, &opening);
+    assert!(matches!(gone, Err(PhoneError::Failed(_))));
+    app.unpair().unwrap();
+    assert!(app.computer().is_none());
+}

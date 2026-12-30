@@ -24,7 +24,7 @@ pub enum Storage {
     },
 }
 
-pub trait Backend {
+pub trait Backend: Send {
     fn get(&self, name: &str) -> Result<Option<String>, String>;
     fn set(&self, name: &str, secret: &str) -> Result<(), String>;
     fn delete(&self, name: &str) -> Result<(), String>;
@@ -270,28 +270,28 @@ impl Credentials {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 
     #[derive(Default, Clone)]
     struct Memory {
-        secrets: Rc<RefCell<HashMap<String, String>>>,
+        secrets: Arc<Mutex<HashMap<String, String>>>,
         refuse_writes: bool,
         /// Refuse a piece with this in it.
         refuse: Option<&'static str>,
-        locked: Rc<Cell<bool>>,
-        asked: Rc<Cell<usize>>,
+        locked: Arc<AtomicBool>,
+        asked: Arc<AtomicUsize>,
     }
 
     impl Backend for Memory {
         fn get(&self, name: &str) -> Result<Option<String>, String> {
-            self.asked.set(self.asked.get() + 1);
-            if self.locked.get() {
+            self.asked.fetch_add(1, Relaxed);
+            if self.locked.load(Relaxed) {
                 return Err("locked".into());
             }
-            Ok(self.secrets.borrow().get(name).cloned())
+            Ok(self.secrets.lock().unwrap().get(name).cloned())
         }
         fn set(&self, name: &str, secret: &str) -> Result<(), String> {
             if self.refuse_writes || self.refuse.is_some_and(|r| secret.contains(r)) {
@@ -301,11 +301,14 @@ mod tests {
             if secret.encode_utf16().count() > 1280 {
                 return Err("too long".into());
             }
-            self.secrets.borrow_mut().insert(name.into(), secret.into());
+            self.secrets
+                .lock()
+                .unwrap()
+                .insert(name.into(), secret.into());
             Ok(())
         }
         fn delete(&self, name: &str) -> Result<(), String> {
-            self.secrets.borrow_mut().remove(name);
+            self.secrets.lock().unwrap().remove(name);
             Ok(())
         }
     }
@@ -341,13 +344,13 @@ mod tests {
     fn whether_there_is_a_secret_is_asked_once() {
         let memory = Memory::default();
         let mut credentials = Credentials::with(Box::new(memory.clone()));
-        let mut before = memory.asked.get();
+        let mut before = memory.asked.load(Relaxed);
         assert!((0..50).all(|_| !credentials.has("tmdb")));
-        assert_eq!(memory.asked.get(), before + 1);
+        assert_eq!(memory.asked.load(Relaxed), before + 1);
         credentials.set("tmdb", "s3cret");
-        before = memory.asked.get();
+        before = memory.asked.load(Relaxed);
         assert!((0..50).all(|_| credentials.has("tmdb")));
-        assert_eq!(memory.asked.get(), before + 1);
+        assert_eq!(memory.asked.load(Relaxed), before + 1);
         credentials.set("tmdb", " ");
         assert!(!credentials.has("tmdb"), "a blank one is none");
         credentials.set("tmdb", "s3cret");
@@ -364,34 +367,35 @@ mod tests {
         let mut credentials = Credentials::with(Box::new(memory.clone()));
         memory
             .secrets
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert("tmdb".into(), "s3cret".into());
-        memory.locked.set(true);
-        let before = memory.asked.get();
+        memory.locked.store(true, Relaxed);
+        let before = memory.asked.load(Relaxed);
         assert!((0..50).all(|_| !credentials.has("tmdb")));
-        assert_eq!(memory.asked.get(), before + 1);
+        assert_eq!(memory.asked.load(Relaxed), before + 1);
         // Unlocked: whoever needs the secret itself reads it, and with that
         // it is known to be there.
-        memory.locked.set(false);
+        memory.locked.store(false, Relaxed);
         assert_eq!(credentials.get("tmdb").as_deref(), Some("s3cret"));
         assert!(credentials.has("tmdb"));
         // Taken out of the store by other means, which a reading notices.
-        memory.secrets.borrow_mut().clear();
+        memory.secrets.lock().unwrap().clear();
         assert!(credentials.has("tmdb"));
         assert_eq!(credentials.get("tmdb"), None);
         assert!(!credentials.has("tmdb"));
         // Locked with a secret known to be in it: it is still there.
         credentials.set("tmdb", "s3cret");
         assert!(credentials.has("tmdb"));
-        memory.locked.set(true);
+        memory.locked.store(true, Relaxed);
         assert!(credentials.read("tmdb").is_err());
         assert!(credentials.has("tmdb"));
-        memory.locked.set(false);
+        memory.locked.store(false, Relaxed);
         credentials.delete("tmdb").unwrap();
         // Saving one asks anew whatever was known.
-        memory.locked.set(true);
+        memory.locked.store(true, Relaxed);
         assert!(credentials.read("tmdb").is_err());
-        memory.locked.set(false);
+        memory.locked.store(false, Relaxed);
         credentials.set("tmdb", "s3cret");
         assert!(credentials.has("tmdb"));
     }
@@ -424,7 +428,7 @@ mod tests {
             }
         );
         assert_eq!(credentials.get("tmdb").as_deref(), Some("s3cret"));
-        assert!(memory.secrets.borrow().is_empty());
+        assert!(memory.secrets.lock().unwrap().is_empty());
     }
 
     #[cfg(windows)]
@@ -442,7 +446,7 @@ mod tests {
             assert_eq!(credentials.set("sources", &secret), Storage::Os);
             assert_eq!(kept("sources"), Some(secret.clone()));
             // Nothing is left of the one before.
-            let entries = memory.secrets.borrow().len();
+            let entries = memory.secrets.lock().unwrap().len();
             assert_eq!(entries, if secret == "short" { 1 } else { 5 });
         }
         // A write that stops half way leaves what there was.
@@ -453,8 +457,8 @@ mod tests {
         let stored = stopped.set("sources", &(long('w') + "end"));
         assert!(matches!(stored, Storage::Session { .. }));
         assert_eq!(kept("sources"), Some(long('z')));
-        assert_eq!(memory.secrets.borrow().len(), 5);
+        assert_eq!(memory.secrets.lock().unwrap().len(), 5);
         credentials.delete("sources").unwrap();
-        assert!(memory.secrets.borrow().is_empty());
+        assert!(memory.secrets.lock().unwrap().is_empty());
     }
 }

@@ -16,6 +16,7 @@ use torflix_sync_client::{Client, Error};
 use torflix_sync_protocol::{Device, Key, MAX_NAME, Paired, Record};
 
 use crate::platform::credentials::Storage;
+pub use crate::sync::DEFAULT_SERVER;
 use crate::sync::{Command, credential_name};
 use crate::sync::{FULL, ago, summary};
 use crate::ui::card::MUTED;
@@ -23,9 +24,6 @@ use crate::ui::field::{Field, Outcome};
 use crate::ui::home::Shell;
 use crate::ui::settings::{TMDB, choices, label, note, section, setting};
 use crate::ui::style::tab_button_style as button_style;
-
-/// The service Torflix's own builds offer by default.
-pub const DEFAULT_SERVER: &str = "https://torflix.thiscord.com.tr";
 
 /// How to run a sync server of one's own.
 pub const OWN_SERVER: &str =

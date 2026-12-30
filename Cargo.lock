@@ -9176,8 +9176,19 @@ name = "torflix-mobile"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-channel",
+ "futures-lite",
+ "log",
+ "postcard",
+ "serde",
+ "serde_json",
  "tempfile",
+ "torflix-app",
  "torflix-companion",
+ "torflix-core",
+ "torflix-providers",
+ "torflix-store",
+ "torflix-sync-client",
  "torflix-torrent",
  "uniffi",
 ]

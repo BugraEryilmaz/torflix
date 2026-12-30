@@ -9,6 +9,13 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Torflix plays films from Torflix on your computer, directly when both are on the same network.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Torflix scans the code that Torflix on your computer shows, to pair with it.</string>
+	<!-- Films put into the app's folder in Files can be added to the library. -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<!-- The player engine hands the film to iOS from 127.0.0.1. -->
 	<key>NSAppTransportSecurity</key>
 	<dict>

@@ -23,6 +23,9 @@ use torflix_sync_client::{Client, sync_once};
 
 use crate::status::now_ms;
 
+/// The service Torflix's own builds offer by default.
+pub const DEFAULT_SERVER: &str = "https://torflix.thiscord.com.tr";
+
 /// How often linked profiles sync with nothing else happening.
 const PERIOD: Duration = Duration::from_secs(60);
 /// Changes made close together go in one request.

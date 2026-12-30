@@ -1,16 +1,30 @@
-//! What the iPhone app calls. UniFFI writes the Swift side of it; see
-//! ios/build-rust.sh.
+//! What the iPhone app calls: Torflix without its screens, which are in
+//! Swift. UniFFI writes the Swift side of it; see ios/build-rust.sh.
 //!
 //! Everything here blocks unless it says otherwise, so the app calls it off
 //! its main thread. That includes letting go of a [`PhoneFilm`], which stops
 //! its torrent engine or its connection.
-use std::io::SeekFrom;
-use std::num::NonZeroU32;
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 
-use torflix_companion::{Cursor, Film, Halt, RemoteFilm, Ticket, TorrentFilm};
-use torflix_torrent::{Cancel, Cancelled, Limits};
+mod activity;
+mod cards;
+mod computer;
+mod core;
+mod downloads;
+mod library;
+mod playback;
+mod settings;
+mod suggest;
+mod sync;
+mod taste;
+mod title;
+
+use std::io::SeekFrom;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use torflix_companion::{Cursor, Film, Halt};
+use torflix_torrent::Cancelled;
+
+pub use crate::core::{Change, Start, Torflix, Watcher};
 
 uniffi::setup_scaffolding!();
 
@@ -19,6 +33,10 @@ uniffi::setup_scaffolding!();
 #[uniffi(flat_error)]
 pub enum PhoneError {
     Cancelled,
+    /// This phone would torrent by itself, which was not allowed yet.
+    TransfersOff(String),
+    /// The torrent has several videos: the page lists them to choose from.
+    ChooseFile,
     Failed(String),
 }
 
@@ -26,12 +44,20 @@ impl std::fmt::Display for PhoneError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => f.write_str("Cancelled"),
-            Self::Failed(why) => f.write_str(why),
+            Self::ChooseFile => f.write_str("Choose the file that holds this title"),
+            Self::TransfersOff(why) | Self::Failed(why) => f.write_str(why),
         }
     }
 }
 
 impl std::error::Error for PhoneError {}
+
+type Result<T, E = PhoneError> = std::result::Result<T, E>;
+
+/// What the shared code says in words already.
+fn said(why: impl Into<String>) -> PhoneError {
+    PhoneError::Failed(why.into())
+}
 
 /// `{:#}` tells the causes too.
 fn failed(error: impl Into<anyhow::Error>) -> PhoneError {
@@ -55,65 +81,10 @@ pub struct Figures {
     pub link: Option<String>,
 }
 
-/// Where the app keeps what it torrents, and how much of it.
-#[derive(uniffi::Record)]
-pub struct Storage {
-    pub folder: String,
-    /// Films that are not playing are deleted beyond this many bytes.
-    pub keep_bytes: u64,
-    /// Bytes a second sent to peers. None is unlimited.
-    pub upload_bps: Option<u32>,
-}
-
-/// One attempt to open a film, which can be given up.
-#[derive(Default, uniffi::Object)]
-pub struct Opening {
-    cancel: Cancel,
-}
-
-#[uniffi::export]
-impl Opening {
-    #[uniffi::constructor]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// May be called from any thread, and does not block.
-    pub fn cancel(&self) {
-        self.cancel.cancel();
-    }
-
-    /// `link` is a magnet link, which this phone then torrents, or the code
-    /// a computer shows, which torrents it for the phone.
-    pub fn open(&self, link: String, storage: Storage) -> Result<PhoneFilm, PhoneError> {
-        let link = link.trim();
-        let film: Box<dyn Film> = if Ticket::is_one(link) {
-            let ticket: Ticket = link.parse().map_err(failed)?;
-            Box::new(RemoteFilm::open(ticket, &self.cancel).map_err(failed)?)
-        } else if link.starts_with("magnet:") {
-            let folder = Path::new(&storage.folder);
-            std::fs::create_dir_all(folder).map_err(failed)?;
-            let limits = Limits {
-                upload_bps: storage.upload_bps.and_then(NonZeroU32::new),
-                ..Limits::default()
-            };
-            let keep = storage.keep_bytes;
-            Box::new(
-                TorrentFilm::open(link, &[], folder, keep, limits, &self.cancel).map_err(failed)?,
-            )
-        } else {
-            return Err(PhoneError::Failed(
-                "This is neither a magnet link nor a code from a computer".into(),
-            ));
-        };
-        Ok(PhoneFilm { film })
-    }
-}
-
 /// An open film. Close its readers before letting go of it.
 #[derive(uniffi::Object)]
 pub struct PhoneFilm {
-    film: Box<dyn Film>,
+    film: Arc<dyn Film>,
 }
 
 #[uniffi::export]
@@ -141,7 +112,7 @@ impl PhoneFilm {
     }
 
     /// A reader at the start. The `main` one is the player's own.
-    pub fn reader(&self, main: bool) -> Result<PhoneReader, PhoneError> {
+    pub fn reader(&self, main: bool) -> Result<PhoneReader> {
         let cursor = self.film.open(main).map_err(failed)?;
         Ok(PhoneReader {
             size: self.film.size(),
@@ -173,7 +144,7 @@ const FORCE: i32 = 0x20000;
 impl PhoneReader {
     /// Up to `max` bytes, and none only at the end of the film. Waits until
     /// there are some.
-    pub fn read(&self, max: u32) -> Result<Vec<u8>, PhoneError> {
+    pub fn read(&self, max: u32) -> Result<Vec<u8>> {
         // Bounds what one call can allocate.
         let mut bytes = vec![0; (max as usize).min(1 << 20)];
         let read = self.with(|cursor| cursor.read(&mut bytes))?;
@@ -182,7 +153,7 @@ impl PhoneReader {
     }
 
     /// The new position, or the size for `AVSEEK_SIZE`.
-    pub fn seek(&self, offset: i64, whence: i32) -> Result<i64, PhoneError> {
+    pub fn seek(&self, offset: i64, whence: i32) -> Result<i64> {
         let to = match whence & !FORCE {
             SIZE => return Ok(self.size as i64),
             SET => match offset.try_into() {
@@ -215,10 +186,7 @@ impl PhoneReader {
         self.cursor.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn with<T>(
-        &self,
-        call: impl FnOnce(&mut dyn Cursor) -> std::io::Result<T>,
-    ) -> Result<T, PhoneError> {
+    fn with<T>(&self, call: impl FnOnce(&mut dyn Cursor) -> std::io::Result<T>) -> Result<T> {
         match self.cursor().as_deref_mut() {
             Some(cursor) => call(cursor).map_err(failed),
             None => Err(PhoneError::Cancelled),
@@ -227,63 +195,4 @@ impl PhoneReader {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use torflix_torrent::Engine;
-
-    fn storage(folder: &Path) -> Storage {
-        Storage {
-            folder: folder.to_str().unwrap().to_owned(),
-            keep_bytes: 0,
-            upload_bps: None,
-        }
-    }
-
-    /// The app's way through a film, from the link to the last byte.
-    #[test]
-    fn a_magnet_link_becomes_bytes() {
-        let source = tempfile::tempdir().unwrap();
-        let path = source.path().join("film.mkv");
-        let video: Vec<u8> = (0..300_000u32).flat_map(u32::to_le_bytes).collect();
-        std::fs::write(&path, &video).unwrap();
-        let listen = "127.0.0.1:0".parse().unwrap();
-        let seeder = Engine::new(source.path(), Some(listen), None).unwrap();
-        let torrent = torflix_torrent::saved(&seeder.seed(&path).unwrap()).unwrap();
-        let peer = seeder.listen_addr().unwrap();
-        let link = format!("magnet:?xt=urn:btih:{}&x.pe={peer}\n", torrent.info_hash);
-
-        let folder = tempfile::tempdir().unwrap();
-        let film = Opening::new()
-            .open(link, storage(&folder.path().join("films")))
-            .unwrap();
-        assert_eq!((film.name(), film.size()), ("film.mkv".into(), 1_200_000));
-        let reader = film.reader(true).unwrap();
-        assert_eq!(reader.seek(0, SIZE).unwrap(), 1_200_000);
-        assert_eq!(reader.seek(-8, END | FORCE).unwrap(), 1_199_992);
-        assert_eq!(reader.read(100).unwrap(), video[video.len() - 8..]);
-        assert!(reader.read(100).unwrap().is_empty());
-        assert_eq!(reader.seek(16, SET).unwrap(), 16);
-        assert_eq!(reader.seek(4, CUR).unwrap(), 20);
-        assert_eq!(reader.read(4).unwrap(), video[20..24]);
-        assert!(reader.seek(-1, SET).is_err());
-        reader.nudge();
-        assert_eq!(reader.read(4).unwrap(), video[24..28]);
-        reader.close();
-        assert!(matches!(reader.read(4), Err(PhoneError::Cancelled)));
-        assert!(film.figures(false).verified > 0);
-    }
-
-    #[test]
-    fn what_is_not_a_link_is_refused_in_words() {
-        let folder = tempfile::tempdir().unwrap();
-        for link in ["", "https://example.org", "torflix1abc", "magnet:?x"] {
-            let error = Opening::new().open(link.into(), storage(folder.path()));
-            assert!(matches!(error, Err(PhoneError::Failed(_))), "{link}");
-        }
-        let opening = Opening::new();
-        opening.cancel();
-        let link = format!("magnet:?xt=urn:btih:{}&x.pe=127.0.0.1:1", "a".repeat(40));
-        let error = opening.open(link, storage(folder.path()));
-        assert!(matches!(error, Err(PhoneError::Cancelled)));
-    }
-}
+mod tests;
