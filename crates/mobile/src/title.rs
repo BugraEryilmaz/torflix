@@ -611,12 +611,13 @@ impl TitlePage {
     }
 
     /// Add a magnet link or a `.torrent` address of one's own to the
-    /// sources.
-    pub fn add_link(&self, link: String) -> Result<()> {
+    /// sources. Answers with its key there.
+    pub fn add_link(&self, link: String) -> Result<String> {
         let mut candidate = manual(link.trim())
             .ok_or_else(|| said("Paste a magnet link or an http(s) .torrent address"))?;
         let mut state = lock(&self.state);
         candidate.title = state.catalog.title.name.clone();
+        let key = key_of(&candidate);
         let found = std::iter::once(candidate);
         let search = state
             .search
@@ -626,7 +627,7 @@ impl TitlePage {
         self.rerank(&mut state);
         drop(state);
         self.listener.changed();
-        Ok(())
+        Ok(key)
     }
 
     /// Give up whatever is being done to play it. Does not block.

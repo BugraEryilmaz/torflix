@@ -58,7 +58,9 @@ struct DiscoverView: View {
         }
         .background(.page)
         .navigationTitle("Discover")
-        .searchable(text: $text, prompt: "Movies and series")
+        .searchable(
+            text: $text, placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "Movies and series")
         .autocorrectionDisabled()
         .task(id: asked) {
             // Typing goes on.

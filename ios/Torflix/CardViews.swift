@@ -23,6 +23,8 @@ struct Poster: View {
             Color.panel
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
+            } else if name.isEmpty {
+                Image(systemName: "film").foregroundStyle(.secondary)
             } else {
                 Text(name).font(.caption).multilineTextAlignment(.center)
                     .foregroundStyle(.secondary).padding(6)

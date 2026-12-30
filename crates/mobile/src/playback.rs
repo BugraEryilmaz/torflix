@@ -413,6 +413,8 @@ impl Inner {
             Some((_, title)) => {
                 let rest = work.title.strip_prefix(&title.name).unwrap_or_default();
                 let rest = rest.trim_start_matches([' ', '·', '-', '–']);
+                // A film's name ends with its year in brackets.
+                let rest = rest.trim_start_matches('(').trim_end_matches(')');
                 (title.name.clone(), rest.to_owned())
             }
             None => (work.title.clone(), String::new()),

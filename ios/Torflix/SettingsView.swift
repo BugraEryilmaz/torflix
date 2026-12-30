@@ -102,6 +102,8 @@ struct SettingsView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(.page)
         .navigationTitle("Settings")
     }
 }

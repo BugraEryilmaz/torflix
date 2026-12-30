@@ -322,7 +322,7 @@ private struct SmallLabel: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            Image(systemName: symbol).font(.title3).frame(height: 24)
+            Image(systemName: symbol).font(.title3).frame(height: 24).accessibilityHidden(true)
             Text(name).font(.caption2).lineLimit(1).minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity)
@@ -454,16 +454,18 @@ struct SourcesView: View {
                     found(view)
                 }
                 Section("A link of your own") {
-                    TextField("magnet: or .torrent address", text: $link)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .accessibilityIdentifier("own-link")
-                    Button("Add") {
-                        let (page, link) = (page, link)
-                        app.attempt { _ in try page.addLink(link: link) } then: { _ in self.link = "" }
+                    // One row, so the keyboard does not cover the button.
+                    HStack {
+                        TextField("magnet: or .torrent address", text: $link)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .submitLabel(.go).onSubmit(playLink)
+                            .accessibilityIdentifier("own-link")
+                        Button("Play", action: playLink).disabled(link.isEmpty)
+                            .accessibilityIdentifier("play-link")
                     }
-                    .disabled(link.isEmpty)
                 }
             }
+            .scrollDismissesKeyboard(.immediately)
             .navigationTitle("Sources")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
@@ -525,6 +527,12 @@ struct SourcesView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("source")
+    }
+
+    private func playLink() {
+        let link = link
+        guard !link.isEmpty else { return }
+        play { try $0.playSource(key: $0.addLink(link: link)) }
     }
 
     private func find() {

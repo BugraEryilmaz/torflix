@@ -70,16 +70,55 @@ pub fn reach(phones: &Phones, credentials: &Credentials) -> Result<Reach, String
 pub fn computer_name() -> String {
     #[cfg(windows)]
     let name = std::env::var("COMPUTERNAME").ok();
-    #[cfg(not(windows))]
-    let name = std::process::Command::new("/usr/sbin/scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok());
+    #[cfg(target_os = "macos")]
+    let name = mac_name();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let name: Option<String> = None;
     let fallback = if cfg!(windows) { "Windows PC" } else { "Mac" };
     name.map(|n| n.trim().to_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| fallback.into())
+}
+
+/// The name in System Settings. Asked of the system itself: a program that
+/// is started for it would hold the app's own lock for a moment.
+#[cfg(target_os = "macos")]
+fn mac_name() -> Option<String> {
+    use std::ffi::{CStr, c_char, c_void};
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreCopyComputerName(
+            store: *const c_void,
+            encoding: *mut u32,
+        ) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringGetCString(
+            text: *const c_void,
+            buffer: *mut c_char,
+            size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(object: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    let mut buffer = [0 as c_char; 512];
+    // SAFETY: Null asks for a store of its own and for no encoding. The name
+    // is ours to release, and is copied with an end into the buffer.
+    unsafe {
+        let name = SCDynamicStoreCopyComputerName(std::ptr::null(), std::ptr::null_mut());
+        if name.is_null() {
+            return None;
+        }
+        let copied = CFStringGetCString(name, buffer.as_mut_ptr(), buffer.len() as isize, UTF8);
+        CFRelease(name);
+        (copied != 0).then(|| {
+            CStr::from_ptr(buffer.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
 }
 
 /// Everything the server works with.
@@ -214,6 +253,20 @@ mod tests {
         cursor.seek(SeekFrom::Start(at)).unwrap();
         cursor.read_exact(&mut bytes).unwrap();
         bytes
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_mac_tells_its_name() {
+        let told = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .unwrap();
+        // A Mac may have none.
+        if told.status.success() {
+            let told = String::from_utf8(told.stdout).unwrap();
+            assert_eq!(computer_name(), told.trim());
+        }
     }
 
     /// A phone's evening: it pairs, is set up from the computer, has the

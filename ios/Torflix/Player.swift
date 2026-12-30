@@ -54,6 +54,9 @@ final class Player: ObservableObject {
     /// Its first picture was shown.
     private var pictured = false
     private var tracksChosen = false
+    /// Subtitle files that came before the engine had the film: it starts
+    /// with a list of its own.
+    private var early: [SubtitleFile]? = []
     private var ended = false
     private var replaced = 0
 
@@ -198,6 +201,7 @@ final class Player: ObservableObject {
         (subtitleSize, fill) = (Int(info.subtitleSize), info.fill)
         (pictured, tracksChosen, ended, stuck) = (false, false, false, false)
         (marks, next, staysForCredits, subtitleDelay) = (nil, nil, false, 0)
+        early = []
         status = info.fromComputer ? "Your computer sends it" : "Starting"
         let (reader, files) = try await offMain {
             (try FilmReader(film: playback.film(), main: true), playback.subtitleFiles())
@@ -215,6 +219,8 @@ final class Player: ObservableObject {
             source: .custom(reader, formatHint: nil),
             startPosition: info.start > 1 ? info.start : nil, options: options)
         guard !Task.isCancelled else { return }
+        for file in early ?? [] { _ = engine.addExternalSubtitleTrack(file.track) }
+        early = nil
         frame()
         engine.play()
         if let notice = info.notice { app?.say(notice) }
@@ -382,7 +388,11 @@ final class Player: ObservableObject {
     private func waitForSubtitles(_ playback: Playback) async {
         let relay = SubtitleRelay { [weak self] file in
             guard let self, playback === self.playback else { return }
-            _ = engine.addExternalSubtitleTrack(file.track)
+            if early != nil {
+                early?.append(file)
+            } else {
+                _ = engine.addExternalSubtitleTrack(file.track)
+            }
         }
         try? await offMain { playback.waitForSubtitles(listener: relay) }
     }
