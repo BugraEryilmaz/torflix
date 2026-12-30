@@ -19,4 +19,4 @@ mod wire;
 pub use film::{Cursor, Figures, Film, Halt, TorrentFilm};
 pub use remote::RemoteFilm;
 pub use server::{Server, serve};
-pub use ticket::Ticket;
+pub use ticket::{Reach, Ticket};

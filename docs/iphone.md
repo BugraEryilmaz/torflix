@@ -58,7 +58,42 @@ It prints a code to paste into the app. The code holds the computer's addresses 
 
 [iroh](https://www.iroh.computer) connects the two devices, encrypted from end to end. It goes directly where it can and through a relay of its makers, number 0, where it cannot. The relays and their address lookup see that two devices talk, their addresses and when, not what they say. `--local` leaves both out and works on the local network only.
 
-What they say is in `crates/companion/src/wire.rs`. The phone opens a QUIC stream at an offset and the computer sends from there on. The stream's window of 16 MiB is the read-ahead: the computer reads the torrent only as far as the phone takes it. A seek drops the stream and opens another. A connection that was lost is made again and the read goes on; after 12 seconds without the computer the read fails and the app says why.
+### Your own relay
+
+The public relays limit each connection, far below what a film needs. The film then waits in the relay's queue, so a seek takes seconds as well. For a phone away from home run a relay yourself, on any computer with a public address:
+
+```sh
+TORFLIX_RELAY_TOKEN=... torflix-serve --relay https://relay.example.org:7843 "magnet:?..."
+```
+
+Nobody else's relay or address lookup is used then. The token becomes part of the code, so whoever has a code can also use the relay until its token is changed.
+
+The relay is iroh's own program, `iroh-relay`, in the version of the `iroh` crate in `crates/companion/Cargo.toml`, from [its releases](https://github.com/n0-computer/iroh/releases). This is its configuration:
+
+```toml
+http_bind_addr = "127.0.0.1:7844"
+enable_quic_addr_discovery = true
+enable_metrics = false
+access.shared_token = ["32 random characters"]
+relay_urls = ["https://relay.example.org:7843/"]
+
+[tls]
+hostname = "relay.example.org"
+https_bind_addr = "[::]:7843"
+quic_bind_addr = "[::]:7842"
+cert_mode = "Reloading"
+manual_cert_path = "/etc/torflix-relay/tls/fullchain.pem"
+manual_key_path = "/etc/torflix-relay/tls/privkey.pem"
+```
+
+- Open TCP 7843, which carries the film, and UDP 7842, which tells a device its public address and so helps the two connect directly. Any TCP port works in place of 7843; 443 gets through the most networks.
+- The name must lead to the computer itself, not to a CDN such as Cloudflare's proxy.
+- The certificate must be one that is publicly trusted. The relay reads it again by itself after a renewal.
+- Without the token anybody can use the relay. Everything a phone plays through it passes the computer twice, in and out.
+
+### What the two say
+
+It is in `crates/companion/src/wire.rs`. The phone opens a QUIC stream at an offset and the computer sends from there on. The stream's window of 16 MiB is the read-ahead: the computer reads the torrent only as far as the phone takes it. A seek drops the stream and opens another. A connection that was lost is made again and the read goes on; after 12 seconds without the computer the read fails and the app says why.
 
 ## What a phone does differently
 
@@ -80,4 +115,4 @@ A magnet link that names its peer (`&x.pe=127.0.0.1:6881`) is torrented from tha
 
 On 30 December 2026 this played Big Buck Bunny (1080p H.264, AC-3 5.1, MKV) in the iPhone 18 Pro Simulator from a 20 Mbit/s seeder, both ways, with seeks into parts that had not arrived, a refused link and a computer that vanished. The Simulator decodes in software.
 
-The same day it played Sintel (H.264, MP4) on an iPhone 15 Pro, both ways, with hardware decoding: torrented from its public swarm on Wi-Fi and on mobile data, and from a computer over a direct link. Sound went on with the screen off. Renewing the signature worked over Wi-Fi with the phone unlocked. Still to be seen there: HDR and Dolby Vision, the lock screen's controls, picture in picture, the relay route, a renewal while the phone is locked, heat and battery.
+The same day it played Sintel (H.264, MP4) on an iPhone 15 Pro, both ways, with hardware decoding: torrented from its public swarm on Wi-Fi and on mobile data, and from a computer over a direct link. Sound went on with the screen off. Renewing the signature worked over Wi-Fi with the phone unlocked and locked. On mobile data the computer was reached only through a public relay, at 0.1 to 0.5 Mbit/s and 6 seconds of delay, which cannot be watched. A relay limited to 4 Mbit/s shows the same delay on one computer, and 5 seconds for a seek. Through a relay of the owner's, forced between two ends on one Mac, a film came at 73 Mbit/s with a delay of 0.1 seconds, and a seek took 0.09. Still to be seen there: HDR and Dolby Vision, the lock screen's controls, picture in picture, the owner's relay from mobile data, heat and battery.

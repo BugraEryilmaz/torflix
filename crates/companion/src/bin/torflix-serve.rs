@@ -2,23 +2,26 @@
 //! desktop app does it. It works in a terminal and opens no window.
 //!
 //! torflix-serve <magnet:...|file.torrent> [--peer ADDR]... [--cache DIR]
-//!               [--cache-limit MIB] [--upload MBIT] [--local]
+//!               [--cache-limit MIB] [--upload MBIT] [--relay URL | --local]
 //!
 //! Prints a code to paste into the app on the phone. Whoever has the code
-//! can read this film until the program ends. `--local` keeps to the local
-//! network: no relay and no address lookup, for tests.
+//! can read this film until the program ends. A phone on another network
+//! that cannot be reached directly is reached through a public relay, which
+//! is slow, or through the one at `--relay`, whose token is read from
+//! TORFLIX_RELAY_TOKEN and becomes part of the code. `--local` keeps to the
+//! local network: no relay and no address lookup.
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use torflix_companion::{Film, TorrentFilm, serve};
+use torflix_companion::{Film, Reach, TorrentFilm, serve};
 use torflix_torrent::{Cancel, Limits, default_folder};
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let (mut input, mut peers, mut local) = (None, Vec::new(), false);
+    let (mut input, mut peers, mut reach) = (None, Vec::new(), Reach::PublicRelays);
     let (mut folder, mut limit, mut upload) = (default_folder(), 4096u64, None);
     while let Some(arg) = args.next() {
         let mut value = |name| args.next().with_context(|| format!("{arg} needs {name}"));
@@ -30,7 +33,13 @@ fn main() -> anyhow::Result<()> {
                 let mbit: f64 = value("MBIT")?.parse()?;
                 upload = NonZeroU32::new((mbit * 1e6 / 8.) as u32);
             }
-            "--local" => local = true,
+            "--local" => reach = Reach::Nearby,
+            "--relay" => {
+                reach = Reach::Relay {
+                    url: value("URL")?.parse()?,
+                    token: std::env::var("TORFLIX_RELAY_TOKEN").ok(),
+                }
+            }
             _ if input.is_none() => input = Some(arg),
             _ => anyhow::bail!("unexpected argument {arg}"),
         }
@@ -48,9 +57,10 @@ fn main() -> anyhow::Result<()> {
     let film = TorrentFilm::open(&input, &peers, &folder, limit, limits, &Cancel::new())?;
     println!("{} ({:.1} MB)", film.name(), film.size() as f64 / 1e6);
     let film = Arc::new(film);
-    let server = serve(film.clone(), !local)?;
+    let local = reach == Reach::Nearby;
+    let server = serve(film.clone(), reach)?;
     if !local && !server.is_anywhere() {
-        println!("No relay answered: the phone must be on the same network.");
+        println!("The relay does not answer: the phone must be on the same network.");
     }
     println!(
         "Paste this code into Torflix on the phone:\n\n{}\n",

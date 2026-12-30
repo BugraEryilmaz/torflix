@@ -3,8 +3,25 @@ use std::str::FromStr;
 
 use anyhow::{Context, bail};
 use data_encoding::BASE32_NOPAD;
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, RelayUrl};
 use serde::{Deserialize, Serialize};
+
+/// How far the two devices look for each other.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reach {
+    /// The local network, and nobody but the two devices involved.
+    Nearby,
+    /// Anywhere, with the help of number 0's public relays and address
+    /// lookup, which see that the two devices talk and when, and nothing of
+    /// what they say. The relays are slow.
+    PublicRelays,
+    /// Anywhere, with the help of the owner's relay and nobody else.
+    Relay {
+        url: RelayUrl,
+        /// What the relay asks for, so that it serves only its owner.
+        token: Option<String>,
+    },
+}
 
 /// What the phone needs to reach a served film: where the computer is, and
 /// the secret that lets it read. Shown to the viewer as one word to copy.
@@ -14,10 +31,11 @@ use serde::{Deserialize, Serialize};
 pub struct Ticket {
     pub(crate) addr: EndpointAddr,
     pub(crate) secret: [u8; 16],
+    pub(crate) reach: Reach,
 }
 
 /// The number is the format's version.
-const PREFIX: &str = "torflix1";
+const PREFIX: &str = "torflix2";
 
 impl Ticket {
     /// Whether text looks like a ticket, whole or not.
@@ -31,6 +49,7 @@ impl Ticket {
         Self {
             addr: self.addr.clone(),
             secret: other.secret,
+            reach: self.reach.clone(),
         }
     }
 }
@@ -77,6 +96,10 @@ mod tests {
         let ticket = Ticket {
             addr: EndpointAddr::new(id).with_ip_addr("192.0.2.1:4000".parse().unwrap()),
             secret: [9; 16],
+            reach: Reach::Relay {
+                url: "https://relay.example.org".parse().unwrap(),
+                token: Some("a token".into()),
+            },
         };
         let text = ticket.to_string();
         assert!(Ticket::is_one(&text));

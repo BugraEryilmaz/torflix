@@ -47,10 +47,8 @@ impl RemoteFilm {
             .enable_all()
             .thread_name("torflix-remote")
             .build()?;
-        // A film served to the local network needs nobody else.
-        let anywhere = ticket.addr.relay_urls().next().is_some();
         let endpoint = runtime
-            .block_on(endpoint(anywhere))
+            .block_on(endpoint(&ticket.reach))
             .context("cannot open a network socket")?;
         let link = Arc::new(Link {
             ticket,

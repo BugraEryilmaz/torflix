@@ -6,13 +6,13 @@ use std::time::Duration;
 use anyhow::Context;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, RelayMode};
+use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 
 use crate::wire::{self, ALPN, Ask, NOT_ALLOWED, Reply, UNREADABLE, What};
-use crate::{Film, Halt, Ticket};
+use crate::{Film, Halt, Reach, Ticket};
 
 /// Read from the film at once, and how many of these wait to be sent.
 const CHUNK: usize = 256 << 10;
@@ -27,19 +27,21 @@ const ONLINE_WAIT: Duration = Duration::from_secs(10);
 /// Time for goodbyes when either side ends.
 pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
-/// Either side's end of the connection. `anywhere` uses number 0's relays
-/// and address lookup, which see that the two devices talk and when, and
-/// nothing of what they say. Otherwise only addresses in the ticket count.
-pub(crate) async fn endpoint(anywhere: bool) -> anyhow::Result<Endpoint> {
+/// Either side's end of the connection.
+pub(crate) async fn endpoint(reach: &Reach) -> anyhow::Result<Endpoint> {
     let transport = QuicTransportConfig::builder()
         .max_idle_timeout(Some(GONE.try_into()?))
         .stream_receive_window(VarInt::from_u32(READ_AHEAD))
         .send_window(READ_AHEAD.into())
         .build();
-    let builder = if anywhere {
-        Endpoint::builder(presets::N0)
-    } else {
-        Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+    let builder = match reach {
+        Reach::Nearby => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
+        Reach::PublicRelays => Endpoint::builder(presets::N0),
+        Reach::Relay { url, token } => {
+            let mut relay = RelayConfig::from(url.clone());
+            relay.auth_token = token.clone();
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(RelayMap::from(relay)))
+        }
     };
     Ok(builder.transport_config(transport).bind().await?)
 }
@@ -47,6 +49,7 @@ pub(crate) async fn endpoint(anywhere: bool) -> anyhow::Result<Endpoint> {
 /// A film being served. Dropping it ends that, and its ticket with it.
 pub struct Server {
     ticket: Ticket,
+    anywhere: bool,
     readers: Arc<AtomicUsize>,
     router: Router,
     runtime: Option<Runtime>,
@@ -55,10 +58,8 @@ pub struct Server {
     _film: Arc<dyn Film>,
 }
 
-/// Serve a film to whoever has the ticket. `anywhere` lets a phone reach
-/// it from outside the local network; without it nothing but the two
-/// devices is involved.
-pub fn serve(film: Arc<dyn Film>, anywhere: bool) -> anyhow::Result<Server> {
+/// Serve a film to whoever has the ticket.
+pub fn serve(film: Arc<dyn Film>, reach: Reach) -> anyhow::Result<Server> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("torflix-serve")
@@ -70,19 +71,26 @@ pub fn serve(film: Arc<dyn Film>, anywhere: bool) -> anyhow::Result<Server> {
         secret,
         readers: readers.clone(),
     };
-    let (router, addr) = runtime.block_on(async {
-        let endpoint = endpoint(anywhere)
+    let (router, addr, anywhere) = runtime.block_on(async {
+        let endpoint = endpoint(&reach)
             .await
             .context("cannot open a network socket")?;
-        if anywhere {
-            let _ = tokio::time::timeout(ONLINE_WAIT, endpoint.online()).await;
-        }
+        // A relay that is not there, or refuses the token, does not answer.
+        let anywhere = reach != Reach::Nearby
+            && tokio::time::timeout(ONLINE_WAIT, endpoint.online())
+                .await
+                .is_ok();
         let addr = endpoint.addr();
         let router = Router::builder(endpoint).accept(ALPN, handler).spawn();
-        anyhow::Ok((router, addr))
+        anyhow::Ok((router, addr, anywhere))
     })?;
     Ok(Server {
-        ticket: Ticket { addr, secret },
+        ticket: Ticket {
+            addr,
+            secret,
+            reach,
+        },
+        anywhere,
         readers,
         router,
         runtime: Some(runtime),
@@ -97,7 +105,7 @@ impl Server {
 
     /// Whether the film is reachable from outside the local network.
     pub fn is_anywhere(&self) -> bool {
-        self.ticket.addr.relay_urls().next().is_some()
+        self.anywhere
     }
 
     /// How many readers the film has now.

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use torflix_companion::{Film, RemoteFilm, Server, Ticket, TorrentFilm, serve};
+use torflix_companion::{Film, Reach, RemoteFilm, Server, Ticket, TorrentFilm, serve};
 use torflix_torrent::{Cancel, Engine, Limits};
 
 const SIZE: usize = 24 << 20;
@@ -85,7 +85,7 @@ fn a_film_reads_the_same_here_and_through_the_computer() {
     let film = Arc::new(film(&seeder, cache.path()));
     check(&*film, &seeder.video);
 
-    let server = serve(film, false).unwrap();
+    let server = serve(film, Reach::Nearby).unwrap();
     let remote = RemoteFilm::open(pasted(&server), &Cancel::new()).unwrap();
     check(&remote, &seeder.video);
     let figures = remote.figures(false);
@@ -108,7 +108,7 @@ fn a_wrong_code_reads_nothing() {
     let caches = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let [one, two] = caches
         .each_ref()
-        .map(|cache| serve(Arc::new(film(&seeder, cache.path())), false).unwrap());
+        .map(|cache| serve(Arc::new(film(&seeder, cache.path())), Reach::Nearby).unwrap());
     // One server's address with the other's secret.
     let mixed = one.ticket().with_secret_of(two.ticket());
     let error = RemoteFilm::open(mixed, &Cancel::new()).err().unwrap();
@@ -128,7 +128,7 @@ fn a_read_from_the_computer_can_be_ended() {
     let Seeder { engine, video, .. } = seeder;
     drop(engine);
     std::thread::sleep(Duration::from_millis(300));
-    let server = serve(film, false).unwrap();
+    let server = serve(film, Reach::Nearby).unwrap();
     let remote = RemoteFilm::open(pasted(&server), &Cancel::new()).unwrap();
     let mut cursor = remote.open(true).unwrap();
     let halt = cursor.halt();
@@ -164,7 +164,7 @@ fn a_read_from_the_computer_can_be_ended() {
 fn a_lost_connection_is_made_again() {
     let seeder = seeder();
     let cache = tempfile::tempdir().unwrap();
-    let server = serve(Arc::new(film(&seeder, cache.path())), false).unwrap();
+    let server = serve(Arc::new(film(&seeder, cache.path())), Reach::Nearby).unwrap();
     let remote = RemoteFilm::open(pasted(&server), &Cancel::new()).unwrap();
     let mut cursor = remote.open(true).unwrap();
     let mut read = vec![0; 1 << 20];
@@ -180,7 +180,7 @@ fn a_lost_connection_is_made_again() {
 fn a_computer_that_is_gone_ends_the_read() {
     let seeder = seeder();
     let cache = tempfile::tempdir().unwrap();
-    let server = serve(Arc::new(film(&seeder, cache.path())), false).unwrap();
+    let server = serve(Arc::new(film(&seeder, cache.path())), Reach::Nearby).unwrap();
     let remote = Arc::new(RemoteFilm::open(pasted(&server), &Cancel::new()).unwrap());
     let mut cursor = remote.open(true).unwrap();
     let mut read = vec![0; 1 << 20];
