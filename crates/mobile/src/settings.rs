@@ -88,7 +88,9 @@ impl Torflix {
 
     pub fn change_device_settings(&self, changes: String) -> Result<()> {
         let after: DeviceSettings = merged(&self.0.device(), &changes)?;
-        self.0.change_device(move |device| *device = after)
+        self.0.change_device(move |device| *device = after)?;
+        self.0.pump();
+        Ok(())
     }
 
     /// Allow this phone to torrent by itself: peers see its address.
@@ -112,6 +114,8 @@ impl Torflix {
         };
         let text = serde_json::to_vec(&phone).map_err(failed)?;
         std::fs::write(self.0.paths.data.join("phone.json"), text).map_err(failed)?;
+        self.0.pump();
+        self.0.seek_wanted();
         self.0.changed(Change::Computer);
         Ok(())
     }

@@ -498,7 +498,15 @@ fn a_phone_with_a_computer() {
     // Another computer has another file under the same number.
     let other = tempfile::tempdir().unwrap();
     let (server, _news) = computer(other.path(), &sharing);
+    app.set_alone(true).unwrap();
     app.pair(server.invite().to_string()).unwrap();
+    // The download goes on once the phone may use this one.
+    std::thread::sleep(Duration::from_millis(500));
+    let row = app.downloads().unwrap().rows.pop().unwrap();
+    assert_eq!(row.state, DownloadState::Queued, "{}", row.status);
+    assert!(row.status.contains("uses a computer"), "{}", row.status);
+    app.set_alone(false).unwrap();
+    downloaded(&app);
     let error = app.play_work(saved.work.unwrap(), false, &opening);
     let error = error.err().unwrap().to_string();
     assert!(error.contains("another computer"), "{error}");

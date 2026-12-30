@@ -163,8 +163,8 @@ impl Torflix {
         let allowed = self.0.may_transfer() || self.0.way.is_paired();
         let waits = match self.0.may_transfer() {
             true => None,
-            false => self.computer().map_or(
-                Some("Waits until this phone may torrent, or is paired with a computer".into()),
+            false => self.computer().filter(|_| !self.is_alone()).map_or(
+                Some("Waits until this phone may torrent, or uses a computer".into()),
                 |c| (!c.answers).then(|| format!("Waits for {} to answer", c.name)),
             ),
         };
