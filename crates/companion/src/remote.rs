@@ -18,10 +18,11 @@ use crate::wire::{self, ALPN, Ask, NOT_ALLOWED, Reply, UNREADABLE, What};
 use crate::{Cursor, Figures, Film, Halt, Ticket};
 
 /// Reaching the computer once.
-const CONNECT_WAIT: Duration = Duration::from_secs(15);
+const CONNECT_WAIT: Duration = Duration::from_secs(8);
 /// A read goes on trying to reach the computer again for this long: the
-/// phone changes networks, or was asleep.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// phone changes networks, or was asleep. A player asks a few more times
+/// after a read failed, and each of those tries once.
+const PATIENCE: Duration = Duration::from_secs(12);
 const AGAIN: Duration = Duration::from_millis(500);
 const FIGURES_WAIT: Duration = Duration::from_secs(2);
 /// A seek this far ahead reads on through what lies between, which is on
@@ -33,6 +34,8 @@ const RATE_WINDOW: Duration = Duration::from_secs(5);
 pub struct RemoteFilm {
     name: String,
     size: u64,
+    /// How much of it the computer had when it last answered.
+    verified: AtomicU64,
     link: Arc<Link>,
 }
 
@@ -71,7 +74,20 @@ impl RemoteFilm {
         let Reply::Film { name, size } = reply else {
             bail!("the computer gave an answer that does not fit");
         };
-        Ok(Self { name, size, link })
+        Ok(Self {
+            name,
+            size,
+            verified: AtomicU64::new(0),
+            link,
+        })
+    }
+
+    /// Drop the connection, as a phone that slept finds it. For tests.
+    #[doc(hidden)]
+    pub fn lose_connection(&self) {
+        if let Some(connection) = &*self.link.connection.blocking_lock() {
+            connection.close(0u32.into(), b"test");
+        }
     }
 }
 
@@ -97,6 +113,7 @@ impl Film for RemoteFilm {
             main,
             position: 0,
             stream: None,
+            lost: None,
             nudge: Arc::default(),
             stop: CancellationToken::new(),
             link: self.link.clone(),
@@ -110,9 +127,13 @@ impl Film for RemoteFilm {
             tokio::time::timeout(FIGURES_WAIT, ask).await
         });
         let mut figures = match asked {
-            Ok(Ok((Reply::Figures(figures), _))) => figures,
+            Ok(Ok((Reply::Figures(figures), _))) => {
+                self.verified.store(figures.verified, Ordering::Relaxed);
+                figures
+            }
             _ => Figures {
                 summary: "The computer does not answer".into(),
+                verified: self.verified.load(Ordering::Relaxed),
                 size: self.size,
                 stalled: starving,
                 ..Figures::default()
@@ -268,6 +289,8 @@ struct RemoteCursor {
     position: u64,
     /// The film's bytes from the offset beside it on.
     stream: Option<(u64, RecvStream)>,
+    /// Since when the computer has not been reached.
+    lost: Option<Instant>,
     nudge: Arc<Notify>,
     stop: CancellationToken,
     link: Arc<Link>,
@@ -275,12 +298,14 @@ struct RemoteCursor {
 
 impl RemoteCursor {
     async fn fill(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
-        let mut lost = None;
         loop {
             match self.try_fill(buf).await {
-                Ok(read) => return Ok(read),
+                Ok(read) => {
+                    self.lost = None;
+                    return Ok(read);
+                }
                 Err(Trouble::Lost(_))
-                    if lost.get_or_insert_with(Instant::now).elapsed() < PATIENCE =>
+                    if self.lost.get_or_insert_with(Instant::now).elapsed() < PATIENCE =>
                 {
                     self.stream = None;
                     tokio::time::sleep(AGAIN).await;

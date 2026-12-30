@@ -86,7 +86,7 @@ final class Player: ObservableObject {
 
     private func fail(_ message: String) {
         // The Rust side knows why; the player only saw a read fail.
-        error = [message, reader?.lastError].compactMap(\.self).joined(separator: "\n")
+        error = [reader?.lastError, message].compactMap(\.self).joined(separator: "\n")
         if film == nil { phase = .idle }
     }
 

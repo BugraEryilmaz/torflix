@@ -157,3 +157,55 @@ fn a_read_from_the_computer_can_be_ended() {
     assert!(cursor.read(&mut read).is_err());
     drop(halt);
 }
+
+/// The phone slept, or changed networks: the read goes on by itself.
+#[test]
+fn a_lost_connection_is_made_again() {
+    let seeder = seeder();
+    let cache = tempfile::tempdir().unwrap();
+    let server = serve(Arc::new(film(&seeder, cache.path())), false).unwrap();
+    let remote = RemoteFilm::open(pasted(&server), &Cancel::new()).unwrap();
+    let mut cursor = remote.open(true).unwrap();
+    let mut read = vec![0; 1 << 20];
+    cursor.read_exact(&mut read).unwrap();
+    remote.lose_connection();
+    cursor.read_exact(&mut read).unwrap();
+    assert!(read == seeder.video[1 << 20..2 << 20]);
+}
+
+/// The computer is gone for good: the read fails in a bearable time and
+/// says why, although the figures are asked for all the while.
+#[test]
+fn a_computer_that_is_gone_ends_the_read() {
+    let seeder = seeder();
+    let cache = tempfile::tempdir().unwrap();
+    let server = serve(Arc::new(film(&seeder, cache.path())), false).unwrap();
+    let remote = Arc::new(RemoteFilm::open(pasted(&server), &Cancel::new()).unwrap());
+    let mut cursor = remote.open(true).unwrap();
+    let mut read = vec![0; 1 << 20];
+    cursor.read_exact(&mut read).unwrap();
+    drop(server);
+    let asking = Arc::downgrade(&remote);
+    std::thread::spawn(move || {
+        while let Some(remote) = asking.upgrade() {
+            remote.figures(true);
+            drop(remote);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let started = Instant::now();
+    let error = loop {
+        // What had arrived before may still be read.
+        if let Err(error) = cursor.read(&mut read) {
+            break error;
+        }
+    };
+    let took = started.elapsed();
+    assert!(error.to_string().contains("cannot be reached"), "{error}");
+    assert!(took < Duration::from_secs(25), "{took:?}");
+    // A player that asks again does not wait as long each time.
+    let started = Instant::now();
+    assert!(cursor.read(&mut read).is_err());
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(12), "{took:?}");
+}

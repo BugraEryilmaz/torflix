@@ -2,7 +2,7 @@
 
 ## Platforms
 
-- Torflix targets Windows and macOS only. Linux is dropped for now; do not add Linux code paths, dependencies, CI jobs or docs. `crates/desktop` refuses to compile elsewhere. The one exception is the `torflix-sync` server: the release workflow builds it for x86_64 Linux on a self-hosted Linux runner, and `tools/sync-server` installs it on a Linux server. Keep that to the server.
+- Torflix targets Windows and macOS, and an iPhone app is being built in `ios/` (see [docs/iphone.md](docs/iphone.md)). The iPhone app is sideloaded with a free Apple account: no paid entitlements and no app extensions. The repository is public, so keep Apple IDs, team IDs, device IDs, certificates and provisioning profiles out of it. Linux is dropped for now; do not add Linux code paths, dependencies, CI jobs or docs. `crates/desktop` refuses to compile elsewhere. The one exception is the `torflix-sync` server: the release workflow builds it for x86_64 Linux on a self-hosted Linux runner, and `tools/sync-server` installs it on a Linux server. Keep that to the server.
 - Rust is pinned in `rust-toolchain.toml`; commit `Cargo.lock` and build with `--locked` in CI.
 
 ## Builds and CI

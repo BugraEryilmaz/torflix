@@ -22,6 +22,7 @@ Torflix is a planned native Rust and GPUI desktop app for watching movies and se
 12. [Stage 8 desktop updates](docs/desktop-updates.md) covers installing Torflix, the release workflow, signed update manifests, Settings › Updates, installing at the viewer's choice and recovery from a failed upgrade.
 13. [Stage 9 release checks](docs/release-checks.md) covers CI determinism, hardening tests for bad input, log redaction, and the licences and redistribution requirements of the packages.
 14. [Performance](docs/performance.md) covers how fast Torflix starts, draws and plays, how to measure it again, and what keeps it so.
+15. [iPhone app](docs/iphone.md) covers the first bare app: a film torrented by the phone, or streamed from a computer.
 
 [Logo assets](assets/README.md) · [SVG](assets/torflix.svg) · [PNG](assets/torflix.png)
 
