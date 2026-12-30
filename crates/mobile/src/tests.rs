@@ -301,7 +301,7 @@ fn a_phone_with_a_computer() {
     };
     let credentials = Credentials::session_only("a test".into());
     let http = Arc::new(Http::new(None).unwrap());
-    let (server, _news) = phones::start(phones::Start {
+    let (server, news) = phones::start(phones::Start {
         key: new_key(),
         reach: Reach::Nearby,
         phones: Phones::default(),
@@ -328,6 +328,18 @@ fn a_phone_with_a_computer() {
     let profiles = app.pair(code).unwrap();
     assert_eq!(profiles[0].name, "Grace");
     assert!(app.computer().unwrap().answers);
+    // Nobody at the computer answers for its sync: the phone goes on.
+    let watching = std::thread::spawn(move || {
+        while let Ok(news) = news.recv_blocking() {
+            if let phones::News::Join { answer, .. } = news {
+                let _ = answer.send(Err("Not today".into()));
+            }
+        }
+    });
+    let trouble = app.watch_as(profiles[0].clone()).unwrap();
+    assert!(trouble.unwrap().ends_with("Not today"));
+    let current = app.profiles().unwrap().into_iter().find(|p| p.current);
+    assert_eq!(current.unwrap().name, "Grace");
 
     let playback = page.clone().play_source(key).unwrap();
     assert!(playback.info().from_computer);
@@ -355,6 +367,7 @@ fn a_phone_with_a_computer() {
     playback.close();
 
     drop(server);
+    watching.join().unwrap();
     app.woke();
     let gone = app.play_work(saved.work.unwrap(), false, &opening);
     assert!(matches!(gone, Err(PhoneError::Failed(_))));

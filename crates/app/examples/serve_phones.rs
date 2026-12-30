@@ -26,7 +26,9 @@ fn main() -> anyhow::Result<()> {
     let paths = Paths::under(&folder);
     paths.create()?;
     let store = Store::spawn(Db::open(&paths.database())?);
-    let videos: Vec<PathBuf> = arguments.map(std::path::absolute).collect::<Result<_, _>>()?;
+    let videos: Vec<PathBuf> = arguments
+        .map(std::path::absolute)
+        .collect::<Result<_, _>>()?;
     store.run_blocking(move |r| {
         if r.profiles()?.is_empty() {
             let made = r.create_profile("Ada")?;

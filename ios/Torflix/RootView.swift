@@ -144,6 +144,7 @@ struct Initial: View {
     var body: some View {
         Text(name.prefix(1).uppercased())
             .font(.headline)
+            .foregroundStyle(.white)
             .frame(width: 40, height: 40)
             .background(.accent.opacity(0.6), in: .circle)
     }

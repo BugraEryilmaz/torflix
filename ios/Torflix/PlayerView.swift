@@ -34,7 +34,12 @@ struct PlayerView: View {
         .persistentSystemOverlays(controls ? .automatic : .hidden)
         .sheet(isPresented: $panel) { TracksView(engine: player.engine) }
         .onAppear {
-            turn(.landscape)
+            // Not before the player has the screen: iOS asks it which ways up
+            // it may be.
+            Task {
+                try? await Task.sleep(for: .milliseconds(600))
+                if player.isPresented { turn(.landscape) }
+            }
             stayOn()
         }
         .onDisappear {
@@ -47,7 +52,9 @@ struct PlayerView: View {
 
     private func turn(_ orientations: UIInterfaceOrientationMask) {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        scenes.first?.requestGeometryUpdate(.iOS(interfaceOrientations: orientations)) { _ in }
+        scenes.first?.requestGeometryUpdate(.iOS(interfaceOrientations: orientations)) { why in
+            print("The screen does not turn: \(why.localizedDescription)")
+        }
     }
 
     /// Show the controls, and hide them after a while of playing.

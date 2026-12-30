@@ -190,26 +190,33 @@ impl Torflix {
     }
 
     /// Watch as this profile of the computer: the phone gets a profile of
-    /// that name, whose history both share from now on.
-    pub fn watch_as(&self, profile: ComputerProfile) -> Result<()> {
+    /// that name, whose history both share from now on. Answers with why
+    /// they do not share it, if so: the phone watches as it all the same.
+    pub fn watch_as(&self, profile: ComputerProfile) -> Result<Option<String>> {
         let inner = &self.0;
         let cancel = Cancel::new();
         let there = inner.way.reach(&cancel)?;
-        let join = there.join(profile.id, &cancel).map_err(said)?;
         let name = profile.name.clone();
         let mine = inner.read(move |r| {
             let same = r.profiles()?.into_iter().find(|p| p.name == name);
             same.map_or_else(|| r.create_profile(&name), Ok)
         })?;
-        // One that synced with something else does not any more.
-        inner.leave_sync(mine.id)?;
         inner.use_profile(mine.id)?;
-        inner.join_sync(
-            mine.id,
-            &join.server,
-            JoinWith::Code(join.code),
-            Some(&inner.phone_name),
-        )
+        let joined = there
+            .join(profile.id, &cancel)
+            .map_err(said)
+            .and_then(|join| {
+                // One that synced with something else does not any more.
+                inner.leave_sync(mine.id)?;
+                let code = JoinWith::Code(join.code);
+                inner.join_sync(mine.id, &join.server, code, Some(&inner.phone_name))
+            });
+        Ok(joined.err().map(|why| {
+            format!(
+                "Watching as {}, but its history is not shared: {why}",
+                profile.name
+            )
+        }))
     }
 
     /// The paired computer as it was last known. Does not block.

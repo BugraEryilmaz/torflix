@@ -94,10 +94,10 @@ struct PairView: View {
         (pairing, error) = (true, nil)
         Task {
             do {
-                try await offMain { try core.watchAs(profile: profile) }
+                let trouble = try await offMain { try core.watchAs(profile: profile) }
                 await app.readProfiles()
                 app.choosesProfile = false
-                app.say("Watching as \(profile.name)")
+                app.say(trouble ?? "Watching as \(profile.name)")
                 dismiss()
             } catch { self.error = error.words }
             pairing = false
