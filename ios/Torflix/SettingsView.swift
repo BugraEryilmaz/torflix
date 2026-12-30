@@ -378,8 +378,8 @@ private struct ComputerView: View {
                     ForEach(profiles, id: \.id) { profile in
                         Button(profile.name) {
                             app.attempt { try $0.watchAs(profile: profile) } then: { trouble in
-                                await app.readProfiles()
                                 app.say(trouble ?? "Watching as \(profile.name)")
+                                await app.readProfiles()
                             }
                         }
                     }

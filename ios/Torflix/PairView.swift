@@ -95,9 +95,9 @@ struct PairView: View {
         Task {
             do {
                 let trouble = try await offMain { try core.watchAs(profile: profile) }
+                app.say(trouble ?? "Watching as \(profile.name)")
                 await app.readProfiles()
                 app.choosesProfile = false
-                app.say(trouble ?? "Watching as \(profile.name)")
                 dismiss()
             } catch { self.error = error.words }
             pairing = false

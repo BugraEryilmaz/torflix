@@ -178,13 +178,19 @@ struct ProfilesView: View {
 
     private func readTheirs() async {
         guard let core = app.core, app.computer != nil else { return theirs = [] }
+        // Sync may have been turned off since they were read.
+        await app.readProfiles()
         let all = (try? await offMain { try core.computerProfiles() }) ?? []
         theirs = all.filter { profile in same(as: profile)?.synced != true }
     }
 
-    /// The profile here that this one goes on as.
+    /// The profile here that this one goes on as. Only A to Z have no case,
+    /// as in the library.
     private func same(as profile: ComputerProfile) -> Someone? {
-        app.profiles.first { $0.name.lowercased() == profile.name.lowercased() }
+        func plain(_ name: String) -> [UInt8] {
+            name.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }
+        }
+        return app.profiles.first { plain($0.name) == plain(profile.name) }
     }
 
     private func whose(_ profile: ComputerProfile) -> String {
@@ -205,9 +211,10 @@ struct ProfilesView: View {
 
     private func watch(as profile: ComputerProfile) {
         attempt { try $0.watchAs(profile: profile) } then: { trouble in
+            // Reading them may have more to say.
+            app.say(trouble ?? "Watching as \(profile.name)")
             await app.readProfiles()
             app.choosesProfile = false
-            app.say(trouble ?? "Watching as \(profile.name)")
         }
     }
 
