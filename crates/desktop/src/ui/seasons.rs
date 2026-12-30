@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, prelude::*, px, rgb};
-use torflix_core::catalog::{CatalogEpisode, CatalogTitle, TitleKind, ids};
+use torflix_core::catalog::{CatalogTitle, TitleKind, ids};
 use torflix_core::policy::download::State;
-use torflix_core::policy::follow::{FILM, Number, available_from, film_from};
+use torflix_core::policy::follow::{FILM, Number, film_from};
 use torflix_core::policy::jobs::Job;
 use torflix_core::{ProfileId, WorkKind};
 use torflix_store::{Repo, TitleRef, now_ms};
@@ -15,136 +15,13 @@ use torflix_store::{Repo, TitleRef, now_ms};
 use crate::background::Command as BackgroundCommand;
 use crate::downloads;
 use crate::seasons::{self, Asked};
+pub(crate) use crate::series::{FilmOffer, Offer, can_download, offer};
 use crate::ui::card::MUTED;
-use crate::ui::following::Following;
 use crate::ui::home::{Page, Retry, Shell};
 use crate::ui::library::Open;
 use crate::ui::menu::{Command, MenuItem};
 use crate::ui::status::{ahead, air_day, clock, today};
 use crate::ui::style;
-
-/// What a season's page offers to download of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Offer {
-    /// Every episode that aired.
-    Season(Vec<Number>),
-    /// The ones the profile has not watched, when it watched others.
-    Unwatched(Vec<Number>),
-    /// The ones not asked for yet.
-    Rest(Vec<Number>),
-    /// All of them are on this computer or among the downloads.
-    Here,
-}
-
-impl Offer {
-    fn text(&self) -> String {
-        match self {
-            Offer::Season(_) => "Download season".into(),
-            Offer::Unwatched(some) => format!("Download {} unwatched", some.len()),
-            Offer::Rest(some) => format!("Download the rest ({})", some.len()),
-            Offer::Here => "In Downloads".into(),
-        }
-    }
-
-    /// The same where the season is not beside it.
-    pub(crate) fn of(&self, season: u32) -> String {
-        match self {
-            Offer::Season(_) => format!("Download season {season}"),
-            Offer::Unwatched(some) => {
-                format!("Download {} unwatched of season {season}", some.len())
-            }
-            Offer::Rest(some) => format!("Download the rest of season {season} ({})", some.len()),
-            Offer::Here => format!("Season {season} is in Downloads"),
-        }
-    }
-}
-
-/// What is offered of `season`: its aired episodes, without the watched ones
-/// unless all are. Nothing for specials, which are not searched for, and for
-/// a season none of which aired.
-pub(crate) fn offer(
-    episodes: &[CatalogEpisode],
-    following: &Following,
-    season: u32,
-    now: i64,
-) -> Option<Offer> {
-    let aired: Vec<Number> = episodes
-        .iter()
-        .filter(|e| e.season == season && can_download(e, now))
-        .filter_map(|e| Some((e.season, e.number?)))
-        .collect();
-    if aired.is_empty() {
-        return None;
-    }
-    let unwatched: Vec<Number> = aired
-        .iter()
-        .copied()
-        .filter(|n| !following.watched.contains(n))
-        .collect();
-    let some = !unwatched.is_empty() && unwatched.len() < aired.len();
-    let pool = if some { unwatched } else { aired };
-    let rest: Vec<Number> = pool
-        .iter()
-        .copied()
-        .filter(|n| !following.offline.contains(n))
-        .collect();
-    Some(match (rest.len(), some) {
-        (0, _) => Offer::Here,
-        (n, _) if n < pool.len() => Offer::Rest(rest),
-        (_, true) => Offer::Unwatched(rest),
-        (_, false) => Offer::Season(rest),
-    })
-}
-
-/// It aired, and has a number to search for.
-pub(crate) fn can_download(episode: &CatalogEpisode, now: i64) -> bool {
-    !episode.special
-        && episode.season > 0
-        && episode.number.is_some()
-        && available_from(episode).is_some_and(|at| at <= now)
-}
-
-/// What a film's page says of downloading it. All but the first two are said
-/// of a download that is there, and lead to its row, which can stop it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FilmOffer {
-    Download,
-    /// It was downloaded, and its files are gone.
-    Again,
-    Queued(i64),
-    Downloading(i64),
-    /// Paused, failed or done.
-    Here(i64),
-    /// No source is known yet.
-    Waiting,
-    /// It is not out at home yet.
-    Unreleased,
-}
-
-impl FilmOffer {
-    fn text(self) -> &'static str {
-        match self {
-            Self::Download => "Download",
-            Self::Again => "Download again",
-            Self::Queued(_) => "Queued to download",
-            Self::Downloading(_) => "Downloading",
-            Self::Here(_) => "In Downloads",
-            Self::Waiting => "Waiting for a source",
-            Self::Unreleased => "Waiting for its release",
-        }
-    }
-
-    /// The same for who does not see the page around it, with what a press
-    /// does.
-    fn of(self, name: &str) -> String {
-        match self {
-            Self::Download => format!("Download “{name}” for offline viewing"),
-            Self::Again => format!("Download “{name}” again: its files are gone"),
-            Self::Here(_) => format!("“{name}” is in Downloads. Show it there"),
-            _ => format!("“{name}”: {}. Show or stop it in Downloads", self.text()),
-        }
-    }
-}
 
 /// What a film that is not out yet waits for, or nothing for one that is
 /// looked for.
@@ -774,7 +651,10 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
+    use torflix_core::catalog::CatalogEpisode;
+
     use super::*;
+    use crate::series::Following;
 
     fn aired(number: u32) -> CatalogEpisode {
         CatalogEpisode {

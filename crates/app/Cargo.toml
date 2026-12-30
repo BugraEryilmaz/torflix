@@ -16,6 +16,7 @@ testing = []
 
 [dependencies]
 torflix-catalog = { path = "../catalog" }
+torflix-companion = { path = "../companion" }
 torflix-core = { path = "../core" }
 torflix-media = { path = "../media" }
 torflix-providers = { path = "../providers" }
@@ -31,6 +32,7 @@ directories = "6"
 gpui_shared_string = "=0.3.0"
 jiff = "0.2"
 log = "0.4"
+postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -38,7 +40,8 @@ serde_json = "1"
 keyring = { version = "3.6", features = ["windows-native"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
-    "Win32_System_Power", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Power", "Win32_System_SystemServices", "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

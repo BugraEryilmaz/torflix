@@ -362,6 +362,15 @@ impl<'a> Repo<'a> {
             .optional()?)
     }
 
+    /// Every work.
+    pub fn works(&self) -> Result<Vec<Work>> {
+        let mut statement = self.tx.prepare_cached(&format!(
+            "SELECT {WORK_COLUMNS} FROM {WORKS} ORDER BY w.title COLLATE NOCASE, w.id"
+        ))?;
+        let rows = statement.query_map([], |row| work(row, 0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Every work, with this profile's history.
     pub fn library(&self, profile: ProfileId) -> Result<Vec<(Work, Progress)>> {
         let mut statement = self.tx.prepare_cached(&format!(

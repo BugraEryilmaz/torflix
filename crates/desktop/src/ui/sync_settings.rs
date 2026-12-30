@@ -364,7 +364,7 @@ fn summary(link: &SyncLink) -> String {
 }
 
 impl Shell {
-    fn active_profile(&self) -> Option<ProfileId> {
+    pub(crate) fn active_profile(&self) -> Option<ProfileId> {
         self.profile.as_ref().map(|p| p.id)
     }
 

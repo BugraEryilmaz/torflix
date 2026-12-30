@@ -1,13 +1,15 @@
+use std::fs::File;
 use std::io::{Read, Seek};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Context;
-use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
-use torflix_core::policy::torrent::default_video;
-use torflix_torrent::{Cache, Cancel, Engine, Limits, Metainfo, Reader, Stream, Transfer};
+use torflix_core::policy::torrent::sidecars;
+use torflix_torrent::{Cache, Cancel, Engine, Reader, Stream, Transfer};
 
 /// What a film's transfer is doing now.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -38,7 +40,23 @@ pub trait Film: Send + Sync {
     /// `starving` says that the player is short of data. Blocks for a
     /// moment when the figures come from another computer.
     fn figures(&self, starving: bool) -> Figures;
+    /// Hand each subtitle file that came with the film to `found`, as it
+    /// arrives. Blocks until all are here, one does not come or `cancel`.
+    fn subtitles(&self, _cancel: &Cancel, _found: &mut dyn FnMut(Subtitle)) {}
 }
+
+/// A subtitle file that came with a film.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subtitle {
+    /// A file name whose end tells the format.
+    pub name: String,
+    /// Two letters, when known.
+    pub language: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// One subtitle file is given this long to arrive.
+const SUBTITLE_WAIT: Duration = Duration::from_secs(120);
 
 /// A blocking reader of a [`Film`].
 pub trait Cursor: Read + Seek + Send {
@@ -84,43 +102,30 @@ pub struct TorrentFilm {
     transfer: Mutex<Watch>,
     /// Opened with the film and not read yet.
     first: Mutex<Option<Stream>>,
-    metainfo: Metainfo,
+    metainfo: Vec<u8>,
     index: usize,
     peers: Vec<SocketAddr>,
     cache: Cache,
-    /// Last: everything above lets go of its torrent first.
-    engine: Engine,
+    /// Everything above lets go of its torrent first.
+    engine: Arc<Engine>,
+    /// And the engine of its files before they are trimmed.
+    _tidy: Tidy,
 }
 
 impl TorrentFilm {
-    /// Open the largest video of a magnet link or `.torrent` file. Blocks
-    /// until the torrent's metadata is here.
-    ///
-    /// Trackers and the DHT find peers, which see this device's address and
-    /// receive uploads up to `limits`. When the link names peers itself
-    /// (`x.pe`, or `peers`), only those are asked: nothing is announced, as
-    /// for a test with a local seeder.
+    /// File `index` of the torrent whose metadata is `metainfo`, on an
+    /// engine that may have it already. When `peers` are named,
+    /// only those are asked. Blocks until the torrent is there, not until
+    /// anything of it has arrived.
     pub fn open(
-        input: &str,
-        peers: &[SocketAddr],
-        cache: &Path,
-        cache_bytes: u64,
-        limits: Limits,
+        engine: Arc<Engine>,
+        cache: Cache,
+        metainfo: Vec<u8>,
+        index: usize,
+        peers: Vec<SocketAddr>,
         cancel: &Cancel,
     ) -> anyhow::Result<Self> {
-        let mut peers = peers.to_vec();
-        peers.extend(named_peers(input));
-        let engine = if peers.is_empty() {
-            Engine::public(cache, limits)?
-        } else {
-            Engine::new(cache, None, limits.upload_bps)?
-        };
-        let cache = Cache::open(cache, cache_bytes).context("cannot open the cache folder")?;
-        // What earlier films left, before this one takes more room.
-        cache.trim().context("cannot tidy the cache folder")?;
-        let metainfo = engine.resolve(input, peers.clone(), cancel)?;
-        let index = default_video(&metainfo.files).context("the torrent has no MKV or MP4 file")?;
-        let stream = engine.open_file(&metainfo.bytes, index, peers.clone(), &cache, cancel)?;
+        let stream = engine.open_file(&metainfo, index, peers.clone(), &cache, cancel)?;
         Ok(Self {
             name: stream.name.clone(),
             size: stream.size,
@@ -129,9 +134,19 @@ impl TorrentFilm {
             metainfo,
             index,
             peers,
+            _tidy: Tidy(cache.clone()),
             cache,
             engine,
         })
+    }
+}
+
+/// Trims what films that ended left to what the cache may keep.
+struct Tidy(Cache);
+
+impl Drop for Tidy {
+    fn drop(&mut self) {
+        let _ = self.0.trim();
     }
 }
 
@@ -153,7 +168,7 @@ impl Film for TorrentFilm {
         let stream = match first {
             Some(stream) => stream,
             None => self.engine.open_file(
-                &self.metainfo.bytes,
+                &self.metainfo,
                 self.index,
                 self.peers.clone(),
                 &self.cache,
@@ -181,6 +196,41 @@ impl Film for TorrentFilm {
             link: None,
         }
     }
+
+    fn subtitles(&self, cancel: &Cancel, found: &mut dyn FnMut(Subtitle)) {
+        let Ok(torrent) = torflix_torrent::saved(&self.metainfo) else {
+            return;
+        };
+        let wanted = sidecars(&torrent.files, self.index);
+        if wanted.is_empty() {
+            return;
+        }
+        let peers = self.peers.clone();
+        let Ok(stream) =
+            self.engine
+                .open_file(&self.metainfo, self.index, peers, &self.cache, cancel)
+        else {
+            return;
+        };
+        let beside = stream.beside();
+        for sidecar in wanted {
+            let path = &torrent.files[sidecar.index].path;
+            let language = sidecar.language.as_deref();
+            let read = beside
+                .sidecar(sidecar.index, path, language, SUBTITLE_WAIT, cancel)
+                .and_then(|saved| Ok((std::fs::read(&saved)?, saved)));
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Ok((body, saved)) = read {
+                found(Subtitle {
+                    name: file_name(&saved),
+                    language: sidecar.language,
+                    body,
+                });
+            }
+        }
+    }
 }
 
 struct TorrentCursor {
@@ -206,31 +256,99 @@ impl Cursor for TorrentCursor {
     }
 }
 
-/// The peers a magnet link names in its `x.pe` parameters (BEP 9). Host
-/// names are left out.
-fn named_peers(input: &str) -> Vec<SocketAddr> {
-    let Some(query) = input.strip_prefix("magnet:?") else {
-        return Vec::new();
-    };
-    query
-        .split('&')
-        .filter_map(|pair| pair.strip_prefix("x.pe="))
-        .filter_map(|peer| percent_decode_str(peer).decode_utf8().ok()?.parse().ok())
-        .collect()
+/// A film in a file, all of it here.
+pub struct FileFilm {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    subtitles: Vec<(PathBuf, Option<String>)>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
 
-    #[test]
-    fn a_magnet_link_can_name_its_peers() {
-        let link = "magnet:?xt=urn:btih:00&x.pe=127.0.0.1:6881&x.pe=%5B::1%5D:7000&x.pe=a.b:1";
-        let peers: Vec<SocketAddr> = vec![
-            "127.0.0.1:6881".parse().unwrap(),
-            "[::1]:7000".parse().unwrap(),
-        ];
-        assert_eq!(named_peers(link), peers);
-        assert!(named_peers("film.torrent").is_empty());
+impl FileFilm {
+    /// `subtitles` are the files of subtitles that belong to it, with their
+    /// languages where known.
+    pub fn open(path: &Path, subtitles: Vec<(PathBuf, Option<String>)>) -> anyhow::Result<Self> {
+        let size = std::fs::metadata(path)
+            .with_context(|| format!("cannot open {}", path.display()))?
+            .len();
+        Ok(Self {
+            path: path.into(),
+            name: file_name(path),
+            size,
+            subtitles,
+        })
+    }
+}
+
+impl Film for FileFilm {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn open(&self, _main: bool) -> anyhow::Result<Box<dyn Cursor>> {
+        let file = File::open(&self.path)
+            .with_context(|| format!("cannot open {}", self.path.display()))?;
+        Ok(Box::new(FileCursor {
+            file,
+            stopped: Arc::default(),
+        }))
+    }
+
+    fn figures(&self, _starving: bool) -> Figures {
+        Figures {
+            summary: "All of it is downloaded".into(),
+            verified: self.size,
+            size: self.size,
+            ..Figures::default()
+        }
+    }
+
+    fn subtitles(&self, _cancel: &Cancel, found: &mut dyn FnMut(Subtitle)) {
+        for (path, language) in &self.subtitles {
+            if let Ok(body) = std::fs::read(path) {
+                found(Subtitle {
+                    name: file_name(path),
+                    language: language.clone(),
+                    body,
+                });
+            }
+        }
+    }
+}
+
+struct FileCursor {
+    file: File,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Read for FileCursor {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stopped.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("reading was cancelled"));
+        }
+        self.file.read(buf)
+    }
+}
+
+impl Seek for FileCursor {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+impl Cursor for FileCursor {
+    /// A file never waits for long, so there is nothing to nudge.
+    fn halt(&self) -> Halt {
+        let stopped = self.stopped.clone();
+        Halt::new(|| {}, move || stopped.store(true, Ordering::Relaxed))
     }
 }

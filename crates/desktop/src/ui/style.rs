@@ -5,7 +5,8 @@ use gpui::{
     AnyElement, App, Bounds, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
     LayoutId, Pixels, Role, SharedString, Stateful, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
-pub use torflix_app::status::{Tone, duration};
+pub use torflix_app::status::Tone;
+pub use torflix_app::words::{left, rate, size};
 
 use crate::ui::home::button_style;
 use crate::ui::icons::{Icon, icon};
@@ -384,48 +385,6 @@ pub fn progress_said(
         .aria_max_numeric_value(100.)
 }
 
-/// A size: "1.4 GB", "350 MB". Every size and rate the app shows is
-/// decimal, a GB being a thousand MB, as drives and release pages count
-/// them, so the same amount reads the same wherever it is shown.
-pub fn size(bytes: u64) -> String {
-    let b = bytes as f64;
-    // What would round to "1000 MB" is a GB.
-    if b >= 999.5e6 {
-        format!("{:.1} GB", b / 1e9)
-    } else {
-        format!("{:.0} MB", b / 1e6)
-    }
-}
-
-/// A transfer rate, from bits per second: "2.4 MB/s", "350 kB/s".
-pub fn rate(bits_per_second: u64) -> String {
-    let bytes = bits_per_second as f64 / 8.;
-    if bytes >= 999_500. {
-        format!("{:.1} MB/s", bytes / 1e6)
-    } else {
-        format!("{:.0} kB/s", bytes / 1e3)
-    }
-}
-
-/// How long what is left takes at this rate, in bits a second, when that
-/// is worth saying: "about 8 min left", "under a minute left". Nothing for
-/// a trickle, or for an estimate of a day or more.
-pub fn left(bytes: u64, bits_per_second: u64) -> Option<String> {
-    if bits_per_second < 8_000 {
-        return None;
-    }
-    let seconds = bytes as f64 * 8. / bits_per_second as f64;
-    if seconds >= 86_400. {
-        return None;
-    }
-    let time = duration(seconds);
-    Some(if time.starts_with("under") {
-        format!("{time} left")
-    } else {
-        format!("about {time} left")
-    })
-}
-
 /// Where keyed elements were last laid out.
 pub type Laid = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, Bounds<Pixels>>>>;
 
@@ -475,6 +434,7 @@ pub fn tip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::status::duration;
 
     #[test]
     fn a_picture_is_hidden_from_readers() {

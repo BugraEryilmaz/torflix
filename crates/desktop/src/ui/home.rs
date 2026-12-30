@@ -913,6 +913,7 @@ impl Shell {
         shell.listen_background(window, cx);
         shell.listen_sync(window, cx);
         shell.listen_updates(window, cx);
+        shell.serve_phones(window, cx);
         shell.follow_the_day(window, cx);
         shell.follow_programs(cx);
         // A control with the keys can go while they are on it (the card
@@ -2073,6 +2074,7 @@ impl Shell {
         if let Some(syncer) = &self.syncer {
             drop(syncer.stop());
         }
+        let phones = self.settings_page.phones.take();
         let store = self.store.clone();
         let updater = self.updater.take();
         if let Some(updater) = &updater {
@@ -2090,6 +2092,10 @@ impl Shell {
         cx.spawn(async move |_, cx| {
             if let Some(stopped) = stopped {
                 stopped.await;
+            }
+            // A film open for a phone leaves its place in the cache in order.
+            if phones.is_some() {
+                cx.background_spawn(async move { drop(phones) }).await;
             }
             store.close().await;
             log::info!("Closed cleanly");

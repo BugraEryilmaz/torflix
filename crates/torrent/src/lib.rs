@@ -23,6 +23,7 @@ pub use held::Held;
 pub use space::free_space;
 pub use torflix_core::policy::torrent::TorrentFile;
 
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
@@ -122,7 +123,7 @@ enum Discovery {
 }
 
 /// A torrent's metadata, resolved from a magnet link or read from a file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metainfo {
     /// Lowercase hex SHA-1 of the info dictionary.
     pub info_hash: String,

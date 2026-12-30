@@ -12,6 +12,7 @@ license = "GPL-3.0-or-later"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
 torflix-app = { path = "../app" }
+torflix-companion = { path = "../companion" }
 torflix-catalog = { path = "../catalog" }
 torflix-core = { path = "../core" }
 torflix-player = { path = "../player" }
@@ -28,6 +29,8 @@ jiff = "0.2"
 log = "0.4"
 # Decodes the tray icon, and frames generated poster art for GPUI.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# The picture a phone scans to pair.
+qrcodegen = "1.8"
 raw-window-handle = "0.6"
 semver = "1"
 serde = { version = "1", features = ["derive"] }

@@ -37,7 +37,7 @@ const CAPS_MAX_BYTES: u64 = 1 << 20;
 
 /// A catalog whose IDs name a series, in the order they are asked by: those
 /// that indexers most often state on their releases come first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IdKind {
     Tvdb,
     Tmdb,
@@ -61,7 +61,7 @@ impl IdKind {
 }
 
 /// The ID of a series. IMDb's is kept without its "tt".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SeriesId {
     pub kind: IdKind,
     pub number: u64,

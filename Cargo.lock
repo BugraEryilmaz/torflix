@@ -7033,6 +7033,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quanta"
 version = "0.12.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9049,11 +9055,13 @@ dependencies = [
  "keyring",
  "log",
  "notify-rust",
+ "postcard",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "torflix-catalog",
+ "torflix-companion",
  "torflix-core",
  "torflix-media",
  "torflix-player",
@@ -9094,7 +9102,6 @@ dependencies = [
  "anyhow",
  "data-encoding",
  "iroh",
- "percent-encoding",
  "postcard",
  "rand 0.9.5",
  "serde",
@@ -9134,6 +9141,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-media-player",
  "objc2-quartz-core 0.3.2",
+ "qrcodegen",
  "raw-window-handle",
  "rusqlite",
  "semver",
@@ -9142,6 +9150,7 @@ dependencies = [
  "tempfile",
  "torflix-app",
  "torflix-catalog",
+ "torflix-companion",
  "torflix-core",
  "torflix-player",
  "torflix-providers",
@@ -9299,6 +9308,7 @@ dependencies = [
  "librqbit",
  "percent-encoding",
  "reqwest",
+ "serde",
  "sha1_smol",
  "tempfile",
  "tokio",

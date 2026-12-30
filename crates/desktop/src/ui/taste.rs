@@ -4,7 +4,6 @@
 //! card. Settings › Recommendations chooses the model file and brings in
 //! histories from other services.
 
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::{
@@ -13,8 +12,7 @@ use gpui::{
 };
 use torflix_core::catalog::{TitleKind, ids};
 use torflix_core::policy::follow::Number;
-use torflix_core::policy::suggest::Key;
-use torflix_core::policy::taste::{Opinion, RATINGS, SERIES_TRIED, rating_name};
+use torflix_core::policy::taste::{RATINGS, SERIES_TRIED, rating_name};
 use torflix_core::settings::{Explore, Format};
 use torflix_core::{ProfileId, WorkId};
 use torflix_recommend::About;
@@ -22,6 +20,7 @@ use torflix_store::{Mark, MarkCount, TitleRef, What};
 
 use crate::history;
 use crate::recommend;
+pub(crate) use crate::taste::{Marks, TurnDown};
 use crate::ui::home::{Page, Shell};
 use crate::ui::knowing::View;
 use crate::ui::menu::{Command, MenuItem};
@@ -50,98 +49,15 @@ impl Rated {
     }
 }
 
-/// Why a suggestion is turned down. Only a dislike counts against titles
-/// like it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TurnDown {
-    NotNow,
-    Seen,
-    Hide,
-    Dislike,
-}
-
-/// Days a title is not suggested for after "Not now".
-const NOT_NOW_DAYS: u32 = 30;
-
-impl TurnDown {
-    pub(crate) fn items() -> Vec<MenuItem> {
-        let item = |label, key, why| MenuItem::new(label, Some(key), Command::TurnDown(why));
-        vec![
-            item("Not now: ask again in a month", "N", Self::NotNow),
-            item("I have seen it", "S", Self::Seen),
-            item("Hide this title", "H", Self::Hide),
-            item("I dislike it: fewer like this", "D", Self::Dislike),
-        ]
-    }
-
-    /// The mark it leaves.
-    fn mark(self, kind: TitleKind) -> (What, u32) {
-        match (self, kind) {
-            (Self::NotNow, _) => (What::Later, NOT_NOW_DAYS),
-            // Nobody counted the episodes: enough not to be a first try.
-            (Self::Seen, TitleKind::Series) => (What::Seen, SERIES_TRIED),
-            (Self::Seen, TitleKind::Movie) => (What::Seen, 1),
-            (Self::Hide, _) => (What::Hidden, 1),
-            (Self::Dislike, _) => (What::Opinion, Opinion::Disliked.value()),
-        }
-    }
-
-    fn done(self, name: &str) -> String {
-        let done = match self {
-            Self::NotNow => format!("“{name}” will not be suggested for {NOT_NOW_DAYS} days"),
-            Self::Seen => format!("Marked “{name}” as seen"),
-            Self::Hide => format!("Hid “{name}”"),
-            Self::Dislike => format!("Fewer suggestions like “{name}”"),
-        };
-        format!("{done}. U takes it back.")
-    }
-}
-
-/// The active profile's marks, for the pages to show.
-#[derive(Default)]
-pub(crate) struct Marks {
-    pub ratings: HashMap<(Key, Option<Number>), u8>,
-    /// What was said in a word of titles, rated or not.
-    pub opinions: HashMap<Key, Opinion>,
-    pub seen: HashSet<Key>,
-    /// Stopped, and not watched again since.
-    pub stopped: HashSet<Key>,
-    /// Not to be suggested again.
-    pub hidden: HashSet<Key>,
-}
-
-impl Marks {
-    pub(crate) fn of(marks: Vec<Mark>, stopped: HashSet<Key>) -> Self {
-        let mut all = Self {
-            stopped,
-            ..Self::default()
-        };
-        for mark in marks.into_iter().filter(|m| m.value > 0) {
-            match mark.what {
-                What::Rating => {
-                    let rating = mark.value.min(u32::from(*RATINGS.end())) as u8;
-                    all.ratings.insert((mark.key, mark.episode), rating);
-                }
-                What::Seen => {
-                    all.seen.insert(mark.key);
-                }
-                What::Opinion => {
-                    if let Some(opinion) = Opinion::of(mark.value) {
-                        all.opinions.insert(mark.key, opinion);
-                    }
-                }
-                What::Hidden => {
-                    all.hidden.insert(mark.key);
-                }
-                What::Stopped | What::Later | What::Follow | What::Watchlist | What::Favorite => {}
-            }
-        }
-        all
-    }
-
-    pub(crate) fn rating(&self, title: Key, episode: Option<Number>) -> Option<u8> {
-        self.ratings.get(&(title, episode)).copied()
-    }
+/// What turning a suggestion down offers.
+pub(crate) fn turn_down_items() -> Vec<MenuItem> {
+    let item = |label, key, why| MenuItem::new(label, Some(key), Command::TurnDown(why));
+    vec![
+        item("Not now: ask again in a month", "N", TurnDown::NotNow),
+        item("I have seen it", "S", TurnDown::Seen),
+        item("Hide this title", "H", TurnDown::Hide),
+        item("I dislike it: fewer like this", "D", TurnDown::Dislike),
+    ]
 }
 
 /// What the rating menu offers for a title or an episode.
@@ -498,7 +414,7 @@ impl Shell {
         let Some(title) = self.turning_down.take() else {
             return;
         };
-        self.notice = why.done(&title.name).into();
+        self.notice = format!("{}. U takes it back.", why.done(&title.name)).into();
         self.turned_down.push((title.clone(), why));
         self.say(title, why, true, window, cx);
     }

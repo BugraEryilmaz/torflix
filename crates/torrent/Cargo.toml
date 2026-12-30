@@ -13,6 +13,7 @@ librqbit = { version = "=9.1.0", default-features = false, features = ["default-
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
 tokio-util = "0.7"
 anyhow = "1"
+serde = { version = "1", features = ["derive"] }
 futures = "0.3"
 percent-encoding = "2"
 # Web seeds. The same TLS backend librqbit already uses.

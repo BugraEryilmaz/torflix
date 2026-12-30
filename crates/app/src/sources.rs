@@ -1411,7 +1411,7 @@ impl Drop for Ahead {
 }
 
 /// What [`choose`] reports while it works, for the viewer.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Step {
     /// This many releases have been asked for their torrents so far.
     Asking(usize),
@@ -1427,7 +1427,7 @@ pub enum Step {
 }
 
 /// The release [`choose`] settled on, read and measured.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Picked {
     /// Index into the candidates.
     pub index: usize,
@@ -1437,7 +1437,7 @@ pub struct Picked {
     pub verified: Verified,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Chosen {
     Play(Picked),
     /// Nothing can play now: why, in the viewer's words.

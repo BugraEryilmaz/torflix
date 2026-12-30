@@ -4,6 +4,7 @@
 
 use crate::policy::names::episode_in;
 use crate::settings::{LANGUAGES, normalize_language};
+use serde::{Deserialize, Serialize};
 
 /// Containers the player opens.
 pub const VIDEO: &[&str] = &["mkv", "mp4"];
@@ -18,7 +19,7 @@ pub const SIDECAR_MAX_BYTES: u64 = 4 << 20;
 pub const SIDECARS_MAX: usize = 16;
 
 /// One entry of a torrent's file list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TorrentFile {
     /// Path inside the torrent, joined with `/`.
     pub path: String,

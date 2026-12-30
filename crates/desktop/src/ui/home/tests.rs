@@ -5864,6 +5864,7 @@ mod motion;
 mod offers;
 mod offline;
 mod perf;
+mod phones;
 mod pictures;
 mod programs;
 mod rate;

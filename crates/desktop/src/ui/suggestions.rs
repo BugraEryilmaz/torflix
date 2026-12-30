@@ -16,7 +16,7 @@ use crate::recommend;
 use crate::ui::home::Shell;
 use crate::ui::library::{Open, cached_artwork};
 use crate::ui::settings::TMDB;
-use crate::ui::taste::TurnDown;
+use crate::ui::taste::turn_down_items;
 
 /// Suggestions are made on GPUI's threads.
 pub(crate) struct Host(pub gpui::BackgroundExecutor);
@@ -496,7 +496,7 @@ impl Shell {
             gpui::point(b.left() + gpui::px(24.), b.top() + gpui::px(24.))
         });
         self.turning_down = Some(open.title);
-        self.open_menu(at, TurnDown::items(), window, cx);
+        self.open_menu(at, turn_down_items(), window, cx);
     }
 
     /// U on Home: take the last such answer back.

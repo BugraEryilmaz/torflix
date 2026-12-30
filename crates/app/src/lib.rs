@@ -7,21 +7,26 @@ use std::path::PathBuf;
 
 pub mod background;
 pub mod downloads;
+pub mod films;
 pub mod history;
 pub mod home;
 pub mod matching;
+pub mod phones;
 pub mod platform;
 pub mod recommend;
 pub mod seasons;
+pub mod series;
 pub mod sources;
 pub mod status;
 pub mod subtitles;
 pub mod sync;
+pub mod taste;
 #[cfg(all(test, windows))]
 #[path = "../../torrent/src/test_start.rs"]
 mod test_start;
 pub mod torrents;
 pub mod trailers;
+pub mod words;
 
 /// The credential name of the TMDB API read access token.
 pub const TMDB: &str = "tmdb";

@@ -2,8 +2,10 @@
 //! to leave a failing one alone. A provider in its cooldown is skipped and
 //! reported, so one slow or broken provider never holds up a search.
 
+use serde::{Deserialize, Serialize};
+
 /// How a call ended, in the terms health needs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Ok,
     /// Wrong or missing key. No retry helps until Settings change.

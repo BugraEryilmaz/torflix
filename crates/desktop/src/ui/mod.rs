@@ -24,6 +24,7 @@ pub mod media_keys;
 pub mod menu;
 pub mod motion;
 pub mod nav;
+pub mod phone_settings;
 pub mod playback;
 pub mod poster;
 pub mod preview;

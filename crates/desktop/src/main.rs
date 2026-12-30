@@ -21,8 +21,8 @@ mod updates;
 
 // What Torflix does without a window. The pages find it where they do.
 use torflix_app::{
-    Config, background, downloads, history, is_torrent, matching, recommend, seasons, sources,
-    subtitles, sync, torrents, trailers,
+    Config, background, downloads, history, is_torrent, matching, recommend, seasons, series,
+    sources, subtitles, sync, taste, torrents, trailers, words,
 };
 
 use platform::credentials::Credentials;

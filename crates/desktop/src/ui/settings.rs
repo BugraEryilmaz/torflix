@@ -68,11 +68,12 @@ pub enum Category {
     Accounts,
     Following,
     Sync,
+    Phones,
     Device,
 }
 
 impl Category {
-    pub const ALL: [Category; 8] = [
+    pub const ALL: [Category; 9] = [
         Category::Playback,
         Category::Home,
         Category::Recommendations,
@@ -80,6 +81,7 @@ impl Category {
         Category::Accounts,
         Category::Following,
         Category::Sync,
+        Category::Phones,
         Category::Device,
     ];
 
@@ -92,6 +94,7 @@ impl Category {
             Category::Accounts => "Accounts and keys",
             Category::Following => "Following",
             Category::Sync => "Sync",
+            Category::Phones => "Phones",
             Category::Device => "This device",
         }
     }
@@ -106,6 +109,7 @@ impl Category {
             Category::Accounts => "TMDB, subtitle sites",
             Category::Following => "New episodes, saving ahead",
             Category::Sync => "Watch progress across devices",
+            Category::Phones => "Watch on an iPhone through this",
             Category::Device => "Cache, downloads, updates",
         }
     }
@@ -119,6 +123,7 @@ impl Category {
             Category::Accounts => "settings-tab-accounts",
             Category::Following => "settings-tab-following",
             Category::Sync => "settings-tab-sync",
+            Category::Phones => "settings-tab-phones",
             Category::Device => "settings-tab-device",
         }
     }
@@ -163,6 +168,7 @@ pub struct SettingsPage {
     pub subtitle_status: SharedString,
     pub sources: SourceFields,
     pub sync: crate::ui::sync_settings::SyncPanel,
+    pub phones: crate::ui::phone_settings::PhonePanel,
     pub(crate) taste: crate::ui::taste::TastePanel,
     /// The limit being typed in, beside its presets.
     pub(crate) custom: Option<Custom>,
@@ -289,6 +295,7 @@ impl SettingsPage {
             subtitle_status: SharedString::default(),
             sources: SourceFields::new(cx),
             sync: crate::ui::sync_settings::SyncPanel::new(cx),
+            phones: crate::ui::phone_settings::PhonePanel::new(cx),
             taste: Default::default(),
             custom: None,
             custom_field: Field::new(cx.focus_handle(), 8, false),
@@ -2386,6 +2393,7 @@ impl Shell {
             Category::Accounts => vec![self.keys_section(window, cx).into_any_element()],
             Category::Following => vec![self.following_section(cx).into_any_element()],
             Category::Sync => vec![self.sync_section(window, cx).into_any_element()],
+            Category::Phones => vec![self.phones_section(window, cx).into_any_element()],
             Category::Device => vec![
                 self.device_section(window, cx).into_any_element(),
                 self.updates_section(cx).into_any_element(),

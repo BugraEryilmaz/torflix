@@ -697,6 +697,41 @@ pub struct DeviceSettings {
     pub pause_on_fullscreen: bool,
     /// How new versions of Torflix arrive.
     pub updates: UpdateMode,
+    pub phones: Phones,
+}
+
+/// Films for the phones that are paired with this computer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Phones {
+    pub on: bool,
+    pub reach: PhoneReach,
+    /// The address of the viewer's own relay.
+    pub relay: String,
+    /// The UDP port it had last, where phones look for it first. Zero before
+    /// it had one.
+    pub port: u16,
+    pub paired: Vec<PairedPhone>,
+}
+
+/// From where a paired phone reaches this computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneReach {
+    /// From anywhere, through public relays where no direct way is found.
+    #[default]
+    Anywhere,
+    /// From anywhere, through the viewer's own relay.
+    OwnRelay,
+    /// From the same local network only.
+    Nearby,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedPhone {
+    /// The public half of its key.
+    pub id: String,
+    pub name: String,
 }
 
 /// How Torflix looks for and fetches new versions of itself.
@@ -735,6 +770,7 @@ impl Default for DeviceSettings {
             pause_on_battery: true,
             pause_on_fullscreen: false,
             updates: UpdateMode::Automatic,
+            phones: Phones::default(),
         }
     }
 }

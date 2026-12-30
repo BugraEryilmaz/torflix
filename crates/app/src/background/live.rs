@@ -3,7 +3,7 @@
 //! and feed addresses come from the credential store through the window,
 //! which updates them when Settings change.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use torflix_core::DeviceSettings;
@@ -24,6 +24,7 @@ struct Keys {
     tmdb: Option<String>,
     saved: sources::Saved,
     device: DeviceSettings,
+    subtitles: torflix_providers::subtitles::Keys,
 }
 
 pub struct Live {
@@ -47,7 +48,45 @@ impl Live {
             tmdb: credentials.get(TMDB).filter(|k| !k.trim().is_empty()),
             saved: sources::Saved::load(credentials),
             device: device.clone(),
+            subtitles: crate::subtitles::keys(credentials),
         };
+    }
+
+    pub fn http(&self) -> &Arc<Http> {
+        &self.http
+    }
+
+    /// This device's settings now.
+    pub fn device(&self) -> DeviceSettings {
+        self.keys.lock().unwrap().device.clone()
+    }
+
+    pub fn tmdb(&self) -> Option<String> {
+        self.keys.lock().unwrap().tmdb.clone()
+    }
+
+    pub fn saved(&self) -> sources::Saved {
+        self.keys.lock().unwrap().saved.clone()
+    }
+
+    pub fn subtitles(&self) -> torflix_providers::subtitles::Keys {
+        self.keys.lock().unwrap().subtitles.clone()
+    }
+
+    /// Search the enabled providers but those named in `skip`. Events come
+    /// as they answer.
+    pub fn searching(&self, request: Request, skip: Vec<String>) -> mpsc::Receiver<SearchEvent> {
+        let enabled = {
+            let keys = self.keys.lock().unwrap();
+            sources::sources(&keys.device, &keys.saved)
+        };
+        search::search(
+            self.http.clone(),
+            enabled,
+            request,
+            SEARCH_DEADLINE,
+            move |provider| skip.iter().any(|s| s == provider),
+        )
     }
 
     /// Look a title up by its TMDB number. `None` without a TMDB token.
@@ -78,21 +117,10 @@ impl Providers for Live {
     }
 
     fn search(&self, request: &Request, skip: &[String]) -> Vec<SearchEvent> {
-        let enabled = {
-            let keys = self.keys.lock().unwrap();
-            sources::sources(&keys.device, &keys.saved)
-        };
-        let skip = skip.to_vec();
-        search::search(
-            self.http.clone(),
-            enabled,
-            request.clone(),
-            SEARCH_DEADLINE,
-            move |provider| skip.iter().any(|s| s == provider),
-        )
-        .into_iter()
-        .take_while(|event| !matches!(event, SearchEvent::Done))
-        .collect()
+        self.searching(request.clone(), skip.to_vec())
+            .into_iter()
+            .take_while(|event| !matches!(event, SearchEvent::Done))
+            .collect()
     }
 
     fn feeds(&self) -> Vec<String> {
