@@ -167,6 +167,7 @@ impl Torflix {
     pub fn pause_background(&self, paused: bool) -> Result<()> {
         self.0
             .change_device(move |device| device.background_paused = paused)?;
+        self.0.seek_wanted();
         self.0.changed(Change::Activity);
         Ok(())
     }

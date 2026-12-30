@@ -1,6 +1,6 @@
 //! Settings › Phones, with a server that answers on this computer alone.
 
-use torflix_app::phones::{News, Start as Serve};
+use torflix_app::phones::{News, Start as Serve, relay_token};
 use torflix_companion::{Invite, Link, Reach, new_key};
 use torflix_core::settings::PhoneReach;
 use torflix_torrent::Cancel;
@@ -109,7 +109,7 @@ fn a_relay_of_ones_own_is_asked_for(cx: &mut TestAppContext) {
         assert_eq!(phones.reach, PhoneReach::OwnRelay);
         assert_eq!(phones.relay, "https://relay.example.org");
         assert_eq!(
-            s.credentials.get(torflix_app::phones::RELAY).as_deref(),
+            relay_token("https://relay.example.org", &s.credentials).as_deref(),
             Some("hush")
         );
         assert!(s.settings_page.phones.token.text.is_empty());
@@ -123,6 +123,7 @@ fn a_relay_of_ones_own_is_asked_for(cx: &mut TestAppContext) {
     click(cx, "phones-save");
     shell.read_with(cx, |s, _| {
         assert_eq!(s.device.phones.relay, "https://other.example.org");
-        assert_eq!(s.credentials.get(torflix_app::phones::RELAY), None);
+        assert_eq!(relay_token(&s.device.phones.relay, &s.credentials), None);
+        assert!(!s.settings_page.phones.token_saved);
     });
 }

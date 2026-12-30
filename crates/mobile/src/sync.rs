@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use torflix_app::sync::{Command, DEFAULT_SERVER, credential_name, summary};
 use torflix_core::ProfileId;
 use torflix_store::{Conflict, SyncLink};
-use torflix_sync_client::Client;
+use torflix_sync_client::{Client, Error};
 
 use crate::core::{Change, Inner, Torflix, lock};
 use crate::{Result, failed, said};
@@ -70,7 +70,13 @@ fn place(position_ms: u64, watched: bool) -> String {
     match (position_ms, watched) {
         (0, true) => "watched".into(),
         (0, false) => "not watched".into(),
-        (at, _) => format!("at {}", torflix_app::status::duration(at as f64 / 1000.)),
+        (at, watched) => {
+            let at = torflix_app::status::duration(at as f64 / 1000.);
+            match watched {
+                true => format!("watched, at {at}"),
+                false => format!("at {at}"),
+            }
+        }
     }
 }
 
@@ -224,7 +230,8 @@ impl Inner {
         .map_err(sync_said)?;
         if let Some(link) = self.read(move |r| r.sync_link(profile))?
             && (link.server.as_str(), &link.space) == (server, &paired.space)
-            && self.client_of(&link).is_ok_and(|c| c.devices().is_ok())
+            && let Ok(client) = self.client_of(&link)
+            && !matches!(client.devices(), Err(Error::Revoked))
         {
             // It is in there already, with nothing to go over again.
             let new = Client::new(server, Some(paired.credential));

@@ -109,7 +109,7 @@ impl Category {
             Category::Accounts => "TMDB, subtitle sites",
             Category::Following => "New episodes, saving ahead",
             Category::Sync => "Watch progress across devices",
-            Category::Phones => "Watch on an iPhone through this",
+            Category::Phones => "Films on your iPhone",
             Category::Device => "Cache, downloads, updates",
         }
     }

@@ -486,6 +486,14 @@ fn a_phone_with_a_computer() {
     app.woke();
     let gone = app.play_work(saved.work.unwrap(), false, &opening);
     assert!(matches!(gone, Err(PhoneError::Failed(_))));
+    // A download waits for it, and does not fail.
+    let id = app.downloads().unwrap().rows[0].id;
+    app.remove_download(id).unwrap();
+    page.download().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let row = app.downloads().unwrap().rows.pop().unwrap();
+    assert_eq!(row.state, DownloadState::Queued, "{}", row.status);
+    assert!(row.status.starts_with("Waits for "), "{}", row.status);
 
     // Another computer has another file under the same number.
     let other = tempfile::tempdir().unwrap();

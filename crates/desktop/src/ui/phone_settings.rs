@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use gpui::{Context, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px, rgb, size};
 use qrcodegen::{QrCode, QrCodeEcc};
 use torflix_app::films::Join;
-use torflix_app::phones::{self, News, RELAY, Start};
+use torflix_app::phones::{self, News, Start};
 use torflix_companion::{Phone, Server};
 use torflix_core::ProfileId;
 use torflix_core::settings::{PairedPhone, PhoneReach};
@@ -40,7 +40,7 @@ pub struct PhonePanel {
     pub(crate) status: SharedString,
     pub relay: Field,
     pub token: Field,
-    token_saved: bool,
+    pub(crate) token_saved: bool,
     looking: bool,
 }
 
@@ -149,7 +149,9 @@ impl Shell {
         let panel = &mut self.settings_page.phones;
         let before = panel.take();
         panel.problem = None;
-        panel.token_saved = self.credentials.has(RELAY);
+        let wanted = &self.device.phones;
+        panel.token_saved = wanted.reach == PhoneReach::OwnRelay
+            && phones::relay_token(&wanted.relay, &self.credentials).is_some();
         if panel.relay.text.is_empty() {
             panel.relay.text = self.device.phones.relay.clone();
         }
@@ -366,15 +368,7 @@ impl Shell {
             return;
         }
         if !token.trim().is_empty() {
-            self.credentials.set(RELAY, token.trim());
-        } else if relay != self.device.phones.relay
-            && let Err(e) = self.credentials.delete(RELAY)
-        {
-            // The token of one relay is nobody else's business.
-            self.settings_page.phones.problem =
-                Some(format!("The old relay's token could not be removed: {e}").into());
-            cx.notify();
-            return;
+            phones::save_relay_token(&relay, token.trim(), &mut self.credentials);
         }
         self.change_device(|d| d.phones.relay = relay, window, cx);
         self.reach_phones(PhoneReach::OwnRelay, window, cx);

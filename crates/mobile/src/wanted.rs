@@ -71,16 +71,11 @@ impl Inner {
             if seasons::due(&saved, now).is_none_or(|at| at > now) {
                 continue;
             }
-            let page = TitlePage::unseen(self.clone(), saved, next.episode);
+            let page = TitlePage::unseen(self.clone(), saved, next.episode, next.profile);
             match page.find_to_download(&Cancel::new()) {
                 Ok(()) => {
                     let root = downloads::root(&self.device());
-                    self.read(move |r| {
-                        let waiting = r.wanted_downloads()?.into_iter();
-                        let same = waiting.filter(|w| w.profile == next.profile && w.catalog == id);
-                        let numbers: Vec<_> = same.map(|w| w.episode).collect();
-                        seasons::ask(r, next.profile, id, &numbers, &root).map(drop)
-                    })?;
+                    self.read(move |r| seasons::settle(r, &root))?;
                     self.pump();
                     self.changed(Change::Downloads);
                 }

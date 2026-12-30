@@ -16,7 +16,7 @@ use torflix_core::policy::follow::{FILM, Number};
 use torflix_core::policy::health::{Health, Outcome};
 use torflix_core::policy::release::{Candidate, Ranked, Tier, Verified, merge, rank};
 use torflix_core::policy::torrent::videos;
-use torflix_core::{WorkId, WorkKind};
+use torflix_core::{ProfileId, WorkId, WorkKind};
 use torflix_providers::meta;
 use torflix_providers::search::{Event as Found, manual};
 use torflix_store::{CatalogLink, SavedCatalog, TitleRef};
@@ -213,8 +213,13 @@ struct State {
 pub struct TitlePage {
     core: Arc<Inner>,
     listener: Arc<dyn PageListener>,
+    /// It is no page: this profile waits for the title to be downloaded.
+    waits: Option<ProfileId>,
     state: Mutex<State>,
 }
+
+/// The viewer gave up on a download while a source was looked for.
+pub(crate) const NOBODY_WAITS: &str = "Nobody waits for it any more";
 
 /// What tells a source from every other of the list.
 fn key_of(candidate: &Candidate) -> String {
@@ -234,7 +239,7 @@ impl Torflix {
         let core = self.0.clone();
         let (catalog, fresh) = core.saved_title(&target)?;
         let episode = target.number().and_then(|n| place_of(&catalog, n));
-        let page = TitlePage::new(core, catalog, episode, listener);
+        let page = TitlePage::new(core, catalog, episode, listener, None);
         page.touch();
         if !fresh {
             page.refresh();
@@ -949,9 +954,11 @@ impl TitlePage {
         catalog: Arc<SavedCatalog>,
         episode: Option<usize>,
         listener: Arc<dyn PageListener>,
+        waits: Option<ProfileId>,
     ) -> Arc<Self> {
         Arc::new(Self {
             listener,
+            waits,
             state: Mutex::new(State {
                 episode,
                 search: None,
@@ -966,15 +973,16 @@ impl TitlePage {
         })
     }
 
-    /// A title no screen shows, to find a source of this episode, or of
-    /// the film.
+    /// A title no screen shows, to find a source of this episode, or of the
+    /// film, for a profile that waits for it.
     pub(crate) fn unseen(
         core: Arc<Inner>,
         catalog: Arc<SavedCatalog>,
         number: Number,
+        profile: ProfileId,
     ) -> Arc<Self> {
         let episode = place_of(&catalog, number);
-        Self::new(core, catalog, episode, Arc::new(Nobody))
+        Self::new(core, catalog, episode, Arc::new(Nobody), Some(profile))
     }
 
     /// Find a source and keep it as the title's: the computer's own
@@ -1231,9 +1239,13 @@ impl TitlePage {
         };
         self.says("Opening your computer's copy");
         let name = sources::work_title(title, episode.map(|at| &catalog.episodes[at]));
-        let kept = self
-            .core
-            .keep_copy(&there, &copy, Some((link, name)), cancel);
+        let kept = self.core.keep_copy(
+            &there,
+            &copy,
+            Some((link, name)),
+            self.waits.is_some(),
+            cancel,
+        );
         kept.map(Some)
     }
 
@@ -1440,7 +1452,12 @@ impl TitlePage {
         let name = sources::work_title(&catalog.title, episode.map(|at| &catalog.episodes[at]));
         let source = sources::new_source(candidate, metainfo, file)
             .ok_or_else(|| said("It has no such file"))?;
+        let waited = self.waits.is_some();
         self.core.read(move |r| {
+            if waited {
+                let kept = seasons::save_found(r, &link, &name, &source)?;
+                return kept.ok_or_else(|| anyhow::anyhow!(NOBODY_WAITS));
+            }
             let work = r.add_catalog_torrent(&link, &name, &source)?.work().id;
             let hash = &source.torrent.info_hash;
             Ok(r.use_source(work, hash, source.torrent.file)?.id)
@@ -1466,7 +1483,12 @@ impl TitlePage {
     }
 
     fn rerank(&self, state: &mut State) {
-        let mut prefs = sources::preferences(&self.core.settings());
+        let settings = match self.waits {
+            // Not always the profile in use.
+            Some(profile) => self.core.read(move |r| r.profile_settings(profile)),
+            None => Ok(self.core.settings()),
+        };
+        let mut prefs = sources::preferences(&settings.unwrap_or_default());
         let want = sources::want(&state.catalog.title);
         if let Some(search) = state.search.as_mut() {
             prefs.trusted = search.trusted.clone();

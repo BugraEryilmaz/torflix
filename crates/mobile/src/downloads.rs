@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use torflix_app::downloads::{self, Holding, Stopped, copy_said, doing, plain_error};
-use torflix_app::films::What;
+use torflix_app::films::{Finder, What};
 use torflix_app::{series, words};
 use torflix_core::policy::download::{Removal, State};
 use torflix_core::{ProfileId, WorkId};
@@ -161,6 +161,13 @@ impl Torflix {
         let folder = downloads::root(&device);
         let free = torflix_torrent::free_space(&folder).unwrap_or(0);
         let allowed = self.0.may_transfer() || self.0.way.is_paired();
+        let waits = match self.0.may_transfer() {
+            true => None,
+            false => self.computer().map_or(
+                Some("Waits until this phone may torrent, or is paired with a computer".into()),
+                |c| (!c.answers).then(|| format!("Waits for {} to answer", c.name)),
+            ),
+        };
         let queue = lock(&self.0.queue);
         let mine = all.iter().filter(|d| d.kept_by(profile));
         Ok(Downloads {
@@ -168,7 +175,11 @@ impl Torflix {
                 .map(|d| {
                     let live = queue.live.as_ref().filter(|(id, _)| *id == d.id);
                     let known = d.work.and_then(|work| titles.get(&work));
-                    row(d, live.map(|(_, live)| live), known)
+                    let mut row = row(d, live.map(|(_, live)| live), known);
+                    if let (DownloadState::Queued, Some(why)) = (row.state, &waits) {
+                        row.status = why.clone();
+                    }
+                    row
                 })
                 .collect(),
             waiting: wanted
@@ -320,8 +331,26 @@ impl Inner {
                     });
                     queue.live = None;
                 }
+                let (finder, by_computer) = match inner.finder(&cancel) {
+                    Ok(found) => found,
+                    // It stays in the queue, with those after it.
+                    Err(PhoneError::TransfersOff(why)) => {
+                        log::info!("Downloads wait: {why}");
+                        break;
+                    }
+                    Err(e) => {
+                        let why = match e {
+                            PhoneError::Cancelled => Stopped::Cancelled,
+                            why => Stopped::Failed(why.to_string()),
+                        };
+                        match inner.ended(&next, Err(why)) {
+                            true => continue,
+                            false => break,
+                        }
+                    }
+                };
                 let _ = inner.set_download(next.id, State::Running);
-                let ended = inner.fetch(&next, &cancel);
+                let ended = inner.fetch(&next, &*finder, by_computer, &cancel);
                 if !inner.ended(&next, ended) {
                     break;
                 }
@@ -336,7 +365,13 @@ impl Inner {
         all.into_iter().find(|d| d.state == State::Queued)
     }
 
-    fn fetch(&self, next: &Download, cancel: &Cancel) -> Result<(), Stopped> {
+    fn fetch(
+        &self,
+        next: &Download,
+        finder: &dyn Finder,
+        by_computer: bool,
+        cancel: &Cancel,
+    ) -> Result<(), Stopped> {
         let mut holding = (Holding::new(Instant::now()), Some(self.background.hold()));
         let (mut told, mut saved) = (Instant::now() - REPORT, Instant::now());
         let id = next.id;
@@ -357,15 +392,12 @@ impl Inner {
                 drop(self.store.run(move |r| r.download_progress(id, done)));
             }
         };
-        let (finder, by_computer) = self.finder(cancel).map_err(|e| match e {
-            PhoneError::Cancelled => Stopped::Cancelled,
-            why => Stopped::Failed(why.to_string()),
-        })?;
+        if !by_computer && let Some(job) = &mut lock(&self.queue).job {
+            // Before the settings are read: they may forbid it by then.
+            job.own = true;
+        }
         let device = self.device();
         if !by_computer {
-            if let Some(job) = &mut lock(&self.queue).job {
-                job.own = true;
-            }
             // What the computer sent of it is no part of a torrent.
             let _ = std::fs::remove_file(next.partial().join("copy"));
             let own = downloads::run(

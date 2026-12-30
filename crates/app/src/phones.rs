@@ -54,14 +54,25 @@ pub fn key(credentials: &mut Credentials) -> Key {
     })
 }
 
+/// The token of this relay. It is kept with the relay's address, so that no
+/// other one is ever sent it.
+pub fn relay_token(relay: &str, credentials: &Credentials) -> Option<String> {
+    let saved = credentials.get(RELAY)?;
+    let (of, token) = saved.split_once('\n')?;
+    (of == relay && !token.is_empty()).then(|| token.to_owned())
+}
+
+pub fn save_relay_token(relay: &str, token: &str, credentials: &mut Credentials) {
+    credentials.set(RELAY, &format!("{relay}\n{token}"));
+}
+
 /// How far phones look for this computer, or why that cannot be.
 pub fn reach(phones: &Phones, credentials: &Credentials) -> Result<Reach, String> {
     match phones.reach {
         PhoneReach::Nearby => Ok(Reach::Nearby),
         PhoneReach::Anywhere => Ok(Reach::PublicRelays),
         PhoneReach::OwnRelay => {
-            let token = credentials.get(RELAY).filter(|t| !t.trim().is_empty());
-            Reach::relay(&phones.relay, token)
+            Reach::relay(&phones.relay, relay_token(&phones.relay, credentials))
         }
     }
 }

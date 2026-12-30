@@ -239,7 +239,10 @@ impl Torflix {
             return None;
         }
         self.0.way.forget_state();
-        let _ = self.0.way.reach(&Cancel::new());
+        if self.0.way.reach(&Cancel::new()).is_ok() {
+            self.0.pump();
+            self.0.seek_wanted();
+        }
         self.0.changed(Change::Computer);
         self.computer()
     }

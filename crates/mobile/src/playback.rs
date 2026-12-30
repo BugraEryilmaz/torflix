@@ -9,9 +9,9 @@ use torflix_app::films::{Kept, There, What};
 use torflix_app::home::Source;
 use torflix_app::playing::{Prepared, prepare};
 use torflix_app::series::{After, next_card};
-use torflix_app::sources;
 use torflix_app::status::now_ms;
 use torflix_app::subtitles::{self, Auto};
+use torflix_app::{seasons, sources};
 use torflix_companion::{FileFilm, Film};
 use torflix_core::policy::marks;
 use torflix_core::policy::tracks::{
@@ -29,6 +29,7 @@ use crate::cards::{Card, Target};
 use crate::computer::Copy;
 use crate::core::{Change, Inner, Torflix, lock};
 use crate::library::{Opening, source_of};
+use crate::title::NOBODY_WAITS;
 use crate::{PhoneFilm, Result, failed, said};
 
 /// The folder that stands for the computer's own files in the library of
@@ -261,7 +262,7 @@ impl Torflix {
             None => None,
         };
         let there = self.0.way.reach(cancel)?;
-        let work = self.0.keep(&there, copy, &title, link, cancel)?;
+        let work = self.0.keep(&there, copy, &title, link, false, cancel)?;
         let playing = Playing {
             work,
             from_start: false,
@@ -273,12 +274,14 @@ impl Torflix {
 }
 
 impl Inner {
-    /// Keep a film the computer has as a title of this phone's library.
+    /// Keep a film the computer has as a title of this phone's library. One
+    /// that was `waited` for is kept only while somebody still waits.
     pub fn keep_copy(
         &self,
         there: &There,
         kept: &Kept,
         link: Option<(CatalogLink, String)>,
+        waited: bool,
         cancel: &Cancel,
     ) -> Result<WorkId> {
         let copy = match (&kept.what, &kept.source) {
@@ -292,7 +295,7 @@ impl Inner {
             },
             _ => return Err(said("The computer has no copy of it")),
         };
-        self.keep(there, copy, &kept.title, link, cancel)
+        self.keep(there, copy, &kept.title, link, waited, cancel)
     }
 
     fn keep(
@@ -301,6 +304,7 @@ impl Inner {
         copy: Copy,
         title: &str,
         link: Option<(CatalogLink, String)>,
+        waited: bool,
         cancel: &Cancel,
     ) -> Result<WorkId> {
         let work = match copy {
@@ -347,6 +351,10 @@ impl Inner {
                         provenance: "[]".into(),
                         verified: None,
                     };
+                    if waited {
+                        let kept = seasons::save_found(r, &link, &title, &source)?;
+                        return kept.ok_or_else(|| anyhow::anyhow!(NOBODY_WAITS));
+                    }
                     let work = r.add_catalog_torrent(&link, &title, &source)?.work().id;
                     Ok(r.use_source(work, &hash, file)?.id)
                 })?
