@@ -1,5 +1,6 @@
 import AetherEngine
 import Combine
+import MediaPlayer
 import UIKit
 
 /// One film at a time: opens it from a link, plays it, and tells how its
@@ -17,6 +18,9 @@ final class Player: ObservableObject {
     @Published private(set) var error: String?
 
     let engine: AetherEngine
+    /// The film in a small window over other apps.
+    let window: PictureInPictureSession
+    @Published private(set) var windowIsPossible = false
     private var opening: Opening?
     private var film: PhoneFilm?
     private var reader: FilmReader?
@@ -32,6 +36,16 @@ final class Player: ObservableObject {
         }
         // There is no AVPlayerViewController here to start the audio session.
         engine.nativeAudioSessionActivationEnabled = true
+        // Nor to put the film and its buttons on the lock screen and in
+        // Control Center.
+        engine.ownsVideoNowPlayingSession = true
+        engine.ownsVideoNowPlayingCommands = true
+        engine.ownsSoftwareNowPlaying = true
+        engine.ownsAudioNowPlaying = true
+        window = PictureInPictureSession(engine: engine)
+        window.canStartAutomaticallyFromInline = true
+        window.onRestoreUserInterface = { done in done(true) }
+        window.$isPossible.assign(to: &$windowIsPossible)
         engine.$errorInfo
             .compactMap { $0?.message }
             .sink { [weak self] message in self?.fail(message) }
@@ -62,6 +76,10 @@ final class Player: ObservableObject {
                 self.reader = reader
                 phase = .open(name: film.name())
                 follow(film)
+                engine.setNowPlayingInfo([
+                    MPMediaItemPropertyTitle: URL(filePath: film.name())
+                        .deletingPathExtension().lastPathComponent
+                ])
                 try await engine.load(source: .custom(reader, formatHint: nil))
                 guard !Task.isCancelled else { return }
                 engine.play()

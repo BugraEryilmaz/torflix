@@ -78,4 +78,6 @@ cargo run --release -p torflix-companion --bin torflix-serve -- silent.mkv.torre
 
 A magnet link that names its peer (`&x.pe=127.0.0.1:6881`) is torrented from that peer alone: no trackers, no DHT.
 
-On 30 December 2026 this played Big Buck Bunny (1080p H.264, AC-3 5.1, MKV) in the iPhone 18 Pro Simulator from a 20 Mbit/s seeder, both ways, with seeks into parts that had not arrived, a refused link and a computer that vanished. The Simulator decodes in software. Still to be seen on a real iPhone: hardware decoding, HDR and Dolby Vision, sound with the screen off, picture in picture, mobile data, the relay route, heat and battery.
+On 30 December 2026 this played Big Buck Bunny (1080p H.264, AC-3 5.1, MKV) in the iPhone 18 Pro Simulator from a 20 Mbit/s seeder, both ways, with seeks into parts that had not arrived, a refused link and a computer that vanished. The Simulator decodes in software.
+
+The same day it played Sintel (H.264, MP4) on an iPhone 15 Pro, both ways, with hardware decoding: torrented from its public swarm on Wi-Fi and on mobile data, and from a computer over a direct link. Sound went on with the screen off. Renewing the signature worked over Wi-Fi with the phone unlocked. Still to be seen there: HDR and Dolby Vision, the lock screen's controls, picture in picture, the relay route, a renewal while the phone is locked, heat and battery.

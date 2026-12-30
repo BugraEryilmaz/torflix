@@ -16,7 +16,9 @@ struct ContentView: View {
 
                 if case .open(let name) = player.phase {
                     Text(name).font(.headline).accessibilityIdentifier("name")
-                    Transport(engine: player.engine, clock: player.engine.clock)
+                    Transport(
+                        engine: player.engine, clock: player.engine.clock,
+                        openWindow: openWindow)
                 }
 
                 HStack {
@@ -58,6 +60,11 @@ struct ContentView: View {
         .scrollDismissesKeyboard(.immediately)
     }
 
+    private var openWindow: (() -> Void)? {
+        guard player.windowIsPossible else { return nil }
+        return { player.window.start() }
+    }
+
     private func open() {
         typing = false
         player.open(link)
@@ -67,6 +74,8 @@ struct ContentView: View {
 private struct Transport: View {
     @ObservedObject var engine: AetherEngine
     @ObservedObject var clock: PlaybackClock
+    /// Nil while the film cannot go into a window.
+    let openWindow: (() -> Void)?
     /// Where the finger holds the slider.
     @State private var held: Double?
 
@@ -87,6 +96,10 @@ private struct Transport: View {
                     engine.togglePlayPause()
                 }
                 Spacer()
+                if let openWindow {
+                    Button("Picture in picture", systemImage: "pip.enter", action: openWindow)
+                        .labelStyle(.iconOnly)
+                }
                 Text("\(time(held ?? clock.currentTime)) / \(time(engine.duration))")
                     .monospacedDigit()
                     .accessibilityIdentifier("time")
