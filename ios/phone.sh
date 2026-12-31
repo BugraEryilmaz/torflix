@@ -11,8 +11,8 @@
 #
 # Xcode must be signed in to the account, and ios/Signing.local.xcconfig must
 # name the team. Everything else is kept in $home, outside the repository: a
-# renewal needs neither this checkout nor a build, and never installs code
-# that `install` did not.
+# renewal needs neither this checkout nor a build of it, and never installs
+# code that `install` did not.
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
@@ -66,6 +66,43 @@ export_app() {
         -allowProvisioningUpdates >"$home/export.log" 2>&1
 }
 
+# Get a new profile from Apple. Exporting an archive does not do it with a free
+# account: Xcode then asks for a certificate type, DEVELOPMENT_MANAGED, that
+# Apple refuses. Building does, so build an empty app with the same identifier.
+# It is only signed, never installed.
+fetch_profile() {
+    rm -rf "$home/profile"
+    mkdir -p "$home/profile/Profile.xcodeproj"
+    echo 'int main(void) { return 0; }' >"$home/profile/main.c"
+    cat >"$home/profile/Profile.xcodeproj/project.pbxproj" <<'PROJECT'
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    objectVersion = 56;
+    objects = {
+        A00000000000000000000001 = {isa = PBXProject; buildConfigurationList = A00000000000000000000002; compatibilityVersion = "Xcode 14.0"; mainGroup = A00000000000000000000004; targets = (A00000000000000000000007); };
+        A00000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000003); };
+        A00000000000000000000003 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SDKROOT = iphoneos; }; };
+        A00000000000000000000004 = {isa = PBXGroup; children = (A00000000000000000000005, A00000000000000000000006); sourceTree = "<group>"; };
+        A00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = main.c; sourceTree = "<group>"; };
+        A00000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Profile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        A00000000000000000000007 = {isa = PBXNativeTarget; name = Profile; productName = Profile; productReference = A00000000000000000000006; productType = "com.apple.product-type.application"; buildConfigurationList = A00000000000000000000008; buildPhases = (A0000000000000000000000A); buildRules = (); dependencies = (); };
+        A00000000000000000000008 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000009); };
+        A00000000000000000000009 = {isa = XCBuildConfiguration; name = Release; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = Profile; }; };
+        A0000000000000000000000A = {isa = PBXSourcesBuildPhase; files = (A0000000000000000000000B); };
+        A0000000000000000000000B = {isa = PBXBuildFile; fileRef = A00000000000000000000005; };
+    };
+    rootObject = A00000000000000000000001;
+}
+PROJECT
+    xcodebuild -project "$home/profile/Profile.xcodeproj" -scheme Profile -configuration Release \
+        -destination 'generic/platform=iOS' -derivedDataPath "$home/profile/build" \
+        -allowProvisioningUpdates PRODUCT_BUNDLE_IDENTIFIER="$bundle" \
+        DEVELOPMENT_TEAM="$(plutil -extract teamID raw "$home/export.plist")" \
+        build >"$home/profile.log" 2>&1 || return 1
+    rm -rf "$home/profile"
+}
+
 # Sign the kept archive and install it. $1 says whether to ask Apple for a
 # new profile first: Xcode goes on with the one it has while that is valid.
 sign_and_install() {
@@ -77,10 +114,12 @@ sign_and_install() {
             case "$name" in *."$bundle") rm "$file" ;; esac
         done
     fi
-    # With a free account the export that gets a new profile fails on its
-    # certificate check ("DEVELOPMENT_MANAGED"), after the profile has come.
-    # The next one finds the profile and works.
-    if ! export_app && ! export_app; then
+    if [ "$1" = fresh ] && ! fetch_profile; then
+        say "Apple gave no new profile:"
+        grep 'error:' "$home/profile.log" | sort -u | head -5
+        return 1
+    fi
+    if ! export_app; then
         say "Signing failed:"
         grep -i 'error' "$home/export.log" | head -5
         return 1
